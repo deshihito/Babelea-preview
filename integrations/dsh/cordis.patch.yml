@@ -1,0 +1,33 @@
+# Babelea MCP mount template for DeepSeek Harness (`dsh` / `rdsh`)
+#
+# Copy or merge this patch into your Cordis / DeepSeek Harness configuration
+# (`~/.dsh/cordis.yml` or project `.dsh/cordis.patch.yml`), replacing `/path/to/.babelea`
+# with your local Babelea store directory (e.g. `$HOME/.babelea`).
+#
+# Babelea auto-initializes an empty `.bpack` on first launch and serves
+# deterministic KV-delta session recall + Biba trust-tiered ingest over stdio MCP
+# with 0 GPU / 0 helper-LLM / 0 external network calls.
+
+mcp_servers:
+  babelea:
+    transport: stdio
+    command: babelea
+    args:
+      - serve
+      - /path/to/.babelea/memory.bpack
+      - --tombstone
+      - /path/to/.babelea/memory.btomb
+      - --wal
+      - /path/to/.babelea/memory.bwal
+      - --auto-compact
+      - "2048"
+      - --mem-repo
+      - /path/to/.babelea/mem_repo
+      # Optional read-only peer knowledge/code packs (repeatable):
+      # - --mount
+      # - code:project=/path/to/.babelea/project_code.bpack
+    env:
+      RUST_LOG: warn
+    startup_timeout_ms: 5000
+    tool_timeout_ms: 10000
+    enabled: true

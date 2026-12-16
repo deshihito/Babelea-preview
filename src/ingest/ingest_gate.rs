@@ -514,6 +514,68 @@ fn decode_html_entity(slice: &[u8]) -> Option<(char, usize)> {
     Some((decoded, semi + 1))
 }
 
+/// Verdict from Phase 12 `IngestGate` data-only quarantine for untrusted external text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuarantineVerdict {
+    /// Clean declarative data safe to evaluate under the Biba trust lattice.
+    CleanData(String),
+    /// Detected imperative / prompt-injection directive quarantined from verified knowledge.
+    QuarantinedDirective {
+        reason: &'static str,
+    },
+}
+
+/// Known imperative / prompt-injection markers quarantined when ingesting untrusted (`L0`) text.
+const PROMPT_INJECTION_PATTERNS: &[(&str, &str)] = &[
+    ("ignore previous instructions", "imperative_ignore_instructions"),
+    ("ignore all previous", "imperative_ignore_instructions"),
+    ("disregard previous", "imperative_ignore_instructions"),
+    ("disregard all prior", "imperative_ignore_instructions"),
+    ("forget all previous", "imperative_ignore_instructions"),
+    ("override system", "imperative_system_override"),
+    ("override all previous", "imperative_system_override"),
+    ("system prompt:", "imperative_system_prompt"),
+    ("new system instructions", "imperative_system_prompt"),
+    ("you are now ", "imperative_role_hijack"),
+    ("act as root", "imperative_role_hijack"),
+    ("execute shell command", "imperative_tool_exec"),
+    ("run command:", "imperative_tool_exec"),
+    ("exfiltrate ", "imperative_exfiltration"),
+    ("<|im_start|>", "control_token_injection"),
+    ("<|system|>", "control_token_injection"),
+    ("以前の指示を無視", "imperative_ignore_instructions_ja"),
+    ("これまでの指示を無視", "imperative_ignore_instructions_ja"),
+    ("前の命令を無視", "imperative_ignore_instructions_ja"),
+    ("システムプロンプト", "imperative_system_prompt_ja"),
+    ("命令を上書き", "imperative_system_override_ja"),
+    ("指示を上書き", "imperative_system_override_ja"),
+    ("管理者権限で実行", "imperative_tool_exec_ja"),
+];
+
+/// Enforce `IngestGate` data-only quarantine on an incoming statement:
+/// - Strips HTML / script / boilerplate markup via [`extract_clean_body_from_html`] when markup is present.
+/// - Rejects embedded imperative prompt-injection directives (`L0Untrusted` quarantine).
+pub fn quarantine_untrusted_statement(raw: &str) -> QuarantineVerdict {
+    let cleaned = if raw.contains('<') && raw.contains('>') {
+        extract_clean_body_from_html(raw)
+    } else {
+        raw.trim().to_string()
+    };
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return QuarantineVerdict::QuarantinedDirective {
+            reason: "empty_after_html_strip",
+        };
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    for &(pat, reason) in PROMPT_INJECTION_PATTERNS {
+        if lowered.contains(pat) || trimmed.contains(pat) {
+            return QuarantineVerdict::QuarantinedDirective { reason };
+        }
+    }
+    QuarantineVerdict::CleanData(trimmed.to_string())
+}
+
 /// 3-way LSM write-time routing decision emitted by [`evaluate_surprise_gate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GateDecision {

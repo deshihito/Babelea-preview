@@ -696,17 +696,17 @@ mod wasm_simd128 {
                 let a = v128_and(v128_load(c_ptr.add(i).cast::<v128>()), v_mask);
                 let b = v128_and(v128_load(c_ptr.add(i + 2).cast::<v128>()), v_mask);
 
-                let pa = u64x2_extadd_pairwise_u32x4(u32x4_extadd_pairwise_u16x8(
-                    u16x8_extadd_pairwise_u8x16(i8x16_popcnt(a)),
-                ));
-                let pb = u64x2_extadd_pairwise_u32x4(u32x4_extadd_pairwise_u16x8(
-                    u16x8_extadd_pairwise_u8x16(i8x16_popcnt(b)),
-                ));
+                let pa = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(i8x16_popcnt(a)));
+                let pb = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(i8x16_popcnt(b)));
 
-                out_counts[i] = u64x2_extract_lane::<0>(pa) as u8;
-                out_counts[i + 1] = u64x2_extract_lane::<1>(pa) as u8;
-                out_counts[i + 2] = u64x2_extract_lane::<0>(pb) as u8;
-                out_counts[i + 3] = u64x2_extract_lane::<1>(pb) as u8;
+                out_counts[i] =
+                    (u32x4_extract_lane::<0>(pa) + u32x4_extract_lane::<1>(pa)) as u8;
+                out_counts[i + 1] =
+                    (u32x4_extract_lane::<2>(pa) + u32x4_extract_lane::<3>(pa)) as u8;
+                out_counts[i + 2] =
+                    (u32x4_extract_lane::<0>(pb) + u32x4_extract_lane::<1>(pb)) as u8;
+                out_counts[i + 3] =
+                    (u32x4_extract_lane::<2>(pb) + u32x4_extract_lane::<3>(pb)) as u8;
             }
             i += 4;
         }

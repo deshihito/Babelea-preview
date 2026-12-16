@@ -640,9 +640,7 @@ fn tool_schema(
 }
 
 fn tools_list_result() -> JsonVal {
-    obj(vec![(
-        "tools",
-        JsonVal::Arr(vec![
+    let mut tools = vec![
             tool_schema(
                 "babelea_query",
                 "Run deterministic Block-Max WAND + cross-script Katakana<->ASCII Metaphone + delta overlay retrieval over the resident .bpack (with optional 2-3 hop bridge expansion, conflict-safe DedupSignature, attribute/possessive U4 gate, non-shared slot output, and deterministic reasoning).",
@@ -658,6 +656,9 @@ fn tools_list_result() -> JsonVal {
                     ("dedup_threshold", "number", "Stem-overlap threshold for conflict-safe DedupSignature (0.5..1.0, default 0.88)."),
                     ("gate", "boolean", "Apply attribute & possessive U4 confidence gate ([EVIDENCE: INSUFFICIENT]) when ungrounded (default false)."),
                     ("emit_slots", "boolean", "Include token-space delimiter-split 'slots' array for non-shared reader contexts (default false)."),
+                    ("session_id", "string", "Optional session identifier enabling monotonic Turn-1 KV-prefix pinning + Tail Delta-Frame delivery (default mode when session_id is set)."),
+                    ("kv_delta", "boolean", "Enable monotonic KV-prefix pinning + Tail Delta-Frame delivery (default true when session_id is provided)."),
+                    ("delta_budget_tokens", "integer", "Strict token budget for Turn-2+ Tail Delta-Frame payload (default min(64, budget_tokens))."),
                 ],
                 &["query"],
             ),
@@ -701,6 +702,7 @@ fn tools_list_result() -> JsonVal {
                     ("title", "string", "Optional fact title."),
                     ("supersede_fact_id", "string", "Optional 64-bit base FactId (decimal string; integer also accepted) to mark dead in .btomb."),
                     ("auto_supersede", "boolean", "Automatically supersede conflicting older facts in the same subject/predicate (default false)."),
+                    ("trust_tier", "string", "Optional Biba trust tier (L0Untrusted | L1Corroborated | L2Verified | L3Sovereign). When set, enforces IngestGate quarantine and Biba non-overwrite policy."),
                 ],
                 &["text"],
             ),
@@ -800,6 +802,8 @@ fn tools_list_result() -> JsonVal {
                     ("resident_ratio", "number", "Fraction of budget reserved for permanent append-only KV anchors (0.1..0.85, default 0.55)."),
                     ("top_k", "integer", "Candidate pool size (default 24, max 4096)."),
                     ("pin_fact_id", "string", "Optional 64-bit FactId (decimal string; integer also accepted) to pin immediately into the session's monotonic resident KV prefix."),
+                    ("kv_delta", "boolean", "Enable Phase 6B monotonic Turn-1 KV-prefix pinning + Tail Delta-Frame metrics (default true)."),
+                    ("delta_budget_tokens", "integer", "Strict token budget for Turn-2+ Tail Delta-Frame payload (default min(64, budget_tokens))."),
                 ],
                 &["query"],
             ),
@@ -833,8 +837,24 @@ fn tools_list_result() -> JsonVal {
                 vec![],
                 &[],
             ),
-        ]),
-    )])
+        ];
+    tools.extend(sigma_rpc::sigma_tool_schemas());
+    tools.push(tool_schema(
+        "babelea_web_search",
+        "Zero-dependency localhost RustXNG web search with Phase 6A quarantine (L0/L1), local .bpack/.bsrc TTL cache, strict token-budget packing, and offline-verifiable Bproof provenance.",
+        vec![
+            ("query", "string", "Web search query."),
+            ("rustxng_url", "string", "Loopback RustXNG base URL (default http://127.0.0.1:29483)."),
+            ("budget_tokens", "integer", "Strict maximum token budget (default 500, max 131072)."),
+            ("include_domains", "array", "Optional list of allowed domains to restrict search results."),
+            ("max_results", "integer", "Optional maximum number of upstream results to request."),
+            ("ttl_secs", "integer", "Local .bpack/.bsrc cache TTL in seconds (default 900)."),
+            ("cache_dir", "string", "Optional local cache directory for .bpack/.bsrc/.bproof files."),
+            ("force_refresh", "boolean", "If true, bypass cache and refresh from RustXNG (web-sync mode)."),
+        ],
+        &["query"],
+    ));
+    obj(vec![("tools", JsonVal::Arr(tools))])
 }
 
 #[derive(Debug)]
@@ -914,6 +934,180 @@ fn dispatch_tool<T: Tokenizer>(
                 .get("emit_slots")
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
+            let session_id_opt = args
+                .get("session_id")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let kv_delta = args
+                .get("kv_delta")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(session_id_opt.is_some());
+
+            if let Some(sid) = session_id_opt.filter(|_| kv_delta) {
+                let delta_budget = args
+                    .get("delta_budget_tokens")
+                    .and_then(JsonVal::as_usize)
+                    .unwrap_or_else(|| budget.min(64))
+                    .min(budget);
+                let kv_opts = crate::overlay::KvDeltaQueryOptions {
+                    anchors: &anchors,
+                    multihop,
+                    dedup,
+                    dedup_threshold,
+                };
+                let kv = engine.kv_delta_session_turn_with_options(
+                    tokenizer,
+                    sid,
+                    query,
+                    budget,
+                    delta_budget,
+                    facet_mask,
+                    top_k,
+                    &kv_opts,
+                );
+                let eval_source_text = if !kv.delivered_text.is_empty() {
+                    kv.delivered_text.as_str()
+                } else if kv.suppressed_duplicate_facts > 0 {
+                    kv.prefix_text.as_str()
+                } else {
+                    ""
+                };
+                let raw_slots: Vec<String> = if eval_source_text.is_empty() {
+                    Vec::new()
+                } else {
+                    let toks = tokenizer.encode_text(eval_source_text);
+                    split_pack_tokens_into_slots(tokenizer, &toks)
+                };
+                let reasoning_opt = if reason {
+                    Some(reason_over_pack(query, &raw_slots))
+                } else {
+                    None
+                };
+                let reason_abstain = reasoning_opt.as_ref().is_some_and(|r| r.abstain);
+                let is_gated =
+                    gate && (kv.confidence == PackConfidence::Insufficient || reason_abstain);
+                let effective_passthrough = !gate && kv.passthrough;
+                let final_pack_text = if effective_passthrough {
+                    String::new()
+                } else if is_gated {
+                    INSUFFICIENT_EVIDENCE_SENTINEL.to_string()
+                } else {
+                    kv.delivered_text.clone()
+                };
+                let delivered_tokens = if effective_passthrough || is_gated {
+                    0
+                } else {
+                    kv.delivered_tokens
+                };
+                let hits_json: Vec<JsonVal> = if effective_passthrough || is_gated {
+                    Vec::new()
+                } else {
+                    kv.hits
+                        .iter()
+                        .map(|h| {
+                            let src = match h.source {
+                                OverlaySource::Base { .. } | OverlaySource::Shard { .. } => "base",
+                                OverlaySource::Delta => "delta",
+                            };
+                            obj(vec![
+                                ("fact_id", JsonVal::Str(h.fact_id.to_string())),
+                                ("source", JsonVal::Str(src.to_string())),
+                                ("score", JsonVal::Num((h.score * 1000.0).round() / 1000.0)),
+                                ("text", JsonVal::Str(engine.hit_text(tokenizer, h))),
+                            ])
+                        })
+                        .collect()
+                };
+                let mut fields = vec![
+                    ("kv_delta_mode", JsonVal::Bool(true)),
+                    ("session_id", JsonVal::Str(kv.session_id)),
+                    ("turn", JsonVal::UInt(kv.turn as u64)),
+                    ("passthrough", JsonVal::Bool(effective_passthrough)),
+                    ("pack_text", JsonVal::Str(final_pack_text)),
+                    ("total_tokens", JsonVal::Num(delivered_tokens as f64)),
+                    ("dedup", JsonVal::Bool(dedup)),
+                    ("confidence", JsonVal::Str(kv.confidence.as_str().to_string())),
+                    (
+                        "query_coverage",
+                        JsonVal::Num((kv.query_coverage * 1000.0).round() / 1000.0),
+                    ),
+                    ("gated", JsonVal::Bool(is_gated)),
+                    (
+                        "unknown_boundary",
+                        kv.unknown_boundary
+                            .map(JsonVal::Str)
+                            .unwrap_or(JsonVal::Null),
+                    ),
+                    ("prefix_byte_identical", JsonVal::Bool(kv.prefix_byte_identical)),
+                    (
+                        "prefix_retention_ratio",
+                        JsonVal::Num((kv.prefix_retention_ratio * 10000.0).round() / 10000.0),
+                    ),
+                    ("prefix_text", JsonVal::Str(kv.prefix_text)),
+                    ("prefix_tokens", JsonVal::Num(kv.prefix_tokens as f64)),
+                    ("tail_delta_text", JsonVal::Str(kv.tail_delta_text)),
+                    ("delta_tokens", JsonVal::Num(kv.delta_tokens as f64)),
+                    (
+                        "suppressed_duplicate_tokens",
+                        JsonVal::Num(kv.suppressed_duplicate_tokens as f64),
+                    ),
+                    (
+                        "suppressed_duplicate_facts",
+                        JsonVal::Num(kv.suppressed_duplicate_facts as f64),
+                    ),
+                    (
+                        "total_suppressed_duplicate_tokens",
+                        JsonVal::Num(kv.total_suppressed_duplicate_tokens as f64),
+                    ),
+                    (
+                        "total_pinned_facts",
+                        JsonVal::Num(kv.total_pinned_facts as f64),
+                    ),
+                    ("patch_count", JsonVal::Num(kv.patch_count as f64)),
+                    ("elapsed_us", JsonVal::Num(kv.elapsed_us as f64)),
+                    ("hits", JsonVal::Arr(hits_json)),
+                ];
+                if emit_slots {
+                    let slot_vals: Vec<JsonVal> = if is_gated || effective_passthrough {
+                        Vec::new()
+                    } else {
+                        raw_slots.into_iter().map(JsonVal::Str).collect()
+                    };
+                    fields.push(("slots", JsonVal::Arr(slot_vals)));
+                }
+                if let Some(r) = reasoning_opt {
+                    let eff_abstain = if effective_passthrough {
+                        false
+                    } else {
+                        r.abstain || kv.confidence == PackConfidence::Insufficient
+                    };
+                    fields.push(("abstain", JsonVal::Bool(eff_abstain)));
+                    fields.push((
+                        "abstain_reason",
+                        if !eff_abstain {
+                            JsonVal::Null
+                        } else {
+                            match r.abstain_reason {
+                                Some(msg) => JsonVal::Str(msg.to_string()),
+                                None if kv.confidence == PackConfidence::Insufficient => {
+                                    JsonVal::Str("insufficient_pack_confidence".to_string())
+                                }
+                                None => JsonVal::Null,
+                            }
+                        },
+                    ));
+                    fields.push((
+                        "cross_script_phonetic_hits",
+                        JsonVal::Num(if effective_passthrough {
+                            0.0
+                        } else {
+                            r.cross_script_phonetic_hits as f64
+                        }),
+                    ));
+                }
+                return Ok(obj(fields));
+            }
 
             let (hits, stats) = if multihop {
                 engine.search_multihop(tokenizer, query, &anchors, facet_mask, top_k)
@@ -1317,6 +1511,73 @@ fn dispatch_tool<T: Tokenizer>(
                 .get("auto_supersede")
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
+            let trust_tier_opt = match args.get("trust_tier") {
+                None | Some(JsonVal::Null) => None,
+                Some(JsonVal::Str(raw)) => Some(
+                    crate::ingest::biba_manifest::TrustTier::parse_str(raw).ok_or_else(|| {
+                        format!("invalid 'trust_tier' '{raw}': expected L0Untrusted | L1Corroborated | L2Verified | L3Sovereign")
+                    })?,
+                ),
+                Some(_) => {
+                    return Err(DispatchError::InvalidParams(
+                        "optional field 'trust_tier' must be a string".to_string(),
+                    ));
+                }
+            };
+            if let Some(tier) = trust_tier_opt {
+                if supersede_id.is_none() {
+                    let rep = engine
+                        .upsert_fact_with_biba_policy_options(
+                            tokenizer,
+                            text,
+                            pack,
+                            title,
+                            Vec::new(),
+                            tier,
+                            auto_super,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    return Ok(obj(vec![
+                        (
+                            "fact_ids",
+                            JsonVal::Arr(
+                                rep.fact_ids
+                                    .into_iter()
+                                    .map(|id| JsonVal::Str(id.to_string()))
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "superseded_ids",
+                            JsonVal::Arr(
+                                rep.superseded_ids
+                                    .into_iter()
+                                    .map(|id| JsonVal::Str(id.to_string()))
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "protected_ids",
+                            JsonVal::Arr(
+                                rep.protected_ids
+                                    .into_iter()
+                                    .map(|id| JsonVal::Str(id.to_string()))
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "quarantined_directive",
+                            JsonVal::Bool(rep.quarantined_directive),
+                        ),
+                        ("disputed_fork", JsonVal::Bool(rep.disputed_fork)),
+                        (
+                            "trust_tier",
+                            JsonVal::Str(rep.trust_tier.as_str().to_string()),
+                        ),
+                        ("delta_facts", JsonVal::Num(engine.stats().delta_facts as f64)),
+                    ]));
+                }
+            }
             let (ids, auto_superseded) = if auto_super && supersede_id.is_none() {
                 engine
                     .upsert_fact_auto_supersede(tokenizer, text, pack, title, Vec::new())
@@ -1660,9 +1921,18 @@ fn dispatch_tool<T: Tokenizer>(
             if let Some(pin_id) = parse_optional_fact_id_arg(args, "pin_fact_id")? {
                 engine.pin_session_anchor(session_id, pin_id);
             }
+            let kv_delta = args
+                .get("kv_delta")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(true);
+            let delta_budget = args
+                .get("delta_budget_tokens")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or_else(|| budget.min(64))
+                .min(budget);
             let res =
                 engine.session_turn(tokenizer, session_id, query, budget, resident_ratio, top_k);
-            Ok(obj(vec![
+            let mut fields = vec![
                 ("session_id", JsonVal::Str(res.session_id)),
                 ("passthrough", JsonVal::Bool(res.passthrough)),
                 (
@@ -1710,7 +1980,49 @@ fn dispatch_tool<T: Tokenizer>(
                     res.best_synthesis.map(JsonVal::Str).unwrap_or(JsonVal::Null),
                 ),
                 ("elapsed_us", JsonVal::Num(res.elapsed_us as f64)),
-            ]))
+                ("kv_delta_mode", JsonVal::Bool(kv_delta)),
+            ];
+            if kv_delta {
+                let kv = engine.kv_delta_session_turn(
+                    tokenizer,
+                    session_id,
+                    query,
+                    budget,
+                    delta_budget,
+                    None,
+                    top_k,
+                );
+                fields.push(("kv_turn", JsonVal::UInt(kv.turn as u64)));
+                fields.push((
+                    "prefix_byte_identical",
+                    JsonVal::Bool(kv.prefix_byte_identical),
+                ));
+                fields.push((
+                    "prefix_retention_ratio",
+                    JsonVal::Num((kv.prefix_retention_ratio * 10000.0).round() / 10000.0),
+                ));
+                fields.push(("kv_prefix_text", JsonVal::Str(kv.prefix_text)));
+                fields.push(("kv_prefix_tokens", JsonVal::Num(kv.prefix_tokens as f64)));
+                fields.push(("tail_delta_text", JsonVal::Str(kv.tail_delta_text)));
+                fields.push(("delta_tokens", JsonVal::Num(kv.delta_tokens as f64)));
+                fields.push((
+                    "suppressed_duplicate_tokens",
+                    JsonVal::Num(kv.suppressed_duplicate_tokens as f64),
+                ));
+                fields.push((
+                    "suppressed_duplicate_facts",
+                    JsonVal::Num(kv.suppressed_duplicate_facts as f64),
+                ));
+                fields.push((
+                    "total_suppressed_duplicate_tokens",
+                    JsonVal::Num(kv.total_suppressed_duplicate_tokens as f64),
+                ));
+                fields.push((
+                    "total_pinned_facts",
+                    JsonVal::Num(kv.total_pinned_facts as f64),
+                ));
+            }
+            Ok(obj(fields))
         }
         "babelea_preconscious"
         | "babelea/preconscious"
@@ -1834,6 +2146,167 @@ fn dispatch_tool<T: Tokenizer>(
                 ("base_shards", JsonVal::Num(engine.num_shards() as f64)),
                 ("memory_shards", JsonVal::Num(engine.num_memory_shards() as f64)),
             ]))
+        }
+        "babelea_web_search" | "babelea/web_search" => {
+            use crate::web::{
+                current_epoch_secs, default_web_cache_dir, search_with_provider,
+                sync_with_provider, web_search_result_to_json, ProviderSearchResponse,
+                RustXngClient, RustXngError, RustXngSearchRequest, WebCacheConfig, WebCacheError,
+                WebCachePacker, WebSearchProvider, DEFAULT_RUSTXNG_BASE_URL,
+                DEFAULT_WEB_BUDGET_TOKENS, DEFAULT_WEB_CACHE_TTL_SECS,
+            };
+
+            struct VerifiedRustXngProvider<'a>(&'a RustXngClient);
+
+            impl WebSearchProvider for VerifiedRustXngProvider<'_> {
+                fn provider_name(&self) -> &'static str {
+                    self.0.provider_name()
+                }
+
+                fn cache_namespace(&self) -> String {
+                    self.0.cache_namespace()
+                }
+
+                fn search_hits(
+                    &self,
+                    req: &RustXngSearchRequest,
+                ) -> Result<ProviderSearchResponse, RustXngError> {
+                    // Verify the target loopback endpoint is actually RustXNG before /search
+                    // so MCP callers cannot probe unrelated local HTTP services.
+                    self.0.fetch_config()?;
+                    self.0.search_hits(req)
+                }
+            }
+
+            let query = args
+                .get("query")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .ok_or_else(|| "missing non-empty 'query'".to_string())?
+                .to_string();
+
+            let rustxng_url = args
+                .get("rustxng_url")
+                .or_else(|| args.get("rustxng"))
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .unwrap_or(DEFAULT_RUSTXNG_BASE_URL)
+                .to_string();
+
+            let budget_tokens = args
+                .get("budget_tokens")
+                .or_else(|| args.get("budget"))
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(DEFAULT_WEB_BUDGET_TOKENS)
+                .min(131_072);
+
+            let ttl_secs = args
+                .get("ttl_secs")
+                .or_else(|| args.get("ttl"))
+                .and_then(JsonVal::as_u64)
+                .unwrap_or(DEFAULT_WEB_CACHE_TTL_SECS);
+
+            let max_results = args.get("max_results").and_then(JsonVal::as_usize);
+
+            let mut include_domains = Vec::new();
+            if let Some(dom_val) = args.get("include_domains") {
+                if let Some(arr) = dom_val.as_arr() {
+                    for item in arr {
+                        if let Some(d) = item.as_str() {
+                            let dt = d.trim();
+                            if !dt.is_empty() {
+                                include_domains.push(dt.to_string());
+                            }
+                        }
+                    }
+                } else if let Some(csv) = dom_val.as_str() {
+                    for part in csv.split(',') {
+                        let dt = part.trim();
+                        if !dt.is_empty() {
+                            include_domains.push(dt.to_string());
+                        }
+                    }
+                }
+            }
+
+            let force_refresh = args
+                .get("force_refresh")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+
+            let default_dir = default_web_cache_dir();
+            let mut cache_cfg = WebCacheConfig {
+                cache_dir: default_dir.clone(),
+                ttl_secs,
+                budget_tokens,
+                ..WebCacheConfig::default()
+            };
+            if let Some(dir) = args
+                .get("cache_dir")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            {
+                let raw_path = Path::new(dir);
+                if raw_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(DispatchError::InvalidParams(
+                        "cache_dir must not contain '..' path traversal components".to_string(),
+                    ));
+                }
+                let candidate = if raw_path.is_absolute() {
+                    raw_path.to_path_buf()
+                } else {
+                    default_dir.join(raw_path)
+                };
+                let mut allowed_roots = Vec::new();
+                if let Some(norm_def) = normalize_for_compare(&default_dir) {
+                    allowed_roots.push(norm_def);
+                }
+                if let Some(engine_dir) = engine.bpack_path().and_then(|p| p.parent()) {
+                    if let Some(norm_eng) = normalize_for_compare(engine_dir) {
+                        allowed_roots.push(norm_eng);
+                    }
+                }
+                let norm_cand = normalize_for_compare(&candidate).ok_or_else(|| {
+                    DispatchError::InvalidParams("invalid cache_dir path".to_string())
+                })?;
+                if !allowed_roots.iter().any(|root| norm_cand.starts_with(root)) {
+                    return Err(DispatchError::InvalidParams(
+                        "cache_dir must reside within the server's allowed web cache or engine directory"
+                            .to_string(),
+                    ));
+                }
+                cache_cfg.cache_dir = candidate;
+            }
+
+            let client = RustXngClient::new(rustxng_url).map_err(|e| e.to_string())?;
+            let verified_provider = VerifiedRustXngProvider(&client);
+            let packer = WebCachePacker::new(cache_cfg);
+            let req = RustXngSearchRequest {
+                query,
+                max_results,
+                include_domains,
+                ..RustXngSearchRequest::default()
+            };
+            let now = current_epoch_secs();
+            let res = if force_refresh {
+                sync_with_provider(&packer, &verified_provider, &req, tokenizer, now)
+            } else {
+                search_with_provider(&packer, &verified_provider, &req, tokenizer, now)
+            }
+            .map_err(|e| match e {
+                WebCacheError::Client(RustXngError::HttpStatus { status, reason, .. }) => {
+                    format!("web search client error: HTTP {status} {reason}")
+                }
+                other => other.to_string(),
+            })?;
+
+            Ok(web_search_result_to_json(&res, verified_provider.provider_name()))
         }
         other => match sigma_rpc::try_dispatch_sigma_tool(engine, tokenizer, other, args) {
             Some(Ok(val)) => Ok(val),
@@ -2037,7 +2510,22 @@ pub fn handle_rpc_line<T: Tokenizer>(
                 .unwrap_or_else(|| JsonVal::Obj(BTreeMap::new()));
             match dispatch_tool(engine, tokenizer, tool_name, &args) {
                 Ok(payload) => {
-                    let text_repr = payload.to_json_string();
+                    // In KV-delta mode, emit ONLY this turn's delivered text in model-facing
+                    // `content[0].text` so Turn 2+ never resends the full Turn-1 prefix.
+                    let text_repr = if payload
+                        .get("kv_delta_mode")
+                        .and_then(JsonVal::as_bool)
+                        .unwrap_or(false)
+                    {
+                        if let Some(pack_text) = payload.get("pack_text").and_then(JsonVal::as_str)
+                        {
+                            pack_text.to_string()
+                        } else {
+                            payload.to_json_string()
+                        }
+                    } else {
+                        payload.to_json_string()
+                    };
                     ok_response(
                         id_val,
                         obj(vec![

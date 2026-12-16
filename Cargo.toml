@@ -16,6 +16,9 @@ exclude = [
     "tests/test_*.py",
 ]
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [features]
 default = []
 tiktoken = ["dep:tiktoken-rs"]

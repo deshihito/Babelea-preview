@@ -58,6 +58,13 @@ def _run_cli(args: Any) -> None:
                         "provider": "babelea",
                         "binary": binary,
                         "store_dir": str(store_dir),
+                        "config": {
+                            "prefetch_mode": prov._prefetch_mode,
+                            "kv_delta_mode": prov._kv_delta_mode,
+                            "trust_tier": prov._trust_tier,
+                            "ingest_trust_tier": prov._ingest_trust_tier,
+                            "bproof_audit": prov._bproof_audit,
+                        },
                         "stats": stats,
                     },
                     indent=2,
@@ -66,10 +73,17 @@ def _run_cli(args: Any) -> None:
             )
         elif sub == "remember":
             prov.initialize("cli-remember", hermes_home=str(home))
-            out = prov.handle_tool_call(
-                "babelea_remember", {"text": args.text, "pin_core": args.core}
-            )
+            rem_args = {"text": args.text, "pin_core": args.core}
+            if getattr(args, "trust_tier", None):
+                rem_args["trust_tier"] = args.trust_tier
+            out = prov.handle_tool_call("babelea_remember", rem_args)
             print(out)
+            try:
+                parsed = json.loads(out)
+            except json.JSONDecodeError:
+                sys.exit(1)
+            if isinstance(parsed, dict) and (parsed.get("ok") is False or "error" in parsed):
+                sys.exit(1)
         elif sub == "query":
             prov.initialize("cli-query", hermes_home=str(home))
             out = prov.handle_tool_call("babelea_recall", {"query": args.query})
@@ -103,6 +117,11 @@ def register_cli(subparser: Any) -> None:
     p_rem = subs.add_parser("remember", help="Store a durable fact in Babelea")
     p_rem.add_argument("text", help="Atomic statement to store")
     p_rem.add_argument("--core", action="store_true", help="Pin into permanent core layer")
+    p_rem.add_argument(
+        "--trust-tier",
+        default=None,
+        help="Optional Biba trust tier (L0Untrusted|L1Corroborated|L2Verified|L3Sovereign)",
+    )
 
     p_q = subs.add_parser("query", help="Test Babelea recall and passthrough for a query")
     p_q.add_argument("query", help="Query text")
