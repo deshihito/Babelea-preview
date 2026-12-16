@@ -4,8 +4,12 @@
 //! using [`std::net::TcpStream`] and Babelea's built-in JSON parser (`crate::serve::parse_json`),
 //! maintaining MIT license isolation and zero additional external crate dependencies.
 
+pub mod quarantine;
 pub mod rustxng_client;
 
+pub use quarantine::{
+    sanitize_web_text, QuarantineConfig, QuarantineReport, QuarantinedClaim, WebQuarantinePipeline,
+};
 pub use rustxng_client::{
     percent_encode, HealthzResponse, RustXngClient, RustXngConfig, RustXngError, RustXngResult,
     RustXngSearchRequest, RustXngSearchResponse, RustXngServiceConfig, RustXngUnresponsiveEngine,
