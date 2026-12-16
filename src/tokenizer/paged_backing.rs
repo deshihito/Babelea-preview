@@ -473,6 +473,26 @@ impl<F: PageFetcher> PagedCacheBacking<F> {
         }
         Ok(Cow::Owned(out))
     }
+
+    /// Fetch and FNV-1a-verify a specific set of 4KiB page indices for light-client `.bproof`
+    /// excerpt verification without touching unrelated pages or any host filesystem.
+    pub fn fetch_verified_pages(&self, page_indices: &[u32]) -> io::Result<Vec<(u32, Vec<u8>)>> {
+        let mut out = Vec::with_capacity(page_indices.len());
+        for &page_idx in page_indices {
+            let p = page_idx as usize;
+            if p >= self.total_pages {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("page index {page_idx} exceeds total_pages {}", self.total_pages),
+                ));
+            }
+            let offset = p * PAGE_SIZE;
+            let len = self.expected_page_len(p);
+            let bytes = self.read_range(offset, len)?;
+            out.push((page_idx, bytes.into_owned()));
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

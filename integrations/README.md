@@ -44,3 +44,7 @@ Point any MCP-compatible agent at the same `~/.babelea/memory.bpack` file, so de
   }
 }
 ```
+
+## 4. DeepSeek Harness (`dsh` / `rdsh` — Local stdio MCP via Cordis)
+
+Mount `babelea serve` cleanly as a local stdio MCP server using [`integrations/dsh/cordis.patch.yml`](dsh/cordis.patch.yml) and [`integrations/dsh/README.md`](dsh/README.md), sharing the same `~/.babelea/` store and read-only `.bpack` mounts across agents.

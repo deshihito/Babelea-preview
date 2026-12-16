@@ -56,10 +56,20 @@ You can tune or safely fall back multi-wave / mount routing without downgrading 
 {
   "prefetch_mode": "auto",
   "stigmergy_max_waves": 3,
-  "recall_mounts": true
+  "recall_mounts": true,
+  "kv_delta_mode": true,
+  "delta_budget_tokens": 64,
+  "trust_tier": "L2Verified",
+  "ingest_trust_tier": "L0Untrusted",
+  "bproof_audit": false
 }
 ```
 
-- `prefetch_mode`: `"auto"` (default; uses `babelea_stigmergy` when `mounts` are configured, otherwise `babelea_session_turn`), `"session_turn"` (always stay on single-store `babelea_session_turn` during `prefetch`), or `"stigmergy"`.
+- `prefetch_mode`: `"auto"` (default; uses `babelea_stigmergy` when `mounts` are configured, otherwise `babelea_session_turn`), `"session_turn"` (always stay on single-store `babelea_session_turn` during `prefetch`), `"stigmergy"`, or `"kv_delta"` (deliver Turn-1 locked prefix on Turn 1 and Tail Δ-Frame deltas on Turn 2+ via `babelea_query`).
 - `stigmergy_max_waves`: `1..5` (default `3`; set `1` to disable Wave 2+ blackboard relay).
 - `recall_mounts`: `true` (default) or `false` to restrict `babelea_recall` strictly to the primary store.
+- `kv_delta_mode`: `true` (default) or `false` to disable KV-prefix lock / Tail Δ-Frame observability and delta delivery.
+- `delta_budget_tokens`: optional positive integer capping per-turn Tail Δ-Frame budget when `prefetch_mode` is `"kv_delta"`.
+- `trust_tier`: default Biba trust tier for explicit `babelea_remember` / `on_memory_write` writes (`"L0Untrusted"`, `"L1Corroborated"`, `"L2Verified"` default, `"L3Sovereign"`).
+- `ingest_trust_tier`: default Biba trust tier for passive `sync_turn` distillation (`"L0Untrusted"` default, guaranteeing `0%` overwrite of `L2Verified`/`L3Sovereign` facts).
+- `bproof_audit`: `false` (default) or `true` to include Bproof / KV-delta audit metadata in `babelea_recall` responses.

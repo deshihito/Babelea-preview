@@ -27,8 +27,37 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Verify C-ABI header syntax (C11)
+        if: runner.os != 'Windows'
+        run: cc -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror include/babelea.h
       - name: Run cargo test (${{ matrix.feature_flags }})
         run: cargo test --all-targets ${{ matrix.feature_flags }}
+      - name: Verify SIMD, paged edge, and FFI suites (release)
+        run: cargo test --release ${{ matrix.feature_flags }} --test sigma_phase8b --test sigma_phase9 --test v040_phase14
+
+  wasm32:
+    name: WASM32 (scalar & simd128)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check wasm32-unknown-unknown (scalar, --no-default-features)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --target wasm32-unknown-unknown --lib --no-default-features
+      - name: Check wasm32-unknown-unknown (+simd128, --no-default-features)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128 -D warnings"
+        run: cargo check --target wasm32-unknown-unknown --lib --no-default-features
+      - name: Build wasm32-unknown-unknown cdylib and run .bproof runtime selftest
+        run: |
+          cargo build --target wasm32-unknown-unknown --lib --no-default-features
+          cargo test --test v040_phase14 wasm32_runtime_bproof_excerpt_valid_and_invalid_without_panic
 
   msrv:
     name: MSRV (Rust 1.85)
@@ -40,11 +69,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.85"
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check MSRV compatibility (--no-default-features)
         run: cargo check --all-targets --no-default-features
       - name: Check MSRV compatibility (--all-features)
         run: cargo check --all-targets --all-features
+      - name: Check MSRV wasm32 compatibility
+        run: cargo check --target wasm32-unknown-unknown --lib --no-default-features
 
   lint-and-docs:
     name: Clippy & Rustdoc

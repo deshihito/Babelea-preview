@@ -15,7 +15,6 @@ use super::{
     current_utc_day, normalize_for_compare, obj, parse_fact_id_val, parse_optional_day_arg,
     str_list, tool_schema, JsonVal, MAX_BUDGET_TOKENS, MAX_TOP_K,
 };
-use crate::bpack::BsrcStore;
 use crate::fact::FactId;
 use crate::overlay::OverlayEngine;
 use crate::tokenizer::Tokenizer;
@@ -31,7 +30,6 @@ pub const DEFAULT_SIGMA_BENCH_SEED: u64 = 0x516A_2026;
 /// Maximum batch size for `spans`, `fact_ids`, `revoked_fact_ids`, and `live_trust_tiers` in RPC calls.
 pub const MAX_RPC_PROOF_BATCH: usize = 4096;
 
-const BSRC_FILE_MAGIC: [u8; 8] = *b"BSRC\x00\x01\x00\x00";
 
 // ---------------------------------------------------------------------------
 // Optional Babelea-Minidora L3 AssociativeCoprocessor trait
@@ -443,12 +441,8 @@ pub fn resolve_bound_sidecar_path(
 }
 
 fn decode_bsrc_file_bytes(raw_bytes: Vec<u8>, label: &str) -> Result<Vec<u8>, String> {
-    if raw_bytes.len() >= BSRC_FILE_MAGIC.len() && raw_bytes[..8] == BSRC_FILE_MAGIC {
-        let store =
-            BsrcStore::from_bytes(raw_bytes).map_err(|e| format!("corrupt {label} .bsrc: {e}"))?;
-        return Ok(store.as_str().as_bytes().to_vec());
-    }
-    Ok(raw_bytes)
+    crate::bpack::decode_bsrc_payload_bytes(raw_bytes)
+        .map_err(|e| format!("corrupt {label} .bsrc: {e}"))
 }
 
 fn load_bsrc_bytes_from_args(engine: &OverlayEngine, args: &JsonVal) -> Result<Vec<u8>, String> {
@@ -607,8 +601,10 @@ pub fn is_sigma_rpc_method(method: &str) -> bool {
         method,
         "babelea_verify_proof"
             | "babelea/verify_proof"
+            | "babelea/sigma_verify_proof"
             | "babelea_issue_proof"
             | "babelea/issue_proof"
+            | "babelea/sigma_issue_proof"
             | "babelea_sigma_capabilities"
             | "babelea/sigma_capabilities"
             | "babelea_sigma_bench"
@@ -655,7 +651,7 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
     let effective_toggles = base_toggles.with_json_overrides(args.get("toggles"))?;
 
     match method {
-        "babelea_issue_proof" | "babelea/issue_proof" => {
+        "babelea_issue_proof" | "babelea/issue_proof" | "babelea/sigma_issue_proof" => {
             if !effective_toggles.bproof_verifier {
                 return Err(
                     "Sigma feature 'bproof_verifier' is disabled by feature toggles".to_string(),
@@ -897,7 +893,7 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             ]))
         }
 
-        "babelea_verify_proof" | "babelea/verify_proof" => {
+        "babelea_verify_proof" | "babelea/verify_proof" | "babelea/sigma_verify_proof" => {
             if !effective_toggles.bproof_verifier {
                 return Err(
                     "Sigma feature 'bproof_verifier' is disabled by feature toggles".to_string(),

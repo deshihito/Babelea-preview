@@ -12,6 +12,7 @@ use crate::fact::FactId;
 use crate::overlay::OverlayEngine;
 use std::collections::HashMap;
 use std::fmt;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::time::Instant;
 
 /// Magic bytes at offset `0..8` of every 64-byte [`BproofHeader`].
@@ -1738,27 +1739,60 @@ pub struct BproofVerifyReport {
     pub elapsed_ns: u64,
 }
 
+/// Platform-safe monotonic timer for `.bproof` verification.
+///
+/// On `wasm32-unknown-unknown`, `std::time::Instant::now()` panics at runtime because
+/// no monotonic host clock is exposed in `std`; in that target this timer is a zero-cost
+/// no-op reporting `0` nanoseconds so verification never panics.
+#[derive(Clone, Copy)]
+struct VerifyTimer {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    started_at: Instant,
+}
+
+impl VerifyTimer {
+    #[inline]
+    fn start() -> Self {
+        Self {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            started_at: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed_ns(self) -> u64 {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            self.started_at.elapsed().as_nanos() as u64
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            0
+        }
+    }
+}
+
 impl BproofVerifyReport {
     #[inline]
     pub fn elapsed_us(&self) -> f64 {
         (self.elapsed_ns as f64) / 1_000.0
     }
 
-    fn fail(start: Instant, verified_spans: usize, reason: BproofRejectReason) -> Self {
+    fn fail(start: VerifyTimer, verified_spans: usize, reason: BproofRejectReason) -> Self {
         Self {
             valid: false,
             reject_reason: Some(reason),
             verified_spans,
-            elapsed_ns: start.elapsed().as_nanos() as u64,
+            elapsed_ns: start.elapsed_ns(),
         }
     }
 
-    fn ok(start: Instant, verified_spans: usize) -> Self {
+    fn ok(start: VerifyTimer, verified_spans: usize) -> Self {
         Self {
             valid: true,
             reject_reason: None,
             verified_spans,
-            elapsed_ns: start.elapsed().as_nanos() as u64,
+            elapsed_ns: start.elapsed_ns(),
         }
     }
 }
@@ -2031,7 +2065,7 @@ fn recompute_engine_unsat_check(
 }
 
 fn validate_common_header_and_policy(
-    start: Instant,
+    start: VerifyTimer,
     cert: &BproofCertificate,
     ctx: &BproofVerifyContext<'_>,
 ) -> Result<u8, BproofVerifyReport> {
@@ -2225,7 +2259,7 @@ fn validate_common_header_and_policy(
 }
 
 fn validate_span_metadata(
-    start: Instant,
+    start: VerifyTimer,
     span_idx: usize,
     sp: &BproofSpanDescriptor,
     hdr: &BproofHeader,
@@ -2404,7 +2438,7 @@ pub fn verify_bproof_offline(
     source_bytes: &[u8],
     ctx: &BproofVerifyContext<'_>,
 ) -> BproofVerifyReport {
-    let start = Instant::now();
+    let start = VerifyTimer::start();
     let hdr = &cert.header;
 
     let effective_min_tier = match validate_common_header_and_policy(start, cert, ctx) {
@@ -2518,7 +2552,7 @@ pub fn verify_bproof_excerpt_pages(
     excerpt_pages: &[(u32, &[u8])],
     ctx: &BproofVerifyContext<'_>,
 ) -> BproofVerifyReport {
-    let start = Instant::now();
+    let start = VerifyTimer::start();
     let hdr = &cert.header;
 
     let effective_min_tier = match validate_common_header_and_policy(start, cert, ctx) {
@@ -2805,4 +2839,90 @@ mod tests {
         assert!(rep.valid);
         assert_eq!(rep.verified_spans, 1);
     }
+}
+
+/// Internal `wasm32-unknown-unknown` runtime self-test verifying that
+/// [`verify_bproof_excerpt_pages`] and [`crate::tokenizer::paged_backing::PagedCacheBacking`]
+/// execute without panicking on `Instant::now()` for both valid and tampered `.bproof`
+/// certificates inside a real WebAssembly runtime (no host clock or filesystem).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[doc(hidden)]
+#[no_mangle]
+pub extern "C" fn babelea_wasm_verify_bproof_selftest() -> i32 {
+    use crate::tokenizer::paged_backing::{
+        compute_page_fnv1a_list, PagedCacheBacking, VirtualByteFetcher, PAGE_SIZE,
+    };
+
+    let mut source = vec![b'A'; PAGE_SIZE * 8];
+    let needle = b"Babelea Phase 14 WASM32 runtime proof excerpt verified on page 5.";
+    let span_start = PAGE_SIZE * 5 + 64;
+    let span_end = span_start + needle.len();
+    source[span_start..span_end].copy_from_slice(needle);
+
+    let merkle = BsrcMerkleTree::build(&source);
+    let Ok(cert) = BproofCertificate::issue(
+        &merkle,
+        BproofIssueParams::default(),
+        &[BproofSpanInput {
+            fact_id: 42,
+            byte_start: span_start,
+            byte_len: needle.len(),
+            trust_tier: 2,
+        }],
+    ) else {
+        return -1;
+    };
+
+    let cert_bytes = cert.to_bytes();
+    let Ok(parsed_cert) = BproofCertificate::from_bytes(&cert_bytes) else {
+        return -2;
+    };
+
+    let hashes = compute_page_fnv1a_list(&source);
+    let Ok(backing) =
+        PagedCacheBacking::with_wasm32_budget(VirtualByteFetcher::new(source), hashes)
+    else {
+        return -3;
+    };
+    let Ok(fetched) = backing.fetch_verified_pages(&[5]) else {
+        return -4;
+    };
+    if backing.pages_fetched() != 1 || backing.resident_cache_bytes() > PAGE_SIZE {
+        return -5;
+    }
+
+    let ctx = BproofVerifyContext {
+        expected_merkle_root: Some(merkle.root()),
+        ..BproofVerifyContext::default()
+    };
+
+    // 1. Valid certificate + authentic page 5 must succeed with 1 verified span.
+    let valid_refs: Vec<(u32, &[u8])> = fetched.iter().map(|(i, d)| (*i, d.as_slice())).collect();
+    let ok_rep = verify_bproof_excerpt_pages(&parsed_cert, &valid_refs, &ctx);
+    if !ok_rep.valid || ok_rep.verified_spans != 1 || ok_rep.reject_reason.is_some() {
+        return -6;
+    }
+
+    // 2. Tampered page 5 must fail closed with MerkleProofFailed (without panicking).
+    let mut tampered = fetched.clone();
+    tampered[0].1[64] ^= 0xFF;
+    let bad_refs: Vec<(u32, &[u8])> = tampered.iter().map(|(i, d)| (*i, d.as_slice())).collect();
+    let bad_rep = verify_bproof_excerpt_pages(&parsed_cert, &bad_refs, &ctx);
+    if bad_rep.valid || bad_rep.reject_reason.is_none() {
+        return -7;
+    }
+
+    // 3. Wrong expected Merkle root must also fail closed without panicking.
+    let mut wrong_root = merkle.root();
+    wrong_root[0] ^= 0x01;
+    let bad_ctx = BproofVerifyContext {
+        expected_merkle_root: Some(wrong_root),
+        ..BproofVerifyContext::default()
+    };
+    let bad_root_rep = verify_bproof_excerpt_pages(&parsed_cert, &valid_refs, &bad_ctx);
+    if bad_root_rep.valid || bad_root_rep.reject_reason.is_none() {
+        return -8;
+    }
+
+    0
 }
