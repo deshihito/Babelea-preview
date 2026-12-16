@@ -117,6 +117,52 @@ def _expand_mount_spec(spec: str) -> str:
     return f"{lhs.strip()}={expanded_rhs}"
 
 
+_TRUST_TIER_ALIASES: Dict[str, str] = {
+    "l0": "L0Untrusted",
+    "0": "L0Untrusted",
+    "untrusted": "L0Untrusted",
+    "l0untrusted": "L0Untrusted",
+    "l0_untrusted": "L0Untrusted",
+    "l1": "L1Corroborated",
+    "1": "L1Corroborated",
+    "corroborated": "L1Corroborated",
+    "l1corroborated": "L1Corroborated",
+    "l1_corroborated": "L1Corroborated",
+    "l2": "L2Verified",
+    "2": "L2Verified",
+    "verified": "L2Verified",
+    "l2verified": "L2Verified",
+    "l2_verified": "L2Verified",
+    "l3": "L3Sovereign",
+    "3": "L3Sovereign",
+    "sovereign": "L3Sovereign",
+    "l3sovereign": "L3Sovereign",
+    "l3_sovereign": "L3Sovereign",
+}
+
+
+def _parse_bool_toggle(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off", ""):
+            return False
+        return default
+    return bool(value)
+
+
+def _normalize_trust_tier(value: Any, default: str = "L2Verified") -> str:
+    if value is None:
+        return default
+    key = str(value).strip().lower().replace("-", "_")
+    return _TRUST_TIER_ALIASES.get(key, default)
+
+
 def _extract_message_text(content: Any) -> str:
     if isinstance(content, str):
         return content.strip()
@@ -354,6 +400,12 @@ class BabeleaMemoryProvider(MemoryProvider):
         self._prefetch_mode: str = "auto"
         self._stigmergy_max_waves: int = 3
         self._recall_mounts: bool = True
+        self._kv_delta_mode: bool = True
+        self._delta_budget_tokens: Optional[int] = None
+        self._trust_tier: str = "L2Verified"
+        self._ingest_trust_tier: str = "L0Untrusted"
+        self._bproof_audit: bool = False
+        self._last_kv_metrics: Optional[Dict[str, Any]] = None
         self._client: Optional[_BabeleaRpcClient] = None
         self._sync_queue: queue.Queue[Optional[Tuple[str, str, str]]] = queue.Queue()
         self._sync_worker: Optional[threading.Thread] = None
@@ -413,7 +465,9 @@ class BabeleaMemoryProvider(MemoryProvider):
 
         raw_mode = str(cfg.get("prefetch_mode") or "auto").strip().lower()
         self._prefetch_mode = (
-            raw_mode if raw_mode in ("auto", "session_turn", "stigmergy") else "auto"
+            raw_mode
+            if raw_mode in ("auto", "session_turn", "stigmergy", "kv_delta")
+            else "auto"
         )
         raw_waves = cfg.get("stigmergy_max_waves")
         try:
@@ -421,19 +475,23 @@ class BabeleaMemoryProvider(MemoryProvider):
         except (TypeError, ValueError):
             waves_val = 3
         self._stigmergy_max_waves = max(1, min(5, waves_val))
-        raw_recall_mounts = cfg.get("recall_mounts")
-        if raw_recall_mounts is None:
-            self._recall_mounts = True
-        elif isinstance(raw_recall_mounts, str):
-            self._recall_mounts = raw_recall_mounts.strip().lower() not in (
-                "0",
-                "false",
-                "no",
-                "off",
-                "",
-            )
+        self._recall_mounts = _parse_bool_toggle(cfg.get("recall_mounts"), True)
+        self._kv_delta_mode = _parse_bool_toggle(cfg.get("kv_delta_mode"), True)
+        raw_delta_budget = cfg.get("delta_budget_tokens")
+        if raw_delta_budget is None or isinstance(raw_delta_budget, bool):
+            self._delta_budget_tokens = None
         else:
-            self._recall_mounts = bool(raw_recall_mounts)
+            try:
+                parsed_delta = int(raw_delta_budget)
+                self._delta_budget_tokens = parsed_delta if parsed_delta > 0 else None
+            except (TypeError, ValueError):
+                self._delta_budget_tokens = None
+        self._trust_tier = _normalize_trust_tier(cfg.get("trust_tier"), "L2Verified")
+        self._ingest_trust_tier = _normalize_trust_tier(
+            cfg.get("ingest_trust_tier"), "L0Untrusted"
+        )
+        self._bproof_audit = _parse_bool_toggle(cfg.get("bproof_audit"), False)
+        self._last_kv_metrics = None
 
         binary = resolve_babelea_binary(cfg.get("binary_path"), self._hermes_home)
         if not binary:
@@ -493,11 +551,47 @@ class BabeleaMemoryProvider(MemoryProvider):
 
         main_budget = max(0, self._budget_tokens - nv_used)
         if main_budget > 0:
+            use_kv_delta = self._prefetch_mode == "kv_delta" and self._kv_delta_mode
             use_stigmergy = (
                 self._prefetch_mode == "stigmergy"
                 or (self._prefetch_mode == "auto" and bool(self._mounts))
             )
-            if use_stigmergy:
+            if use_kv_delta:
+                q_args: Dict[str, Any] = {
+                    "query": query,
+                    "budget_tokens": main_budget,
+                    "session_id": sid,
+                    "kv_delta": True,
+                }
+                if self._delta_budget_tokens is not None:
+                    q_args["delta_budget_tokens"] = min(main_budget, self._delta_budget_tokens)
+                kv_res = client.call_tool("babelea_query", q_args)
+                kv_turn = int(kv_res.get("turn") or 0)
+                self._last_kv_metrics = {
+                    "kv_delta_mode": bool(kv_res.get("kv_delta_mode", True)),
+                    "turn": kv_turn,
+                    "prefix_byte_identical": bool(kv_res.get("prefix_byte_identical", True)),
+                    "prefix_retention_ratio": float(kv_res.get("prefix_retention_ratio") or 1.0),
+                    "prefix_text": str(kv_res.get("prefix_text") or ""),
+                    "prefix_tokens": int(kv_res.get("prefix_tokens") or 0),
+                    "tail_delta_text": str(kv_res.get("tail_delta_text") or ""),
+                    "delta_tokens": int(kv_res.get("delta_tokens") or 0),
+                    "suppressed_duplicate_tokens": int(
+                        kv_res.get("suppressed_duplicate_tokens") or 0
+                    ),
+                    "suppressed_duplicate_facts": int(
+                        kv_res.get("suppressed_duplicate_facts") or 0
+                    ),
+                    "total_suppressed_duplicate_tokens": int(
+                        kv_res.get("total_suppressed_duplicate_tokens") or 0
+                    ),
+                }
+                emitted = str(kv_res.get("pack_text") or "").strip()
+                if emitted:
+                    parts.append(emitted)
+                    hits = kv_res.get("hits")
+                    fact_count += len(hits) if isinstance(hits, list) and hits else 1
+            elif use_stigmergy:
                 stig = client.call_tool(
                     "babelea_stigmergy",
                     {
@@ -519,8 +613,31 @@ class BabeleaMemoryProvider(MemoryProvider):
                         "session_id": sid,
                         "query": query,
                         "budget_tokens": main_budget,
+                        "kv_delta": self._kv_delta_mode,
                     },
                 )
+                if self._kv_delta_mode and "kv_delta_mode" in turn:
+                    self._last_kv_metrics = {
+                        "kv_delta_mode": bool(turn.get("kv_delta_mode", False)),
+                        "turn": int(turn.get("kv_turn") or 0),
+                        "prefix_byte_identical": bool(turn.get("prefix_byte_identical", True)),
+                        "prefix_retention_ratio": float(
+                            turn.get("prefix_retention_ratio") or 1.0
+                        ),
+                        "prefix_text": str(turn.get("kv_prefix_text") or ""),
+                        "prefix_tokens": int(turn.get("kv_prefix_tokens") or 0),
+                        "tail_delta_text": str(turn.get("tail_delta_text") or ""),
+                        "delta_tokens": int(turn.get("delta_tokens") or 0),
+                        "suppressed_duplicate_tokens": int(
+                            turn.get("suppressed_duplicate_tokens") or 0
+                        ),
+                        "suppressed_duplicate_facts": int(
+                            turn.get("suppressed_duplicate_facts") or 0
+                        ),
+                        "total_suppressed_duplicate_tokens": int(
+                            turn.get("total_suppressed_duplicate_tokens") or 0
+                        ),
+                    }
                 if not turn.get("passthrough", True):
                     prem = str(turn.get("premise_text") or "").strip()
                     if prem:
@@ -589,6 +706,9 @@ class BabeleaMemoryProvider(MemoryProvider):
     def recall_status(self) -> Optional[RecallStatus]:
         return self._last_recall_status
 
+    def kv_metrics(self) -> Optional[Dict[str, Any]]:
+        return dict(self._last_kv_metrics) if self._last_kv_metrics is not None else None
+
     def _ingest_turn_sync(self, sid: str, user_content: str, assistant_content: str) -> None:
         client = self._client
         if client is None:
@@ -616,7 +736,12 @@ class BabeleaMemoryProvider(MemoryProvider):
             if len(u_clean) <= 500:
                 client.call_tool(
                     "babelea_upsert",
-                    {"text": u_clean, "pack": "hermes", "auto_supersede": True},
+                    {
+                        "text": u_clean,
+                        "pack": "hermes",
+                        "auto_supersede": True,
+                        "trust_tier": self._ingest_trust_tier,
+                    },
                 )
 
     def _ensure_sync_worker_locked(self) -> None:
@@ -781,6 +906,7 @@ class BabeleaMemoryProvider(MemoryProvider):
                             "text": content.strip(),
                             "pack": target or "memory",
                             "auto_supersede": True,
+                            "trust_tier": self._trust_tier,
                         },
                     )
         except Exception as exc:
@@ -801,6 +927,7 @@ class BabeleaMemoryProvider(MemoryProvider):
             with self._prefetch_lock:
                 self._prefetched = None
             self._last_recall_status = None
+            self._last_kv_metrics = None
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         del messages
@@ -833,6 +960,20 @@ class BabeleaMemoryProvider(MemoryProvider):
                         "pin_core": {
                             "type": "boolean",
                             "description": "If true, pin into permanent core identity/preferences.",
+                        },
+                        "trust_tier": {
+                            "type": "string",
+                            "enum": [
+                                "L0Untrusted",
+                                "L1Corroborated",
+                                "L2Verified",
+                                "L3Sovereign",
+                            ],
+                            "description": (
+                                "Optional Biba trust tier (defaults to configured trust_tier, "
+                                "normally L2Verified). L0Untrusted inputs undergo IngestGate "
+                                "quarantine and cannot overwrite L2/L3 facts."
+                            ),
                         },
                     },
                     "required": ["text"],
@@ -883,19 +1024,36 @@ class BabeleaMemoryProvider(MemoryProvider):
             if not text:
                 return json.dumps({"error": "missing 'text'"}, ensure_ascii=False)
             pin_core = bool(args.get("pin_core", False))
+            tier = _normalize_trust_tier(args.get("trust_tier"), self._trust_tier)
             up = client.call_tool(
                 "babelea_upsert",
-                {"text": text, "pack": "hermes", "auto_supersede": True},
+                {
+                    "text": text,
+                    "pack": "hermes",
+                    "auto_supersede": True,
+                    "trust_tier": tier,
+                },
             )
-            nv = client.call_tool(
-                "babelea_neveremem_ingest",
-                {"text": text, "force_core": pin_core, "pin": pin_core},
-            )
+            quarantined = bool(up.get("quarantined_directive", False))
+            disputed = bool(up.get("disputed_fork", False))
+            fact_ids = up.get("fact_ids", [])
+            saved = isinstance(fact_ids, list) and len(fact_ids) > 0
+            if quarantined or disputed or not saved:
+                nv: Dict[str, Any] = {}
+            else:
+                nv = client.call_tool(
+                    "babelea_neveremem_ingest",
+                    {"text": text, "force_core": pin_core, "pin": pin_core},
+                )
             return json.dumps(
                 {
-                    "ok": True,
-                    "fact_ids": up.get("fact_ids", []),
+                    "ok": (not quarantined) and saved,
+                    "trust_tier": str(up.get("trust_tier") or tier),
+                    "fact_ids": fact_ids,
                     "superseded_ids": up.get("superseded_ids", []),
+                    "protected_ids": up.get("protected_ids", []),
+                    "quarantined_directive": quarantined,
+                    "disputed_fork": disputed,
                     "memory_ids": nv.get("created_ids", []) + nv.get("updated_ids", []),
                 },
                 ensure_ascii=False,
@@ -1035,6 +1193,14 @@ class BabeleaMemoryProvider(MemoryProvider):
             }
             if mounted_slots:
                 out_payload["mounted_slots"] = mounted_slots
+            if self._bproof_audit:
+                out_payload["bproof_audit"] = {
+                    "enabled": True,
+                    "trust_tier": self._trust_tier,
+                    "kv_delta_mode": self._kv_delta_mode,
+                    "kv_metrics": self.kv_metrics(),
+                    "fact_ids": fact_ids,
+                }
             return json.dumps(out_payload, ensure_ascii=False)
 
         if tool_name == "babelea_forget":
