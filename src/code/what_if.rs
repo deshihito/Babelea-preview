@@ -636,6 +636,8 @@ pub struct CounterfactualWorkspace {
     all_atoms: Vec<TypedConstraintAtom>,
     all_diffs: Vec<DifferenceConstraint>,
     decisions: Vec<IndexedDecision>,
+    dropped_symbols: usize,
+    relevant_subgraph_truncated: bool,
 }
 
 impl Default for CounterfactualWorkspace {
@@ -661,11 +663,25 @@ impl CounterfactualWorkspace {
             all_atoms: Vec::new(),
             all_diffs: Vec::new(),
             decisions: Vec::new(),
+            dropped_symbols: 0,
+            relevant_subgraph_truncated: false,
         }
     }
 
     pub fn symbol_count(&self) -> usize {
         self.symbols.len()
+    }
+
+    /// Number of symbols discovered during workspace construction that could not fit in the
+    /// 512-symbol bit-parallel graph.
+    pub fn dropped_symbol_count(&self) -> usize {
+        self.dropped_symbols
+    }
+
+    /// Returns `true` when the target-relevant symbol subgraph exceeded the 512-symbol bitset
+    /// capacity and could not be represented completely.
+    pub fn is_relevant_subgraph_truncated(&self) -> bool {
+        self.relevant_subgraph_truncated
     }
 
     /// Build a read-only [`CounterfactualWorkspace`] from an opened `.bpack` snapshot.
@@ -674,6 +690,26 @@ impl CounterfactualWorkspace {
     /// compiled specification [`TypedConstraintAtom`]s, and non-code decision records without
     /// modifying the underlying `.bpack` file.
     pub fn from_bpack_with_tokenizer<T: Tokenizer>(pack: &Bpack, tokenizer: &T) -> Self {
+        Self::from_bpack_inner(pack, tokenizer, None)
+    }
+
+    /// Build a read-only [`CounterfactualWorkspace`] prioritized around a target
+    /// [`HypotheticalChange`] so packs with more than 512 symbols still capture the full
+    /// target-relevant call subgraph when it fits within 512 symbols, and flag
+    /// [`Self::is_relevant_subgraph_truncated`] if the relevant subgraph itself overflows.
+    pub fn from_bpack_for_change_with_tokenizer<T: Tokenizer>(
+        pack: &Bpack,
+        tokenizer: &T,
+        change: &HypotheticalChange,
+    ) -> Self {
+        Self::from_bpack_inner(pack, tokenizer, Some(change))
+    }
+
+    fn from_bpack_inner<T: Tokenizer>(
+        pack: &Bpack,
+        tokenizer: &T,
+        target_change: Option<&HypotheticalChange>,
+    ) -> Self {
         let mut ws = Self::new();
         let n = pack.num_facts();
         let mut decoded: Vec<(u32, String, String, Day)> = Vec::with_capacity(n as usize);
@@ -693,7 +729,6 @@ impl CounterfactualWorkspace {
             }
         }
 
-        // Pass 1: collect defined-in and signature facts into Symbol entries.
         let mut sym_map: HashMap<String, Symbol> = HashMap::new();
         let mut structural_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
@@ -750,10 +785,62 @@ impl CounterfactualWorkspace {
                 });
                 entry.signature = sig.trim().to_string();
                 structural_ids.insert(*d);
+            } else if let Some((file, qualified, bare, kind, sig)) =
+                parse_cross_lang_define_fact(trimmed)
+            {
+                let is_test = bare.starts_with("test_") || file.contains("tests/");
+                let entry = sym_map.entry(qualified.clone()).or_insert_with(|| Symbol {
+                    qualified: qualified.clone(),
+                    name: bare,
+                    kind,
+                    file: if file.is_empty() {
+                        title.clone()
+                    } else {
+                        file.clone()
+                    },
+                    line: 0,
+                    signature: String::new(),
+                    doc: None,
+                    is_test,
+                });
+                if !file.is_empty() {
+                    entry.file = file;
+                }
+                if !sig.is_empty() {
+                    entry.signature = sig;
+                }
+                entry.kind = kind;
+                structural_ids.insert(*d);
             }
         }
 
-        // Also ensure endpoints of calls/depends on/covers edges exist as symbols.
+        let resolve_endpoint = |raw: &str, edge_file: &str, map: &HashMap<String, Symbol>| -> Option<String> {
+            if map.contains_key(raw) {
+                return Some(raw.to_string());
+            }
+            let suffix = format!("::{raw}");
+            let mut same_file_matches: Vec<&String> = Vec::new();
+            let mut any_matches: Vec<&String> = Vec::new();
+            for (qual, sym) in map {
+                if sym.name == raw || qual.ends_with(&suffix) {
+                    if !edge_file.is_empty() && sym.file == edge_file {
+                        same_file_matches.push(qual);
+                    }
+                    any_matches.push(qual);
+                }
+            }
+            if same_file_matches.len() == 1 {
+                return Some(same_file_matches[0].clone());
+            }
+            if any_matches.len() == 1 {
+                return Some(any_matches[0].clone());
+            }
+            if !any_matches.is_empty() {
+                return Some(raw.to_string());
+            }
+            None
+        };
+
         let mut edges: Vec<(String, String)> = Vec::new();
         let mut mentions: Vec<(String, String)> = Vec::new();
         for (d, title, text, _) in &decoded {
@@ -766,14 +853,20 @@ impl CounterfactualWorkspace {
                 .or_else(|| trimmed.split_once(" depends on "))
                 .or_else(|| trimmed.split_once(" covers "))
             {
-                let c1 = caller.trim().to_string();
-                let c2 = callee.trim().to_string();
-                if !c1.is_empty() && !c2.is_empty() && !c1.contains(' ') && !c2.contains(' ') {
-                    for q in [&c1, &c2] {
-                        sym_map.entry(q.clone()).or_insert_with(|| {
-                            let bare = q.rsplit("::").next().unwrap_or(q).to_string();
+                let c1_raw = caller.trim();
+                let c2_raw = callee.trim();
+                if !c1_raw.is_empty()
+                    && !c2_raw.is_empty()
+                    && !c1_raw.contains(' ')
+                    && !c2_raw.contains(' ')
+                {
+                    let c1 = match resolve_endpoint(c1_raw, title, &sym_map) {
+                        Some(resolved) => resolved,
+                        None => {
+                            let q = c1_raw.to_string();
+                            let bare = q.rsplit("::").next().unwrap_or(&q).to_string();
                             let is_test = bare.starts_with("test_");
-                            Symbol {
+                            sym_map.entry(q.clone()).or_insert_with(|| Symbol {
                                 qualified: q.clone(),
                                 name: bare,
                                 kind: "function",
@@ -782,9 +875,29 @@ impl CounterfactualWorkspace {
                                 signature: String::new(),
                                 doc: None,
                                 is_test,
-                            }
-                        });
-                    }
+                            });
+                            q
+                        }
+                    };
+                    let c2 = match resolve_endpoint(c2_raw, title, &sym_map) {
+                        Some(resolved) => resolved,
+                        None => {
+                            let q = c2_raw.to_string();
+                            let bare = q.rsplit("::").next().unwrap_or(&q).to_string();
+                            let is_test = bare.starts_with("test_");
+                            sym_map.entry(q.clone()).or_insert_with(|| Symbol {
+                                qualified: q.clone(),
+                                name: bare,
+                                kind: "function",
+                                file: title.clone(),
+                                line: 0,
+                                signature: String::new(),
+                                doc: None,
+                                is_test,
+                            });
+                            q
+                        }
+                    };
                     edges.push((c1, c2));
                     structural_ids.insert(*d);
                 }
@@ -799,11 +912,107 @@ impl CounterfactualWorkspace {
 
         let mut sorted_syms: Vec<Symbol> = sym_map.into_values().collect();
         sorted_syms.sort_by(|a, b| a.qualified.cmp(&b.qualified));
-        for sym in sorted_syms {
-            ws.add_symbol(sym);
+
+        let mut relevant_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if sorted_syms.len() > MAX_BITSET_SYMBOLS {
+            if let Some(change) = target_change {
+                let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+                for (u, v) in &edges {
+                    adj.entry(u.clone()).or_default().push(v.clone());
+                    adj.entry(v.clone()).or_default().push(u.clone());
+                }
+                let mut queue: std::collections::VecDeque<String> =
+                    std::collections::VecDeque::new();
+
+                match change {
+                    HypotheticalChange::MutateSymbolSignature { symbol, .. } => {
+                        let target = symbol.trim();
+                        let suffix = format!("::{target}");
+                        for sym in &sorted_syms {
+                            if (sym.qualified == target
+                                || sym.name == target
+                                || sym.qualified.ends_with(&suffix)
+                                || target.ends_with(&format!("::{}", sym.qualified)))
+                                && relevant_set.insert(sym.qualified.clone())
+                            {
+                                queue.push_back(sym.qualified.clone());
+                            }
+                        }
+                    }
+                    HypotheticalChange::MutateSpecValue {
+                        statement,
+                        explicit_atoms,
+                        ..
+                    } => {
+                        let mut target_hashes: std::collections::HashSet<u32> =
+                            std::collections::HashSet::new();
+                        for a in explicit_atoms {
+                            target_hashes.insert(a.subj_hash32);
+                        }
+                        for tok in split_identifier_parts(statement) {
+                            if tok.len() >= 3 {
+                                target_hashes.insert(canonical_subject_hash32(&tok));
+                            }
+                        }
+                        for sym in &sorted_syms {
+                            let mut matched = target_hashes
+                                .contains(&canonical_subject_hash32(&sym.qualified))
+                                || target_hashes.contains(&canonical_subject_hash32(&sym.name));
+                            if !matched {
+                                for part in split_identifier_parts(&sym.qualified) {
+                                    if part.len() >= 3
+                                        && target_hashes.contains(&canonical_subject_hash32(&part))
+                                    {
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if matched && relevant_set.insert(sym.qualified.clone()) {
+                                queue.push_back(sym.qualified.clone());
+                            }
+                        }
+                    }
+                }
+
+                while let Some(cur) = queue.pop_front() {
+                    if let Some(nbrs) = adj.get(&cur) {
+                        for nb in nbrs {
+                            if relevant_set.insert(nb.clone()) {
+                                queue.push_back(nb.clone());
+                            }
+                        }
+                    }
+                }
+
+                let mut prioritized = Vec::with_capacity(sorted_syms.len());
+                let mut rest = Vec::new();
+                for sym in sorted_syms {
+                    if relevant_set.contains(&sym.qualified) {
+                        prioritized.push(sym);
+                    } else {
+                        rest.push(sym);
+                    }
+                }
+                prioritized.extend(rest);
+                sorted_syms = prioritized;
+            }
         }
 
-        // Pass 2: wire edges and mentions.
+        let mut dropped = 0usize;
+        for sym in sorted_syms {
+            if ws.add_symbol(sym).is_none() {
+                dropped += 1;
+            }
+        }
+        ws.dropped_symbols = dropped;
+        if dropped > 0 {
+            ws.relevant_subgraph_truncated = match target_change {
+                None => true,
+                Some(_) => relevant_set.len() > MAX_BITSET_SYMBOLS || relevant_set.is_empty(),
+            };
+        }
+
         for (caller, callee) in edges {
             ws.add_call_edge_names(&caller, &callee);
         }
@@ -823,7 +1032,6 @@ impl CounterfactualWorkspace {
             }
         }
 
-        // Pass 3: register spec constraints and decision records.
         for (d, title, text, rec_day) in decoded {
             if structural_ids.contains(&d) {
                 continue;
@@ -2077,6 +2285,49 @@ fn parse_defined_in_tail(rest: &str) -> (&str, usize, &str) {
     };
     let line = line_str.trim().parse::<usize>().unwrap_or(0);
     (file.trim(), line, kind_str.trim())
+}
+
+fn parse_cross_lang_define_fact(
+    trimmed: &str,
+) -> Option<(String, String, String, &'static str, String)> {
+    let (file_raw, rest) = trimmed.split_once(" defines ")?;
+    let file = file_raw.trim().to_string();
+    let (kind, after_kind): (&'static str, &str) =
+        if let Some(r) = rest.strip_prefix("Python function ") {
+            ("function", r)
+        } else if let Some(r) = rest.strip_prefix("method ") {
+            ("method", r)
+        } else if let Some(r) = rest.strip_prefix("TS/JS function ") {
+            ("function", r)
+        } else if let Some(r) = rest.strip_prefix("TS/JS symbol ") {
+            ("struct", r)
+        } else if let Some(r) = rest.strip_prefix("Go func ") {
+            ("function", r)
+        } else {
+            let r = rest.strip_prefix("Go type ")?;
+            ("struct", r)
+        };
+
+    let open_paren = after_kind.find(" (")?;
+    let name_part = after_kind[..open_paren].trim();
+    if name_part.is_empty() {
+        return None;
+    }
+    let sig_part = after_kind[open_paren + 2..]
+        .strip_suffix(')')
+        .unwrap_or(&after_kind[open_paren + 2..])
+        .trim()
+        .to_string();
+    let bare = name_part
+        .rsplit('.')
+        .next()
+        .unwrap_or(name_part)
+        .rsplit("::")
+        .next()
+        .unwrap_or(name_part)
+        .to_string();
+    let qualified = name_part.to_string();
+    Some((file, qualified, bare, kind, sig_part))
 }
 
 fn static_symbol_kind(kind: &str) -> &'static str {

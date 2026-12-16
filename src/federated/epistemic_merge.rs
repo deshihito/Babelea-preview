@@ -388,7 +388,14 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
 
     // Deferred shared-live decisions `(fid, Option<(bd, bm)>, (od, om), (td, tm))` resolved once
     // zero-decode posting/alias fingerprints are computed if any shared live FactIds exist.
+    struct SingleSidedRetractionCandidate {
+        fid: FactId,
+        base_slot: (u32, FactMetaV2),
+        surviving_branch: ChosenSource,
+        surviving_slot: (u32, FactMetaV2),
+    }
     let mut shared_live_decisions: Vec<SharedLiveCandidate> = Vec::new();
+    let mut single_sided_candidates: Vec<SingleSidedRetractionCandidate> = Vec::new();
 
     let mut ib = 0u32;
     let mut io_idx = 0u32;
@@ -485,13 +492,28 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                 let (td, tm, _) = t_slot.unwrap();
                 shared_live_decisions.push(SharedLiveCandidate { base_slot: Some((bd, bm)), ours_slot: (od, om), theirs_slot: (td, tm) });
             }
-            // Single-sided retraction by `theirs` (`base` had it, `ours` unchanged, `theirs` deleted/tombstoned).
+            // Single-sided retraction candidate by `theirs` (`base` had it, `ours` kept it, `theirs` deleted/tombstoned).
+            // Checked via zero-decode index fingerprint below to catch delete-vs-alias/metadata-update conflicts.
             (true, true, false) => {
-                stats.single_sided_retractions += 1;
+                let (bd, bm, _) = b_slot.unwrap();
+                let (od, om, _) = o_slot.unwrap();
+                single_sided_candidates.push(SingleSidedRetractionCandidate {
+                    fid,
+                    base_slot: (bd, bm),
+                    surviving_branch: ChosenSource::Ours,
+                    surviving_slot: (od, om),
+                });
             }
-            // Single-sided retraction by `ours` (`base` had it, `ours` deleted/tombstoned, `theirs` unchanged).
+            // Single-sided retraction candidate by `ours` (`base` had it, `ours` deleted/tombstoned, `theirs` kept it).
             (true, false, true) => {
-                stats.single_sided_retractions += 1;
+                let (bd, bm, _) = b_slot.unwrap();
+                let (td, tm, _) = t_slot.unwrap();
+                single_sided_candidates.push(SingleSidedRetractionCandidate {
+                    fid,
+                    base_slot: (bd, bm),
+                    surviving_branch: ChosenSource::Theirs,
+                    surviving_slot: (td, tm),
+                });
             }
             // Both `ours` and `theirs` retired `fid` (either bilateral deletion or divergent value update!).
             (true, false, false) => {
@@ -562,10 +584,14 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
         }
     }
 
+    // Detect divergent single-valued updates (`MergeConflictFork`) strictly over changed branch deltas!
+    // Surviving base facts are NEVER touched or decoded (`bpe_decodes_on_surviving_base == 0` always).
+    let mut conflict_forks: Vec<MergeConflictFork> = Vec::new();
+
     // Resolve winning branch (`Ours` vs `Theirs`) for every `FactId` that is live on both branches,
-    // comparing zero-decode metadata + AliasCsr + inverted posting fingerprints relative to `base`
-    // so single-sided search alias or metadata additions are never overwritten!
-    if !shared_live_decisions.is_empty() {
+    // and verify single-sided retractions against zero-decode metadata + AliasCsr + inverted posting
+    // fingerprints relative to `base` so delete-vs-alias/metadata-update conflicts are never silently dropped!
+    if !shared_live_decisions.is_empty() || !single_sided_candidates.is_empty() {
         let base_post_fps = compute_branch_posting_fingerprints(&base)?;
         let ours_post_fps = compute_branch_posting_fingerprints(&ours)?;
         let theirs_post_fps = compute_branch_posting_fingerprints(&theirs)?;
@@ -605,11 +631,82 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                 ChosenSource::Theirs => theirs_select_tomb.revive(td),
             }
         }
-    }
 
-    // Detect divergent single-valued updates (`MergeConflictFork`) strictly over changed branch deltas!
-    // Surviving base facts are NEVER touched or decoded (`bpe_decodes_on_surviving_base == 0` always).
-    let mut conflict_forks: Vec<MergeConflictFork> = Vec::new();
+        for SingleSidedRetractionCandidate {
+            fid,
+            base_slot: (bd, bm),
+            surviving_branch,
+            surviving_slot: (sd, sm),
+        } in single_sided_candidates
+        {
+            let b_fp = build_fact_index_fingerprint(&base, bd, &bm, &base_post_fps);
+            let s_fp = match surviving_branch {
+                ChosenSource::Ours => build_fact_index_fingerprint(&ours, sd, &sm, &ours_post_fps),
+                ChosenSource::Theirs => {
+                    build_fact_index_fingerprint(&theirs, sd, &sm, &theirs_post_fps)
+                }
+            };
+            if s_fp == b_fp {
+                // Surviving side did not modify metadata or search aliases; apply clean retraction.
+                stats.single_sided_retractions += 1;
+            } else {
+                // Delete-vs-modify conflict: preserve the modified version until adjudication
+                // and emit an explicit conflict fork.
+                stats.merged_live_facts += 1;
+                let (surviving_pack, surviving_sc) = match surviving_branch {
+                    ChosenSource::Ours => {
+                        ours_select_tomb.revive(sd);
+                        (&ours, ours.sidecar_for(fid))
+                    }
+                    ChosenSource::Theirs => {
+                        theirs_select_tomb.revive(sd);
+                        (&theirs, theirs.sidecar_for(fid))
+                    }
+                };
+                let eff_sc = FactEpistemicSidecar {
+                    trust_tier: surviving_sc.effective_trust_tier(),
+                    ..surviving_sc
+                };
+                insert_nondefault_sidecar(&mut merged_sidecars, fid, eff_sc);
+
+                let bf = analyze_branch_delta_fact(
+                    &base,
+                    bd,
+                    &bm,
+                    tokenizer,
+                    &mut stats.bpe_decodes_on_changed_deltas,
+                );
+                let sf = analyze_branch_delta_fact(
+                    surviving_pack,
+                    sd,
+                    &sm,
+                    tokenizer,
+                    &mut stats.bpe_decodes_on_changed_deltas,
+                );
+                let deleted_fact = ConflictBranchFact {
+                    fact_id: 0,
+                    dense_id: 0,
+                    validity: (None, None),
+                    title: bf.title.clone(),
+                    tokens: Vec::new(),
+                    numeric_value: None,
+                    decoded_text: Some("<deleted>".to_string()),
+                };
+                let surviving_fact = ConflictBranchFact::from_analyzed(&sf);
+                let (ours_fact, theirs_fact) = match surviving_branch {
+                    ChosenSource::Ours => (surviving_fact, deleted_fact),
+                    ChosenSource::Theirs => (deleted_fact, surviving_fact),
+                };
+                conflict_forks.push(MergeConflictFork {
+                    anchor_hash: fid,
+                    disputed_tag: DISPUTED_BY_TAG,
+                    base_fact: Some(ConflictBranchFact::from_analyzed(&bf)),
+                    ours_fact,
+                    theirs_fact,
+                });
+            }
+        }
+    }
     if !ours_only_added_raw.is_empty() && !theirs_only_added_raw.is_empty() {
         let ours_analyzed: Vec<AnalyzedFact> = ours_only_added_raw
             .iter()

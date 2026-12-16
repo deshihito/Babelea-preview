@@ -20,7 +20,7 @@
 //! - `babelea sigma-bench [--seed N] [--json]`
 
 use babelea::atomize::SentenceAtomizer;
-use babelea::bpack::{write_bpack, Bpack, BsrcStore, BuildOptions, Tombstone};
+use babelea::bpack::{decode_bsrc_payload_bytes, write_bpack, write_bpack_bytes_atomic, Bpack, BsrcStore, BuildOptions, Tombstone};
 use babelea::code::what_if::{
     analyze_counterfactual_what_if_with_tokenizer, CounterfactualWorkspace, HypotheticalChange,
     WhatIfConfig,
@@ -29,9 +29,9 @@ use babelea::code::{
     atomize_source_auto, call_edges_to_raw_facts, extract_call_edges, SyncManifest,
 };
 use babelea::fact::{Day, TokenId};
-use babelea::federated::epistemic_diff::diff_bpacks_with_tokenizer;
+use babelea::federated::epistemic_diff::{diff_bpacks, diff_bpacks_with_tokenizer};
 use babelea::federated::epistemic_merge::{
-    three_way_merge_epistemic_with_tokenizer, EpistemicBranchInput,
+    three_way_merge_epistemic, three_way_merge_epistemic_with_tokenizer, EpistemicBranchInput,
 };
 use babelea::index::Index;
 use babelea::ingest::{ingest, ingest_raw_facts, RawFact};
@@ -60,7 +60,7 @@ use babelea::serve::sigma_rpc::DEFAULT_SIGMA_BENCH_SEED;
 use babelea::serve::{parse_json, serve_stdio, JsonVal};
 use babelea::store::Store;
 use babelea::text_norm::{DedupSignature, DEFAULT_DEDUP_THRESHOLD};
-use babelea::tokenizer::{NaiveTokenizer, O200kTokenizer, Tokenizer};
+use babelea::tokenizer::{NaiveTokenizer, O200kTokenizer, PluggableBpeTokenizer, Tokenizer};
 use babelea::tune::{
     build_synthetic_bpack, load_qa_tune_jsonl, pack_bpack_with_profile, run_bpack_benchmark,
     tune_bpack_profile, BpackTuningProfile,
@@ -1592,7 +1592,98 @@ fn run_hook_ingest<T: Tokenizer>(
     }
 }
 
-fn run_diff_cmd(old_path: &str, new_path: &str, as_json: bool) {
+enum CliPackTokenizer {
+    O200k(O200kTokenizer),
+    Cl100k(PluggableBpeTokenizer),
+    NoDecode,
+}
+
+fn resolve_cli_pack_tokenizer(packs: &[(&str, &Bpack)]) -> Result<CliPackTokenizer, String> {
+    let mut ref_pack: Option<(&str, &Bpack)> = None;
+    for &(label, pack) in packs {
+        if pack.num_facts() == 0 {
+            continue;
+        }
+        match ref_pack {
+            None => ref_pack = Some((label, pack)),
+            Some((prev_label, prev_pack)) => {
+                if prev_pack.header().tokenizer_hash != pack.header().tokenizer_hash {
+                    return Err(format!(
+                        "tokenizer mismatch between {prev_label} (hash=0x{:016x}) and {label} (hash=0x{:016x}); all inputs must use the same tokenizer",
+                        prev_pack.header().tokenizer_hash,
+                        pack.header().tokenizer_hash
+                    ));
+                }
+            }
+        }
+    }
+    let Some((_, sample)) = ref_pack.or_else(|| packs.first().copied()) else {
+        return Ok(CliPackTokenizer::NoDecode);
+    };
+    if sample.verify_tokenizer(&NaiveTokenizer) {
+        return Ok(CliPackTokenizer::NoDecode);
+    }
+    if let Some(tok) = O200kTokenizer::try_new() {
+        if sample.verify_tokenizer(&tok) {
+            return Ok(CliPackTokenizer::O200k(tok));
+        }
+    }
+    if let Ok(tok) = PluggableBpeTokenizer::cl100k_base() {
+        if sample.verify_tokenizer(&tok) {
+            return Ok(CliPackTokenizer::Cl100k(tok));
+        }
+    }
+    Ok(CliPackTokenizer::NoDecode)
+}
+
+fn packs_share_any_pack_name(a: &Bpack, b: &Bpack) -> bool {
+    a.facet_names()
+        .iter()
+        .any(|(_, name_a)| b.facet_names().iter().any(|(_, name_b)| name_a == name_b))
+}
+
+fn check_shared_pack_names_diff(
+    old_path: &str,
+    old_pack: &Bpack,
+    new_path: &str,
+    new_pack: &Bpack,
+    allow_disjoint: bool,
+) -> Result<(), String> {
+    if allow_disjoint || old_pack.num_facts() == 0 || new_pack.num_facts() == 0 {
+        return Ok(());
+    }
+    if !packs_share_any_pack_name(old_pack, new_pack) {
+        return Err(format!(
+            "input packs {old_path} and {new_path} share no pack names; FactId matching requires a consistent --pack NAME across revisions (or pass --allow-disjoint-packs to compare intentionally disjoint packs)"
+        ));
+    }
+    Ok(())
+}
+
+fn check_shared_pack_names_merge(
+    base_path: &str,
+    base_pack: &Bpack,
+    ours_path: &str,
+    ours_pack: &Bpack,
+    theirs_path: &str,
+    theirs_pack: &Bpack,
+    allow_disjoint: bool,
+) -> Result<(), String> {
+    if allow_disjoint || base_pack.num_facts() == 0 {
+        return Ok(());
+    }
+    let ours_ok = ours_pack.num_facts() == 0 || packs_share_any_pack_name(base_pack, ours_pack);
+    let theirs_ok =
+        theirs_pack.num_facts() == 0 || packs_share_any_pack_name(base_pack, theirs_pack);
+    if !ours_ok || !theirs_ok {
+        return Err(format!(
+            "merge inputs ({base_path}, {ours_path}, {theirs_path}) do not share a common pack name with base; re-export revisions with the same --pack NAME so deletions correlate properly (or pass --allow-disjoint-packs to merge disjoint packs)"
+        ));
+    }
+    Ok(())
+}
+
+fn run_diff_cmd(old_path: &str, new_path: &str, as_json: bool, allow_disjoint: bool) {
     let old_pack = Bpack::open(Path::new(old_path)).unwrap_or_else(|e| {
         eprintln!("cannot open {old_path}: {e}");
         std::process::exit(1);
@@ -1601,15 +1692,25 @@ fn run_diff_cmd(old_path: &str, new_path: &str, as_json: bool) {
         eprintln!("cannot open {new_path}: {e}");
         std::process::exit(1);
     });
-    let use_naive =
-        old_pack.verify_tokenizer(&NaiveTokenizer) && new_pack.verify_tokenizer(&NaiveTokenizer);
-    let report = if use_naive {
-        diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &NaiveTokenizer)
-    } else {
-        match O200kTokenizer::try_new() {
-            Some(tok) => diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &tok),
-            None => diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &NaiveTokenizer),
+    if let Err(e) =
+        check_shared_pack_names_diff(old_path, &old_pack, new_path, &new_pack, allow_disjoint)
+    {
+        eprintln!("diff error: {e}");
+        std::process::exit(1);
+    }
+    let tok = resolve_cli_pack_tokenizer(&[(old_path, &old_pack), (new_path, &new_pack)])
+        .unwrap_or_else(|e| {
+            eprintln!("diff error: {e}");
+            std::process::exit(1);
+        });
+    let report = match tok {
+        CliPackTokenizer::O200k(t) => {
+            diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &t)
         }
+        CliPackTokenizer::Cl100k(t) => {
+            diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &t)
+        }
+        CliPackTokenizer::NoDecode => diff_bpacks(&old_pack, None, &new_pack, None),
     };
     if as_json {
         println!("{}", report.to_json());
@@ -1624,6 +1725,7 @@ fn run_merge_cmd(
     theirs_path: &str,
     out_path: &str,
     as_json: bool,
+    allow_disjoint: bool,
 ) {
     let base_pack = Bpack::open(Path::new(base_path)).unwrap_or_else(|e| {
         eprintln!("cannot open {base_path}: {e}");
@@ -1637,46 +1739,55 @@ fn run_merge_cmd(
         eprintln!("cannot open {theirs_path}: {e}");
         std::process::exit(1);
     });
+    if let Err(e) = check_shared_pack_names_merge(
+        base_path,
+        &base_pack,
+        ours_path,
+        &ours_pack,
+        theirs_path,
+        &theirs_pack,
+        allow_disjoint,
+    ) {
+        eprintln!("merge error: {e}");
+        std::process::exit(1);
+    }
+    let tok = resolve_cli_pack_tokenizer(&[
+        (base_path, &base_pack),
+        (ours_path, &ours_pack),
+        (theirs_path, &theirs_pack),
+    ])
+    .unwrap_or_else(|e| {
+        eprintln!("merge error: {e}");
+        std::process::exit(1);
+    });
     let base_in = EpistemicBranchInput::new(&base_pack);
     let ours_in = EpistemicBranchInput::new(&ours_pack);
     let theirs_in = EpistemicBranchInput::new(&theirs_pack);
     let opts = BuildOptions::default();
 
-    let use_naive = base_pack.verify_tokenizer(&NaiveTokenizer)
-        && ours_pack.verify_tokenizer(&NaiveTokenizer)
-        && theirs_pack.verify_tokenizer(&NaiveTokenizer);
-    let merged = if use_naive {
-        three_way_merge_epistemic_with_tokenizer(
+    let merged = match tok {
+        CliPackTokenizer::O200k(t) => three_way_merge_epistemic_with_tokenizer(
             base_in,
             ours_in,
             theirs_in,
-            Some(&NaiveTokenizer),
+            Some(&t),
             &opts,
-        )
-    } else {
-        match O200kTokenizer::try_new() {
-            Some(tok) => three_way_merge_epistemic_with_tokenizer(
-                base_in,
-                ours_in,
-                theirs_in,
-                Some(&tok),
-                &opts,
-            ),
-            None => three_way_merge_epistemic_with_tokenizer(
-                base_in,
-                ours_in,
-                theirs_in,
-                Some(&NaiveTokenizer),
-                &opts,
-            ),
-        }
+        ),
+        CliPackTokenizer::Cl100k(t) => three_way_merge_epistemic_with_tokenizer(
+            base_in,
+            ours_in,
+            theirs_in,
+            Some(&t),
+            &opts,
+        ),
+        CliPackTokenizer::NoDecode => three_way_merge_epistemic(base_in, ours_in, theirs_in, &opts),
     }
     .unwrap_or_else(|e| {
         eprintln!("merge failed: {e}");
         std::process::exit(1);
     });
 
-    std::fs::write(Path::new(out_path), &merged.merged_bpack_bytes).unwrap_or_else(|e| {
+    write_bpack_bytes_atomic(Path::new(out_path), &merged.merged_bpack_bytes).unwrap_or_else(|e| {
         eprintln!("cannot write {out_path}: {e}");
         std::process::exit(1);
     });
@@ -1705,22 +1816,55 @@ fn run_what_if_cmd(pack_path: &str, change_raw: &str, budget: usize, as_json: bo
         ..WhatIfConfig::default()
     };
 
-    let use_naive = pack.verify_tokenizer(&NaiveTokenizer);
-    let report = if use_naive {
-        let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &NaiveTokenizer);
-        analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer)
-    } else {
-        match O200kTokenizer::try_new() {
-            Some(tok) => {
-                let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &tok);
-                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &tok)
-            }
-            None => {
-                let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &NaiveTokenizer);
-                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer)
-            }
+    let tok = resolve_cli_pack_tokenizer(&[(pack_path, &pack)]).unwrap_or_else(|e| {
+        eprintln!("what-if error: {e}");
+        std::process::exit(1);
+    });
+    let (ws_truncated, ws_loaded, ws_dropped, report) = match tok {
+        CliPackTokenizer::O200k(t) => {
+            let ws =
+                CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(&pack, &t, &change);
+            let r = analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &t);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
+        }
+        CliPackTokenizer::Cl100k(t) => {
+            let ws =
+                CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(&pack, &t, &change);
+            let r = analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &t);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
+        }
+        CliPackTokenizer::NoDecode => {
+            let ws = CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(
+                &pack,
+                &NaiveTokenizer,
+                &change,
+            );
+            let r =
+                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
         }
     };
+    if ws_truncated {
+        eprintln!(
+            "what-if error: pack symbol graph exceeds the 512-symbol bitset capacity (loaded={ws_loaded}, dropped={ws_dropped}); narrow the pack or split by module"
+        );
+        std::process::exit(1);
+    }
 
     if as_json {
         println!("{}", report.to_json());
@@ -1737,26 +1881,57 @@ fn parse_seed_u64(raw: &str) -> Result<u64, std::num::ParseIntError> {
     }
 }
 
-fn run_verify_proof_cmd(
-    proof_path: &str,
-    bsrc_path: &str,
-    bpack_path: Option<&str>,
-    tomb_path: Option<&str>,
+fn parse_hex_32(raw: &str, flag: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    if trimmed.len() != 64 {
+        return Err(format!(
+            "{flag} must be a 64-character hex digest (got {} chars)",
+            trimmed.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+        let hex_pair =
+            std::str::from_utf8(chunk).map_err(|_| format!("{flag} contains non-UTF-8 hex"))?;
+        out[idx] = u8::from_str_radix(hex_pair, 16)
+            .map_err(|_| format!("{flag} contains invalid hex at byte {idx}"))?;
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct VerifyProofCliOpts<'a> {
+    bpack_path: Option<&'a str>,
+    tomb_path: Option<&'a str>,
+    expected_commitment_digest: Option<[u8; 32]>,
+    expected_merkle_root: Option<[u8; 32]>,
+    expected_manifest_gen: Option<u64>,
+    required_as_of_day: Option<i32>,
+    full_source_audit: bool,
     as_json: bool,
-) {
+}
+
+fn run_verify_proof_cmd(proof_path: &str, bsrc_path: &str, opts: &VerifyProofCliOpts<'_>) {
     let proof_bytes = std::fs::read(Path::new(proof_path)).unwrap_or_else(|e| {
         eprintln!("cannot read {proof_path}: {e}");
         std::process::exit(1);
     });
-    let bsrc_bytes = std::fs::read(Path::new(bsrc_path)).unwrap_or_else(|e| {
+    let raw_bsrc_bytes = std::fs::read(Path::new(bsrc_path)).unwrap_or_else(|e| {
         eprintln!("cannot read {bsrc_path}: {e}");
+        std::process::exit(1);
+    });
+    let bsrc_bytes = decode_bsrc_payload_bytes(raw_bsrc_bytes).unwrap_or_else(|e| {
+        eprintln!("corrupt .bsrc {bsrc_path}: {e}");
         std::process::exit(1);
     });
 
     let cert = match BproofCertificate::from_bytes(&proof_bytes) {
         Ok(c) => c,
         Err(e) => {
-            if as_json {
+            if opts.as_json {
                 let mut m = BTreeMap::new();
                 m.insert("valid".to_string(), JsonVal::Bool(false));
                 m.insert(
@@ -1776,62 +1951,82 @@ fn run_verify_proof_cmd(
         }
     };
 
-    let auto_tomb: Option<String> = if tomb_path.is_none() {
-        bpack_path.and_then(|bp| {
-            let candidate = format!("{bp}.btomb");
-            if Path::new(&candidate).is_file() {
-                Some(candidate)
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
-    let effective_tomb = tomb_path.or(auto_tomb.as_deref());
+    // Strictly read-only `.bpack` + `.btomb` revocation & span verification (zero `.lock` writes
+    // so read-only mounted artifacts verify cleanly).
+    let mut revoked_fact_ids: Vec<u64> = Vec::new();
+    let mut expected_fact_spans: Vec<(u64, u32, u16)> = Vec::new();
 
-    let engine_opt: Option<OverlayEngine> = bpack_path.map(|bp| {
-        let pack_meta = Bpack::open(Path::new(bp)).unwrap_or_else(|e| {
+    if let Some(bp) = opts.bpack_path {
+        let pack = Bpack::open(Path::new(bp)).unwrap_or_else(|e| {
             eprintln!("cannot open {bp}: {e}");
             std::process::exit(1);
         });
-        let use_naive = pack_meta.verify_tokenizer(&NaiveTokenizer);
-        let res = if use_naive {
-            OverlayEngine::open_with_wal(
-                Path::new(bp),
-                effective_tomb.map(Path::new),
-                None,
-                &NaiveTokenizer,
-            )
+        let tomb: Option<Tombstone> = if let Some(tp) = opts.tomb_path {
+            let loaded = Tombstone::load_from_path(Path::new(tp)).unwrap_or_else(|e| {
+                eprintln!("cannot read tombstone {tp}: {e}");
+                std::process::exit(1);
+            });
+            Some(loaded)
         } else {
-            match O200kTokenizer::try_new() {
-                Some(tok) => OverlayEngine::open_with_wal(
-                    Path::new(bp),
-                    effective_tomb.map(Path::new),
-                    None,
-                    &tok,
-                ),
-                None => OverlayEngine::open_with_wal(
-                    Path::new(bp),
-                    effective_tomb.map(Path::new),
-                    None,
-                    &NaiveTokenizer,
-                ),
-            }
+            let cand1 = format!("{bp}.btomb");
+            let cand2 = Path::new(bp).with_extension("btomb");
+            let auto_path = if Path::new(&cand1).is_file() {
+                Some(std::path::PathBuf::from(cand1))
+            } else if cand2.is_file() {
+                Some(cand2)
+            } else {
+                None
+            };
+            auto_path.map(|ap| {
+                Tombstone::load_from_path(&ap).unwrap_or_else(|e| {
+                    eprintln!("cannot read auto-detected tombstone {}: {e}", ap.display());
+                    std::process::exit(1);
+                })
+            })
         };
-        res.unwrap_or_else(|e| {
-            eprintln!("cannot open overlay {bp}: {e}");
-            std::process::exit(1);
-        })
-    });
+
+        for sp in &cert.spans {
+            let Some(dense_id) = pack.find_dense_id(sp.fact_id) else {
+                revoked_fact_ids.push(sp.fact_id);
+                continue;
+            };
+            let is_superseded = pack
+                .fact_meta_v2(dense_id)
+                .is_some_and(|m| m.is_superseded());
+            let is_tombstoned = tomb.as_ref().is_some_and(|t| t.is_dead(dense_id));
+            if is_superseded || is_tombstoned {
+                revoked_fact_ids.push(sp.fact_id);
+                continue;
+            }
+            if let Some((start, end)) = pack.fact_span(dense_id) {
+                let len = end.saturating_sub(start);
+                expected_fact_spans.push((
+                    sp.fact_id,
+                    u32::try_from(start).unwrap_or(u32::MAX),
+                    u16::try_from(len).unwrap_or(u16::MAX),
+                ));
+            }
+        }
+        if !revoked_fact_ids.is_empty() {
+            expected_fact_spans.clear();
+        }
+    }
 
     let ctx = BproofVerifyContext {
-        engine: engine_opt.as_ref(),
+        expected_merkle_root: opts.expected_merkle_root,
+        expected_commitment_digest: opts.expected_commitment_digest,
+        expected_manifest_gen: opts.expected_manifest_gen,
+        required_as_of_day: opts.required_as_of_day,
+        engine: None,
+        revoked_fact_ids: &revoked_fact_ids,
+        expected_fact_spans: &expected_fact_spans,
+        full_source_audit: opts.full_source_audit,
         ..BproofVerifyContext::default()
     };
     let report = verify_bproof_offline(&cert, &bsrc_bytes, &ctx);
+    let commit_hex = hex_encode_32(&cert.commitment_digest());
 
-    if as_json {
+    if opts.as_json {
         let mut m = BTreeMap::new();
         m.insert("valid".to_string(), JsonVal::Bool(report.valid));
         m.insert(
@@ -1858,6 +2053,10 @@ fn run_verify_proof_cmd(
             JsonVal::Str(hex_encode_32(&cert.header.bsrc_merkle_root)),
         );
         m.insert(
+            "commitment_digest".to_string(),
+            JsonVal::Str(commit_hex),
+        );
+        m.insert(
             "num_pages".to_string(),
             JsonVal::UInt(cert.header.bsrc_num_pages as u64),
         );
@@ -1870,6 +2069,7 @@ fn run_verify_proof_cmd(
             "merkle_root: {}",
             hex_encode_32(&cert.header.bsrc_merkle_root)
         );
+        println!("commitment_digest: {commit_hex}");
         if let Some(reason) = &report.reject_reason {
             println!("reject_reason: {}", reason.code());
             println!("reject_detail: {reason:?}");
@@ -1912,11 +2112,12 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea mem-ingest <repo_dir> [<input_file_or_text>] [--today YYYY-MM-DD] [--subject S] [--core] [--pin]\n  \
      babelea mem-decay <repo_dir> [--today YYYY-MM-DD]\n  \
      babelea mem-index <repo_dir>\n  \
-     babelea diff <old.bpack> <new.bpack> [--json]\n  \
-     babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json]\n  \
+     babelea diff <old.bpack> <new.bpack> [--json] [--allow-disjoint-packs]\n  \
+     babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json] [--allow-disjoint-packs]\n  \
      babelea what-if <file.bpack> --change <expr|signature> [--budget N] [--json]\n  \
-     babelea verify-proof <proof.bproof> --bsrc <file.bsrc> [--bpack <file.bpack>] [--tombstone FILE] [--json]\n  \
-     babelea sigma-bench [--seed N] [--json]";
+     babelea verify-proof <proof.bproof> --bsrc <file.bsrc> [--bpack <file.bpack>] [--tombstone FILE] [--expected-commitment HEX] [--expected-merkle-root HEX] [--expected-manifest-gen N] [--as-of-day D] [--no-full-source-audit] [--json]\n  \
+     babelea sigma-bench [--seed N] [--json]\n  \
+     note: pass a fixed --pack NAME to `babelea export` across revisions for diff/merge.";
 
 fn usage() -> ! {
     eprintln!("{USAGE_TEXT}");
@@ -2832,6 +3033,7 @@ fn main() {
             let old_path = expand_tilde_path(require_positional(&args, 1));
             let new_path = expand_tilde_path(require_positional(&args, 2));
             let mut as_json = false;
+            let mut allow_disjoint = false;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -2839,10 +3041,14 @@ fn main() {
                         as_json = true;
                         i += 1;
                     }
+                    "--allow-disjoint-packs" => {
+                        allow_disjoint = true;
+                        i += 1;
+                    }
                     _ => usage(),
                 }
             }
-            run_diff_cmd(&old_path, &new_path, as_json);
+            run_diff_cmd(&old_path, &new_path, as_json, allow_disjoint);
         }
         "merge" => {
             if args.len() < 6 {
@@ -2853,6 +3059,7 @@ fn main() {
             let theirs_path = expand_tilde_path(require_positional(&args, 3));
             let mut out_path: Option<String> = None;
             let mut as_json = false;
+            let mut allow_disjoint = false;
             let mut i = 4;
             while i < args.len() {
                 match args[i].as_str() {
@@ -2864,13 +3071,24 @@ fn main() {
                         as_json = true;
                         i += 1;
                     }
+                    "--allow-disjoint-packs" => {
+                        allow_disjoint = true;
+                        i += 1;
+                    }
                     _ => usage(),
                 }
             }
             let Some(out_p) = out_path else {
                 usage();
             };
-            run_merge_cmd(&base_path, &ours_path, &theirs_path, &out_p, as_json);
+            run_merge_cmd(
+                &base_path,
+                &ours_path,
+                &theirs_path,
+                &out_p,
+                as_json,
+                allow_disjoint,
+            );
         }
         "what-if" => {
             if args.len() < 4 {
@@ -2919,6 +3137,11 @@ fn main() {
             let mut bsrc_path: Option<String> = None;
             let mut bpack_path: Option<String> = None;
             let mut tomb_path: Option<String> = None;
+            let mut expected_commitment_digest: Option<[u8; 32]> = None;
+            let mut expected_merkle_root: Option<[u8; 32]> = None;
+            let mut expected_manifest_gen: Option<u64> = None;
+            let mut required_as_of_day: Option<i32> = None;
+            let mut full_source_audit = true;
             let mut as_json = false;
             let mut i = 2;
             while i < args.len() {
@@ -2935,6 +3158,46 @@ fn main() {
                         tomb_path = Some(expand_tilde_path(require_flag_value(&args, i)));
                         i += 2;
                     }
+                    "--expected-commitment" => {
+                        let raw = require_flag_value(&args, i);
+                        expected_commitment_digest = Some(
+                            parse_hex_32(raw, "--expected-commitment").unwrap_or_else(|e| {
+                                eprintln!("verify-proof error: {e}");
+                                std::process::exit(2);
+                            }),
+                        );
+                        i += 2;
+                    }
+                    "--expected-merkle-root" => {
+                        let raw = require_flag_value(&args, i);
+                        expected_merkle_root = Some(
+                            parse_hex_32(raw, "--expected-merkle-root").unwrap_or_else(|e| {
+                                eprintln!("verify-proof error: {e}");
+                                std::process::exit(2);
+                            }),
+                        );
+                        i += 2;
+                    }
+                    "--expected-manifest-gen" => {
+                        let raw = require_flag_value(&args, i);
+                        expected_manifest_gen = Some(raw.parse::<u64>().unwrap_or_else(|_| {
+                            eprintln!("verify-proof error: invalid --expected-manifest-gen: {raw}");
+                            std::process::exit(2);
+                        }));
+                        i += 2;
+                    }
+                    "--as-of-day" => {
+                        let raw = require_flag_value(&args, i);
+                        required_as_of_day = Some(raw.parse::<i32>().unwrap_or_else(|_| {
+                            eprintln!("verify-proof error: invalid --as-of-day: {raw}");
+                            std::process::exit(2);
+                        }));
+                        i += 2;
+                    }
+                    "--no-full-source-audit" => {
+                        full_source_audit = false;
+                        i += 1;
+                    }
                     "--json" => {
                         as_json = true;
                         i += 1;
@@ -2945,13 +3208,21 @@ fn main() {
             let Some(bsrc_p) = bsrc_path else {
                 usage();
             };
-            run_verify_proof_cmd(
-                &proof_path,
-                &bsrc_p,
-                bpack_path.as_deref(),
-                tomb_path.as_deref(),
+            if tomb_path.is_some() && bpack_path.is_none() {
+                eprintln!("verify-proof error: --tombstone requires --bpack <file.bpack>");
+                std::process::exit(2);
+            }
+            let opts = VerifyProofCliOpts {
+                bpack_path: bpack_path.as_deref(),
+                tomb_path: tomb_path.as_deref(),
+                expected_commitment_digest,
+                expected_merkle_root,
+                expected_manifest_gen,
+                required_as_of_day,
+                full_source_audit,
                 as_json,
-            );
+            };
+            run_verify_proof_cmd(&proof_path, &bsrc_p, &opts);
         }
         "sigma-bench" => {
             let mut seed = DEFAULT_SIGMA_BENCH_SEED;
