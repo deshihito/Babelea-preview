@@ -1411,3 +1411,170 @@ fn cli_verify_proof_tombstone_validation_and_readonly_dir_without_lock_files() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_tools_list_preserves_16_baseline_and_exposes_sigma_tools_via_tools_call() {
+    use babelea::serve::{handle_rpc_line, JsonVal};
+    use babelea::{BuildOptions, Index, NaiveTokenizer, OverlayEngine, Store};
+
+    let dir = temp_dir("mcp_sigma");
+    let tok = NaiveTokenizer;
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let stmt = "Osaka cluster runs Babelea v0.4.0 Sigma.";
+    let ids = babelea::ingest::ingest_raw_facts(
+        &mut store,
+        &mut index,
+        &tok,
+        &[babelea::ingest::RawFact {
+            statement: stmt.to_string(),
+            source_span: (0, stmt.len()),
+            aliases: Vec::new(),
+            title: Some("cluster.md".to_string()),
+        }],
+        "infra",
+        20_800,
+    );
+    let bpack_path = dir.join("cluster.bpack");
+    babelea::bpack::write_bpack(&bpack_path, &store, &index, &tok, &BuildOptions::default())
+        .unwrap();
+
+    let mut engine = OverlayEngine::open(&bpack_path, None).unwrap();
+
+    // 1. tools/list returns 16 baseline + 4 Sigma = 20 tools
+    let list_resp = handle_rpc_line(
+        &mut engine,
+        &tok,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    )
+    .expect("tools/list response");
+    let list_json = parse_json(&list_resp).unwrap();
+    let tools = list_json
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonVal::as_arr)
+        .expect("tools array");
+    assert_eq!(tools.len(), 20, "expected 16 baseline + 4 Sigma tools");
+
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(names[0], "babelea_query");
+    assert_eq!(names[15], "babelea_stats");
+    assert_eq!(
+        &names[16..],
+        &[
+            "babelea_issue_proof",
+            "babelea_verify_proof",
+            "babelea_sigma_capabilities",
+            "babelea_sigma_bench",
+        ]
+    );
+
+    // 2. Call babelea_sigma_capabilities via standard MCP tools/call
+    let cap_resp = handle_rpc_line(
+        &mut engine,
+        &tok,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"babelea_sigma_capabilities","arguments":{}}}"#,
+    )
+    .expect("capabilities response");
+    let cap_json = parse_json(&cap_resp).unwrap();
+    assert_eq!(
+        cap_json
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(
+        cap_json
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .is_some(),
+        "tools/call must return structuredContent for babelea_sigma_capabilities"
+    );
+
+    // 3. Call babelea_issue_proof and babelea_verify_proof roundtrip via MCP tools/call
+    let issue_req = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"babelea_issue_proof","arguments":{{"bsrc_text":"{stmt}","fact_ids":["{}"]}}}}}}"#,
+        ids[0]
+    );
+    let issue_resp = handle_rpc_line(&mut engine, &tok, &issue_req).expect("issue_proof resp");
+    let issue_json = parse_json(&issue_resp).unwrap();
+    assert_eq!(
+        issue_json
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
+        Some(false),
+        "babelea_issue_proof failed: {issue_resp}"
+    );
+    let cert_hex = issue_json
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .and_then(|s| s.get("certificate_hex"))
+        .and_then(JsonVal::as_str)
+        .expect("certificate_hex in structuredContent");
+
+    let verify_req = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"babelea_verify_proof","arguments":{{"certificate_hex":"{cert_hex}","bsrc_text":"{stmt}"}}}}}}"#
+    );
+    let verify_resp = handle_rpc_line(&mut engine, &tok, &verify_req).expect("verify_proof resp");
+    let verify_json = parse_json(&verify_resp).unwrap();
+    assert_eq!(
+        verify_json
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        verify_json
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("valid"))
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "MCP tools/call verify_proof must validate issued certificate: {verify_resp}"
+    );
+
+    // 4. Call babelea_sigma_bench via standard MCP tools/call
+    let bench_resp = handle_rpc_line(
+        &mut engine,
+        &tok,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"babelea_sigma_bench","arguments":{"seed":20261216}}}"#,
+    )
+    .expect("sigma_bench resp");
+    let bench_json = parse_json(&bench_resp).unwrap();
+    assert_eq!(
+        bench_json
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        bench_json
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("num_dimensions"))
+            .and_then(|v| v.as_f64()),
+        Some(7.0)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lib_v040_sigma_facade_reexports_are_accessible() {
+    let schemas = babelea::sigma::sigma_tool_schemas();
+    assert_eq!(schemas.len(), 4);
+    assert!(babelea::sigma::is_sigma_rpc_method("babelea_sigma_bench"));
+    assert!(babelea::sigma::is_sigma_rpc_method("babelea/sigma_bench"));
+    assert_eq!(babelea::sigma::DEFAULT_SIGMA_BENCH_SEED, 0x516A_2026);
+    assert_eq!(babelea::sigma::DISPUTED_BY_TAG, "DISPUTED_BY");
+
+    let ws = babelea::sigma::CounterfactualWorkspace::new();
+    assert_eq!(ws.symbol_count(), 0);
+}
