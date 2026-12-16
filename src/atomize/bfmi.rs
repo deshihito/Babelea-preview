@@ -642,9 +642,17 @@ fn mmap_bfmi_readonly(path: &Path) -> io::Result<BfmiBacking> {
     Ok(BfmiBacking::Mmap { ptr, len })
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn mmap_bfmi_readonly(path: &Path) -> io::Result<BfmiBacking> {
     Ok(BfmiBacking::Owned(std::fs::read(path)?))
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn mmap_bfmi_readonly(_path: &Path) -> io::Result<BfmiBacking> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "filesystem mmap is not available on wasm32-unknown-unknown; use from_bytes or PagedCacheBacking",
+    ))
 }
 
 /// Zero-copy `.bfmi` UTF-8 8-level Wavelet Matrix + Sampled SA/ISA index.

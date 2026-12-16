@@ -857,15 +857,32 @@ fn issue_40_jsonrpc_stdio_preserves_16_mcp_tools_and_enforces_bound_path_confine
         .unwrap(),
     )
     .unwrap();
+    let listed_tools = list_json
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonVal::as_arr)
+        .expect("tools/list must return tools array");
     assert_eq!(
-        list_json
-            .get("result")
-            .and_then(|r| r.get("tools"))
-            .and_then(JsonVal::as_arr)
-            .map(|a| a.len()),
-        Some(16),
-        "tools/list must preserve exact 16 baseline MCP tools"
+        listed_tools.len(),
+        20,
+        "tools/list must preserve all 16 baseline MCP tools plus the 4 Sigma tools"
     );
+    let listed_names: Vec<&str> = listed_tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(listed_names[15], "babelea_stats");
+    for sigma_name in [
+        "babelea_issue_proof",
+        "babelea_verify_proof",
+        "babelea_sigma_capabilities",
+        "babelea_sigma_bench",
+    ] {
+        assert!(
+            listed_names.contains(&sigma_name),
+            "tools/list must expose Sigma tool {sigma_name}"
+        );
+    }
 
     for bad_path in [
         "../escape.bsrc".to_string(),
