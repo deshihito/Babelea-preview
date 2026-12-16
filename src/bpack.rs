@@ -2447,23 +2447,28 @@ impl Bpack {
     }
 
     /// O(log N) binary search over `TAG_FACT_META` (sorted ascending by `fact_id_hash`).
-    /// Returns `true` if `fact_id` is present in this shard (live, tombstoned, or superseded).
+    /// Returns the dense fact index if `fact_id` is present in this shard.
     #[inline]
-    pub fn contains_fact_id(&self, fact_id: FactId) -> bool {
+    pub fn find_dense_id(&self, fact_id: FactId) -> Option<u32> {
         let mut lo = 0u32;
         let mut hi = self.header.num_facts;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let Some(meta) = self.fact_meta_v2(mid) else {
-                return false;
-            };
+            let meta = self.fact_meta_v2(mid)?;
             match meta.fact_id_hash.cmp(&fact_id) {
-                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Equal => return Some(mid),
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
             }
         }
-        false
+        None
+    }
+
+    /// O(log N) binary search over `TAG_FACT_META` (sorted ascending by `fact_id_hash`).
+    /// Returns `true` if `fact_id` is present in this shard (live, tombstoned, or superseded).
+    #[inline]
+    pub fn contains_fact_id(&self, fact_id: FactId) -> bool {
+        self.find_dense_id(fact_id).is_some()
     }
 
     /// O(1) lookup of a fact's fixed metadata by dense id (legacy `FactMeta` API view).
@@ -5297,6 +5302,20 @@ pub fn merge_bpacks_partitioned_with_tokenizer<T: Tokenizer>(
 // ============================================================================
 
 const BSRC_MAGIC: [u8; 8] = *b"BSRC\x00\x01\x00\x00";
+
+/// Decode `.bsrc` file bytes into raw UTF-8 source payload bytes.
+///
+/// Accepts both canonical `BsrcStore` files (prefixed with `BSRC\x00\x01\x00\x00`,
+/// validated via [`BsrcStore::from_bytes`]) and raw headerless source text files for
+/// backward compatibility. Shared by CLI `verify-proof` and MCP `sigma_rpc` so both
+/// hash identical page bytes.
+pub fn decode_bsrc_payload_bytes(raw_bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    if raw_bytes.len() >= BSRC_MAGIC.len() && raw_bytes[..8] == BSRC_MAGIC {
+        let store = BsrcStore::from_bytes(raw_bytes)?;
+        return Ok(store.as_str().as_bytes().to_vec());
+    }
+    Ok(raw_bytes)
+}
 const BSRC_HEADER_LEN: usize = 24;
 
 /// Zero-copy `mmap`-backed verbatim source text store (`.bsrc` sidecar).

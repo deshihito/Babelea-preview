@@ -1160,3 +1160,254 @@ fn cli_sigma_bench_outputs_markdown_and_deterministic_json() {
         Some(20261216.0)
     );
 }
+
+#[test]
+fn cli_verify_proof_accepts_canonical_bsrc_store_and_detects_out_of_span_tampering() {
+    use babelea::bpack::BsrcStore;
+    use babelea::serve::bproof::{
+        BproofCertificate, BproofIssueParams, BproofSpanInput, BsrcMerkleTree,
+        TRUST_TIER_L2_VERIFIED,
+    };
+
+    let dir = temp_dir("verify_canonical_bsrc");
+    // Make source > 8 KiB (multiple 4 KiB Merkle pages) so page 1 is outside the proven span on page 0.
+    let mut source_text = String::from("SLA uptime guarantee is 99.95%.\n");
+    while source_text.len() < 9000 {
+        source_text.push_str("Padding clause for second merkle page integrity audit.\n");
+    }
+
+    // Write canonical BSRC_MAGIC-prefixed `.bsrc` via BsrcStore::write.
+    let canonical_bsrc = dir.join("store.bsrc");
+    BsrcStore::write(&canonical_bsrc, &source_text).expect("write canonical bsrc");
+
+    // Issue certificate against payload bytes (matching MCP `sigma_rpc`).
+    let tree = BsrcMerkleTree::build(source_text.as_bytes());
+    let span_len = "SLA uptime guarantee is 99.95%.".len();
+    let cert = BproofCertificate::issue(
+        &tree,
+        BproofIssueParams {
+            manifest_gen: 7,
+            as_of_day: 20400,
+            ..BproofIssueParams::default()
+        },
+        &[BproofSpanInput {
+            fact_id: 0xDEAD_BEEF_0000_0001,
+            byte_start: 0,
+            byte_len: span_len,
+            trust_tier: TRUST_TIER_L2_VERIFIED,
+        }],
+    )
+    .expect("build cert");
+    let proof_path = dir.join("cert.bproof");
+    std::fs::write(&proof_path, cert.to_bytes()).unwrap();
+
+    // 1. Canonical `.bsrc` must verify valid (exit 0) and emit commitment_digest.
+    let ok = run_cli(&[
+        "verify-proof",
+        proof_path.to_str().unwrap(),
+        "--bsrc",
+        canonical_bsrc.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        ok.status.success(),
+        "canonical .bsrc must verify valid, stdout={}, stderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let ok_json = String::from_utf8_lossy(&ok.stdout);
+    let parsed = parse_json(ok_json.trim()).expect("valid JSON");
+    assert_eq!(parsed.get("valid").and_then(|v| v.as_bool()), Some(true));
+    let commit_hex = parsed
+        .get("commitment_digest")
+        .and_then(|v| v.as_str())
+        .expect("commitment_digest in JSON")
+        .to_string();
+    assert_eq!(commit_hex.len(), 64);
+
+    // 2. Tampering with a page OUTSIDE the proven span (byte ~9000) must fail under default full_source_audit.
+    let mut tampered_text = source_text.clone();
+    let tail_pos = tampered_text.len() - 10;
+    tampered_text.replace_range(tail_pos..tail_pos + 5, "XXXXX");
+    let tampered_bsrc = dir.join("tampered.bsrc");
+    BsrcStore::write(&tampered_bsrc, &tampered_text).expect("write tampered canonical bsrc");
+
+    let fail_tamper = run_cli(&[
+        "verify-proof",
+        proof_path.to_str().unwrap(),
+        "--bsrc",
+        tampered_bsrc.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        fail_tamper.status.code(),
+        Some(1),
+        "out-of-span page tampering must be rejected by default full_source_audit"
+    );
+
+    // 3. External commitment / manifest_gen / as_of_day pinning catches tampered certificate attributes.
+    let pin_ok = run_cli(&[
+        "verify-proof",
+        proof_path.to_str().unwrap(),
+        "--bsrc",
+        canonical_bsrc.to_str().unwrap(),
+        "--expected-commitment",
+        &commit_hex,
+        "--expected-manifest-gen",
+        "7",
+        "--as-of-day",
+        "20400",
+    ]);
+    assert!(pin_ok.status.success());
+
+    let pin_bad_gen = run_cli(&[
+        "verify-proof",
+        proof_path.to_str().unwrap(),
+        "--bsrc",
+        canonical_bsrc.to_str().unwrap(),
+        "--expected-manifest-gen",
+        "99",
+    ]);
+    assert_eq!(pin_bad_gen.status.code(), Some(1));
+
+    let pin_bad_commit = run_cli(&[
+        "verify-proof",
+        proof_path.to_str().unwrap(),
+        "--bsrc",
+        canonical_bsrc.to_str().unwrap(),
+        "--expected-commitment",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    ]);
+    assert_eq!(pin_bad_commit.status.code(), Some(1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_verify_proof_tombstone_validation_and_readonly_dir_without_lock_files() {
+    use babelea::bpack::{Bpack, Tombstone};
+    use babelea::serve::bproof::{
+        BproofCertificate, BproofIssueParams, BproofSpanInput, BsrcMerkleTree,
+        TRUST_TIER_L2_VERIFIED,
+    };
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("verify_tomb_readonly");
+    let src_text = "Router SLA latency <= 15 ms.\n";
+    let pack_path = export_txt_to_bpack(&dir, "sla", src_text);
+    let bsrc_path = dir.join("sla.bsrc");
+    std::fs::write(&bsrc_path, src_text).unwrap();
+
+    let pack = Bpack::open(&pack_path).expect("open pack");
+    let fid = pack.fact_meta_v2(0).expect("meta 0").fact_id_hash;
+    let (span_s, span_e) = pack.fact_span(0).expect("span 0");
+
+    let tree = BsrcMerkleTree::build(src_text.as_bytes());
+    let cert = BproofCertificate::issue(
+        &tree,
+        BproofIssueParams::default(),
+        &[BproofSpanInput {
+            fact_id: fid,
+            byte_start: span_s,
+            byte_len: span_e - span_s,
+            trust_tier: TRUST_TIER_L2_VERIFIED,
+        }],
+    )
+    .expect("build cert");
+    let proof_path = dir.join("sla.bproof");
+    std::fs::write(&proof_path, cert.to_bytes()).unwrap();
+
+    let mut tomb = Tombstone::new(pack.num_facts());
+    tomb.mark_dead(0);
+    let tomb_path = dir.join("sla.btomb");
+    tomb.save_to_path(&tomb_path).unwrap();
+
+    // 1. `--tombstone` without `--bpack` must fail (exit 2).
+    let no_bpack = run_cli(&[
+        "verify-proof",
+        proof_path.to_str().unwrap(),
+        "--bsrc",
+        bsrc_path.to_str().unwrap(),
+        "--tombstone",
+        tomb_path.to_str().unwrap(),
+    ]);
+    assert_eq!(no_bpack.status.code(), Some(2));
+
+    // 2. Explicit `--tombstone` pointing to missing file must fail (exit 1).
+    let missing_tomb = run_cli(&[
+        "verify-proof",
+        proof_path.to_str().unwrap(),
+        "--bsrc",
+        bsrc_path.to_str().unwrap(),
+        "--bpack",
+        pack_path.to_str().unwrap(),
+        "--tombstone",
+        dir.join("does_not_exist.btomb").to_str().unwrap(),
+    ]);
+    assert_eq!(missing_tomb.status.code(), Some(1));
+
+    // 3. Copy artifacts to a read-only directory (0555) and verify both live & revoked paths without `.lock` writes!
+    let ro_dir = dir.join("ro_mount");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    let ro_pack = ro_dir.join("sla.bpack");
+    let ro_bsrc = ro_dir.join("sla.bsrc");
+    let ro_proof = ro_dir.join("sla.bproof");
+    let ro_tomb_live = ro_dir.join("empty.btomb");
+    let ro_tomb_revoked = ro_dir.join("revoked.btomb");
+    std::fs::copy(&pack_path, &ro_pack).unwrap();
+    std::fs::copy(&bsrc_path, &ro_bsrc).unwrap();
+    std::fs::copy(&proof_path, &ro_proof).unwrap();
+    Tombstone::new(pack.num_facts()).save_to_path(&ro_tomb_live).unwrap();
+    std::fs::copy(&tomb_path, &ro_tomb_revoked).unwrap();
+
+    #[cfg(unix)]
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let live_ro = run_cli(&[
+        "verify-proof",
+        ro_proof.to_str().unwrap(),
+        "--bsrc",
+        ro_bsrc.to_str().unwrap(),
+        "--bpack",
+        ro_pack.to_str().unwrap(),
+        "--tombstone",
+        ro_tomb_live.to_str().unwrap(),
+    ]);
+    let revoked_ro = run_cli(&[
+        "verify-proof",
+        ro_proof.to_str().unwrap(),
+        "--bsrc",
+        ro_bsrc.to_str().unwrap(),
+        "--bpack",
+        ro_pack.to_str().unwrap(),
+        "--tombstone",
+        ro_tomb_revoked.to_str().unwrap(),
+        "--json",
+    ]);
+
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+
+    assert!(
+        live_ro.status.success(),
+        "read-only mount verification must succeed without creating .lock, stderr={}",
+        String::from_utf8_lossy(&live_ro.stderr)
+    );
+    assert_eq!(
+        revoked_ro.status.code(),
+        Some(1),
+        "revoked fact on read-only mount must be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&revoked_ro.stdout).contains("fact_revoked"),
+        "expected fact_revoked in JSON output, got:\n{}",
+        String::from_utf8_lossy(&revoked_ro.stdout)
+    );
+    assert!(
+        !ro_dir.join("sla.bpack.lock").exists(),
+        "verify-proof must never create .lock files"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
