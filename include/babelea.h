@@ -1,0 +1,149 @@
+/*
+ * Babelea v0.4.0 C-ABI / FFI Header (Phase 14, Sub-Issue #94)
+ *
+ * Zero-allocation C interface for llama.cpp, vLLM, and Babelea-Minidora
+ * sampling loops:
+ *   - Speculative continuation draft tree proposals (babelea_draft_propose)
+ *   - 25,000-byte (3,125 x uint64_t) allowed-vocabulary bitmask DFA
+ *     (babelea_dfa_vocab_mask)
+ *
+ * All functions enforce strict fail-closed null-pointer, zero-length, and
+ * buffer-capacity checks and never unwind panics across the C ABI boundary.
+ */
+
+#ifndef BABELEA_H
+#define BABELEA_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* =========================================================================
+ * Status & Error Codes
+ * ========================================================================= */
+
+#define BABELEA_OK                     (0)
+#define BABELEA_ERR_NULL_PTR          (-1)
+#define BABELEA_ERR_INVALID_LEN       (-2)
+#define BABELEA_ERR_BUFFER_TOO_SMALL  (-3)
+#define BABELEA_ERR_INVALID_STATE     (-4)
+#define BABELEA_ERR_INVALID_UTF8      (-5)
+#define BABELEA_ERR_CAPACITY_EXCEEDED (-6)
+#define BABELEA_ERR_INTERNAL_PANIC    (-7)
+
+/* =========================================================================
+ * Fixed Buffer Capacities
+ * ========================================================================= */
+
+#define BABELEA_VOCAB_200K_WORDS  ((size_t)3125u)
+#define BABELEA_VOCAB_200K_SIZE   ((size_t)200000u)
+#define BABELEA_VOCAB_200K_BYTES  ((size_t)25000u)
+#define BABELEA_MAX_TREE_NODES    ((size_t)128u)
+
+/* =========================================================================
+ * Grounded Decoding DFA States
+ * ========================================================================= */
+
+#define BABELEA_DFA_FREE_PROSE                      ((uint32_t)0u)
+#define BABELEA_DFA_SPAN_TAG_CITATION               ((uint32_t)1u)
+#define BABELEA_DFA_VERBATIM_QUOTE                  ((uint32_t)2u)
+#define BABELEA_DFA_GROUNDED_NUMERIC_OR_IDENTIFIER  ((uint32_t)3u)
+
+/* =========================================================================
+ * Opaque Handles & C-ABI Structs
+ * ========================================================================= */
+
+typedef struct BabeleaDraftHandle BabeleaDraftHandle;
+typedef struct BabeleaDfaHandle BabeleaDfaHandle;
+
+typedef struct BabeleaDraftConfig {
+    uint32_t min_suffix_len;
+    uint32_t max_suffix_len;
+    uint32_t max_depth;
+    uint32_t max_branch;
+    uint32_t max_nodes;
+} BabeleaDraftConfig;
+
+typedef struct BabeleaDraftNode {
+    uint32_t token;
+    int16_t parent;
+    uint8_t depth;
+    uint8_t reserved;
+    uint16_t support_count;
+    uint16_t source_fact_ord;
+} BabeleaDraftNode;
+
+typedef struct BabeleaSpanInput {
+    const uint8_t *span_id_ptr;
+    size_t span_id_len;
+    const uint32_t *tokens_ptr;
+    size_t tokens_len;
+    const uint8_t *verbatim_ptr;
+    size_t verbatim_len;
+} BabeleaSpanInput;
+
+/* =========================================================================
+ * Speculative Continuation Draft Tree API
+ * ========================================================================= */
+
+BabeleaDraftHandle *babelea_draft_handle_new(void);
+void babelea_draft_handle_free(BabeleaDraftHandle *handle);
+int32_t babelea_draft_handle_clear(BabeleaDraftHandle *handle);
+int32_t babelea_draft_handle_push_fact(
+    BabeleaDraftHandle *handle,
+    const uint32_t *tokens,
+    size_t len
+);
+
+/**
+ * Propose a speculative continuation draft tree into a caller-owned buffer
+ * with zero heap allocations.
+ *
+ * Pass cfg == NULL to use default DraftTreeConfig settings.
+ * Fails closed with BABELEA_ERR_BUFFER_TOO_SMALL if out_capacity is smaller
+ * than the generated tree size.
+ */
+int32_t babelea_draft_propose(
+    const BabeleaDraftHandle *handle,
+    const uint32_t *prefix_tokens,
+    size_t prefix_len,
+    const BabeleaDraftConfig *cfg,
+    BabeleaDraftNode *out_nodes,
+    size_t out_capacity,
+    size_t *out_written
+);
+
+/* =========================================================================
+ * 25 KB Allowed-Vocabulary Bitmask DFA API
+ * ========================================================================= */
+
+BabeleaDfaHandle *babelea_dfa_handle_new(
+    const BabeleaSpanInput *spans,
+    size_t spans_len
+);
+void babelea_dfa_handle_free(BabeleaDfaHandle *handle);
+
+/**
+ * Populate a caller-owned 25,000-byte (3,125 x uint64_t) allowed-vocabulary
+ * bitmask for (state, recent_tokens) with zero heap allocations.
+ *
+ * out_words_len must be >= BABELEA_VOCAB_200K_WORDS (3125); otherwise fails
+ * closed with BABELEA_ERR_BUFFER_TOO_SMALL.
+ */
+int32_t babelea_dfa_vocab_mask(
+    const BabeleaDfaHandle *handle,
+    uint32_t state,
+    const uint32_t *recent_tokens,
+    size_t recent_len,
+    uint64_t *out_mask_words,
+    size_t out_words_len
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BABELEA_H */

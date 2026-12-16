@@ -15,6 +15,7 @@ pub mod derive;
 pub mod entities;
 pub mod fact;
 pub mod federated;
+pub mod ffi;
 pub mod index;
 pub mod ingest;
 pub mod memory;

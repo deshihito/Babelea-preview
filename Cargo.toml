@@ -16,5 +16,8 @@ exclude = [
     "tests/test_*.py",
 ]
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 tiktoken-rs = "0.7"
