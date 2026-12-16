@@ -1809,22 +1809,55 @@ fn run_what_if_cmd(pack_path: &str, change_raw: &str, budget: usize, as_json: bo
         ..WhatIfConfig::default()
     };
 
-    let use_naive = pack.verify_tokenizer(&NaiveTokenizer);
-    let report = if use_naive {
-        let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &NaiveTokenizer);
-        analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer)
-    } else {
-        match O200kTokenizer::try_new() {
-            Some(tok) => {
-                let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &tok);
-                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &tok)
-            }
-            None => {
-                let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &NaiveTokenizer);
-                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer)
-            }
+    let tok = resolve_cli_pack_tokenizer(&[(pack_path, &pack)]).unwrap_or_else(|e| {
+        eprintln!("what-if error: {e}");
+        std::process::exit(1);
+    });
+    let (ws_truncated, ws_loaded, ws_dropped, report) = match tok {
+        CliPackTokenizer::O200k(t) => {
+            let ws =
+                CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(&pack, &t, &change);
+            let r = analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &t);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
+        }
+        CliPackTokenizer::Cl100k(t) => {
+            let ws =
+                CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(&pack, &t, &change);
+            let r = analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &t);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
+        }
+        CliPackTokenizer::NoDecode => {
+            let ws = CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(
+                &pack,
+                &NaiveTokenizer,
+                &change,
+            );
+            let r =
+                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
         }
     };
+    if ws_truncated {
+        eprintln!(
+            "what-if error: pack symbol graph exceeds the 512-symbol bitset capacity (loaded={ws_loaded}, dropped={ws_dropped}); narrow the pack or split by module"
+        );
+        std::process::exit(1);
+    }
 
     if as_json {
         println!("{}", report.to_json());
