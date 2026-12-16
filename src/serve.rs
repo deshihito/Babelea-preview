@@ -702,6 +702,7 @@ fn tools_list_result() -> JsonVal {
                     ("title", "string", "Optional fact title."),
                     ("supersede_fact_id", "string", "Optional 64-bit base FactId (decimal string; integer also accepted) to mark dead in .btomb."),
                     ("auto_supersede", "boolean", "Automatically supersede conflicting older facts in the same subject/predicate (default false)."),
+                    ("trust_tier", "string", "Optional Biba trust tier (L0Untrusted | L1Corroborated | L2Verified | L3Sovereign). When set, enforces IngestGate quarantine and Biba non-overwrite policy."),
                 ],
                 &["text"],
             ),
@@ -1495,6 +1496,73 @@ fn dispatch_tool<T: Tokenizer>(
                 .get("auto_supersede")
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
+            let trust_tier_opt = match args.get("trust_tier") {
+                None | Some(JsonVal::Null) => None,
+                Some(JsonVal::Str(raw)) => Some(
+                    crate::ingest::biba_manifest::TrustTier::parse_str(raw).ok_or_else(|| {
+                        format!("invalid 'trust_tier' '{raw}': expected L0Untrusted | L1Corroborated | L2Verified | L3Sovereign")
+                    })?,
+                ),
+                Some(_) => {
+                    return Err(DispatchError::InvalidParams(
+                        "optional field 'trust_tier' must be a string".to_string(),
+                    ));
+                }
+            };
+            if let Some(tier) = trust_tier_opt {
+                if supersede_id.is_none() {
+                    let rep = engine
+                        .upsert_fact_with_biba_policy_options(
+                            tokenizer,
+                            text,
+                            pack,
+                            title,
+                            Vec::new(),
+                            tier,
+                            auto_super,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    return Ok(obj(vec![
+                        (
+                            "fact_ids",
+                            JsonVal::Arr(
+                                rep.fact_ids
+                                    .into_iter()
+                                    .map(|id| JsonVal::Str(id.to_string()))
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "superseded_ids",
+                            JsonVal::Arr(
+                                rep.superseded_ids
+                                    .into_iter()
+                                    .map(|id| JsonVal::Str(id.to_string()))
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "protected_ids",
+                            JsonVal::Arr(
+                                rep.protected_ids
+                                    .into_iter()
+                                    .map(|id| JsonVal::Str(id.to_string()))
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "quarantined_directive",
+                            JsonVal::Bool(rep.quarantined_directive),
+                        ),
+                        ("disputed_fork", JsonVal::Bool(rep.disputed_fork)),
+                        (
+                            "trust_tier",
+                            JsonVal::Str(rep.trust_tier.as_str().to_string()),
+                        ),
+                        ("delta_facts", JsonVal::Num(engine.stats().delta_facts as f64)),
+                    ]));
+                }
+            }
             let (ids, auto_superseded) = if auto_super && supersede_id.is_none() {
                 engine
                     .upsert_fact_auto_supersede(tokenizer, text, pack, title, Vec::new())

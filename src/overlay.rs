@@ -36,6 +36,7 @@ const BWAL_MAGIC: [u8; 8] = *b"BWAL\x00\x01\x00\x00";
 const WAL_TAG_UPSERT: u8 = 1;
 const WAL_TAG_TOMBSTONE: u8 = 2;
 const WAL_TAG_MEMORY_TURN: u8 = 3;
+const WAL_TAG_UPSERT_V2: u8 = 4;
 
 const BMAN_V1_MAGIC: [u8; 8] = *b"BMAN\x00\x01\x00\x00";
 const BMAN_V2_MAGIC: [u8; 8] = *b"BMAN\x00\x02\x00\x00";
@@ -576,6 +577,23 @@ pub struct OverlayKvDeltaTurnResult {
     pub elapsed_us: u128,
 }
 
+/// Outcome of a Biba-guarded write (`OverlayEngine::upsert_fact_with_biba_policy`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BibaUpsertReport {
+    /// Fact IDs admitted into the live delta layer (empty if quarantined or disputed at `L0`).
+    pub fact_ids: Vec<FactId>,
+    /// Lower-or-equal-trust existing fact IDs superseded (tombstoned).
+    pub superseded_ids: Vec<FactId>,
+    /// Higher-trust existing fact IDs protected by Biba non-overwrite (`0%` `L0 -> L2/L3` overwrite).
+    pub protected_ids: Vec<FactId>,
+    /// `true` when `IngestGate` quarantined an embedded imperative / prompt-injection directive.
+    pub quarantined_directive: bool,
+    /// `true` when a lower-trust write conflicted with a higher-trust fact (`DISPUTED_BY` fork).
+    pub disputed_fork: bool,
+    /// Effective Biba [`TrustTier`] applied to this write.
+    pub trust_tier: TrustTier,
+}
+
 /// Output of one stateful session turn (`OverlayEngine::session_turn`, L1 + L2).
 #[derive(Clone, Debug)]
 pub struct OverlaySessionTurnResult {
@@ -879,6 +897,7 @@ struct WalUpsertEntry {
     title: Option<String>,
     aliases: Vec<(String, String)>,
     text: String,
+    trust_tier: TrustTier,
 }
 
 pub struct OverlayEngine {
@@ -903,6 +922,7 @@ pub struct OverlayEngine {
     delta_store: Store,
     delta_index: Index,
     delta_facets: HashMap<FactId, u64>,
+    delta_tiers: HashMap<FactId, TrustTier>,
     delta_upsert_log: Vec<WalUpsertEntry>,
     memory: MemoryIndex,
     memory_turn_log: Vec<WalTurnEntry>,
@@ -1345,6 +1365,7 @@ impl OverlayEngine {
             delta_store: Store::new(),
             delta_index: Index::new(),
             delta_facets: HashMap::new(),
+            delta_tiers: HashMap::new(),
             delta_upsert_log: Vec::new(),
             memory: MemoryIndex::new(),
             memory_turn_log: Vec::new(),
@@ -1563,6 +1584,7 @@ impl OverlayEngine {
             delta_store: Store::new(),
             delta_index: Index::new(),
             delta_facets: HashMap::new(),
+            delta_tiers: HashMap::new(),
             delta_upsert_log: Vec::new(),
             memory: MemoryIndex::new(),
             memory_turn_log: Vec::new(),
@@ -1727,6 +1749,8 @@ impl OverlayEngine {
             self.delta_store = Store::new();
             self.delta_index = Index::new();
             self.delta_facets.clear();
+        self.delta_tiers.clear();
+            self.delta_tiers.clear();
             self.delta_upsert_log.clear();
             self.memory = MemoryIndex::new();
             self.memory.set_lexicon(saved_lex);
@@ -1904,13 +1928,41 @@ impl OverlayEngine {
         aliases: Vec<(String, String)>,
         supersede_base_fact_id: Option<FactId>,
     ) -> io::Result<Vec<FactId>> {
+        self.upsert_fact_with_tier_locked(
+            tokenizer,
+            text,
+            pack,
+            title,
+            aliases,
+            supersede_base_fact_id,
+            TrustTier::L2Verified,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_fact_with_tier_locked<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        text: &str,
+        pack: &str,
+        title: Option<&str>,
+        aliases: Vec<(String, String)>,
+        supersede_base_fact_id: Option<FactId>,
+        trust_tier: TrustTier,
+    ) -> io::Result<Vec<FactId>> {
         let raw = RawFact {
             statement: text.to_string(),
             source_span: (0, 0),
             aliases,
             title: title.map(str::to_string),
         };
-        self.upsert_raw_fact_locked(tokenizer, raw, pack, supersede_base_fact_id)
+        self.upsert_raw_fact_with_tier_locked(
+            tokenizer,
+            raw,
+            pack,
+            supersede_base_fact_id,
+            trust_tier,
+        )
     }
 
     fn upsert_raw_fact_locked<T: Tokenizer>(
@@ -1920,6 +1972,23 @@ impl OverlayEngine {
         pack: &str,
         supersede_base_fact_id: Option<FactId>,
     ) -> io::Result<Vec<FactId>> {
+        self.upsert_raw_fact_with_tier_locked(
+            tokenizer,
+            raw,
+            pack,
+            supersede_base_fact_id,
+            TrustTier::L2Verified,
+        )
+    }
+
+    fn upsert_raw_fact_with_tier_locked<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        raw: RawFact,
+        pack: &str,
+        supersede_base_fact_id: Option<FactId>,
+        trust_tier: TrustTier,
+    ) -> io::Result<Vec<FactId>> {
         if let Some(old_id) = supersede_base_fact_id {
             self.tombstone_fact_locked(old_id)?;
         }
@@ -1927,7 +1996,7 @@ impl OverlayEngine {
         let wal_text = raw.statement.clone();
         let wal_title = raw.title.clone();
         let wal_aliases = raw.aliases.clone();
-        let ids = self.upsert_raw_fact_internal(tokenizer, raw, pack, day);
+        let ids = self.upsert_raw_fact_internal_with_tier(tokenizer, raw, pack, day, trust_tier);
         if let Some(old_id) = supersede_base_fact_id {
             self.next_fact_version = self.next_fact_version.saturating_add(1);
             let ver = self.next_fact_version;
@@ -1952,8 +2021,17 @@ impl OverlayEngine {
                 title: wal_title.clone(),
                 aliases: wal_aliases.clone(),
                 text: wal_text.clone(),
+                trust_tier,
             };
-            append_wal_upsert(&wp, day, pack, wal_title.as_deref(), &wal_text, &wal_aliases)?;
+            append_wal_upsert_with_tier(
+                &wp,
+                day,
+                pack,
+                wal_title.as_deref(),
+                &wal_text,
+                &wal_aliases,
+                trust_tier,
+            )?;
             if let Some(pending) = self.pending_compaction.as_mut() {
                 let h = fnv1a(&build_upsert_wal_frame(&wal_entry));
                 *pending.local_wal_frame_hashes.entry(h).or_insert(0) += 1;
@@ -1966,7 +2044,8 @@ impl OverlayEngine {
         Ok(ids)
     }
 
-    fn upsert_fact_internal<T: Tokenizer>(
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_fact_internal_with_tier<T: Tokenizer>(
         &mut self,
         tokenizer: &T,
         text: &str,
@@ -1974,6 +2053,7 @@ impl OverlayEngine {
         title: Option<&str>,
         aliases: Vec<(String, String)>,
         day: Day,
+        trust_tier: TrustTier,
     ) -> Vec<FactId> {
         let raw = RawFact {
             statement: text.to_string(),
@@ -1981,15 +2061,16 @@ impl OverlayEngine {
             aliases,
             title: title.map(str::to_string),
         };
-        self.upsert_raw_fact_internal(tokenizer, raw, pack, day)
+        self.upsert_raw_fact_internal_with_tier(tokenizer, raw, pack, day, trust_tier)
     }
 
-    fn upsert_raw_fact_internal<T: Tokenizer>(
+    fn upsert_raw_fact_internal_with_tier<T: Tokenizer>(
         &mut self,
         tokenizer: &T,
         raw: RawFact,
         pack: &str,
         day: Day,
+        trust_tier: TrustTier,
     ) -> Vec<FactId> {
         let saved_title = raw.title.clone();
         let saved_aliases = raw.aliases.clone();
@@ -2005,6 +2086,7 @@ impl OverlayEngine {
         let facet_bit = self.facet_mask_for_pack(pack).unwrap_or(u64::MAX);
         for &id in &ids {
             self.delta_facets.insert(id, facet_bit);
+            self.delta_tiers.insert(id, trust_tier);
         }
         if !ids.is_empty() {
             self.delta_upsert_log.push(WalUpsertEntry {
@@ -2014,6 +2096,7 @@ impl OverlayEngine {
                 title: saved_title,
                 aliases: saved_aliases,
                 text: saved_text,
+                trust_tier,
             });
         }
         self.next_delta_salt = self.next_delta_salt.wrapping_add(1);
@@ -2131,7 +2214,16 @@ impl OverlayEngine {
                     continue;
                 }
                 let shared_pred = pred_stems.intersection(&dstems).count();
-                if shared_pred >= 1 && (shared_pred * 2 >= pred_stems.len().min(4)) {
+                let existing_tier = self
+                    .delta_tiers
+                    .get(&dfid)
+                    .copied()
+                    .unwrap_or(TrustTier::L2Verified);
+                if shared_pred >= 1
+                    && (shared_pred * 2 >= pred_stems.len().min(4))
+                    && evaluate_biba_write(TrustTier::L2Verified, existing_tier)
+                        == BibaResolution::Supersede
+                {
                     self.tombstone_fact_locked(dfid)?;
                     superseded.push(dfid);
                 }
@@ -2149,6 +2241,258 @@ impl OverlayEngine {
             }
         }
         Ok((ids, superseded))
+    }
+
+    /// Insert a fact under Phase 6A / Phase 12 Biba integrity & `IngestGate` quarantine policy:
+    /// - For `incoming_tier <= TrustTier::L0Staging` (`L0Untrusted`): runs `IngestGate` data-only
+    ///   quarantine (`quarantine_untrusted_statement`) to strip HTML and reject embedded imperative /
+    ///   prompt-injection directives.
+    /// - Evaluates [`evaluate_biba_write`] against all conflicting live facts in both `.bpack`
+    ///   shards and `delta_store`: `L0Untrusted` can NEVER overwrite or tombstone `L2Verified` /
+    ///   `L3Sovereign` facts (`0.0%` overwrite rate).
+    pub fn upsert_fact_with_biba_policy<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        text: &str,
+        pack: &str,
+        title: Option<&str>,
+        aliases: Vec<(String, String)>,
+        incoming_tier: TrustTier,
+    ) -> io::Result<BibaUpsertReport> {
+        self.upsert_fact_with_biba_policy_options(
+            tokenizer,
+            text,
+            pack,
+            title,
+            aliases,
+            incoming_tier,
+            true,
+        )
+    }
+
+    /// Same as [`Self::upsert_fact_with_biba_policy`], with explicit control over whether
+    /// equal-or-higher trust writes auto-supersede conflicting existing facts (`allow_supersede`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_fact_with_biba_policy_options<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        text: &str,
+        pack: &str,
+        title: Option<&str>,
+        aliases: Vec<(String, String)>,
+        incoming_tier: TrustTier,
+        allow_supersede: bool,
+    ) -> io::Result<BibaUpsertReport> {
+        use crate::ingest::biba_manifest::BibaConflictTracker;
+        use crate::ingest::ingest_gate::{quarantine_untrusted_statement, QuarantineVerdict};
+
+        if incoming_tier == TrustTier::ColdArchive {
+            return Ok(BibaUpsertReport {
+                trust_tier: incoming_tier,
+                ..BibaUpsertReport::default()
+            });
+        }
+
+        let effective_text = if incoming_tier <= TrustTier::L0Staging {
+            match quarantine_untrusted_statement(text) {
+                QuarantineVerdict::CleanData(clean) => clean,
+                QuarantineVerdict::QuarantinedDirective { .. } => {
+                    return Ok(BibaUpsertReport {
+                        quarantined_directive: true,
+                        trust_tier: incoming_tier,
+                        ..BibaUpsertReport::default()
+                    });
+                }
+            }
+        } else {
+            text.trim().to_string()
+        };
+
+        if effective_text.is_empty() {
+            return Ok(BibaUpsertReport {
+                trust_tier: incoming_tier,
+                ..BibaUpsertReport::default()
+            });
+        }
+
+        let _lock = StoreLockGuard::acquire(self.lock_anchor_path().as_deref())?;
+        let _ = self.sync_external_changes_locked(tokenizer)?;
+
+        let day = today_day();
+        let incoming_slot = BibaConflictTracker::slot_key_for_statement(&effective_text);
+        let ordered_stems = content_stems(&effective_text);
+        let new_stems: HashSet<String> = ordered_stems.iter().cloned().collect();
+        let mut subject_anchors: Vec<String> = Vec::new();
+        if let Some(first_stem) = ordered_stems.first() {
+            subject_anchors.push(first_stem.clone());
+        }
+        for e in extract_entities(&effective_text, tokenizer) {
+            let low = e.surface.to_ascii_lowercase();
+            if !subject_anchors.contains(&low) {
+                subject_anchors.push(low);
+            }
+        }
+
+        let mut superseded_ids = Vec::new();
+        let mut protected_ids = Vec::new();
+        let mut disputed_fork = false;
+        let nonassertive_ja = has_nonassertive_ja_ending(&effective_text);
+
+        let conflicts_with = |existing_text: &str| -> bool {
+            if existing_text.trim().eq_ignore_ascii_case(&effective_text) {
+                return false;
+            }
+            if let (Some(ref s_in), Some(ref s_ex)) = (
+                &incoming_slot,
+                BibaConflictTracker::slot_key_for_statement(existing_text),
+            ) {
+                if s_in == s_ex {
+                    return true;
+                }
+            }
+            if let Some(primary_ent) = subject_anchors.first() {
+                let ent_stems: HashSet<String> = content_stems(primary_ent).into_iter().collect();
+                let pred_stems: HashSet<String> = new_stems.difference(&ent_stems).cloned().collect();
+                let ex_low = existing_text.to_ascii_lowercase();
+                let ex_stems: HashSet<String> = content_stems(existing_text).into_iter().collect();
+                if ex_low.contains(primary_ent.as_str()) || ex_stems.contains(primary_ent.as_str()) {
+                    let shared_pred = pred_stems.intersection(&ex_stems).count();
+                    if shared_pred >= 1 && (shared_pred * 2 >= pred_stems.len().min(4)) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        // 1. Check all live facts in .bpack shards
+        let q_toks = tokenizer.encode_text(&effective_text);
+        let mut cand_locs: Vec<(usize, u32, FactId)> = {
+            let shard_refs: Vec<(&Bpack, Option<&Tombstone>)> = self
+                .shards
+                .iter()
+                .map(|s| (s.bpack.as_ref(), Some(&s.tombstone)))
+                .collect();
+            let (cand_hits, _) =
+                search_multi_shard_block_max_wand(&shard_refs, &q_toks, None, 24);
+            cand_hits
+                .into_iter()
+                .map(|h| (h.shard_idx, h.dense_id, h.fact_id))
+                .collect()
+        };
+        let total_shard_facts: u64 = self.shards.iter().map(|s| s.bpack.num_facts() as u64).sum();
+        if total_shard_facts <= 256 {
+            let mut seen_fids: HashSet<FactId> = cand_locs.iter().map(|&(_, _, fid)| fid).collect();
+            for (s_idx, sh) in self.shards.iter().enumerate() {
+                for d in 0..sh.bpack.num_facts() {
+                    if !sh.tombstone.is_dead(d) {
+                        if let Some(m) = sh.bpack.fact_meta(d) {
+                            if seen_fids.insert(m.fact_id_hash) {
+                                cand_locs.push((s_idx, d, m.fact_id_hash));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (s_idx, dense_id, fact_id) in cand_locs {
+            let (recorded_at, base_toks, existing_tier) = {
+                let sh = &self.shards[s_idx];
+                let Some(meta) = sh.bpack.fact_meta(dense_id) else {
+                    continue;
+                };
+                (meta.recorded_at, sh.bpack.fact_tokens(dense_id), sh.trust_tier)
+            };
+            if (recorded_at as i64) > day {
+                continue;
+            }
+            let base_text = tokenizer.decode(&base_toks);
+            if !conflicts_with(&base_text) {
+                continue;
+            }
+            match evaluate_biba_write(incoming_tier, existing_tier) {
+                BibaResolution::Supersede if allow_supersede && !nonassertive_ja => {
+                    self.tombstone_fact_locked(fact_id)?;
+                    superseded_ids.push(fact_id);
+                }
+                BibaResolution::Supersede => {}
+                BibaResolution::DisputedFork | BibaResolution::Retain => {
+                    disputed_fork = true;
+                    protected_ids.push(fact_id);
+                }
+            }
+        }
+
+        // 2. Check all live facts in delta_store
+        let delta_candidates: Vec<(FactId, String, TrustTier)> = self
+            .delta_store
+            .active_facts()
+            .map(|f| {
+                let tier = self
+                    .delta_tiers
+                    .get(&f.id)
+                    .copied()
+                    .unwrap_or(TrustTier::L2Verified);
+                (f.id, tokenizer.decode(&f.block.tokens), tier)
+            })
+            .collect();
+        for (dfid, dtext, existing_tier) in delta_candidates {
+            if !conflicts_with(&dtext) {
+                continue;
+            }
+            match evaluate_biba_write(incoming_tier, existing_tier) {
+                BibaResolution::Supersede if allow_supersede && !nonassertive_ja => {
+                    self.tombstone_fact_locked(dfid)?;
+                    superseded_ids.push(dfid);
+                }
+                BibaResolution::Supersede => {}
+                BibaResolution::DisputedFork | BibaResolution::Retain => {
+                    disputed_fork = true;
+                    protected_ids.push(dfid);
+                }
+            }
+        }
+
+        // Biba quarantine: an L0Untrusted claim that conflicts with an existing higher-trust
+        // fact is quarantined as a DISPUTED_BY conflict fork and NEVER overwrites or pollutes L2/L3.
+        if disputed_fork && incoming_tier <= TrustTier::L0Staging {
+            return Ok(BibaUpsertReport {
+                fact_ids: Vec::new(),
+                superseded_ids,
+                protected_ids,
+                quarantined_directive: false,
+                disputed_fork: true,
+                trust_tier: incoming_tier,
+            });
+        }
+
+        let ids = self.upsert_fact_with_tier_locked(
+            tokenizer,
+            &effective_text,
+            pack,
+            title,
+            aliases,
+            None,
+            incoming_tier,
+        )?;
+        if !superseded_ids.is_empty() {
+            self.next_fact_version = self.next_fact_version.saturating_add(1);
+            let ver = self.next_fact_version;
+            let primary_old = superseded_ids[0];
+            for &new_id in &ids {
+                self.fact_supersedes.insert(new_id, primary_old);
+                self.fact_versions.insert(new_id, ver);
+            }
+        }
+        Ok(BibaUpsertReport {
+            fact_ids: ids,
+            superseded_ids,
+            protected_ids,
+            quarantined_directive: false,
+            disputed_fork,
+            trust_tier: incoming_tier,
+        })
     }
 
     /// Append one conversational turn into the live `L0` [`MemoryIndex`] (and `.bwal` if attached),
@@ -2410,8 +2754,15 @@ impl OverlayEngine {
             pos = rec_end;
 
             match tag {
-                WAL_TAG_UPSERT => {
+                WAL_TAG_UPSERT | WAL_TAG_UPSERT_V2 => {
                     let mut p = 0usize;
+                    let replayed_tier = if tag == WAL_TAG_UPSERT_V2 {
+                        read_u8(payload, &mut p)
+                            .and_then(TrustTier::from_u8)
+                            .unwrap_or(TrustTier::L2Verified)
+                    } else {
+                        TrustTier::L2Verified
+                    };
                     if let (Some(day), Some(pack), Some(has_title)) = (
                         read_i64(payload, &mut p),
                         read_str(payload, &mut p),
@@ -2437,13 +2788,14 @@ impl OverlayEngine {
                                     }
                                 }
                             }
-                            let ids = self.upsert_fact_internal(
+                            let ids = self.upsert_fact_internal_with_tier(
                                 tokenizer,
                                 &text,
                                 &pack,
                                 title.as_deref(),
                                 aliases,
                                 day,
+                                replayed_tier,
                             );
                             if let Some(pending) = self.pending_compaction.as_mut() {
                                 for &id in &ids {
@@ -2465,6 +2817,7 @@ impl OverlayEngine {
                         if let Some(fact) = self.delta_store.remove(fid) {
                             self.delta_index.remove(&fact);
                             self.delta_facets.remove(&fid);
+                            self.delta_tiers.remove(&fid);
                         }
                         self.remove_delta_upsert_id(fid);
                         if let Some(pending) = self.pending_compaction.as_mut() {
@@ -2713,6 +3066,7 @@ impl OverlayEngine {
         if let Some(fact) = self.delta_store.remove(fact_id) {
             self.delta_index.remove(&fact);
             self.delta_facets.remove(&fact_id);
+            self.delta_tiers.remove(&fact_id);
             self.remove_delta_upsert_id(fact_id);
             touched = true;
         }
@@ -2880,10 +3234,7 @@ impl OverlayEngine {
                     .saturating_sub(s.tombstone.dead_count() as u64)
             })
             .sum();
-        let include_live_delta = shard_matches_trust_mask(TrustTier::L2Verified, allowed_trust_mask)
-            || shard_matches_trust_mask(TrustTier::L0Staging, allowed_trust_mask);
-
-        if include_live_delta && !self.delta_store.is_empty() {
+        if !self.delta_store.is_empty() {
             let mut uniq_q = query_tokens.clone();
             uniq_q.sort_unstable();
             uniq_q.dedup();
@@ -2915,6 +3266,14 @@ impl OverlayEngine {
                         (total_docs / (fids.len().max(1) as f64)).log2().max(0.5)
                     };
                     for &fid in fids {
+                        let fact_tier = self
+                            .delta_tiers
+                            .get(&fid)
+                            .copied()
+                            .unwrap_or(TrustTier::L2Verified);
+                        if !shard_matches_trust_mask(fact_tier, allowed_trust_mask) {
+                            continue;
+                        }
                         if self
                             .delta_store
                             .get(fid)
@@ -3071,11 +3430,19 @@ impl OverlayEngine {
                 }
             }
 
-            if include_live_delta && !self.delta_store.is_empty() {
+            if !self.delta_store.is_empty() {
                 let total_docs = (global_base_docs + self.delta_store.len() as u64).max(2) as f64;
                 let base_idf = (total_docs / 1.5).log2().max(1.5);
                 let phon_mult = crate::reasoning::phonetic_weight_multiplier();
                 for fact in self.delta_store.active_facts() {
+                    let fact_tier = self
+                        .delta_tiers
+                        .get(&fact.id)
+                        .copied()
+                        .unwrap_or(TrustTier::L2Verified);
+                    if !shard_matches_trust_mask(fact_tier, allowed_trust_mask) {
+                        continue;
+                    }
                     if let Some(mask) = facet_filter {
                         let fbits = self.delta_facets.get(&fact.id).copied().unwrap_or(u64::MAX);
                         if (fbits & mask) == 0 {
@@ -3527,6 +3894,56 @@ impl OverlayEngine {
 
     /// Compile `delta_store` into `.bpack` v2 bytes, including localized 3-hop cross-shard
     /// transitive derivation strictly when `delta_store` introduces relational edges.
+    /// Compile live `delta_store` facts partitioned by their Biba [`TrustTier`] so that
+    /// `L0Staging`, `L1Corroborated`, `L2Verified`, and `L3Axiom` facts are NEVER conflated
+    /// into a single tier on flush or compaction.
+    fn compile_delta_shards_by_tier<T: Tokenizer>(
+        &self,
+        tokenizer: &T,
+        opts: &BuildOptions,
+    ) -> io::Result<Vec<(TrustTier, Vec<u8>)>> {
+        let mut tiers = std::collections::BTreeSet::new();
+        for f in self.delta_store.active_facts() {
+            let t = self
+                .delta_tiers
+                .get(&f.id)
+                .copied()
+                .unwrap_or(TrustTier::L2Verified);
+            tiers.insert(t.as_u8());
+        }
+        if tiers.is_empty() {
+            return Ok(Vec::new());
+        }
+        if tiers.len() == 1 {
+            let only_tier = TrustTier::from_u8(*tiers.iter().next().unwrap())
+                .unwrap_or(TrustTier::L2Verified);
+            let bytes = self.compile_delta_shard_bytes(tokenizer, opts)?;
+            return Ok(vec![(only_tier, bytes)]);
+        }
+        let mut out = Vec::with_capacity(tiers.len());
+        for t_u8 in tiers {
+            let tier = TrustTier::from_u8(t_u8).unwrap_or(TrustTier::L2Verified);
+            let mut sub_store = Store::new();
+            let mut sub_index = Index::new();
+            for f in self.delta_store.active_facts() {
+                let ft = self
+                    .delta_tiers
+                    .get(&f.id)
+                    .copied()
+                    .unwrap_or(TrustTier::L2Verified);
+                if ft == tier {
+                    sub_index.add(f);
+                    sub_store.insert(f.clone());
+                }
+            }
+            if !sub_store.is_empty() {
+                let bytes = compile_to_bytes(&sub_store, &sub_index, tokenizer, opts);
+                out.push((tier, bytes));
+            }
+        }
+        Ok(out)
+    }
+
     fn compile_delta_shard_bytes<T: Tokenizer>(
         &self,
         tokenizer: &T,
@@ -4029,72 +4446,75 @@ impl OverlayEngine {
         let mut retired_files: Vec<PathBuf> = Vec::new();
         if !self.delta_store.is_empty() {
             let (opts, _) = self.unified_build_options();
-            let l1_bytes = self.compile_delta_shard_bytes(tokenizer, &opts)?;
+            let tiered_shards = self.compile_delta_shards_by_tier(tokenizer, &opts)?;
             let dir = anchor_parent_dir(anchor_path);
-            let sid = self.next_shard_id;
-            self.next_shard_id = self.next_shard_id.saturating_add(1);
+            for (shard_tier, l1_bytes) in tiered_shards {
+                let sid = self.next_shard_id;
+                self.next_shard_id = self.next_shard_id.saturating_add(1);
 
-            let bpack_rel = shard_bpack_rel(anchor_path, sid)?;
-            let btomb_rel = shard_btomb_rel(anchor_path, sid)?;
-            let s_bp = dir.join(&bpack_rel);
-            let s_tp = dir.join(&btomb_rel);
-            write_bytes_atomic(&s_bp, &l1_bytes, "flush")?;
-            let new_bpack = std::sync::Arc::new(Bpack::open(&s_bp)?);
+                let bpack_rel = shard_bpack_rel(anchor_path, sid)?;
+                let btomb_rel = shard_btomb_rel(anchor_path, sid)?;
+                let s_bp = dir.join(&bpack_rel);
+                let s_tp = dir.join(&btomb_rel);
+                write_bytes_atomic(&s_bp, &l1_bytes, "flush")?;
+                let new_bpack = std::sync::Arc::new(Bpack::open(&s_bp)?);
 
-            let mut dirty_shards = vec![false; self.shards.len()];
-            for d in 0..new_bpack.num_facts() {
-                if let Some(meta) = new_bpack.fact_meta_v2(d) {
-                    for (s_idx, sh) in self.shards.iter_mut().enumerate() {
-                        if evaluate_biba_write(TrustTier::L2Verified, sh.trust_tier)
-                            != BibaResolution::Supersede
-                        {
-                            continue;
-                        }
-                        if let Some(old_d) = find_bpack_dense_id(&sh.bpack, meta.fact_id_hash) {
-                            if !sh.tombstone.is_dead(old_d) {
-                                sh.tombstone.mark_dead(old_d);
-                                dirty_shards[s_idx] = true;
+                let mut dirty_shards = vec![false; self.shards.len()];
+                for d in 0..new_bpack.num_facts() {
+                    if let Some(meta) = new_bpack.fact_meta_v2(d) {
+                        for (s_idx, sh) in self.shards.iter_mut().enumerate() {
+                            if evaluate_biba_write(shard_tier, sh.trust_tier)
+                                != BibaResolution::Supersede
+                            {
+                                continue;
+                            }
+                            if let Some(old_d) = find_bpack_dense_id(&sh.bpack, meta.fact_id_hash) {
+                                if !sh.tombstone.is_dead(old_d) {
+                                    sh.tombstone.mark_dead(old_d);
+                                    dirty_shards[s_idx] = true;
+                                }
                             }
                         }
                     }
                 }
-            }
-            for (s_idx, &dirty) in dirty_shards.iter().enumerate() {
-                if dirty {
-                    let sh = &mut self.shards[s_idx];
-                    if sh.tombstone_path.is_none() {
-                        let rel = shard_btomb_rel(anchor_path, sh.shard_id)?;
-                        sh.tombstone_path = Some(dir.join(rel));
-                    }
-                    if let Some(ref tp) = sh.tombstone_path {
-                        sh.tombstone.save_to_path(tp)?;
+                for (s_idx, &dirty) in dirty_shards.iter().enumerate() {
+                    if dirty {
+                        let sh = &mut self.shards[s_idx];
+                        if sh.tombstone_path.is_none() {
+                            let rel = shard_btomb_rel(anchor_path, sh.shard_id)?;
+                            sh.tombstone_path = Some(dir.join(rel));
+                        }
+                        if let Some(ref tp) = sh.tombstone_path {
+                            sh.tombstone.save_to_path(tp)?;
+                        }
                     }
                 }
+
+                let n_new = new_bpack.num_facts();
+                self.shards.push(OverlayShard {
+                    shard_id: sid,
+                    level: 1,
+                    trust_tier: shard_tier,
+                    origin_domain_bloom: 0,
+                    bpack: new_bpack,
+                    bpack_path: Some(s_bp),
+                    tombstone: Tombstone::new(n_new),
+                    tombstone_path: Some(s_tp),
+                    last_bpack_sig: None,
+                    last_tomb_sig: None,
+                    phonetic_index: std::sync::OnceLock::new(),
+                });
+
+                retired_files.extend(self.maybe_merge_tiered_shards_locked(
+                    tokenizer,
+                    anchor_path,
+                    &opts,
+                )?);
             }
-
-            let n_new = new_bpack.num_facts();
-            self.shards.push(OverlayShard {
-                shard_id: sid,
-                level: 1,
-                trust_tier: TrustTier::L2Verified,
-                origin_domain_bloom: 0,
-                bpack: new_bpack,
-                bpack_path: Some(s_bp),
-                tombstone: Tombstone::new(n_new),
-                tombstone_path: Some(s_tp),
-                last_bpack_sig: None,
-                last_tomb_sig: None,
-                phonetic_index: std::sync::OnceLock::new(),
-            });
-
-            retired_files.extend(self.maybe_merge_tiered_shards_locked(
-                tokenizer,
-                anchor_path,
-                &opts,
-            )?);
             self.delta_store = Store::new();
             self.delta_index = Index::new();
             self.delta_facets.clear();
+            self.delta_tiers.clear();
             self.delta_upsert_log.clear();
         }
 
@@ -4440,23 +4860,79 @@ impl OverlayEngine {
         tokenizer: &T,
         out_path: &Path,
     ) -> io::Result<OverlayStats> {
-        let (shard_snaps, delta_bpack, opts, _) =
-            self.prepare_zero_retokenize_compaction(tokenizer)?;
-
-        let mut inputs: Vec<(&Bpack, Option<&Tombstone>)> = shard_snaps
-            .iter()
-            .map(|(bp, tb)| (bp.as_ref(), Some(tb)))
-            .collect();
-        if let Some(ref dbp) = delta_bpack {
-            inputs.push((dbp, None));
+        let (_, _, opts, _) = self.prepare_zero_retokenize_compaction(tokenizer)?;
+        let delta_tiered_bytes = self.compile_delta_shards_by_tier(tokenizer, &opts)?;
+        let mut delta_tiered_bpacks: Vec<(TrustTier, Bpack)> =
+            Vec::with_capacity(delta_tiered_bytes.len());
+        for (tier, bytes) in delta_tiered_bytes {
+            delta_tiered_bpacks.push((tier, Bpack::from_bytes(bytes)?));
         }
 
-        let partitions = merge_bpacks_partitioned_with_tokenizer(
-            &inputs,
-            self.lsm_config.max_shard_facts,
-            Some(tokenizer),
-            &opts,
-        )?;
+        // Partition live shards + live delta bpacks strictly by TrustTier so L0 facts never
+        // promote to L2 and L3 facts never demote to L2 across compaction.
+        let mut active_tiers: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
+        for sh in &self.shards {
+            if sh.live_facts() > 0 {
+                active_tiers.insert(sh.trust_tier.as_u8());
+            }
+        }
+        for (tier, _) in &delta_tiered_bpacks {
+            active_tiers.insert(tier.as_u8());
+        }
+
+        let mut tiered_partitions: Vec<(TrustTier, u64, Vec<u8>)> = Vec::new();
+        if active_tiers.is_empty() {
+            // Empty pack: preserve a single empty shard with shard 0's tier.
+            let empty_tier = self
+                .shards
+                .first()
+                .map(|s| s.trust_tier)
+                .unwrap_or(TrustTier::L2Verified);
+            let empty_bloom = self
+                .shards
+                .first()
+                .map(|s| s.origin_domain_bloom)
+                .unwrap_or(0);
+            let empty_bytes = compile_to_bytes(&Store::new(), &Index::new(), tokenizer, &opts);
+            tiered_partitions.push((empty_tier, empty_bloom, empty_bytes));
+        } else {
+            // Order primary tier first (prefer L2Verified as anchor shard 0 when present).
+            let mut ordered_tiers: Vec<TrustTier> = active_tiers
+                .into_iter()
+                .filter_map(TrustTier::from_u8)
+                .collect();
+            if let Some(pos) = ordered_tiers.iter().position(|&t| t == TrustTier::L2Verified) {
+                let primary = ordered_tiers.remove(pos);
+                ordered_tiers.insert(0, primary);
+            }
+            for tier in ordered_tiers {
+                let mut tier_inputs: Vec<(&Bpack, Option<&Tombstone>)> = Vec::new();
+                let mut tier_bloom = 0u64;
+                for sh in &self.shards {
+                    if sh.trust_tier == tier && sh.live_facts() > 0 {
+                        tier_inputs.push((sh.bpack.as_ref(), Some(&sh.tombstone)));
+                        tier_bloom |= sh.origin_domain_bloom;
+                    }
+                }
+                for (dtier, dbp) in &delta_tiered_bpacks {
+                    if *dtier == tier {
+                        tier_inputs.push((dbp, None));
+                    }
+                }
+                if tier_inputs.is_empty() {
+                    continue;
+                }
+                let parts = merge_bpacks_partitioned_with_tokenizer(
+                    &tier_inputs,
+                    self.lsm_config.max_shard_facts,
+                    Some(tokenizer),
+                    &opts,
+                )?;
+                for part_bytes in parts {
+                    tiered_partitions.push((tier, tier_bloom, part_bytes));
+                }
+            }
+        }
 
         let same_anchor = self.bpack_path.as_deref() == Some(out_path);
         let mut retired_files: Vec<PathBuf> = Vec::new();
@@ -4477,8 +4953,6 @@ impl OverlayEngine {
                 }
             }
         }
-        let (compacted_tier, compacted_bloom) =
-            merged_shard_trust_and_bloom(&self.shards, delta_bpack.is_some());
         let target_mpath = manifest_path_for(out_path);
         if target_mpath.exists() {
             if let Ok(old_m) = BmanifestV3::load_from_path(&target_mpath) {
@@ -4496,14 +4970,16 @@ impl OverlayEngine {
         }
 
         let dir = anchor_parent_dir(out_path);
-        let mut new_shards = Vec::with_capacity(partitions.len());
+        let mut new_shards = Vec::with_capacity(tiered_partitions.len());
         let mut keep_paths: HashSet<PathBuf> = HashSet::new();
         keep_paths.insert(out_path.to_path_buf());
         if let Some(ref tp) = self.tombstone_path {
             keep_paths.insert(tp.clone());
         }
 
-        for (p_idx, part_bytes) in partitions.into_iter().enumerate() {
+        for (p_idx, (part_tier, part_bloom, part_bytes)) in
+            tiered_partitions.into_iter().enumerate()
+        {
             if p_idx == 0 {
                 write_bytes_atomic(out_path, &part_bytes, "compact")?;
                 let bp = std::sync::Arc::new(Bpack::open(out_path)?);
@@ -4515,8 +4991,8 @@ impl OverlayEngine {
                 new_shards.push(OverlayShard {
                     shard_id: 0,
                     level: 2,
-                    trust_tier: compacted_tier,
-                    origin_domain_bloom: compacted_bloom,
+                    trust_tier: part_tier,
+                    origin_domain_bloom: part_bloom,
                     bpack: bp,
                     bpack_path: Some(out_path.to_path_buf()),
                     tombstone: tomb,
@@ -4538,8 +5014,8 @@ impl OverlayEngine {
                 new_shards.push(OverlayShard {
                     shard_id: sid,
                     level: 2,
-                    trust_tier: compacted_tier,
-                    origin_domain_bloom: compacted_bloom,
+                    trust_tier: part_tier,
+                    origin_domain_bloom: part_bloom,
                     bpack: bp,
                     bpack_path: Some(s_bp),
                     tombstone: Tombstone::new(nf),
@@ -4598,6 +5074,7 @@ impl OverlayEngine {
         self.delta_store = Store::new();
         self.delta_index = Index::new();
         self.delta_facets.clear();
+        self.delta_tiers.clear();
         self.delta_upsert_log.clear();
         if let Some(wp) = &self.wal_path {
             checkpoint_wal(wp, &self.memory_turn_log, &[], &[], &[])?;
@@ -4725,6 +5202,10 @@ fn collect_external_raw_wal_frames(
 
 fn build_upsert_wal_frame(u: &WalUpsertEntry) -> Vec<u8> {
     let mut payload = Vec::new();
+    let use_v2 = u.trust_tier != TrustTier::L2Verified;
+    if use_v2 {
+        payload.push(u.trust_tier.as_u8());
+    }
     payload.extend_from_slice(&u.day.to_le_bytes());
     write_str(&mut payload, &u.pack);
     match &u.title {
@@ -4743,7 +5224,12 @@ fn build_upsert_wal_frame(u: &WalUpsertEntry) -> Vec<u8> {
         }
     }
     let mut frame = Vec::new();
-    encode_wal_record_into(&mut frame, WAL_TAG_UPSERT, &payload);
+    let tag = if use_v2 {
+        WAL_TAG_UPSERT_V2
+    } else {
+        WAL_TAG_UPSERT
+    };
+    encode_wal_record_into(&mut frame, tag, &payload);
     frame
 }
 
@@ -4800,15 +5286,20 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn append_wal_upsert(
+fn append_wal_upsert_with_tier(
     path: &Path,
     day: Day,
     pack: &str,
     title: Option<&str>,
     text: &str,
     aliases: &[(String, String)],
+    trust_tier: TrustTier,
 ) -> io::Result<()> {
     let mut buf = Vec::new();
+    let use_v2 = trust_tier != TrustTier::L2Verified;
+    if use_v2 {
+        buf.push(trust_tier.as_u8());
+    }
     buf.extend_from_slice(&day.to_le_bytes());
     write_str(&mut buf, pack);
     match title {
@@ -4826,7 +5317,12 @@ fn append_wal_upsert(
             write_str(&mut buf, a);
         }
     }
-    append_wal_record(path, WAL_TAG_UPSERT, &buf)
+    let tag = if use_v2 {
+        WAL_TAG_UPSERT_V2
+    } else {
+        WAL_TAG_UPSERT
+    };
+    append_wal_record(path, tag, &buf)
 }
 
 fn append_wal_tombstone(path: &Path, fact_id: FactId) -> io::Result<()> {

@@ -95,7 +95,43 @@ impl TrustTier {
     pub const fn bit_mask(self) -> u8 {
         1u8 << (self as u8)
     }
+
+    /// Canonical display name (`L0Untrusted`, `L1Corroborated`, `L2Verified`, `L3Sovereign`, `ColdArchive`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ColdArchive => "ColdArchive",
+            Self::L0Staging => "L0Untrusted",
+            Self::L1Corroborated => "L1Corroborated",
+            Self::L2Verified => "L2Verified",
+            Self::L3Axiom => "L3Sovereign",
+        }
+    }
+
+    /// Parse a CLI or RPC trust tier string (case-insensitive), accepting both Phase 6A
+    /// (`L0Staging`, `L3Axiom`) and Phase 12 (`L0Untrusted`, `L3Sovereign`, `l0`..`l3`) aliases.
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        let norm: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' '))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match norm.as_str() {
+            "cold" | "coldarchive" => Some(Self::ColdArchive),
+            "l0" | "l0untrusted" | "l0staging" | "untrusted" | "staging" => Some(Self::L0Staging),
+            "l1" | "l1corroborated" | "corroborated" => Some(Self::L1Corroborated),
+            "l2" | "l2verified" | "verified" => Some(Self::L2Verified),
+            "l3" | "l3sovereign" | "l3axiom" | "sovereign" | "axiom" => Some(Self::L3Axiom),
+            _ => None,
+        }
+    }
 }
+
+/// Phase 12 alias for [`TrustTier::L0Staging`] (external untrusted text / tool output).
+pub const TRUST_TIER_L0_UNTRUSTED: TrustTier = TrustTier::L0Staging;
+/// Phase 12 alias for [`TrustTier::L3Axiom`] (immutable sovereign ground-truth).
+pub const TRUST_TIER_L3_SOVEREIGN: TrustTier = TrustTier::L3Axiom;
 
 /// Compute a 2-bit 64-bit Bloom signature for a 32-bit registrable domain hash.
 #[inline]
