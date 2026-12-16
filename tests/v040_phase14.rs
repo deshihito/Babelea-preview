@@ -481,6 +481,163 @@ fn ffi_dfa_vocab_mask_and_sub_15us_roundtrip_latency() {
     }
 }
 
+// ============================================================================
+// Sub-Issue #95: WASM32-compatible 4KiB Paged Edge `.bpack` & `.bproof` Tests
+// ============================================================================
+
+#[test]
+fn edge_paged_bpack_view_matches_full_bpack_within_300kb_budget() {
+    use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions, PagedBpackEdgeView};
+    use babelea::index::Index;
+    use babelea::atomize::SentenceAtomizer;
+    use babelea::ingest::ingest;
+    use babelea::store::Store;
+    use babelea::tokenizer::paged_backing::{
+        as_corrupt_page_error, compute_page_fnv1a_list, VirtualByteFetcher,
+        DEFAULT_WASM32_CACHE_PAGES, PAGE_SIZE,
+    };
+
+    let tok = O200kTokenizer::new();
+    let mut store = Store::new();
+    let mut index = Index::new();
+    for i in 0..80 {
+        let doc = format!(
+            "Babelea edge shard fact #{i} records deterministic latency of {i}.21 us on wasm32 page {i}."
+        );
+        let _ = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, &doc, "edge", 20_804);
+    }
+
+    let bpack_bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let full = Bpack::from_bytes(bpack_bytes.clone()).expect("full Bpack::from_bytes");
+    let page_hashes = compute_page_fnv1a_list(&bpack_bytes);
+
+    let edge = PagedBpackEdgeView::open_with_wasm32_budget(
+        VirtualByteFetcher::new(bpack_bytes.clone()),
+        page_hashes,
+    )
+    .expect("PagedBpackEdgeView::open_with_wasm32_budget");
+
+    assert_eq!(edge.num_facts(), full.num_facts());
+    assert!(edge.num_facts() >= 80);
+    // Cold open should fetch only the header/directory page(s), staying far under 300 KB.
+    assert!(edge.pages_fetched() <= 2);
+    assert!(edge.resident_cache_bytes() < 300 * 1024);
+    assert_eq!(
+        edge.backing().max_cache_bytes(),
+        DEFAULT_WASM32_CACHE_PAGES * PAGE_SIZE
+    );
+
+    // Verify exact parity of FactMetaV2, contains_fact_id, and fact_tokens_into.
+    let mut edge_toks = Vec::new();
+    let mut full_toks = Vec::new();
+    for dense_id in [0u32, edge.num_facts() / 2, edge.num_facts() - 1] {
+        let m_edge = edge
+            .fact_meta_v2(dense_id)
+            .expect("edge fact_meta_v2")
+            .expect("meta exists");
+        let m_full = full.fact_meta_v2(dense_id).expect("full meta exists");
+        assert_eq!(m_edge, m_full);
+        assert!(edge
+            .contains_fact_id(m_full.fact_id_hash)
+            .expect("edge contains_fact_id"));
+
+        assert!(edge
+            .fact_tokens_into(dense_id, &mut edge_toks)
+            .expect("edge fact_tokens_into"));
+        full.fact_tokens_into(dense_id, &mut full_toks);
+        assert_eq!(edge_toks, full_toks);
+        assert!(!edge_toks.is_empty());
+    }
+    assert!(!edge
+        .contains_fact_id(0xDEAD_BEEF_CAFE_BABEu64)
+        .expect("missing fact id"));
+
+    // Verify shard Bloom filter query via paged reads matches full Bpack.
+    assert!(full.bloom_might_match_tokens(&edge_toks));
+    assert!(edge
+        .bloom_might_match_tokens(&edge_toks)
+        .expect("edge bloom check"));
+    assert!(edge.resident_cache_bytes() < 300 * 1024);
+
+    // Inject a single-bit flip in the last page (if > 1 page) and verify fail-closed FNV-1a rejection.
+    let total_pages = bpack_bytes.len().div_ceil(PAGE_SIZE);
+    if total_pages >= 2 {
+        let corrupt_page = total_pages - 1;
+        let corrupt_off = corrupt_page * PAGE_SIZE;
+        // Evict/reopen with corrupted final page so fetch hits FNV-1a verification.
+        let mut corrupt_fetcher = VirtualByteFetcher::new(bpack_bytes.clone());
+        corrupt_fetcher.flip_bit(corrupt_off, 0);
+        let hashes = compute_page_fnv1a_list(&bpack_bytes);
+        let corrupt_view = PagedBpackEdgeView::open_with_wasm32_budget(corrupt_fetcher, hashes)
+            .expect("header page 0 is untouched");
+        let err = corrupt_view
+            .backing()
+            .read_range(corrupt_off, 1)
+            .expect_err("bit-flipped page must fail FNV-1a verification");
+        let cpe = as_corrupt_page_error(&err).expect("downcast CorruptPageError");
+        assert_eq!(cpe.page_index, corrupt_page);
+    }
+}
+
+#[test]
+fn edge_paged_bproof_excerpt_verification_without_filesystem() {
+    use babelea::serve::bproof::{
+        verify_bproof_excerpt_pages, BproofCertificate, BproofIssueParams, BproofSpanInput,
+        BproofVerifyContext, BsrcMerkleTree,
+    };
+    use babelea::tokenizer::paged_backing::{
+        compute_page_fnv1a_list, PagedCacheBacking, VirtualByteFetcher, PAGE_SIZE,
+    };
+
+    // Build a multi-page (32 KiB = 8 pages) virtual `.bsrc` image.
+    let mut source = vec![b'A'; PAGE_SIZE * 8];
+    let needle = b"Babelea Phase 14 WASM32 edge proof excerpt verified on page 5.";
+    let span_start = PAGE_SIZE * 5 + 64;
+    let span_end = span_start + needle.len();
+    source[span_start..span_end].copy_from_slice(needle);
+
+    let merkle = BsrcMerkleTree::build(&source);
+    let cert = BproofCertificate::issue(
+        &merkle,
+        BproofIssueParams::default(),
+        &[BproofSpanInput {
+            fact_id: 42,
+            byte_start: span_start,
+            byte_len: needle.len(),
+            trust_tier: 2,
+        }],
+    )
+    .expect("issue BproofCertificate");
+
+    let cert_bytes = cert.to_bytes();
+    let parsed_cert = BproofCertificate::from_bytes(&cert_bytes).expect("parse BproofCertificate");
+
+    // Edge client fetches ONLY page 5 via 4KiB PagedCacheBacking (< 300 KB budget, FNV-1a verified).
+    let hashes = compute_page_fnv1a_list(&source);
+    let backing = PagedCacheBacking::with_wasm32_budget(VirtualByteFetcher::new(source), hashes)
+        .expect("PagedCacheBacking::with_wasm32_budget");
+    let fetched = backing
+        .fetch_verified_pages(&[5])
+        .expect("fetch only page 5");
+    assert_eq!(backing.pages_fetched(), 1);
+    assert!(backing.resident_cache_bytes() <= PAGE_SIZE);
+
+    let excerpt_refs: Vec<(u32, &[u8])> = fetched
+        .iter()
+        .map(|(idx, data)| (*idx, data.as_slice()))
+        .collect();
+    let ctx = BproofVerifyContext {
+        expected_merkle_root: Some(merkle.root()),
+        ..BproofVerifyContext::default()
+    };
+    let report = verify_bproof_excerpt_pages(&parsed_cert, &excerpt_refs, &ctx);
+    assert!(
+        report.valid,
+        "edge paged bproof verification failed: {:?}",
+        report.reject_reason
+    );
+}
+
 #[test]
 fn ffi_uninitialized_and_unaligned_output_buffers() {
     use std::mem::MaybeUninit;
@@ -764,5 +921,106 @@ int main(void) {
         run_out.status.code(),
         String::from_utf8_lossy(&run_out.stdout),
         String::from_utf8_lossy(&run_out.stderr)
+    );
+}
+
+#[test]
+fn wasm32_runtime_bproof_excerpt_valid_and_invalid_without_panic() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    // Require `node` to execute the compiled wasm32-unknown-unknown binary.
+    let node_ok = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !node_ok {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut wasm_candidates = Vec::new();
+    if let Ok(tdir) = std::env::var("CARGO_TARGET_DIR") {
+        wasm_candidates.push(
+            PathBuf::from(&tdir)
+                .join("wasm32-unknown-unknown")
+                .join("debug")
+                .join("babelea.wasm"),
+        );
+        wasm_candidates.push(
+            PathBuf::from(&tdir)
+                .join("wasm32-unknown-unknown")
+                .join("release")
+                .join("babelea.wasm"),
+        );
+    }
+
+    let wasm_path = if let Some(found) = wasm_candidates.into_iter().find(|p| p.is_file()) {
+        found
+    } else {
+        let isolated_target = std::env::temp_dir().join("babelea_wasm32_selftest_target");
+        let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let out = Command::new(&cargo_bin)
+            .args([
+                "build",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--lib",
+                "--no-default-features",
+            ])
+            .current_dir(&manifest_dir)
+            .env("CARGO_TARGET_DIR", &isolated_target)
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .output()
+            .expect("failed to invoke cargo build for wasm32-unknown-unknown");
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            // Skip cleanly only if wasm32-unknown-unknown target is not installed on this host.
+            if stderr.contains("target may not be installed")
+                || stderr.contains("can't find crate for `core`")
+            {
+                return;
+            }
+            panic!("wasm32-unknown-unknown build failed:\n{stderr}");
+        }
+        isolated_target
+            .join("wasm32-unknown-unknown")
+            .join("debug")
+            .join("babelea.wasm")
+    };
+
+    let js = r#"
+const fs = require("fs");
+const bytes = fs.readFileSync(process.argv[1]);
+WebAssembly.instantiate(bytes).then(({ instance }) => {
+    const fn = instance.exports.babelea_wasm_verify_bproof_selftest;
+    if (typeof fn !== "function") {
+        console.error("missing babelea_wasm_verify_bproof_selftest export");
+        process.exit(99);
+    }
+    const rc = fn();
+    if (rc !== 0) {
+        console.error("babelea_wasm_verify_bproof_selftest failed with rc=" + rc);
+        process.exit(rc < 0 ? -rc : rc);
+    }
+}).catch((err) => {
+    console.error(err);
+    process.exit(100);
+});
+"#;
+
+    let run = Command::new("node")
+        .arg("-e")
+        .arg(js)
+        .arg(&wasm_path)
+        .output()
+        .expect("failed to execute node WebAssembly runtime");
+    assert!(
+        run.status.success(),
+        "wasm32 runtime .bproof selftest failed (status {:?}):\nstdout: {}\nstderr: {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
     );
 }
