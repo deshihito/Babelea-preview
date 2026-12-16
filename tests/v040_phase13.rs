@@ -534,6 +534,210 @@ fn issue90_l2_verified_and_l3_sovereign_immunity() {
     );
 }
 
+// =====================================================================
+// Issue #91: Local .bpack + .bsrc TTL cache, strict token-budget packing,
+// unresponsive_engines diagnostics, and Bproof offline verification
+// ============================================================================
+
+#[test]
+fn issue91_ttl_cache_zero_http_on_hit_and_refetch_after_expiry() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        verify_packed_bproof, RustXngClient, RustXngSearchRequest, WebCacheConfig, WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let http_calls = Arc::new(AtomicUsize::new(0));
+    let http_calls_clone = Arc::clone(&http_calls);
+
+    let (base_url, handle) = spawn_mock_server(2, move |_target| {
+        http_calls_clone.fetch_add(1, Ordering::SeqCst);
+        http_ok_json(
+            r#"{
+                "query": "babelea bpack ttl",
+                "number_of_results": 2,
+                "results": [
+                    {
+                        "title": "Babelea Storage",
+                        "url": "https://alpha-docs.example.org/bpack",
+                        "content": "Babelea persists quarantined web results into local bpack and bsrc files.",
+                        "body": "Architectural notes on memory-mapped bpack v2 shards and zero-copy retrieval."
+                    },
+                    {
+                        "title": "Independent Verification",
+                        "url": "https://beta-journal.net/bpack-cache",
+                        "content": "Babelea persists quarantined web results into local bpack and bsrc files.",
+                        "body": "Field report comparing TTL caching latency and rate-limit mitigation strategies."
+                    }
+                ],
+                "unresponsive_engines": [
+                    ["bing", "CAPTCHA"],
+                    ["startpage", "24h cooldown"]
+                ]
+            }"#,
+        )
+    });
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_ttl_{uniq}"));
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let packer = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 300,
+        ..WebCacheConfig::default()
+    });
+    let req = RustXngSearchRequest::new("babelea bpack ttl");
+    let tok = NaiveTokenizer;
+
+    // 1st query: cache miss -> 1 HTTP call
+    let r1 = packer
+        .search_cached_at(&client, &req, &tok, 1_700_000_000)
+        .expect("1st search ok");
+    assert!(!r1.cache_hit);
+    assert_eq!(http_calls.load(Ordering::SeqCst), 1);
+    assert!(r1.bpack_path.exists());
+    assert!(r1.bsrc_path.exists());
+    assert!(r1.bproof_path.exists());
+    assert_eq!(r1.unresponsive_engines.len(), 2);
+    assert_eq!(r1.unresponsive_engines[0].engine, "bing");
+    assert_eq!(r1.unresponsive_engines[1].reason, "24h cooldown");
+    assert!(verify_packed_bproof(&r1).expect("bproof verify").valid);
+
+    // 2nd identical query within TTL: cache hit -> 0 additional HTTP calls!
+    let r2 = packer
+        .search_cached_at(&client, &req, &tok, 1_700_000_300)
+        .expect("2nd cached search ok");
+    assert!(r2.cache_hit);
+    assert_eq!(
+        http_calls.load(Ordering::SeqCst),
+        1,
+        "2nd identical query within TTL must make 0 HTTP calls"
+    );
+    assert_eq!(r2.unresponsive_engines.len(), 2);
+    assert_eq!(r2.packed_text, r1.packed_text);
+    assert!(verify_packed_bproof(&r2).expect("cached bproof verify").valid);
+
+    // 3rd query after TTL expiry -> 2nd HTTP call
+    let r3 = packer
+        .search_cached_at(&client, &req, &tok, 1_700_000_700)
+        .expect("3rd expired search ok");
+    assert!(!r3.cache_hit);
+    assert_eq!(http_calls.load(Ordering::SeqCst), 2);
+
+    handle.join().expect("server thread finished");
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue91_strict_token_budget_and_offline_bproof_verification() {
+    use babelea::bpack::BsrcStore;
+    use babelea::serve::bproof::{
+        verify_bproof_offline, BproofCertificate, BproofVerifyContext, TRUST_TIER_L0_UNTRUSTED,
+    };
+    use babelea::tokenizer::{NaiveTokenizer, Tokenizer};
+    use babelea::web::{
+        verify_packed_bproof, RustXngClient, RustXngSearchRequest, WebCacheConfig, WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let long_sentence_a = (0..180)
+        .map(|i| format!("tokenalpha{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let long_sentence_b = (0..180)
+        .map(|i| format!("tokenbeta{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let payload = format!(
+        r#"{{
+            "query": "strict budget proof",
+            "number_of_results": 2,
+            "results": [
+                {{
+                    "title": "Long Doc A",
+                    "url": "https://long-a.example.org/doc",
+                    "content": "Strict budget packing guarantees deterministic token caps. {long_sentence_a}."
+                }},
+                {{
+                    "title": "Long Doc B",
+                    "url": "https://long-b.example.net/doc",
+                    "content": "Strict budget packing guarantees deterministic token caps. {long_sentence_b}."
+                }}
+            ],
+            "unresponsive_engines": []
+        }}"#
+    );
+
+    let (base_url, handle) = spawn_mock_server(1, move |_target| http_ok_json(&payload));
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_budget_{uniq}"));
+
+    let budget = 80usize;
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let packer = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: budget,
+        ..WebCacheConfig::default()
+    });
+    let tok = NaiveTokenizer;
+    let res = packer
+        .search_cached_at(&client, &RustXngSearchRequest::new("strict budget proof"), &tok, 1_700_000_000)
+        .expect("budget packed search ok");
+
+    // Strict token budget invariant.
+    assert!(res.used_tokens > 0);
+    assert!(
+        res.used_tokens <= budget,
+        "used_tokens ({}) exceeded budget ({budget})",
+        res.used_tokens
+    );
+    assert!(
+        tok.encode_text(&res.packed_text).len() <= budget,
+        "actual packed_text token count exceeded strict budget"
+    );
+
+    // Offline Bproof verification via helper + direct binary round-trip.
+    let rep = verify_packed_bproof(&res).expect("verify_packed_bproof");
+    assert!(rep.valid, "expected valid Bproof, got {:?}", rep.reject_reason);
+
+    let raw_bproof_bytes = std::fs::read(&res.bproof_path).expect("read .bproof");
+    let cert = BproofCertificate::from_bytes(&raw_bproof_bytes).expect("decode .bproof");
+    let bsrc = BsrcStore::open(&res.bsrc_path).expect("open .bsrc");
+    let source_bytes = bsrc.as_str().as_bytes();
+    let ctx = BproofVerifyContext {
+        expected_merkle_root: Some(cert.header.bsrc_merkle_root),
+        expected_commitment_digest: Some(cert.commitment_digest()),
+        required_min_trust_tier: TRUST_TIER_L0_UNTRUSTED,
+        full_source_audit: true,
+        ..BproofVerifyContext::default()
+    };
+    let direct_rep = verify_bproof_offline(&cert, source_bytes, &ctx);
+    assert!(direct_rep.valid);
+
+    // Tamper 1 byte in source_bytes -> offline verification MUST fail!
+    let mut tampered = source_bytes.to_vec();
+    tampered[0] ^= 0xFF;
+    let tampered_rep = verify_bproof_offline(&cert, &tampered, &ctx);
+    assert!(
+        !tampered_rep.valid,
+        "tampered .bsrc bytes must fail verify_bproof_offline"
+    );
+
+    handle.join().expect("server thread finished");
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
 #[test]
 fn issue89_interim_103_skipped_and_101_rejected() {
     let counter = Arc::new(AtomicUsize::new(0));
@@ -838,4 +1042,353 @@ fn issue90_html_list_items_split_into_separate_claims() {
         vec!["London office opens Monday", "Paris office opens Friday"],
         "HTML list items without periods must remain distinct claims"
     );
+}
+
+#[test]
+fn issue91_bproof_fact_ids_exist_in_persisted_bpack_shard() {
+    use babelea::bpack::Bpack;
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        verify_packed_bproof, RustXngResult, RustXngSearchRequest, RustXngSearchResponse,
+        WebCacheConfig, WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_shard_id_{uniq}"));
+    let packer = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 300,
+        ..WebCacheConfig::default()
+    });
+    let req = RustXngSearchRequest::new("shard id alignment");
+    let tok = NaiveTokenizer;
+    let res = packer
+        .execute_with_fetcher(&req, &tok, 1_700_000_000, || {
+            Ok(RustXngSearchResponse {
+                query: req.query.clone(),
+                number_of_results: 1,
+                results: vec![RustXngResult {
+                    title: "Shard Doc".to_string(),
+                    url: "https://shard.example.org/item".to_string(),
+                    content: "Persisted shard fact IDs must match Bproof certificates.".to_string(),
+                    body: None,
+                    engine: Some("duckduckgo".to_string()),
+                    engines: vec!["duckduckgo".to_string()],
+                    score: Some(1.0),
+                    published_date: None,
+                }],
+                unresponsive_engines: Vec::new(),
+            })
+        })
+        .expect("cache pack ok");
+
+    let bpack = Bpack::open(&res.bpack_path).expect("open persisted .bpack");
+    assert!(bpack.verify_tokenizer(&tok));
+    let cert = res.bproof.as_ref().expect("bproof present");
+    assert!(!res.packed_spans.is_empty());
+    for sp in &res.packed_spans {
+        assert!(
+            bpack.contains_fact_id(sp.fact_id),
+            "packed span fact_id {} must exist in persisted .bpack shard",
+            sp.fact_id
+        );
+    }
+    for sp in &cert.spans {
+        assert!(
+            bpack.contains_fact_id(sp.fact_id),
+            "Bproof span fact_id {} must exist in persisted .bpack shard",
+            sp.fact_id
+        );
+    }
+    assert!(verify_packed_bproof(&res).expect("verify").valid);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue91_budget_change_on_cache_hit_persists_matching_bproof_file() {
+    use babelea::serve::bproof::BproofCertificate;
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        verify_packed_bproof, RustXngResult, RustXngSearchRequest, RustXngSearchResponse,
+        WebCacheConfig, WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_budget_hit_{uniq}"));
+    let req = RustXngSearchRequest::new("budget hit");
+    let tok = NaiveTokenizer;
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let fetches_c = Arc::clone(&fetches);
+
+    // 1. Cache miss with budget = 0 -> no bproof, empty bproof_path
+    let packer0 = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 0,
+        ..WebCacheConfig::default()
+    });
+    let r0 = packer0
+        .execute_with_fetcher(&req, &tok, 1_700_000_000, || {
+            fetches_c.fetch_add(1, Ordering::SeqCst);
+            Ok(RustXngSearchResponse {
+                query: req.query.clone(),
+                number_of_results: 1,
+                results: vec![RustXngResult {
+                    title: "Budget Doc".to_string(),
+                    url: "https://budget.example.org/a".to_string(),
+                    content: "First claim for budget test. Second claim for budget test.".to_string(),
+                    body: None,
+                    engine: Some("duckduckgo".to_string()),
+                    engines: vec!["duckduckgo".to_string()],
+                    score: Some(1.0),
+                    published_date: None,
+                }],
+                unresponsive_engines: Vec::new(),
+            })
+        })
+        .expect("budget 0 ok");
+    assert!(r0.bproof.is_none());
+    assert!(r0.bproof_path.as_os_str().is_empty());
+
+    // 2. Cache hit with budget = 300 -> 0 fetches, bproof persisted at bproof_path!
+    let packer300 = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 300,
+        ..WebCacheConfig::default()
+    });
+    let r300 = packer300
+        .execute_with_fetcher(&req, &tok, 1_700_000_100, || {
+            fetches_c.fetch_add(1, Ordering::SeqCst);
+            panic!("must be a cache hit");
+        })
+        .expect("budget 300 hit ok");
+    assert!(r300.cache_hit);
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    assert!(r300.bproof_path.exists(), "bproof_path must exist on cache hit");
+    let disk_cert = BproofCertificate::from_bytes(&std::fs::read(&r300.bproof_path).unwrap())
+        .expect("decode persisted .bproof");
+    assert_eq!(
+        disk_cert.commitment_digest(),
+        r300.bproof.as_ref().unwrap().commitment_digest()
+    );
+    assert!(verify_packed_bproof(&r300).expect("verify").valid);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue91_same_page_case_variant_claims_verify_offline_cleanly() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        verify_packed_bproof, RustXngResult, RustXngSearchRequest, RustXngSearchResponse,
+        WebCacheConfig, WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_casevar_{uniq}"));
+    let packer = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 300,
+        ..WebCacheConfig::default()
+    });
+    let req = RustXngSearchRequest::new("Tokyo capital");
+    let tok = NaiveTokenizer;
+    let res = packer
+        .execute_with_fetcher(&req, &tok, 1_700_000_000, || {
+            Ok(RustXngSearchResponse {
+                query: req.query.clone(),
+                number_of_results: 1,
+                results: vec![RustXngResult {
+                    title: "Japan Facts".to_string(),
+                    url: "https://japan.example.org/tokyo".to_string(),
+                    content: "Tokyo is the capital of Japan.".to_string(),
+                    body: Some("TOKYO is the capital of Japan.".to_string()),
+                    engine: Some("duckduckgo".to_string()),
+                    engines: vec!["duckduckgo".to_string()],
+                    score: Some(1.0),
+                    published_date: None,
+                }],
+                unresponsive_engines: Vec::new(),
+            })
+        })
+        .expect("case variant pack ok");
+
+    let rep = verify_packed_bproof(&res).expect("verify_packed_bproof");
+    assert!(
+        rep.valid,
+        "case-variant claims on same URL must not cause FactSpanMismatch, got {:?}",
+        rep.reject_reason
+    );
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue91_different_endpoints_and_configs_do_not_collide_in_cache() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{RustXngClient, RustXngSearchRequest, WebCacheConfig, WebCachePacker};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (url_a, handle_a) = spawn_mock_server(1, |_| {
+        http_ok_json(r#"{"query":"rust","results":[{"title":"A","url":"https://a.example/1","content":"From server A."}],"unresponsive_engines":[]}"#)
+    });
+    let (url_b, handle_b) = spawn_mock_server(1, |_| {
+        http_ok_json(r#"{"query":"rust","results":[{"title":"B","url":"https://b.example/1","content":"From server B."}],"unresponsive_engines":[]}"#)
+    });
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_ns_{uniq}"));
+    let packer = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 200,
+        ..WebCacheConfig::default()
+    });
+    let req = RustXngSearchRequest::new("rust");
+    let tok = NaiveTokenizer;
+
+    let client_a = RustXngClient::new(&url_a).unwrap();
+    let client_b = RustXngClient::new(&url_b).unwrap();
+
+    let ra = packer
+        .search_cached_at(&client_a, &req, &tok, 1_700_000_000)
+        .expect("search A");
+    let rb = packer
+        .search_cached_at(&client_b, &req, &tok, 1_700_000_010)
+        .expect("search B");
+
+    assert!(!ra.cache_hit);
+    assert!(!rb.cache_hit, "different endpoint must not hit server A cache");
+    assert!(ra.packed_text.contains("From server A."));
+    assert!(rb.packed_text.contains("From server B."));
+
+    handle_a.join().unwrap();
+    handle_b.join().unwrap();
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue91_concurrent_updates_never_mix_generations() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        verify_packed_bproof, RustXngResult, RustXngSearchRequest, RustXngSearchResponse,
+        WebCacheConfig, WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_conc_{uniq}"));
+
+    let mut handles = Vec::new();
+    for worker in 0..4usize {
+        let dir = cache_dir.clone();
+        handles.push(thread::spawn(move || {
+            let tok = NaiveTokenizer;
+            let req = RustXngSearchRequest::new("concurrent cache");
+            for iter in 0..4usize {
+                // Force miss with ttl=0 on even iters, warm read on odd iters
+                let packer = WebCachePacker::new(WebCacheConfig {
+                    cache_dir: dir.clone(),
+                    ttl_secs: if iter % 2 == 0 { 0 } else { 600 },
+                    budget_tokens: 200,
+                    ..WebCacheConfig::default()
+                });
+                let stmt = format!("Worker {worker} iteration {iter} atomic claim.");
+                let res = packer
+                    .execute_with_fetcher(&req, &tok, 1_700_000_000 + iter as u64, || {
+                        Ok(RustXngSearchResponse {
+                            query: req.query.clone(),
+                            number_of_results: 1,
+                            results: vec![RustXngResult {
+                                title: format!("W{worker}"),
+                                url: format!("https://w{worker}.example/{iter}"),
+                                content: stmt.clone(),
+                                body: None,
+                                engine: Some("duckduckgo".to_string()),
+                                engines: vec!["duckduckgo".to_string()],
+                                score: Some(1.0),
+                                published_date: None,
+                            }],
+                            unresponsive_engines: Vec::new(),
+                        })
+                    })
+                    .expect("concurrent cache op ok");
+                assert!(verify_packed_bproof(&res).expect("bproof verify").valid);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker finished cleanly");
+    }
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue91_default_cache_dir_is_user_private_and_rejects_symlinks() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        default_web_cache_dir, RustXngSearchRequest, RustXngSearchResponse, WebCacheConfig,
+        WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let def = default_web_cache_dir();
+    assert_ne!(
+        def,
+        std::env::temp_dir().join("babelea_web_cache"),
+        "default cache dir must not be a shared world-writable /tmp/babelea_web_cache path"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let target = std::env::temp_dir().join(format!("babelea_phase13_sym_target_{uniq}"));
+        let link = std::env::temp_dir().join(format!("babelea_phase13_sym_link_{uniq}"));
+        std::fs::create_dir_all(&target).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let packer = WebCachePacker::new(WebCacheConfig {
+            cache_dir: link.clone(),
+            ..WebCacheConfig::default()
+        });
+        let req = RustXngSearchRequest::new("symlink");
+        let err = packer
+            .execute_with_fetcher(&req, &NaiveTokenizer, 1_700_000_000, || {
+                Ok(RustXngSearchResponse {
+                    query: req.query.clone(),
+                    number_of_results: 0,
+                    results: Vec::new(),
+                    unresponsive_engines: Vec::new(),
+                })
+            })
+            .expect_err("symlink cache_dir must be rejected");
+        assert!(err.to_string().contains("symlink"));
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&target);
+    }
 }
