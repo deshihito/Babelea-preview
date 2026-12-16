@@ -504,6 +504,8 @@ pub struct OverlaySessionState {
     pub emitted_facts: HashSet<FactId>,
     pub seen_triggers: HashSet<String>,
     pub last_prefix_tokens: Vec<TokenId>,
+    /// Phase 6B / Phase 12 monotonic Turn-1 KV-prefix pinning + Tail Δ-Frame ledger.
+    pub kv_ledger: crate::repack::kv_delta::KvMonotonicSessionLedger,
 }
 
 impl Default for OverlaySessionState {
@@ -517,8 +519,61 @@ impl Default for OverlaySessionState {
             emitted_facts: HashSet::new(),
             seen_triggers: HashSet::new(),
             last_prefix_tokens: Vec::new(),
+            kv_ledger: crate::repack::kv_delta::KvMonotonicSessionLedger::new(),
         }
     }
+}
+
+/// Search and filtering options for a KV-delta session turn.
+#[derive(Clone, Copy, Debug)]
+pub struct KvDeltaQueryOptions<'a> {
+    pub anchors: &'a [String],
+    pub multihop: bool,
+    pub dedup: bool,
+    pub dedup_threshold: f64,
+}
+
+impl Default for KvDeltaQueryOptions<'static> {
+    fn default() -> Self {
+        Self {
+            anchors: &[],
+            multihop: true,
+            dedup: false,
+            dedup_threshold: crate::text_norm::DEFAULT_DEDUP_THRESHOLD,
+        }
+    }
+}
+
+/// Output of one Phase 6B / Phase 12 monotonic KV-prefix + Tail Δ-Frame session turn.
+#[derive(Clone, Debug)]
+pub struct OverlayKvDeltaTurnResult {
+    pub session_id: String,
+    pub turn: u32,
+    pub passthrough: bool,
+    pub prefix_byte_identical: bool,
+    pub prefix_retention_ratio: f64,
+    pub prefix_text: String,
+    pub prefix_tokens: usize,
+    pub tail_delta_text: String,
+    pub delta_tokens: usize,
+    /// Exact text actually delivered for this turn (empty on passthrough / zero-budget).
+    pub delivered_text: String,
+    /// Exact token count of `delivered_text` (0 on passthrough / zero-budget).
+    pub delivered_tokens: usize,
+    /// Ephemeral known-unknown attribute boundary notice for this turn (never pinned in prefix).
+    pub unknown_boundary: Option<String>,
+    /// Assessed retrieval confidence for this query.
+    pub confidence: crate::pack::PackConfidence,
+    /// Query term coverage ratio in `[0.0, 1.0]`.
+    pub query_coverage: f64,
+    pub suppressed_duplicate_tokens: usize,
+    pub suppressed_duplicate_facts: usize,
+    pub total_suppressed_duplicate_tokens: usize,
+    pub total_pinned_facts: usize,
+    pub newly_emitted_fact_ids: Vec<FactId>,
+    pub patch_count: usize,
+    pub hits: Vec<OverlayHit>,
+    pub elapsed_us: u128,
 }
 
 /// Output of one stateful session turn (`OverlayEngine::session_turn`, L1 + L2).
@@ -855,6 +910,9 @@ pub struct OverlayEngine {
     pending_compaction: Option<PendingCompaction>,
     sessions: HashMap<String, OverlaySessionState>,
     peer_mounts: Vec<(String, crate::federated::PackDomain, OverlayEngine)>,
+    fact_supersedes: HashMap<FactId, FactId>,
+    fact_versions: HashMap<FactId, u64>,
+    next_fact_version: u64,
 }
 
 struct CompactionDiskBaseline {
@@ -1294,6 +1352,9 @@ impl OverlayEngine {
             pending_compaction: None,
             sessions: HashMap::new(),
             peer_mounts: Vec::new(),
+            fact_supersedes: HashMap::new(),
+            fact_versions: HashMap::new(),
+            next_fact_version: 1,
         })
     }
 
@@ -1509,6 +1570,9 @@ impl OverlayEngine {
             pending_compaction: None,
             sessions: HashMap::new(),
             peer_mounts: Vec::new(),
+            fact_supersedes: HashMap::new(),
+            fact_versions: HashMap::new(),
+            next_fact_version: 1,
         }
     }
 
@@ -1864,6 +1928,14 @@ impl OverlayEngine {
         let wal_title = raw.title.clone();
         let wal_aliases = raw.aliases.clone();
         let ids = self.upsert_raw_fact_internal(tokenizer, raw, pack, day);
+        if let Some(old_id) = supersede_base_fact_id {
+            self.next_fact_version = self.next_fact_version.saturating_add(1);
+            let ver = self.next_fact_version;
+            for &new_id in &ids {
+                self.fact_supersedes.insert(new_id, old_id);
+                self.fact_versions.insert(new_id, ver);
+            }
+        }
         if let Some(pending) = self.pending_compaction.as_mut() {
             // Re-inserting an ID during background compaction (e.g. `refresh_file_facts`)
             // supersedes any earlier frozen snapshot or tombstone for that ID.
@@ -2067,6 +2139,15 @@ impl OverlayEngine {
         }
 
         let ids = self.upsert_fact_locked(tokenizer, text, pack, title, aliases, None)?;
+        if !superseded.is_empty() {
+            self.next_fact_version = self.next_fact_version.saturating_add(1);
+            let ver = self.next_fact_version;
+            let primary_old = superseded[0];
+            for &new_id in &ids {
+                self.fact_supersedes.insert(new_id, primary_old);
+                self.fact_versions.insert(new_id, ver);
+            }
+        }
         Ok((ids, superseded))
     }
 
@@ -5472,6 +5553,393 @@ impl OverlayEngine {
         }
         false
     }
+    /// Returns `true` if `fact_id` is still active (not deleted or tombstoned) in delta or shards.
+    fn is_fact_live(&self, fact_id: FactId) -> bool {
+        if self.delta_store.active_facts().any(|f| f.id == fact_id) {
+            return true;
+        }
+        self.shards.iter().any(|sh| {
+            find_bpack_dense_id(&sh.bpack, fact_id)
+                .is_some_and(|dense_id| !sh.tombstone.is_dead(dense_id))
+        })
+    }
+
+    /// Execute a Phase 6B monotonic KV-prefix lock + Tail Δ-Frame turn against an
+    /// external [`crate::repack::kv_delta::KvMonotonicSessionLedger`] with default options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_delta_session_turn_with_ledger<T: Tokenizer>(
+        &self,
+        tokenizer: &T,
+        ledger: &mut crate::repack::kv_delta::KvMonotonicSessionLedger,
+        session_id: &str,
+        query: &str,
+        turn1_prefix_budget: usize,
+        delta_budget: usize,
+        facet_mask: Option<u64>,
+        top_k: usize,
+    ) -> OverlayKvDeltaTurnResult {
+        self.kv_delta_session_turn_with_ledger_options(
+            tokenizer,
+            ledger,
+            session_id,
+            query,
+            turn1_prefix_budget,
+            delta_budget,
+            facet_mask,
+            top_k,
+            &KvDeltaQueryOptions::default(),
+        )
+    }
+
+    /// Execute a Phase 6B monotonic KV-prefix lock + Tail Δ-Frame turn against an
+    /// external [`crate::repack::kv_delta::KvMonotonicSessionLedger`] with full search options
+    /// (`anchors`, `multihop`, `dedup`, `dedup_threshold`), supersession patch tracking, and
+    /// ephemeral known-unknown attribute boundary detection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_delta_session_turn_with_ledger_options<T: Tokenizer>(
+        &self,
+        tokenizer: &T,
+        ledger: &mut crate::repack::kv_delta::KvMonotonicSessionLedger,
+        session_id: &str,
+        query: &str,
+        turn1_prefix_budget: usize,
+        delta_budget: usize,
+        facet_mask: Option<u64>,
+        top_k: usize,
+        opts: &KvDeltaQueryOptions<'_>,
+    ) -> OverlayKvDeltaTurnResult {
+        use crate::repack::kv_delta::{KvDeltaCandidate, KvDeltaConfig};
+        use crate::repack::modal_packer::compute_content_bloom40_mask;
+
+        let t0 = Instant::now();
+        if turn1_prefix_budget == 0 || query.trim().is_empty() {
+            return OverlayKvDeltaTurnResult {
+                session_id: session_id.to_string(),
+                turn: ledger.turn_count,
+                passthrough: true,
+                prefix_byte_identical: ledger.verify_prefix_integrity(),
+                prefix_retention_ratio: ledger.prefix_retention_ratio(),
+                prefix_text: ledger.prefix_text().to_string(),
+                prefix_tokens: ledger.pinned_prefix_tokens,
+                tail_delta_text: String::new(),
+                delta_tokens: 0,
+                delivered_text: String::new(),
+                delivered_tokens: 0,
+                unknown_boundary: None,
+                confidence: crate::pack::PackConfidence::Insufficient,
+                query_coverage: 0.0,
+                suppressed_duplicate_tokens: 0,
+                suppressed_duplicate_facts: 0,
+                total_suppressed_duplicate_tokens: ledger.total_suppressed_duplicate_tokens,
+                total_pinned_facts: ledger.pinned_fact_ids.len(),
+                newly_emitted_fact_ids: Vec::new(),
+                patch_count: 0,
+                hits: Vec::new(),
+                elapsed_us: t0.elapsed().as_micros(),
+            };
+        }
+
+        let (raw_hits_unfiltered, stats) = if opts.multihop {
+            self.search_multihop(tokenizer, query, opts.anchors, facet_mask, top_k.max(16))
+        } else {
+            self.search(tokenizer, query, opts.anchors, facet_mask, top_k.max(16))
+        };
+        let raw_hits = if opts.dedup {
+            let dedup_budget = turn1_prefix_budget
+                .max(delta_budget)
+                .saturating_mul(2)
+                .max(512);
+            self.pack_hits_dedup(
+                tokenizer,
+                &raw_hits_unfiltered,
+                dedup_budget,
+                0.0,
+                opts.dedup_threshold,
+                stats,
+            )
+            .hits
+        } else {
+            raw_hits_unfiltered
+        };
+
+        let scored_items: Vec<(f64, Vec<u32>)> = raw_hits
+            .iter()
+            .take(8)
+            .map(|h| (h.score, self.hit_tokens(h)))
+            .collect();
+        let conf = crate::pack::assess_hit_confidence(tokenizer, query, &scored_items);
+        let no_match = raw_hits.is_empty() || (opts.anchors.is_empty() && conf.query_coverage == 0.0);
+
+        if no_match && ledger.turn_count == 0 {
+            return OverlayKvDeltaTurnResult {
+                session_id: session_id.to_string(),
+                turn: 0,
+                passthrough: true,
+                prefix_byte_identical: true,
+                prefix_retention_ratio: 1.0,
+                prefix_text: String::new(),
+                prefix_tokens: 0,
+                tail_delta_text: String::new(),
+                delta_tokens: 0,
+                delivered_text: String::new(),
+                delivered_tokens: 0,
+                unknown_boundary: None,
+                confidence: conf.level,
+                query_coverage: conf.query_coverage,
+                suppressed_duplicate_tokens: 0,
+                suppressed_duplicate_facts: 0,
+                total_suppressed_duplicate_tokens: ledger.total_suppressed_duplicate_tokens,
+                total_pinned_facts: ledger.pinned_fact_ids.len(),
+                newly_emitted_fact_ids: Vec::new(),
+                patch_count: 0,
+                hits: Vec::new(),
+                elapsed_us: t0.elapsed().as_micros(),
+            };
+        }
+
+        let mut candidates: Vec<KvDeltaCandidate> = Vec::with_capacity(raw_hits.len());
+        if !no_match {
+            for h in &raw_hits {
+                let text = self.hit_text(tokenizer, h).trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                let verbatim_tokens = tokenizer.encode_text(&text).len().max(1);
+                let bloom40 = compute_content_bloom40_mask(&text);
+                let (subject, attribute_key) =
+                    crate::ingest::biba_manifest::BibaConflictTracker::slot_key_for_statement(
+                        &text,
+                    )
+                    .unwrap_or_else(|| (String::new(), String::new()));
+
+                let mut supersedes_fact_id = self.fact_supersedes.get(&h.fact_id).copied();
+                let mut version_serial = self.fact_versions.get(&h.fact_id).copied().unwrap_or(1);
+                if let Some((old_id, old_serial)) =
+                    ledger.slot_active_revision_for(&subject, &attribute_key)
+                {
+                    if old_id != h.fact_id && !self.is_fact_live(old_id) {
+                        if supersedes_fact_id.is_none() {
+                            supersedes_fact_id = Some(old_id);
+                        }
+                        version_serial = version_serial.max(old_serial.saturating_add(1));
+                    }
+                }
+                if let Some(old_id) = supersedes_fact_id {
+                    if let Some((old_ser, _)) = ledger.emitted_record(old_id) {
+                        version_serial = version_serial.max(old_ser.saturating_add(1));
+                    }
+                }
+
+                candidates.push(KvDeltaCandidate {
+                    fact_id: h.fact_id,
+                    version_serial,
+                    relevance: h.score.max(0.1),
+                    bloom40,
+                    verbatim_tokens,
+                    skeleton_tokens: None,
+                    tier: 2,
+                    source_id: (h.fact_id as u32) % 64,
+                    subject,
+                    attribute_key,
+                    value: text.clone(),
+                    verbatim_span: text,
+                    year_month: String::new(),
+                    valid_from_year: None,
+                    valid_to_year: None,
+                    is_superseded: false,
+                    supersedes_fact_id,
+                });
+            }
+        }
+
+        // Ephemeral missing-attribute detection (matches `session_turn` U4 boundary semantics
+        // without mutating the immutable Turn-1 KV prefix).
+        let unknown_boundary = if !no_match || !ledger.prefix_text().is_empty() {
+            let mut eval_slots: Vec<String> = Vec::new();
+            for line in ledger.prefix_text().lines() {
+                let t = line.trim();
+                if !t.is_empty() && !eval_slots.iter().any(|s| s == t) {
+                    eval_slots.push(t.to_string());
+                }
+            }
+            for c in &candidates {
+                if !c.verbatim_span.is_empty()
+                    && !eval_slots.iter().any(|s| s == &c.verbatim_span)
+                {
+                    eval_slots.push(c.verbatim_span.clone());
+                }
+            }
+            if eval_slots.is_empty() {
+                None
+            } else {
+                let r = crate::reasoning::reason_over_pack(query, &eval_slots);
+                crate::reasoning::render_intrinsic_premise(query, &eval_slots, &conf, &r)
+                    .unknown_boundary
+            }
+        } else {
+            None
+        };
+
+        let cfg = KvDeltaConfig {
+            turn1_prefix_budget,
+            delta_budget,
+            ..KvDeltaConfig::default()
+        };
+        let frame = ledger.advance_turn_with_tokenizer(query, &candidates, &cfg, tokenizer);
+        let prefix_text = ledger.prefix_text().to_string();
+        let emitted_set: HashSet<FactId> = frame.newly_emitted_fact_ids.iter().copied().collect();
+        let matched_hits: Vec<OverlayHit> = raw_hits
+            .into_iter()
+            .filter(|h| emitted_set.contains(&h.fact_id))
+            .collect();
+
+        // Append ephemeral unknown-attribute notice to this turn's delivered text within budget,
+        // never mutating `ledger.pinned_prefix_bytes`.
+        let fit_with_notice = |base: &str, notice: &str, budget: usize| -> (String, usize) {
+            if budget == 0 {
+                return (String::new(), 0);
+            }
+            let notice = notice.trim();
+            if notice.is_empty() {
+                let toks = if base.is_empty() {
+                    0
+                } else {
+                    tokenizer.encode_text(base).len()
+                };
+                return (base.to_string(), toks);
+            }
+            let mut lines: Vec<&str> = base.lines().filter(|l| !l.trim().is_empty()).collect();
+            loop {
+                let candidate = if lines.is_empty() {
+                    notice.to_string()
+                } else {
+                    format!("{}
+{}", lines.join("
+"), notice)
+                };
+                let toks = tokenizer.encode_text(&candidate);
+                if toks.len() <= budget {
+                    return (candidate, toks.len());
+                }
+                if lines.pop().is_none() {
+                    let truncated: Vec<TokenId> = toks.into_iter().take(budget).collect();
+                    let dec = tokenizer.decode(&truncated);
+                    return (dec, truncated.len());
+                }
+            }
+        };
+
+        let prefix_retention_ratio = frame.prefix_retention_ratio();
+        let mut tail_delta_text = frame.tail_delta_payload;
+        let mut delta_tokens = frame.delta_tokens;
+        let (delivered_text, delivered_tokens) = if frame.turn == 1 {
+            if let Some(ref notice) = unknown_boundary {
+                fit_with_notice(&prefix_text, notice, turn1_prefix_budget)
+            } else {
+                (prefix_text.clone(), frame.prefix_tokens)
+            }
+        } else if let Some(ref notice) = unknown_boundary {
+            let (fitted, fitted_toks) = fit_with_notice(&tail_delta_text, notice, delta_budget);
+            tail_delta_text = fitted.clone();
+            delta_tokens = fitted_toks;
+            (fitted, fitted_toks)
+        } else {
+            (tail_delta_text.clone(), delta_tokens)
+        };
+
+        let passthrough = if frame.turn == 1 {
+            delivered_text.is_empty()
+        } else {
+            delivered_text.is_empty() && frame.suppressed_duplicate_facts == 0
+        };
+
+        OverlayKvDeltaTurnResult {
+            session_id: session_id.to_string(),
+            turn: frame.turn,
+            passthrough,
+            prefix_byte_identical: frame.prefix_byte_identical,
+            prefix_retention_ratio,
+            prefix_text,
+            prefix_tokens: frame.prefix_tokens,
+            tail_delta_text,
+            delta_tokens,
+            delivered_text,
+            delivered_tokens,
+            unknown_boundary,
+            confidence: conf.level,
+            query_coverage: conf.query_coverage,
+            suppressed_duplicate_tokens: frame.suppressed_duplicate_tokens,
+            suppressed_duplicate_facts: frame.suppressed_duplicate_facts,
+            total_suppressed_duplicate_tokens: ledger.total_suppressed_duplicate_tokens,
+            total_pinned_facts: ledger.pinned_fact_ids.len(),
+            newly_emitted_fact_ids: frame.newly_emitted_fact_ids,
+            patch_count: frame.patches.len(),
+            hits: matched_hits,
+            elapsed_us: t0.elapsed().as_micros(),
+        }
+    }
+
+    /// Execute a stateful Phase 6B monotonic KV-prefix lock + Tail Δ-Frame turn for `session_id`
+    /// using the engine's resident session ledger with default options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_delta_session_turn<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        session_id: &str,
+        query: &str,
+        turn1_prefix_budget: usize,
+        delta_budget: usize,
+        facet_mask: Option<u64>,
+        top_k: usize,
+    ) -> OverlayKvDeltaTurnResult {
+        self.kv_delta_session_turn_with_options(
+            tokenizer,
+            session_id,
+            query,
+            turn1_prefix_budget,
+            delta_budget,
+            facet_mask,
+            top_k,
+            &KvDeltaQueryOptions::default(),
+        )
+    }
+
+    /// Execute a stateful Phase 6B monotonic KV-prefix lock + Tail Δ-Frame turn for `session_id`
+    /// using the engine's resident session ledger and explicit search options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_delta_session_turn_with_options<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        session_id: &str,
+        query: &str,
+        turn1_prefix_budget: usize,
+        delta_budget: usize,
+        facet_mask: Option<u64>,
+        top_k: usize,
+        opts: &KvDeltaQueryOptions<'_>,
+    ) -> OverlayKvDeltaTurnResult {
+        self.ensure_session_capacity(session_id);
+        let mut ledger = {
+            let sess = self.sessions.entry(session_id.to_string()).or_default();
+            std::mem::take(&mut sess.kv_ledger)
+        };
+        let res = self.kv_delta_session_turn_with_ledger_options(
+            tokenizer,
+            &mut ledger,
+            session_id,
+            query,
+            turn1_prefix_budget,
+            delta_budget,
+            facet_mask,
+            top_k,
+            opts,
+        );
+        if let Some(sess) = self.sessions.get_mut(session_id) {
+            sess.kv_ledger = ledger;
+        }
+        res
+    }
+
     /// Execute one stateful session turn combining:
     /// - **L2 Monotonic Append-Only Resident KV Prefix** (never drops active anchors across topic switches),
     /// - **L1 Unlabeled Epistemic World-State Premise & `U4` Known-Unknown Boundary** (zero meta-tags,

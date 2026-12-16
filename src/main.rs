@@ -1378,6 +1378,22 @@ fn extract_hook_payload(raw_stdin: &str) -> (String, Option<String>) {
     (trimmed.to_string(), None)
 }
 
+fn kv_session_ledger_path(pack_path: &Path, session_id: &str) -> std::path::PathBuf {
+    let parent = pack_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = pack_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pack");
+    let key = format!("{fname}:{session_id}");
+    let h = babelea::fact::fnv1a(key.as_bytes());
+    parent
+        .join(".babelea_kv_sessions")
+        .join(format!("{h:016x}.kvledger"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_hook_prefetch<T: Tokenizer>(
     tok: &T,
@@ -1389,6 +1405,9 @@ fn run_hook_prefetch<T: Tokenizer>(
     peer_mounts: &[String],
     session_id_opt: Option<&str>,
     budget: usize,
+    delta_budget_opt: Option<usize>,
+    no_kv_delta: bool,
+    json_out: bool,
 ) {
     use std::io::Read;
     let (query, stdin_sid) = if let Some(q) = explicit_query {
@@ -1401,6 +1420,7 @@ fn run_hook_prefetch<T: Tokenizer>(
     if query.is_empty() || budget == 0 {
         return;
     }
+    let has_explicit_session = session_id_opt.is_some() || stdin_sid.is_some();
     let session_id = session_id_opt
         .or(stdin_sid.as_deref())
         .unwrap_or("agent-hook");
@@ -1462,7 +1482,88 @@ fn run_hook_prefetch<T: Tokenizer>(
     }
 
     let pack_budget = budget.saturating_sub(nv_used);
-    if pack_budget > 0 {
+    if pack_budget > 0 && has_explicit_session && peer_mounts.is_empty() && !no_kv_delta {
+        let ledger_path = kv_session_ledger_path(Path::new(pack_path), session_id);
+        let mut ledger = babelea::repack::kv_delta::KvMonotonicSessionLedger::load_from_path(
+            &ledger_path,
+        )
+        .unwrap_or_default();
+        let eff_delta_budget = delta_budget_opt
+            .unwrap_or_else(|| pack_budget.min(64))
+            .min(pack_budget);
+        let kv = engine.kv_delta_session_turn_with_ledger(
+            tok,
+            &mut ledger,
+            session_id,
+            &query,
+            pack_budget,
+            eff_delta_budget,
+            None,
+            24,
+        );
+        if kv.turn > 0 {
+            if let Err(e) = ledger.save_atomic(&ledger_path) {
+                eprintln!("warning: cannot persist kv session ledger: {e}");
+            }
+        }
+        eprintln!(
+            "[babelea-kv] session={} turn={} prefix_retention={:.1}% prefix_tokens={} delta_tokens={} suppressed_dup_tokens={} total_suppressed_dup_tokens={}",
+            kv.session_id,
+            kv.turn,
+            kv.prefix_retention_ratio * 100.0,
+            kv.prefix_tokens,
+            kv.delta_tokens,
+            kv.suppressed_duplicate_tokens,
+            kv.total_suppressed_duplicate_tokens,
+        );
+        let delivered = kv.delivered_text.trim().to_string();
+        if !delivered.is_empty() {
+            out_parts.push(delivered);
+        }
+        if json_out {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("kv_delta_mode".to_string(), babelea::serve::JsonVal::Bool(true));
+            m.insert("session_id".to_string(), babelea::serve::JsonVal::Str(kv.session_id));
+            m.insert("turn".to_string(), babelea::serve::JsonVal::UInt(kv.turn as u64));
+            m.insert("passthrough".to_string(), babelea::serve::JsonVal::Bool(kv.passthrough));
+            m.insert(
+                "prefix_byte_identical".to_string(),
+                babelea::serve::JsonVal::Bool(kv.prefix_byte_identical),
+            );
+            m.insert(
+                "prefix_retention_ratio".to_string(),
+                babelea::serve::JsonVal::Num((kv.prefix_retention_ratio * 10000.0).round() / 10000.0),
+            );
+            m.insert("prefix_text".to_string(), babelea::serve::JsonVal::Str(kv.prefix_text));
+            m.insert(
+                "prefix_tokens".to_string(),
+                babelea::serve::JsonVal::Num(kv.prefix_tokens as f64),
+            );
+            m.insert(
+                "tail_delta_text".to_string(),
+                babelea::serve::JsonVal::Str(kv.tail_delta_text),
+            );
+            m.insert(
+                "delta_tokens".to_string(),
+                babelea::serve::JsonVal::Num(kv.delta_tokens as f64),
+            );
+            m.insert(
+                "suppressed_duplicate_tokens".to_string(),
+                babelea::serve::JsonVal::Num(kv.suppressed_duplicate_tokens as f64),
+            );
+            m.insert(
+                "suppressed_duplicate_facts".to_string(),
+                babelea::serve::JsonVal::Num(kv.suppressed_duplicate_facts as f64),
+            );
+            m.insert(
+                "total_suppressed_duplicate_tokens".to_string(),
+                babelea::serve::JsonVal::Num(kv.total_suppressed_duplicate_tokens as f64),
+            );
+            m.insert("text".to_string(), babelea::serve::JsonVal::Str(out_parts.join(" ")));
+            println!("{}", babelea::serve::JsonVal::Obj(m).to_json_string());
+            return;
+        }
+    } else if pack_budget > 0 {
         if !peer_mounts.is_empty() {
             let stig = engine.stigmergic_pack(tok, &query, &[], pack_budget, 24, 3);
             if !stig.passthrough && !stig.intrinsic_premise.trim().is_empty() {
@@ -1476,7 +1577,12 @@ fn run_hook_prefetch<T: Tokenizer>(
         }
     }
 
-    if !out_parts.is_empty() {
+    if json_out {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("kv_delta_mode".to_string(), babelea::serve::JsonVal::Bool(false));
+        m.insert("text".to_string(), babelea::serve::JsonVal::Str(out_parts.join(" ")));
+        println!("{}", babelea::serve::JsonVal::Obj(m).to_json_string());
+    } else if !out_parts.is_empty() {
         println!("{}", out_parts.join(" "));
     }
 }
@@ -2103,7 +2209,7 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea query-pack <file.bpack> <query> [--top-k N] [--budget N] [--facet NAME] [--tombstone FILE] [--dedup] [--multihop] [--reason] [--profile FILE] [--show-pack]\n  \
      babelea serve <file.bpack> [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
      babelea eval-smoke <file.bpack> <cases.jsonl> [--mount [domain:]name=FILE] [--budget N] [--top-k N]\n  \
-     babelea hook prefetch <file.bpack> [<query>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--mount [domain:]name=FILE] [--session S] [--budget N]\n  \
+     babelea hook prefetch <file.bpack> [<query>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--mount [domain:]name=FILE] [--session S] [--budget N] [--delta-budget N] [--no-kv-delta] [--json]\n  \
      babelea hook ingest <file.bpack> [<text>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--session S] [--pack NAME] [--auto-compact N]\n  \
      babelea pipe <file.bpack> [--budget N] [--top-k N] [--bsrc FILE] [--gate] [--dedup] [--multihop] [--reason] [--emit-slots] [--profile FILE]\n  \
      babelea sync <dir> <file.bpack> [--manifest FILE]\n  \
@@ -2277,6 +2383,9 @@ fn main() {
             let mut session: Option<String> = None;
             let mut pack_name = "agent".to_string();
             let mut budget = 256usize;
+            let mut delta_budget: Option<usize> = None;
+            let mut no_kv_delta = false;
+            let mut json_out = false;
             let mut auto_compact: Option<usize> = None;
             let mut used_budget = false;
             let mut used_pack = false;
@@ -2314,6 +2423,22 @@ fn main() {
                             .unwrap_or_else(|_| usage());
                         used_budget = true;
                         i += 2;
+                    }
+                    "--delta-budget" => {
+                        delta_budget = Some(
+                            require_flag_value(&args, i)
+                                .parse()
+                                .unwrap_or_else(|_| usage()),
+                        );
+                        i += 2;
+                    }
+                    "--no-kv-delta" => {
+                        no_kv_delta = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
                     }
                     "--auto-compact" => {
                         auto_compact = Some(
@@ -2355,6 +2480,9 @@ fn main() {
                         &mounts,
                         session.as_deref(),
                         budget,
+                        delta_budget,
+                        no_kv_delta,
+                        json_out,
                     ),
                     None => run_hook_prefetch(
                         &NaiveTokenizer,
@@ -2366,6 +2494,9 @@ fn main() {
                         &mounts,
                         session.as_deref(),
                         budget,
+                        delta_budget,
+                        no_kv_delta,
+                        json_out,
                     ),
                 },
                 "ingest" => match O200kTokenizer::try_new() {
