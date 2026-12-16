@@ -60,7 +60,98 @@ use babelea::serve::sigma_rpc::DEFAULT_SIGMA_BENCH_SEED;
 use babelea::serve::{parse_json, serve_stdio, JsonVal};
 use babelea::store::Store;
 use babelea::text_norm::{DedupSignature, DEFAULT_DEDUP_THRESHOLD};
-use babelea::tokenizer::{NaiveTokenizer, O200kTokenizer, PluggableBpeTokenizer, Tokenizer};
+use babelea::fact::TokenBlock;
+use babelea::tokenizer::{BvocabTokenizer, NaiveTokenizer, O200kTokenizer, PluggableBpeTokenizer, Tokenizer};
+
+/// CLI default tokenizer: prefers zero-dependency `.bvocab` (via `$BABELEA_BVOCAB_PATH`
+/// or standard search paths), then `O200kTokenizer`, with graceful `NaiveTokenizer` fallback.
+enum CliTokenizer {
+    Bvocab(Box<BvocabTokenizer>),
+    O200k(O200kTokenizer),
+    Naive(NaiveTokenizer),
+}
+
+impl CliTokenizer {
+    fn fallback_label(&self) -> &'static str {
+        match self {
+            Self::Naive(_) => " (fallback)",
+            _ => "",
+        }
+    }
+}
+
+impl Tokenizer for CliTokenizer {
+    fn id(&self) -> &str {
+        match self {
+            Self::Bvocab(t) => t.id(),
+            Self::O200k(t) => t.id(),
+            Self::Naive(t) => t.id(),
+        }
+    }
+
+    fn encode_fact(&self, text: &str) -> TokenBlock {
+        match self {
+            Self::Bvocab(t) => t.encode_fact(text),
+            Self::O200k(t) => t.encode_fact(text),
+            Self::Naive(t) => t.encode_fact(text),
+        }
+    }
+
+    fn encode_text(&self, text: &str) -> Vec<TokenId> {
+        match self {
+            Self::Bvocab(t) => t.encode_text(text),
+            Self::O200k(t) => t.encode_text(text),
+            Self::Naive(t) => t.encode_text(text),
+        }
+    }
+
+    fn decode(&self, tokens: &[TokenId]) -> String {
+        match self {
+            Self::Bvocab(t) => t.decode(tokens),
+            Self::O200k(t) => t.decode(tokens),
+            Self::Naive(t) => t.decode(tokens),
+        }
+    }
+
+    fn delimiter(&self) -> TokenId {
+        match self {
+            Self::Bvocab(t) => t.delimiter(),
+            Self::O200k(t) => t.delimiter(),
+            Self::Naive(t) => t.delimiter(),
+        }
+    }
+}
+
+fn resolve_cli_tokenizer() -> CliTokenizer {
+    match BvocabTokenizer::load_from_env() {
+        Ok(Some(tok)) => return CliTokenizer::Bvocab(Box::new(tok)),
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(feature = "tiktoken"))]
+    if let Some(tok) = BvocabTokenizer::discover_o200k() {
+        return CliTokenizer::Bvocab(Box::new(tok));
+    }
+    if let Some(tok) = O200kTokenizer::try_new() {
+        return CliTokenizer::O200k(tok);
+    }
+    eprintln!("warning: o200k_base failed to load; falling back to NaiveTokenizer");
+    CliTokenizer::Naive(NaiveTokenizer)
+}
+
+fn ensure_pack_tokenizer_matches<T: Tokenizer>(pack: &Bpack, tok: &T, pack_path: &str) {
+    if pack.num_facts() > 0 && !pack.verify_tokenizer(tok) {
+        eprintln!(
+            "error: tokenizer '{}' does not match pack '{pack_path}' header hash; set {} to the matching .bvocab file, build with `--features tiktoken`, or rebuild the pack",
+            tok.id(),
+            babelea::tokenizer::BVOCAB_ENV_VAR
+        );
+        std::process::exit(1);
+    }
+}
 use babelea::tune::{
     build_synthetic_bpack, load_qa_tune_jsonl, pack_bpack_with_profile, run_bpack_benchmark,
     tune_bpack_profile, BpackTuningProfile,
@@ -322,12 +413,7 @@ fn query_pack<T: Tokenizer>(
     });
     let open_us = t_open.elapsed().as_micros();
 
-    if !pack.verify_tokenizer(tok) {
-        eprintln!(
-            "warning: tokenizer '{}' does not match pack header hash",
-            tok.id()
-        );
-    }
+    ensure_pack_tokenizer_matches(&pack, tok, pack_path);
 
     let facet_filter = facet.map(|name| {
         pack.facet_mask_for_pack(name).unwrap_or_else(|| {
@@ -723,6 +809,7 @@ fn pipe_pack<T: Tokenizer>(
         eprintln!("cannot open {pack_path}: {e}");
         std::process::exit(1);
     });
+    ensure_pack_tokenizer_matches(&pack, tok, pack_path);
     let bsrc = bsrc_path.map(|p| {
         BsrcStore::open(Path::new(p)).unwrap_or_else(|e| {
             eprintln!("cannot open .bsrc {p}: {e}");
@@ -1156,6 +1243,7 @@ fn run_tune_cmd<T: Tokenizer>(
         eprintln!("cannot open {pack_path}: {e}");
         std::process::exit(1);
     });
+    ensure_pack_tokenizer_matches(&pack, tok, pack_path);
     let cases = load_qa_tune_jsonl(Path::new(queries_path)).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
@@ -1788,7 +1876,7 @@ fn run_hook_ingest<T: Tokenizer>(
 
 enum CliPackTokenizer {
     O200k(O200kTokenizer),
-    Cl100k(PluggableBpeTokenizer),
+    Cl100k(Box<PluggableBpeTokenizer>),
     NoDecode,
 }
 
@@ -1824,7 +1912,7 @@ fn resolve_cli_pack_tokenizer(packs: &[(&str, &Bpack)]) -> Result<CliPackTokeniz
     }
     if let Ok(tok) = PluggableBpeTokenizer::cl100k_base() {
         if sample.verify_tokenizer(&tok) {
-            return Ok(CliPackTokenizer::Cl100k(tok));
+            return Ok(CliPackTokenizer::Cl100k(Box::new(tok)));
         }
     }
     Ok(CliPackTokenizer::NoDecode)
@@ -2441,10 +2529,8 @@ fn main() {
             }
             let expanded = expand_tilde_path(require_positional(&args, 1));
             let out_path = Path::new(&expanded);
-            let created = match O200kTokenizer::try_new() {
-                Some(tok) => OverlayEngine::ensure_bpack_exists(out_path, &tok),
-                None => OverlayEngine::ensure_bpack_exists(out_path, &NaiveTokenizer),
-            }
+            let tok = resolve_cli_tokenizer();
+            let created = OverlayEngine::ensure_bpack_exists(out_path, &tok)
             .unwrap_or_else(|e| {
                 eprintln!("cannot initialize {expanded}: {e}");
                 std::process::exit(1);
@@ -2571,8 +2657,9 @@ fn main() {
                 );
             }
             match sub {
-                "prefetch" => match O200kTokenizer::try_new() {
-                    Some(tok) => run_hook_prefetch(
+                "prefetch" => {
+                    let tok = resolve_cli_tokenizer();
+                    run_hook_prefetch(
                         &tok,
                         &pack_path,
                         positional.as_deref(),
@@ -2585,24 +2672,11 @@ fn main() {
                         delta_budget,
                         no_kv_delta,
                         json_out,
-                    ),
-                    None => run_hook_prefetch(
-                        &NaiveTokenizer,
-                        &pack_path,
-                        positional.as_deref(),
-                        tomb.as_deref(),
-                        wal.as_deref(),
-                        mem_repo.as_deref(),
-                        &mounts,
-                        session.as_deref(),
-                        budget,
-                        delta_budget,
-                        no_kv_delta,
-                        json_out,
-                    ),
-                },
-                "ingest" => match O200kTokenizer::try_new() {
-                    Some(tok) => run_hook_ingest(
+                    )
+                }
+                "ingest" => {
+                    let tok = resolve_cli_tokenizer();
+                    run_hook_ingest(
                         &tok,
                         &pack_path,
                         positional.as_deref(),
@@ -2613,20 +2687,8 @@ fn main() {
                         &pack_name,
                         auto_compact,
                         trust_tier,
-                    ),
-                    None => run_hook_ingest(
-                        &NaiveTokenizer,
-                        &pack_path,
-                        positional.as_deref(),
-                        tomb.as_deref(),
-                        wal.as_deref(),
-                        mem_repo.as_deref(),
-                        session.as_deref(),
-                        &pack_name,
-                        auto_compact,
-                        trust_tier,
-                    ),
-                },
+                    )
+                }
                 _ => usage(),
             }
         }
@@ -2652,19 +2714,8 @@ fn main() {
                     usage();
                 }
             }
-            match O200kTokenizer::try_new() {
-                Some(tok) => export_pack(&tok, &input_path, &out_path, &default_pack, ""),
-                None => {
-                    eprintln!("warning: o200k_base failed to load; falling back to NaiveTokenizer");
-                    export_pack(
-                        &NaiveTokenizer,
-                        &input_path,
-                        &out_path,
-                        &default_pack,
-                        " (fallback)",
-                    );
-                }
-            }
+            let tok = resolve_cli_tokenizer();
+            export_pack(&tok, &input_path, &out_path, &default_pack, tok.fallback_label());
         }
         "query-pack" => {
             if args.len() < 3 {
@@ -2738,41 +2789,22 @@ fn main() {
                     );
                 }
             }
-            match O200kTokenizer::try_new() {
-                Some(tok) => query_pack(
-                    &tok,
-                    &pack_path,
-                    &query,
-                    top_k,
-                    budget,
-                    facet.as_deref(),
-                    tomb.as_deref(),
-                    dedup,
-                    multihop,
-                    reason,
-                    profile.as_deref(),
-                    show_pack,
-                    "",
-                ),
-                None => {
-                    eprintln!("warning: o200k_base failed to load; falling back to NaiveTokenizer");
-                    query_pack(
-                        &NaiveTokenizer,
-                        &pack_path,
-                        &query,
-                        top_k,
-                        budget,
-                        facet.as_deref(),
-                        tomb.as_deref(),
-                        dedup,
-                        multihop,
-                        reason,
-                        profile.as_deref(),
-                        show_pack,
-                        " (fallback)",
-                    );
-                }
-            }
+            let tok = resolve_cli_tokenizer();
+            query_pack(
+                &tok,
+                &pack_path,
+                &query,
+                top_k,
+                budget,
+                facet.as_deref(),
+                tomb.as_deref(),
+                dedup,
+                multihop,
+                reason,
+                profile.as_deref(),
+                show_pack,
+                tok.fallback_label(),
+            );
         }
         "eval-smoke" => {
             if args.len() < 3 {
@@ -2805,24 +2837,15 @@ fn main() {
                     _ => usage(),
                 }
             }
-            match O200kTokenizer::try_new() {
-                Some(tok) => eval_smoke_pack(
-                    &tok,
-                    &pack_path,
-                    &cases_path,
-                    &peer_mounts,
-                    budget_tokens,
-                    top_k,
-                ),
-                None => eval_smoke_pack(
-                    &NaiveTokenizer,
-                    &pack_path,
-                    &cases_path,
-                    &peer_mounts,
-                    budget_tokens,
-                    top_k,
-                ),
-            }
+            let tok = resolve_cli_tokenizer();
+            eval_smoke_pack(
+                &tok,
+                &pack_path,
+                &cases_path,
+                &peer_mounts,
+                budget_tokens,
+                top_k,
+            );
         }
         "serve" => {
             if args.len() < 2 {
@@ -2882,29 +2905,16 @@ fn main() {
                     _ => usage(),
                 }
             }
-            match O200kTokenizer::try_new() {
-                Some(tok) => serve_pack(
-                    &tok,
-                    &pack_path,
-                    tomb.as_deref(),
-                    wal.as_deref(),
-                    auto_compact,
-                    mem_repo.as_deref(),
-                    &peer_mounts,
-                ),
-                None => {
-                    eprintln!("warning: o200k_base failed to load; falling back to NaiveTokenizer");
-                    serve_pack(
-                        &NaiveTokenizer,
-                        &pack_path,
-                        tomb.as_deref(),
-                        wal.as_deref(),
-                        auto_compact,
-                        mem_repo.as_deref(),
-                        &peer_mounts,
-                    );
-                }
-            }
+            let tok = resolve_cli_tokenizer();
+            serve_pack(
+                &tok,
+                &pack_path,
+                tomb.as_deref(),
+                wal.as_deref(),
+                auto_compact,
+                mem_repo.as_deref(),
+                &peer_mounts,
+            );
         }
         "pipe" => {
             if args.len() < 2 {
@@ -2975,34 +2985,20 @@ fn main() {
                     );
                 }
             }
-            match O200kTokenizer::try_new() {
-                Some(tok) => pipe_pack(
-                    &tok,
-                    &pack_path,
-                    budget,
-                    top_k,
-                    bsrc.as_deref(),
-                    gate,
-                    dedup,
-                    multihop,
-                    reason,
-                    emit_slots,
-                    profile.as_deref(),
-                ),
-                None => pipe_pack(
-                    &NaiveTokenizer,
-                    &pack_path,
-                    budget,
-                    top_k,
-                    bsrc.as_deref(),
-                    gate,
-                    dedup,
-                    multihop,
-                    reason,
-                    emit_slots,
-                    profile.as_deref(),
-                ),
-            }
+            let tok = resolve_cli_tokenizer();
+            pipe_pack(
+                &tok,
+                &pack_path,
+                budget,
+                top_k,
+                bsrc.as_deref(),
+                gate,
+                dedup,
+                multihop,
+                reason,
+                emit_slots,
+                profile.as_deref(),
+            );
         }
         "sync" => {
             if args.len() < 3 {
@@ -3033,10 +3029,8 @@ fn main() {
                     _ => usage(),
                 }
             }
-            match O200kTokenizer::try_new() {
-                Some(tok) => sync_dir(&tok, &dir_path, &pack_path, &manifest, trust_tier),
-                None => sync_dir(&NaiveTokenizer, &dir_path, &pack_path, &manifest, trust_tier),
-            }
+            let tok = resolve_cli_tokenizer();
+            sync_dir(&tok, &dir_path, &pack_path, &manifest, trust_tier);
         }
         "tune" => {
             if args.len() < 4 {
@@ -3076,19 +3070,8 @@ fn main() {
             let Some(qp) = queries_path else {
                 usage();
             };
-            match O200kTokenizer::try_new() {
-                Some(tok) => {
-                    run_tune_cmd(&tok, &pack_path, &qp, budget, rounds, out_path.as_deref())
-                }
-                None => run_tune_cmd(
-                    &NaiveTokenizer,
-                    &pack_path,
-                    &qp,
-                    budget,
-                    rounds,
-                    out_path.as_deref(),
-                ),
-            }
+            let tok = resolve_cli_tokenizer();
+            run_tune_cmd(&tok, &pack_path, &qp, budget, rounds, out_path.as_deref());
         }
         "bench" => {
             let mut pack_paths: Vec<String> = Vec::new();
@@ -3142,28 +3125,17 @@ fn main() {
                     _ => usage(),
                 }
             }
-            match O200kTokenizer::try_new() {
-                Some(tok) => run_bench_cmd(
-                    &tok,
-                    &pack_paths,
-                    synthetic_facts,
-                    queries_path.as_deref(),
-                    iters,
-                    budget,
-                    top_k,
-                    profile.as_deref(),
-                ),
-                None => run_bench_cmd(
-                    &NaiveTokenizer,
-                    &pack_paths,
-                    synthetic_facts,
-                    queries_path.as_deref(),
-                    iters,
-                    budget,
-                    top_k,
-                    profile.as_deref(),
-                ),
-            }
+            let tok = resolve_cli_tokenizer();
+            run_bench_cmd(
+                &tok,
+                &pack_paths,
+                synthetic_facts,
+                queries_path.as_deref(),
+                iters,
+                budget,
+                top_k,
+                profile.as_deref(),
+            );
         }
         "mem-ingest" => {
             if args.len() < 2 {
@@ -3651,20 +3623,8 @@ fn main() {
                     usage();
                 }
             }
-            match O200kTokenizer::try_new() {
-                Some(tok) => run(&tok, &path, &query, budget, show_pack, ""),
-                None => {
-                    eprintln!("warning: o200k_base failed to load; falling back to NaiveTokenizer");
-                    run(
-                        &NaiveTokenizer,
-                        &path,
-                        &query,
-                        budget,
-                        show_pack,
-                        " (fallback)",
-                    );
-                }
-            }
+            let tok = resolve_cli_tokenizer();
+            run(&tok, &path, &query, budget, show_pack, tok.fallback_label());
         }
         _ => usage(),
     }

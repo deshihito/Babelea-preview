@@ -14,12 +14,13 @@ env:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}, ${{ matrix.feature_flags }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        feature_flags: [--no-default-features, --all-features]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,12 +30,10 @@ jobs:
       - name: Verify C-ABI header syntax (C11)
         if: runner.os != 'Windows'
         run: cc -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror include/babelea.h
-      - name: Run cargo test (--no-default-features)
-        run: cargo test --all-targets --no-default-features
-      - name: Run cargo test (--all-features)
-        run: cargo test --all-targets --all-features
+      - name: Run cargo test (${{ matrix.feature_flags }})
+        run: cargo test --all-targets ${{ matrix.feature_flags }}
       - name: Verify SIMD, paged edge, and FFI suites (release)
-        run: cargo test --release --test sigma_phase8b --test sigma_phase9 --test v040_phase14
+        run: cargo test --release ${{ matrix.feature_flags }} --test sigma_phase8b --test sigma_phase9 --test v040_phase14
 
   wasm32:
     name: WASM32 (scalar & simd128)
@@ -72,10 +71,10 @@ jobs:
           toolchain: "1.85"
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Check MSRV compatibility (--all-targets)
-        run: cargo check --all-targets
       - name: Check MSRV compatibility (--no-default-features)
         run: cargo check --all-targets --no-default-features
+      - name: Check MSRV compatibility (--all-features)
+        run: cargo check --all-targets --all-features
       - name: Check MSRV wasm32 compatibility
         run: cargo check --target wasm32-unknown-unknown --lib --no-default-features
 
@@ -90,15 +89,25 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Build rustdoc without warnings
+      - name: Verify zero external crates in default build
+        run: |
+          deps=$(cargo tree --no-default-features --prefix none | wc -l)
+          test "$deps" -eq 1
+      - name: Run cargo clippy (--no-default-features)
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: Run cargo clippy (--all-features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Build rustdoc without warnings (--no-default-features)
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps
+        run: cargo doc --no-deps --no-default-features
+      - name: Build rustdoc without warnings (--all-features)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --all-features
 
   hermes-integration:
-    name: Hermes Python Integration
+    name: Hermes Python Integration (Zero-Dep Default)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -109,8 +118,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.11"
-      - name: Build babelea binary
-        run: cargo build --bin babelea
+      - name: Build zero-dep babelea binary
+        run: cargo build --bin babelea --no-default-features
       - name: Syntax check Hermes plugin
         run: python3 -m py_compile integrations/hermes/__init__.py integrations/hermes/cli.py
       - name: Run Hermes integration tests
