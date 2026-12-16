@@ -498,16 +498,19 @@ fn tokenizer_lossy_decode_preserves_kanji_and_emoji_around_truncated_utf8() {
     assert!(decoded.contains("🚀"), "decoded lost 🚀: {decoded:?}");
     assert!(decoded.contains("テスト"), "decoded lost テスト: {decoded:?}");
 
-    let cl = PluggableBpeTokenizer::cl100k_base().unwrap();
-    let mut seq2 = cl.encode_text("日本語🎉");
-    let e2 = cl.encode_text("😀");
-    if e2.len() >= 2 {
-        seq2.push(e2[0]);
+    #[cfg(feature = "tiktoken")]
+    {
+        let cl = PluggableBpeTokenizer::cl100k_base().unwrap();
+        let mut seq2 = cl.encode_text("日本語🎉");
+        let e2 = cl.encode_text("😀");
+        if e2.len() >= 2 {
+            seq2.push(e2[0]);
+        }
+        seq2.extend(cl.encode_text("完了"));
+        let d2 = cl.decode(&seq2);
+        assert!(d2.contains("日本語"), "cl100k decoded lost 日本語: {d2:?}");
+        assert!(d2.contains("完了"), "cl100k decoded lost 完了: {d2:?}");
     }
-    seq2.extend(cl.encode_text("完了"));
-    let d2 = cl.decode(&seq2);
-    assert!(d2.contains("日本語"), "cl100k decoded lost 日本語: {d2:?}");
-    assert!(d2.contains("完了"), "cl100k decoded lost 完了: {d2:?}");
 
     // Reject malformed Base64 in from_tiktoken_str.
     assert!(PluggableBpeTokenizer::from_tiktoken_str("bad", "A=B= 0\n", "<|sep|>", r"\S+").is_err());

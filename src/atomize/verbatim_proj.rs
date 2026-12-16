@@ -1112,7 +1112,9 @@ pub fn project_discontiguous_verbatim<T: Tokenizer>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "tiktoken")]
     use crate::atomize::span_scope::extract_span_scope;
+    #[cfg(feature = "tiktoken")]
     use crate::tokenizer::O200kTokenizer;
 
     #[test]
@@ -1126,6 +1128,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn never_drops_any_clause_when_condition_and_prohibition_span_separate_clauses() {
         let tok = O200kTokenizer::new();

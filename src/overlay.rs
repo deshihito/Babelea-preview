@@ -1391,6 +1391,19 @@ impl OverlayEngine {
     ) -> io::Result<Self> {
         let _lock = StoreLockGuard::acquire(Some(bpack_path))?;
         let mut engine = Self::open_locked(bpack_path, tombstone_path)?;
+        for shard in &engine.shards {
+            if shard.bpack.num_facts() > 0 && !shard.bpack.verify_tokenizer(tokenizer) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "tokenizer '{}' does not match existing pack '{}' tokenizer hash; set {} to the matching .bvocab file, build with `--features tiktoken`, or rebuild the pack",
+                        tokenizer.id(),
+                        bpack_path.display(),
+                        crate::tokenizer::BVOCAB_ENV_VAR
+                    ),
+                ));
+            }
+        }
         if let Some(wp) = wal_path {
             if let Some(parent) = wp.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -8594,6 +8607,7 @@ mod tests {
     }
 
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn issue_82_overlay_stigmergic_wave1_blocks_attr_trap_u4_trap_and_weak_single_word_boost() {
         let dir = std::env::temp_dir().join(format!(
@@ -8756,6 +8770,63 @@ mod tests {
             (sc_single - sc_multi).abs() < 1e-9,
             "L0 delta phonetic hit must not double-count same target skeleton: single={sc_single} vs multi={sc_multi}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_with_wal_rejects_mismatched_tokenizer_without_touching_sidecars() {
+        let dir = std::env::temp_dir().join(format!(
+            "babelea_overlay_tok_mismatch_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bp = dir.join("pack.bpack");
+        let tomb = dir.join("pack.btomb");
+        let wal = dir.join("pack.bwal");
+
+        let base_entries: Vec<(Vec<u8>, u32)> =
+            (0u32..=255u32).map(|b| (vec![b as u8], b)).collect();
+        let tok_a = crate::tokenizer::BvocabTokenizer::from_codec(
+            crate::tokenizer::bvocab::BvocabCodec::from_rank_entries(
+                &base_entries,
+                crate::tokenizer::O200K_DELIMITER,
+            )
+            .with_id("tok-a:1"),
+        );
+        let tok_b = crate::tokenizer::BvocabTokenizer::from_codec(
+            crate::tokenizer::bvocab::BvocabCodec::from_rank_entries(
+                &base_entries,
+                crate::tokenizer::O200K_DELIMITER,
+            )
+            .with_id("tok-b:1"),
+        );
+
+        let mut store = Store::new();
+        let mut index = Index::new();
+        crate::ingest::ingest(
+            &mut store,
+            &mut index,
+            &crate::atomize::SentenceAtomizer,
+            &tok_a,
+            "Primary cache uses Valkey.",
+            "ops",
+            20_000,
+        );
+        write_bpack(&bp, &store, &index, &tok_a, &BuildOptions::default()).unwrap();
+
+        let err = match OverlayEngine::open_with_wal(&bp, Some(&tomb), Some(&wal), &tok_b) {
+            Ok(_) => panic!("mismatched tokenizer must fail closed before opening WAL"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("tok-b:1") && err.to_string().contains("BABELEA_BVOCAB_PATH"),
+            "unexpected error message: {err}"
+        );
+        assert!(!tomb.exists(), ".btomb must not be created on mismatch");
+        assert!(!wal.exists(), ".bwal must not be created on mismatch");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

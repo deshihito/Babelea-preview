@@ -653,6 +653,7 @@ fn issue_12_bpack_write_open_and_merge_persists_and_remaps_tag_span_scope() {
     assert!(saw_interlock && saw_v1);
 }
 
+#[cfg(feature = "tiktoken")]
 #[test]
 fn issue_13_discontiguous_verbatim_projection_over_150_tokens_zero_guard_drop() {
     use babelea::atomize::span_scope::{

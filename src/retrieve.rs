@@ -115,19 +115,64 @@ pub fn is_content_token<T: Tokenizer>(tokenizer: &T, token: TokenId) -> bool {
     let mut chars = word.chars();
     match (chars.next(), chars.next()) {
         (Some(_), Some(_)) => true,
-        (Some(c), None) => is_cjk_char(c),
+        (Some(c), None) => {
+            is_cjk_char(c)
+                || (tokenizer.id() == "o200k_base:bvocab-fallback"
+                    && !c.is_ascii()
+                    && c.is_alphanumeric())
+        }
         _ => false,
     }
 }
 
-/// Whether a character is in a CJK script range (Hiragana,
-/// Katakana, Han ideographs incl. extensions and compatibility).
+/// Whether a character is in a CJK or Hangul script range (Hiragana,
+/// Katakana, Han ideographs incl. extensions and compatibility, and
+/// Hangul syllables).
 fn is_cjk_char(c: char) -> bool {
     matches!(c,
         '\u{3040}'..='\u{30FF}'
         | '\u{3400}'..='\u{4DBF}'
         | '\u{4E00}'..='\u{9FFF}'
+        | '\u{AC00}'..='\u{D7AF}'
         | '\u{F900}'..='\u{FAFF}')
+}
+
+fn fallback_content_units(text: &str) -> std::collections::HashSet<String> {
+    let mut units = std::collections::HashSet::new();
+    let mut word = String::new();
+    let flush = |w: &mut String, out: &mut std::collections::HashSet<String>| {
+        if !w.is_empty() {
+            if w.chars().count() >= 2 && !FUNCTION_WORDS.contains(&w.as_str()) {
+                out.insert(std::mem::take(w));
+            } else {
+                w.clear();
+            }
+        }
+    };
+    for c in text.chars() {
+        if is_cjk_char(c) {
+            flush(&mut word, &mut units);
+            let mut buf = [0u8; 4];
+            let s: &str = c.encode_utf8(&mut buf);
+            if !JA_FUNCTION_TOKENS.contains(&s) {
+                units.insert(s.to_string());
+            }
+        } else if c.is_alphanumeric() {
+            for lc in c.to_lowercase() {
+                word.push(lc);
+            }
+        } else {
+            flush(&mut word, &mut units);
+        }
+    }
+    flush(&mut word, &mut units);
+    units
+}
+
+fn count_fallback_shared_content_units(fact_text: &str, query_text: &str) -> usize {
+    let fact_units = fallback_content_units(fact_text);
+    let query_units = fallback_content_units(query_text);
+    fact_units.intersection(&query_units).count()
 }
 
 /// The subset of query tokens that are content tokens (see
@@ -439,9 +484,17 @@ pub fn gate_evidence<T: Tokenizer>(
             contains_sequence(query_tokens, seq)
                 && tokenizer.decode(seq).chars().count() >= 2
         });
+    let shared_content = if tokenizer.id() == "o200k_base:bvocab-fallback" {
+        let fact_text = tokenizer.decode(&fact.block.tokens);
+        shared
+            .len()
+            .min(count_fallback_shared_content_units(&fact_text, &query_text))
+    } else {
+        shared.len()
+    };
     GateEvidence {
         content_score: total * kind_weight(fact.kind),
-        shared_content: shared.len(),
+        shared_content,
         entity_shared,
         predicate_applicable,
         predicate_word_shared,
@@ -475,7 +528,12 @@ fn drop_short_tokens<T: Tokenizer>(tokenizer: &T, query_tokens: &[TokenId]) -> V
             let mut chars = word.chars();
             match (chars.next(), chars.next()) {
                 (Some(_), Some(_)) => true,
-                (Some(c), None) => is_cjk_char(c),
+                (Some(c), None) => {
+                    is_cjk_char(c)
+                        || (tokenizer.id() == "o200k_base:bvocab-fallback"
+                            && !c.is_ascii()
+                            && c.is_alphanumeric())
+                }
                 _ => false,
             }
         })
@@ -2459,6 +2517,7 @@ mod tests {
         assert_eq!(store_scale_ramp(291731), 1.0);
     }
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn typed_evidence_veto_reads_best_evidence_not_seed_tail() {
         // Cycle 36 (SPEC §12.36): short relation-typed evidence
@@ -2624,6 +2683,7 @@ mod tests {
                 "subject rescoring must raise the name-matching tail fact");
     }
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn drop_short_tokens_keeps_content_and_cjk() {
         // Cycle 62: the code-shaped seed filter drops

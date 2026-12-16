@@ -9,11 +9,14 @@ use babelea::fact::fnv1a;
 use babelea::index::Index;
 use babelea::ingest::ingest;
 use babelea::store::Store;
-use babelea::tokenizer::bvocab::{
-    BvocabCodec, BvocabError, BvocabView, PreTokenizerMode, BVOCAB_MAGIC,
-};
-use babelea::tokenizer::{O200kTokenizer, PluggableBpeTokenizer, Tokenizer, O200K_DELIMITER};
+#[cfg(feature = "tiktoken")]
+use babelea::tokenizer::bvocab::BVOCAB_MAGIC;
+use babelea::tokenizer::bvocab::{BvocabCodec, BvocabError, BvocabView, PreTokenizerMode};
+#[cfg(feature = "tiktoken")]
+use babelea::tokenizer::{O200kTokenizer, PluggableBpeTokenizer, O200K_DELIMITER};
+use babelea::tokenizer::Tokenizer;
 
+#[cfg(feature = "tiktoken")]
 fn extract_o200k_rank_entries() -> Vec<(Vec<u8>, u32)> {
     let bpe = tiktoken_rs::o200k_base().expect("load o200k_base");
     let all_ranks: Vec<u32> = (0u32..199_998u32).collect();
@@ -26,6 +29,7 @@ fn extract_o200k_rank_entries() -> Vec<(Vec<u8>, u32)> {
     entries
 }
 
+#[cfg(feature = "tiktoken")]
 fn extract_cl100k_rank_entries() -> Vec<(Vec<u8>, u32)> {
     let bpe = tiktoken_rs::cl100k_base().expect("load cl100k_base");
     let all_ranks: Vec<u32> = (0u32..100_256u32).collect();
@@ -61,6 +65,7 @@ fn compile_single_fact_pack<T: Tokenizer>(tok: &T, fact: &str) -> Bpack {
     Bpack::from_bytes(bytes).expect("valid compiled .bpack")
 }
 
+#[cfg(feature = "tiktoken")]
 #[test]
 fn bvocab_o200k_exact_encode_and_decode_parity_across_ascii_japanese_code_and_numbers() {
     let entries = extract_o200k_rank_entries();
@@ -158,24 +163,27 @@ fn bvocab_o200k_exact_encode_and_decode_parity_across_ascii_japanese_code_and_nu
 
 #[test]
 fn bvocab_cl100k_mode_parity_and_sparse_high_ranks_and_corruption_guards() {
-    let cl_entries = extract_cl100k_rank_entries();
-    let cl_ref = PluggableBpeTokenizer::cl100k_base().unwrap();
-    let cl_codec = BvocabCodec::from_rank_entries(&cl_entries, cl_ref.delimiter())
-        .with_id("cl100k_base:bvocab-1")
-        .with_pre_tokenizer(PreTokenizerMode::Cl100k);
-    assert_eq!(cl_codec.id(), "cl100k_base:bvocab-1");
-    let cl_bytes = cl_codec.to_bvocab_bytes();
-    let cl_view = BvocabView::from_bytes(&cl_bytes).unwrap();
+    #[cfg(feature = "tiktoken")]
+    {
+        let cl_entries = extract_cl100k_rank_entries();
+        let cl_ref = PluggableBpeTokenizer::cl100k_base().unwrap();
+        let cl_codec = BvocabCodec::from_rank_entries(&cl_entries, cl_ref.delimiter())
+            .with_id("cl100k_base:bvocab-1")
+            .with_pre_tokenizer(PreTokenizerMode::Cl100k);
+        assert_eq!(cl_codec.id(), "cl100k_base:bvocab-1");
+        let cl_bytes = cl_codec.to_bvocab_bytes();
+        let cl_view = BvocabView::from_bytes(&cl_bytes).unwrap();
 
-    for sample in [
-        "Babelea cl100k_base parity check: 2026-12-16!",
-        "日本語とEnglishの混在コード: fn main() { println!(\"1234567\"); }\n",
-        "We're verifying contractions: don't, I'll, they've, it's.",
-    ] {
-        let expected = cl_ref.encode_text(sample);
-        assert_eq!(cl_codec.encode_text(sample), expected, "cl100k mismatch on {sample:?}");
-        assert_eq!(cl_view.encode_text(sample), expected);
-        assert_eq!(cl_view.decode_tokens(&expected), sample);
+        for sample in [
+            "Babelea cl100k_base parity check: 2026-12-16!",
+            "日本語とEnglishの混在コード: fn main() { println!(\"1234567\"); }\n",
+            "We're verifying contractions: don't, I'll, they've, it's.",
+        ] {
+            let expected = cl_ref.encode_text(sample);
+            assert_eq!(cl_codec.encode_text(sample), expected, "cl100k mismatch on {sample:?}");
+            assert_eq!(cl_view.encode_text(sample), expected);
+            assert_eq!(cl_view.decode_tokens(&expected), sample);
+        }
     }
 
     let mut sparse_entries: Vec<(Vec<u8>, u32)> =

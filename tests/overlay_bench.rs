@@ -417,6 +417,7 @@ fn mcp_dedup_query_and_neveremem_ingest_inject_decay_end_to_end() {
     let _ = std::fs::remove_dir_all(&mem_repo);
 }
 
+#[cfg(feature = "tiktoken")]
 #[test]
 fn v050_cross_script_phonetics_3hop_possessive_u4_and_mcp_reason_end_to_end() {
     let tok = O200kTokenizer::try_new().expect("o200k tokenizer");

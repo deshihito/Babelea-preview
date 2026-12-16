@@ -455,10 +455,11 @@ fn issue_22_3hop_conformal_dp_latency_under_2_milliseconds() {
 // Sub-Issue #23: Modal Submodular Packer & 40-Bit Bloom Skeleton Integration Tests
 // ============================================================================
 
+#[cfg(feature = "tiktoken")]
+use babelea::repack::modal_packer::{classify_query_modality, pack_for_query, TypedVerbatimSkeleton};
 use babelea::repack::modal_packer::{
-    classify_query_modality, compute_content_bloom40_mask, default_o200k_tokenizer, pack_for_query,
-    pack_modal_submodular, ModalCandidate, ModalPackerConfig, QueryModality,
-    TypedVerbatimSkeleton, BLOOM40_MASK,
+    compute_content_bloom40_mask, default_o200k_tokenizer, pack_modal_submodular, ModalCandidate,
+    ModalPackerConfig, QueryModality, BLOOM40_MASK,
 };
 
 fn build_128_modal_candidates() -> Vec<ModalCandidate> {
@@ -534,6 +535,7 @@ fn build_128_modal_candidates() -> Vec<ModalCandidate> {
     out
 }
 
+#[cfg(feature = "tiktoken")]
 #[test]
 fn issue_23_modality_routing_diff_pairs_and_skeleton_budgets_100_250_500() {
     let candidates = build_128_modal_candidates();

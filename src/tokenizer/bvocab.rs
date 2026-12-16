@@ -2079,7 +2079,7 @@ fn match_o200k_a_plus_b_star(text: &str, start: usize) -> Option<usize> {
 }
 
 /// Advance one exact `o200k_base` regex match from `pos` (`pos < text.len()`).
-fn next_o200k_piece_end(text: &str, pos: usize) -> usize {
+pub(crate) fn next_o200k_piece_end(text: &str, pos: usize) -> usize {
     let bytes = text.as_bytes();
     let (_, clen0, cat0) = char_and_cat_at(text, pos).expect("pos < text.len()");
 

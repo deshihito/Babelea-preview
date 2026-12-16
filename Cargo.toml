@@ -19,5 +19,9 @@ exclude = [
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+default = []
+tiktoken = ["dep:tiktoken-rs"]
+
 [dependencies]
-tiktoken-rs = "0.7"
+tiktoken-rs = { version = "0.7", optional = true }

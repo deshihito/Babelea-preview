@@ -1387,6 +1387,7 @@ mod tests {
     }
 
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn issue_82_stigmergic_wave1_blocks_attr_trap_u4_trap_and_weak_single_word_boost() {
         let tok = O200kTokenizer::new();

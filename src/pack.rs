@@ -2405,6 +2405,58 @@ mod tests {
         let p2 = pack(&store, &index, &tok, &q2, &scored2, &PackConfig::default());
         assert_eq!(p2.facts.len(), 1);
     }
+
+    #[test]
+    fn gate_matches_hangul_and_cyrillic_exact_queries_o200k() {
+        use crate::tokenizer::O200kTokenizer;
+        let tok = O200kTokenizer::new();
+        let mut store = Store::new();
+        let mut index = Index::new();
+        for i in 0..20 {
+            ingest(
+                &mut store,
+                &mut index,
+                &SentenceAtomizer,
+                &tok,
+                &format!("background record {i} describes unrelated archival metadata {i}."),
+                "filler",
+                0,
+            );
+        }
+        ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            "서울은 대한민국의 수도입니다.",
+            "korean",
+            0,
+        );
+        ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            "Москва является столицей России.",
+            "russian",
+            0,
+        );
+        let q_ko = tok.encode_text("대한민국의 수도");
+        let s_ko = retrieve(&index, &store, &q_ko, 16);
+        let p_ko = pack(&store, &index, &tok, &q_ko, &s_ko, &PackConfig::default());
+        assert!(
+            !p_ko.facts.is_empty(),
+            "Hangul exact match query must not return empty pack"
+        );
+
+        let q_ru = tok.encode_text("столицей России");
+        let s_ru = retrieve(&index, &store, &q_ru, 16);
+        let p_ru = pack(&store, &index, &tok, &q_ru, &s_ru, &PackConfig::default());
+        assert!(
+            !p_ru.facts.is_empty(),
+            "Cyrillic exact match query must not return empty pack"
+        );
+    }
     #[test]
     fn gate_japanese_howto_blocked_relevant_passes_o200k() {
         // Japanese gate calibration (SPEC §11.7): with predicate

@@ -1191,6 +1191,7 @@ fn phase3_l0_to_l1_fast_flush_and_size_tiered_merge_keep_large_l2_base_untouched
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "tiktoken")]
 #[test]
 fn phase3_shard_bloom_pruning_and_shared_theta_multi_shard_wand_global_idf_parity() {
     use babelea::overlay::OverlayEngine;

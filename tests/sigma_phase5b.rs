@@ -550,6 +550,7 @@ fn issue_17_unicode_script_ngrams_fix_3byte_utf8_bias_across_cjk_thai_arabic_dev
     }
 }
 
+#[cfg(feature = "tiktoken")]
 #[test]
 fn issue_17_fertility_normalized_selector_eliminates_bias_and_strictly_obeys_budget_100_to_500() {
     use babelea::reasoning::fertility_norm::{
