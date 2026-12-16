@@ -589,6 +589,15 @@ impl Drop for Backing {
 /// Atomically write `bytes` to `path` via a unique same-directory temp file,
 /// `sync_all()`, and `rename`, preserving existing `mmap`ped inodes (avoiding
 /// `SIGBUS` / torn reads in concurrent readers).
+/// Atomically persist pre-serialized `.bpack` bytes to `path` via a unique
+/// same-directory temporary file, `sync_all()`, and `rename`.
+///
+/// Preserves existing `mmap`ped inodes so concurrent readers never observe
+/// truncated or torn `.bpack` files.
+pub fn write_bpack_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_bytes(path, bytes)
+}
+
 pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -753,9 +762,17 @@ pub(crate) fn mmap_readonly(path: &Path) -> io::Result<Backing> {
     Ok(Backing::Mmap { ptr, len })
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn mmap_readonly(path: &Path) -> io::Result<Backing> {
     Ok(Backing::Owned(std::fs::read(path)?))
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn mmap_readonly(_path: &Path) -> io::Result<Backing> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "filesystem mmap is not available on wasm32-unknown-unknown; use PagedBpackEdgeView or Bpack::from_bytes",
+    ))
 }
 
 /// Options controlling `.bpack` compilation.
@@ -942,13 +959,13 @@ fn compute_v1_checksum(buf: &[u8]) -> u64 {
 
 /// $O(1)$ `.bpack` v2 header + file-size + section-directory checksum (`< 1 µs` on `mmap` open,
 /// touching only the first 4 KiB page regardless of total `.bpack` size).
-fn compute_v2_header_checksum(buf: &[u8], dir_end: usize) -> u64 {
+fn compute_v2_header_checksum_with_total_len(buf: &[u8], dir_end: usize, total_len: usize) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in &buf[0..48] {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    for &byte in &(buf.len() as u64).to_le_bytes() {
+    for &byte in &(total_len as u64).to_le_bytes() {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -957,6 +974,10 @@ fn compute_v2_header_checksum(buf: &[u8], dir_end: usize) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+fn compute_v2_header_checksum(buf: &[u8], dir_end: usize) -> u64 {
+    compute_v2_header_checksum_with_total_len(buf, dir_end, buf.len())
 }
 
 /// Full-payload FNV-1a stored in `BpackHeader::pad` for `.bpack` v2 (`verify_integrity()`).
@@ -2438,23 +2459,28 @@ impl Bpack {
     }
 
     /// O(log N) binary search over `TAG_FACT_META` (sorted ascending by `fact_id_hash`).
-    /// Returns `true` if `fact_id` is present in this shard (live, tombstoned, or superseded).
+    /// Returns the dense fact index if `fact_id` is present in this shard.
     #[inline]
-    pub fn contains_fact_id(&self, fact_id: FactId) -> bool {
+    pub fn find_dense_id(&self, fact_id: FactId) -> Option<u32> {
         let mut lo = 0u32;
         let mut hi = self.header.num_facts;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let Some(meta) = self.fact_meta_v2(mid) else {
-                return false;
-            };
+            let meta = self.fact_meta_v2(mid)?;
             match meta.fact_id_hash.cmp(&fact_id) {
-                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Equal => return Some(mid),
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
             }
         }
-        false
+        None
+    }
+
+    /// O(log N) binary search over `TAG_FACT_META` (sorted ascending by `fact_id_hash`).
+    /// Returns `true` if `fact_id` is present in this shard (live, tombstoned, or superseded).
+    #[inline]
+    pub fn contains_fact_id(&self, fact_id: FactId) -> bool {
+        self.find_dense_id(fact_id).is_some()
     }
 
     /// O(1) lookup of a fact's fixed metadata by dense id (legacy `FactMeta` API view).
@@ -5288,6 +5314,20 @@ pub fn merge_bpacks_partitioned_with_tokenizer<T: Tokenizer>(
 // ============================================================================
 
 const BSRC_MAGIC: [u8; 8] = *b"BSRC\x00\x01\x00\x00";
+
+/// Decode `.bsrc` file bytes into raw UTF-8 source payload bytes.
+///
+/// Accepts both canonical `BsrcStore` files (prefixed with `BSRC\x00\x01\x00\x00`,
+/// validated via [`BsrcStore::from_bytes`]) and raw headerless source text files for
+/// backward compatibility. Shared by CLI `verify-proof` and MCP `sigma_rpc` so both
+/// hash identical page bytes.
+pub fn decode_bsrc_payload_bytes(raw_bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    if raw_bytes.len() >= BSRC_MAGIC.len() && raw_bytes[..8] == BSRC_MAGIC {
+        let store = BsrcStore::from_bytes(raw_bytes)?;
+        return Ok(store.as_str().as_bytes().to_vec());
+    }
+    Ok(raw_bytes)
+}
 const BSRC_HEADER_LEN: usize = 24;
 
 /// Zero-copy `mmap`-backed verbatim source text store (`.bsrc` sidecar).
@@ -5447,6 +5487,285 @@ impl Bpack {
             used += cost;
         }
         out
+    }
+}
+
+
+/// Filesystem-independent 4KiB paged `.bpack` edge view for `wasm32-unknown-unknown`,
+/// browsers, and Cloudflare Workers (Phase 14, Sub-Issue #95).
+///
+/// Opens a remote or virtual `.bpack` artifact via [`crate::tokenizer::paged_backing::PagedCacheBacking`]
+/// using $O(1)$ header + section directory verification without downloading untouched payload
+/// pages, enforcing the `< 300 KB` resident cache budget (`48 x 4 KiB = 192 KiB` default) and
+/// per-page FNV-1a integrity verification on every fetched page.
+pub struct PagedBpackEdgeView<F: crate::tokenizer::paged_backing::PageFetcher> {
+    backing: crate::tokenizer::paged_backing::PagedCacheBacking<F>,
+    header: BpackHeader,
+    sections: HashMap<u32, (usize, usize)>,
+}
+
+impl<F: crate::tokenizer::paged_backing::PageFetcher> PagedBpackEdgeView<F> {
+    /// Open a `.bpack` (v1 or v2) over an existing [`crate::tokenizer::paged_backing::PagedCacheBacking`],
+    /// fetching only the 64-byte header and section directory (typically 1 single 4KiB page).
+    pub fn open(
+        backing: crate::tokenizer::paged_backing::PagedCacheBacking<F>,
+    ) -> io::Result<Self> {
+        let total_len = backing.total_len();
+        if total_len < 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated .bpack header",
+            ));
+        }
+        let hdr_bytes = backing.read_range(0, 64)?;
+        let header = parse_header(&hdr_bytes)?;
+
+        let dir_end = (header.num_sections as usize)
+            .checked_mul(24)
+            .and_then(|n| n.checked_add(64))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "section directory overflow")
+            })?;
+        if dir_end > total_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated section directory",
+            ));
+        }
+
+        let dir_buf = backing.read_range(0, dir_end)?;
+        if header.version >= BPACK_VERSION {
+            let expected_hdr_crc = compute_v2_header_checksum_with_total_len(&dir_buf, dir_end, total_len);
+            if header.checksum != expected_hdr_crc {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupted .bpack v2 header/directory checksum",
+                ));
+            }
+        }
+
+        let mut sections = HashMap::with_capacity(header.num_sections as usize);
+        for i in 0..(header.num_sections as usize) {
+            let base = 64 + i * 24;
+            let tag = read_u32_le(&dir_buf, base);
+            let raw_off = read_u64_le(&dir_buf, base + 8);
+            let raw_len = read_u64_le(&dir_buf, base + 16);
+            let off = usize::try_from(raw_off).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("section {tag} offset overflow"),
+                )
+            })?;
+            let len = usize::try_from(raw_len).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("section {tag} length overflow"),
+                )
+            })?;
+            if off.checked_add(len).is_none_or(|end| end > total_len) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("section {tag} out of bounds"),
+                ));
+            }
+            sections.insert(tag, (off, len));
+        }
+
+        Ok(Self {
+            backing,
+            header,
+            sections,
+        })
+    }
+
+    /// Convenience constructor enforcing the `< 300 KB` `wasm32` resident cache budget
+    /// (`DEFAULT_WASM32_CACHE_PAGES = 48` pages = `192 KiB`) with per-4KiB-page FNV-1a verification.
+    pub fn open_with_wasm32_budget(
+        fetcher: F,
+        expected_page_hashes: Vec<u64>,
+    ) -> io::Result<Self> {
+        let backing = crate::tokenizer::paged_backing::PagedCacheBacking::with_wasm32_budget(
+            fetcher,
+            expected_page_hashes,
+        )?;
+        Self::open(backing)
+    }
+
+    /// Parsed `.bpack` header.
+    #[inline]
+    pub fn header(&self) -> &BpackHeader {
+        &self.header
+    }
+
+    /// Total number of facts indexed in this `.bpack`.
+    #[inline]
+    pub fn num_facts(&self) -> u32 {
+        self.header.num_facts
+    }
+
+    /// Whether the token arena uses 3-byte `u24` packed token IDs.
+    #[inline]
+    pub fn is_u24_arena(&self) -> bool {
+        (self.header.flags & BPACK_FLAG_ARENA_U24) != 0
+    }
+
+    /// Borrow the underlying [`crate::tokenizer::paged_backing::PagedCacheBacking`].
+    #[inline]
+    pub fn backing(&self) -> &crate::tokenizer::paged_backing::PagedCacheBacking<F> {
+        &self.backing
+    }
+
+    /// Mutably borrow the underlying [`crate::tokenizer::paged_backing::PagedCacheBacking`].
+    #[inline]
+    pub fn backing_mut(&mut self) -> &mut crate::tokenizer::paged_backing::PagedCacheBacking<F> {
+        &mut self.backing
+    }
+
+    /// Current resident 4KiB page cache footprint in bytes.
+    #[inline]
+    pub fn resident_cache_bytes(&self) -> usize {
+        self.backing.resident_cache_bytes()
+    }
+
+    /// Cumulative number of physical 4KiB pages fetched so far.
+    #[inline]
+    pub fn pages_fetched(&self) -> usize {
+        self.backing.pages_fetched()
+    }
+
+    /// On-demand 4KiB paged lookup of a fact's `FactMetaV2` record by dense ID.
+    pub fn fact_meta_v2(&self, dense_id: u32) -> io::Result<Option<FactMetaV2>> {
+        if dense_id >= self.header.num_facts {
+            return Ok(None);
+        }
+        let Some(&(sec_off, sec_len)) = self.sections.get(&TAG_FACT_META) else {
+            return Ok(None);
+        };
+        if self.header.version >= BPACK_VERSION {
+            let Some(rel) = (dense_id as usize).checked_mul(64) else {
+                return Ok(None);
+            };
+            if rel.checked_add(64).is_none_or(|end| end > sec_len) {
+                return Ok(None);
+            }
+            let bytes = self.backing.read_range(sec_off + rel, 64)?;
+            Ok(Some(decode_fact_meta_v2(&bytes)))
+        } else {
+            let Some(rel) = (dense_id as usize).checked_mul(56) else {
+                return Ok(None);
+            };
+            if rel.checked_add(56).is_none_or(|end| end > sec_len) {
+                return Ok(None);
+            }
+            let bytes = self.backing.read_range(sec_off + rel, 56)?;
+            let m = decode_fact_meta_v1(&bytes);
+            let span_len = m.span_end.saturating_sub(m.span_start).min(U24_MAX) as u64;
+            Ok(Some(FactMetaV2 {
+                fact_id_hash: m.fact_id_hash,
+                facet_mask: m.facet_mask,
+                block_off_lo: m.block_off,
+                block_off_hi: 0,
+                block_len: m.block_len,
+                kind_flags: m.kind_flags,
+                title_len: m.title_len,
+                source_pack_id: m.source_pack_id as u32,
+                valid_from: m.valid_from,
+                valid_to: m.valid_to,
+                recorded_at: m.recorded_at,
+                title_off: m.title_off,
+                span_start: m.span_start as u64,
+                content_bloom_and_span_len: span_len,
+            }))
+        }
+    }
+
+    /// On-demand $O(\log N)$ binary search over `TAG_FACT_META`, fetching only the 4KiB pages
+    /// touched along the search path.
+    pub fn contains_fact_id(&self, fact_id: FactId) -> io::Result<bool> {
+        let mut lo = 0u32;
+        let mut hi = self.header.num_facts;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some(meta) = self.fact_meta_v2(mid)? else {
+                return Ok(false);
+            };
+            match meta.fact_id_hash.cmp(&fact_id) {
+                std::cmp::Ordering::Equal => return Ok(true),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        Ok(false)
+    }
+
+    /// On-demand 4KiB paged read of a fact's BPE token sequence (`u24` or `u32` `TokenArena`).
+    /// Returns `Ok(true)` if the fact existed and its tokens were populated into `out`.
+    pub fn fact_tokens_into(&self, dense_id: u32, out: &mut Vec<TokenId>) -> io::Result<bool> {
+        out.clear();
+        let Some(meta) = self.fact_meta_v2(dense_id)? else {
+            return Ok(false);
+        };
+        let Some(&(arena_off, arena_len)) = self.sections.get(&TAG_TOKEN_ARENA) else {
+            return Ok(false);
+        };
+        let count = meta.block_len as usize;
+        if count == 0 {
+            return Ok(true);
+        }
+        let Ok(off_elems) = usize::try_from(meta.block_offset()) else {
+            return Ok(false);
+        };
+
+        if self.is_u24_arena() {
+            let Some(start) = off_elems.checked_mul(3) else {
+                return Ok(false);
+            };
+            let Some(byte_len) = count.checked_mul(3) else {
+                return Ok(false);
+            };
+            if start.checked_add(byte_len).is_none_or(|end| end > arena_len) {
+                return Ok(false);
+            }
+            let raw = self.backing.read_range(arena_off + start, byte_len)?;
+            out.reserve(count);
+            for chunk in raw.chunks_exact(3) {
+                out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]));
+            }
+        } else {
+            let Some(start) = off_elems.checked_mul(4) else {
+                return Ok(false);
+            };
+            let Some(byte_len) = count.checked_mul(4) else {
+                return Ok(false);
+            };
+            if start.checked_add(byte_len).is_none_or(|end| end > arena_len) {
+                return Ok(false);
+            }
+            let raw = self.backing.read_range(arena_off + start, byte_len)?;
+            out.reserve(count);
+            for chunk in raw.chunks_exact(4) {
+                out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+        Ok(true)
+    }
+
+    /// On-demand 4KiB paged check of the 8KiB `TAG_SHARD_BLOOM` filter (at most 2-3 pages)
+    /// to prune non-matching shards before fetching any postings or token arena pages.
+    pub fn bloom_might_match_tokens(&self, query_tokens: &[TokenId]) -> io::Result<bool> {
+        if self.header.num_facts == 0 {
+            return Ok(false);
+        }
+        let Some(&(sec_off, sec_len)) = self.sections.get(&TAG_SHARD_BLOOM) else {
+            return Ok(true);
+        };
+        if sec_len < SHARD_BLOOM_BYTES {
+            return Ok(true);
+        }
+        let bloom = self.backing.read_range(sec_off, SHARD_BLOOM_BYTES)?;
+        Ok(query_tokens
+            .iter()
+            .any(|&t| shard_bloom_test(&bloom, 1, t as u64)))
     }
 }
 

@@ -23,7 +23,9 @@ use crate::code::muc_trace::{
 };
 use crate::code::unsat_engine::{difference_var_key, DifferenceConstraint};
 use crate::code::{CallEdge, CodeFacts, Symbol};
+use crate::bpack::Bpack;
 use crate::fact::Day;
+use crate::federated::epistemic_diff::{is_bpack_fact_live, json_escape};
 use crate::tokenizer::{O200kTokenizer, Tokenizer};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -274,6 +276,79 @@ impl HypotheticalChange {
             added_spec_atoms,
         }
     }
+
+    /// Parse a CLI `--change <expr|signature>` string into a [`HypotheticalChange`].
+    ///
+    /// Supported forms:
+    /// - Explicit signature prefix: `sig:<symbol>=<new_sig>` or `signature:<symbol>=<new_sig>`
+    /// - Arrow signature form: `<symbol> => <new_sig>`
+    /// - Direct function/method signature: `pub fn foo(x: i32) -> bool`, `fn foo(...)`, `def foo(...):`
+    /// - Otherwise treated as a specification / constraint statement (`MutateSpecValue`).
+    pub fn parse_cli_change(hypothetical_dense_id: u32, raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("sig:")
+            .or_else(|| trimmed.strip_prefix("signature:"))
+        {
+            if let Some((sym, new_sig)) = rest.split_once('=') {
+                let s = sym.trim();
+                let ns = new_sig.trim();
+                if !s.is_empty() && !ns.is_empty() {
+                    return Self::mutate_symbol_signature(s, ns);
+                }
+            }
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once("=>") {
+            let s = lhs.trim();
+            let ns = rhs.trim();
+            if !s.is_empty() && !ns.is_empty() && (ns.contains('(') || ns.contains("fn ")) {
+                return Self::mutate_symbol_signature(s, ns);
+            }
+        }
+        if let Some(sym) = extract_signature_symbol_name(trimmed) {
+            return Self::mutate_symbol_signature(sym, trimmed);
+        }
+        Self::mutate_spec_statement(hypothetical_dense_id, trimmed)
+    }
+}
+
+fn extract_signature_symbol_name(sig: &str) -> Option<String> {
+    let trimmed = sig.trim();
+    if !trimmed.contains('(') {
+        return None;
+    }
+    for kw in ["fn ", "def "] {
+        if let Some(pos) = trimmed.find(kw) {
+            let prefix = trimmed[..pos].trim();
+            // Only accept valid declaration prefixes (empty, pub, async, unsafe, const, extern, etc.)
+            let prefix_ok = prefix.is_empty()
+                || prefix.split_whitespace().all(|tok| {
+                    matches!(
+                        tok,
+                        "pub"
+                            | "pub(crate)"
+                            | "pub(super)"
+                            | "async"
+                            | "unsafe"
+                            | "const"
+                            | "extern"
+                            | r#""C""#
+                    )
+                });
+            if !prefix_ok {
+                continue;
+            }
+            let after = trimmed[pos + kw.len()..].trim_start();
+            let end = after
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':')
+                .unwrap_or(after.len());
+            let name = &after[..end];
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Execution parameters for [`analyze_counterfactual_what_if`].
@@ -351,6 +426,185 @@ pub struct BlastRadiusReport {
     pub elapsed_micros: u64,
 }
 
+impl BlastRadiusReport {
+    /// Returns `true` if the counterfactual change triggered any MUC contradiction.
+    pub fn has_violations(&self) -> bool {
+        !self.violated_mucs.is_empty()
+    }
+
+    /// Deterministic CLI-ready Markdown rendering of the counterfactual blast-radius report.
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Counterfactual What-If Report\n\n");
+        out.push_str(&format!(
+            "- Summary: violated_mucs={}, violated_specs={}, affected_symbols={}, affected_decisions={}, signature_breaking={}, summary_tokens={}/{}, elapsed_us={}\n\n",
+            self.violated_mucs.len(),
+            self.violated_spec_spans.len(),
+            self.affected_symbols.len(),
+            self.affected_decisions.len(),
+            self.signature_breaking_change,
+            self.summary_tokens,
+            self.budget_tokens,
+            self.elapsed_micros,
+        ));
+
+        out.push_str("## ViolatedMUCs\n");
+        if self.violated_mucs.is_empty() {
+            out.push_str("- (none)\n");
+        } else {
+            for m in &self.violated_mucs {
+                out.push_str(&format!(
+                    "- {} (kind={:?}, verified_minimal={})\n",
+                    m.format_trace(),
+                    m.kind,
+                    m.verified_minimal,
+                ));
+            }
+        }
+        out.push('\n');
+
+        out.push_str("## ViolatedSpecSpans\n");
+        if self.violated_spec_spans.is_empty() {
+            out.push_str("- (none)\n");
+        } else {
+            for s in &self.violated_spec_spans {
+                out.push_str(&format!(
+                    "- [#s{}] {} ({}..{}) {}: {}\n",
+                    s.dense_id,
+                    s.doc_title,
+                    s.byte_span.0,
+                    s.byte_span.1,
+                    s.muc_trace,
+                    s.verbatim_text,
+                ));
+            }
+        }
+        out.push('\n');
+
+        out.push_str("## AffectedSymbols\n");
+        if self.affected_symbols.is_empty() {
+            out.push_str("- (none)\n");
+        } else {
+            for sym in &self.affected_symbols {
+                out.push_str(&format!(
+                    "- [hop={}{}] {} ({}:{}) `{}`\n",
+                    sym.hop_distance,
+                    if sym.is_test { ", test" } else { "" },
+                    sym.qualified,
+                    sym.file,
+                    sym.line,
+                    sym.signature,
+                ));
+            }
+        }
+        out.push('\n');
+
+        out.push_str("## AffectedDecisions\n");
+        if self.affected_decisions.is_empty() {
+            out.push_str("- (none)\n");
+        } else {
+            for d in &self.affected_decisions {
+                out.push_str(&format!(
+                    "- [{}/{} day={}] {}\n",
+                    d.session_id, d.turn_id, d.day, d.verbatim_text,
+                ));
+            }
+        }
+        out.push('\n');
+
+        out.push_str("## PackedImpactSummary\n");
+        out.push_str(&self.packed_impact_summary);
+        if !self.packed_impact_summary.ends_with('\n') {
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Deterministic zero-dependency JSON serialization of the blast-radius report.
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        out.push_str(&format!(
+            "\"has_violations\":{},\"signature_breaking_change\":{},\"summary_tokens\":{},\"budget_tokens\":{},\"elapsed_micros\":{},",
+            self.has_violations(),
+            self.signature_breaking_change,
+            self.summary_tokens,
+            self.budget_tokens,
+            self.elapsed_micros,
+        ));
+
+        out.push_str("\"violated_mucs\":[");
+        for (idx, m) in self.violated_mucs.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let ids: Vec<String> = m.dense_ids.iter().map(|d| d.to_string()).collect();
+            out.push_str(&format!(
+                "{{\"dense_ids\":[{}],\"trace\":\"{}\",\"kind\":\"{}\",\"verified_minimal\":{}}}",
+                ids.join(","),
+                json_escape(&m.format_trace()),
+                json_escape(&format!("{:?}", m.kind)),
+                m.verified_minimal,
+            ));
+        }
+        out.push_str("],");
+
+        out.push_str("\"violated_spec_spans\":[");
+        for (idx, s) in self.violated_spec_spans.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"dense_id\":{},\"doc_title\":\"{}\",\"byte_span\":[{},{}],\"muc_trace\":\"{}\",\"verbatim_text\":\"{}\"}}",
+                s.dense_id,
+                json_escape(&s.doc_title),
+                s.byte_span.0,
+                s.byte_span.1,
+                json_escape(&s.muc_trace),
+                json_escape(&s.verbatim_text),
+            ));
+        }
+        out.push_str("],");
+
+        out.push_str("\"affected_symbols\":[");
+        for (idx, sym) in self.affected_symbols.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"qualified\":\"{}\",\"file\":\"{}\",\"line\":{},\"signature\":\"{}\",\"hop_distance\":{},\"is_test\":{}}}",
+                json_escape(&sym.qualified),
+                json_escape(&sym.file),
+                sym.line,
+                json_escape(&sym.signature),
+                sym.hop_distance,
+                sym.is_test,
+            ));
+        }
+        out.push_str("],");
+
+        out.push_str("\"affected_decisions\":[");
+        for (idx, d) in self.affected_decisions.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"session_id\":\"{}\",\"turn_id\":\"{}\",\"day\":{},\"verbatim_text\":\"{}\"}}",
+                json_escape(&d.session_id),
+                json_escape(&d.turn_id),
+                d.day,
+                json_escape(&d.verbatim_text),
+            ));
+        }
+        out.push_str("],");
+
+        out.push_str(&format!(
+            "\"packed_impact_summary\":\"{}\"}}",
+            json_escape(&self.packed_impact_summary)
+        ));
+        out
+    }
+}
+
 #[derive(Clone, Debug)]
 struct IndexedDecision {
     record: DecisionMemoryRecord,
@@ -382,6 +636,8 @@ pub struct CounterfactualWorkspace {
     all_atoms: Vec<TypedConstraintAtom>,
     all_diffs: Vec<DifferenceConstraint>,
     decisions: Vec<IndexedDecision>,
+    dropped_symbols: usize,
+    relevant_subgraph_truncated: bool,
 }
 
 impl Default for CounterfactualWorkspace {
@@ -407,11 +663,411 @@ impl CounterfactualWorkspace {
             all_atoms: Vec::new(),
             all_diffs: Vec::new(),
             decisions: Vec::new(),
+            dropped_symbols: 0,
+            relevant_subgraph_truncated: false,
         }
     }
 
     pub fn symbol_count(&self) -> usize {
         self.symbols.len()
+    }
+
+    /// Number of symbols discovered during workspace construction that could not fit in the
+    /// 512-symbol bit-parallel graph.
+    pub fn dropped_symbol_count(&self) -> usize {
+        self.dropped_symbols
+    }
+
+    /// Returns `true` when the target-relevant symbol subgraph exceeded the 512-symbol bitset
+    /// capacity and could not be represented completely.
+    pub fn is_relevant_subgraph_truncated(&self) -> bool {
+        self.relevant_subgraph_truncated
+    }
+
+    /// Build a read-only [`CounterfactualWorkspace`] from an opened `.bpack` snapshot.
+    ///
+    /// Reconstructs code symbols, signatures, `calls`/`depends on`/`covers`/`mentions` edges,
+    /// compiled specification [`TypedConstraintAtom`]s, and non-code decision records without
+    /// modifying the underlying `.bpack` file.
+    pub fn from_bpack_with_tokenizer<T: Tokenizer>(pack: &Bpack, tokenizer: &T) -> Self {
+        Self::from_bpack_inner(pack, tokenizer, None)
+    }
+
+    /// Build a read-only [`CounterfactualWorkspace`] prioritized around a target
+    /// [`HypotheticalChange`] so packs with more than 512 symbols still capture the full
+    /// target-relevant call subgraph when it fits within 512 symbols, and flag
+    /// [`Self::is_relevant_subgraph_truncated`] if the relevant subgraph itself overflows.
+    pub fn from_bpack_for_change_with_tokenizer<T: Tokenizer>(
+        pack: &Bpack,
+        tokenizer: &T,
+        change: &HypotheticalChange,
+    ) -> Self {
+        Self::from_bpack_inner(pack, tokenizer, Some(change))
+    }
+
+    fn from_bpack_inner<T: Tokenizer>(
+        pack: &Bpack,
+        tokenizer: &T,
+        target_change: Option<&HypotheticalChange>,
+    ) -> Self {
+        let mut ws = Self::new();
+        let n = pack.num_facts();
+        let mut decoded: Vec<(u32, String, String, Day)> = Vec::with_capacity(n as usize);
+
+        for d in 0..n {
+            if let Some(meta) = pack.fact_meta_v2(d) {
+                if !is_bpack_fact_live(&meta, None, d) {
+                    continue;
+                }
+                let text = tokenizer.decode(&pack.fact_tokens(d));
+                let title = pack.fact_title(d).unwrap_or_default().to_string();
+                decoded.push((d, title, text, meta.recorded_at as Day));
+            } else {
+                let text = tokenizer.decode(&pack.fact_tokens(d));
+                let title = pack.fact_title(d).unwrap_or_default().to_string();
+                decoded.push((d, title, text, 0));
+            }
+        }
+
+        let mut sym_map: HashMap<String, Symbol> = HashMap::new();
+        let mut structural_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+
+        for (d, title, text, _) in &decoded {
+            let trimmed = text.trim().trim_end_matches('.');
+            if let Some((qual, rest)) = trimmed.split_once(" is defined in ") {
+                let qualified = qual.trim().to_string();
+                let (file, line, kind_str) = parse_defined_in_tail(rest);
+                let bare = qualified
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&qualified)
+                    .to_string();
+                let is_test = bare.starts_with("test_") || file.contains("tests/");
+                let entry = sym_map.entry(qualified.clone()).or_insert_with(|| Symbol {
+                    qualified: qualified.clone(),
+                    name: bare,
+                    kind: static_symbol_kind(kind_str),
+                    file: if file.is_empty() {
+                        title.clone()
+                    } else {
+                        file.to_string()
+                    },
+                    line,
+                    signature: String::new(),
+                    doc: None,
+                    is_test,
+                });
+                if !file.is_empty() {
+                    entry.file = file.to_string();
+                }
+                if line > 0 {
+                    entry.line = line;
+                }
+                entry.kind = static_symbol_kind(kind_str);
+                structural_ids.insert(*d);
+            } else if let Some((qual, sig)) = trimmed.split_once(" signature: ") {
+                let qualified = qual.trim().to_string();
+                let bare = qualified
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&qualified)
+                    .to_string();
+                let is_test = bare.starts_with("test_") || title.contains("tests/");
+                let entry = sym_map.entry(qualified.clone()).or_insert_with(|| Symbol {
+                    qualified: qualified.clone(),
+                    name: bare,
+                    kind: "function",
+                    file: title.clone(),
+                    line: 0,
+                    signature: String::new(),
+                    doc: None,
+                    is_test,
+                });
+                entry.signature = sig.trim().to_string();
+                structural_ids.insert(*d);
+            } else if let Some((file, qualified, bare, kind, sig)) =
+                parse_cross_lang_define_fact(trimmed)
+            {
+                let is_test = bare.starts_with("test_") || file.contains("tests/");
+                let entry = sym_map.entry(qualified.clone()).or_insert_with(|| Symbol {
+                    qualified: qualified.clone(),
+                    name: bare,
+                    kind,
+                    file: if file.is_empty() {
+                        title.clone()
+                    } else {
+                        file.clone()
+                    },
+                    line: 0,
+                    signature: String::new(),
+                    doc: None,
+                    is_test,
+                });
+                if !file.is_empty() {
+                    entry.file = file;
+                }
+                if !sig.is_empty() {
+                    entry.signature = sig;
+                }
+                entry.kind = kind;
+                structural_ids.insert(*d);
+            }
+        }
+
+        let resolve_endpoint = |raw: &str, edge_file: &str, map: &HashMap<String, Symbol>| -> Option<String> {
+            if map.contains_key(raw) {
+                return Some(raw.to_string());
+            }
+            let suffix = format!("::{raw}");
+            let mut same_file_matches: Vec<&String> = Vec::new();
+            let mut any_matches: Vec<&String> = Vec::new();
+            for (qual, sym) in map {
+                if sym.name == raw || qual.ends_with(&suffix) {
+                    if !edge_file.is_empty() && sym.file == edge_file {
+                        same_file_matches.push(qual);
+                    }
+                    any_matches.push(qual);
+                }
+            }
+            if same_file_matches.len() == 1 {
+                return Some(same_file_matches[0].clone());
+            }
+            if any_matches.len() == 1 {
+                return Some(any_matches[0].clone());
+            }
+            if !any_matches.is_empty() {
+                return Some(raw.to_string());
+            }
+            None
+        };
+
+        let mut edges: Vec<(String, String)> = Vec::new();
+        let mut mentions: Vec<(String, String)> = Vec::new();
+        for (d, title, text, _) in &decoded {
+            if structural_ids.contains(d) {
+                continue;
+            }
+            let trimmed = text.trim().trim_end_matches('.');
+            if let Some((caller, callee)) = trimmed
+                .split_once(" calls ")
+                .or_else(|| trimmed.split_once(" depends on "))
+                .or_else(|| trimmed.split_once(" covers "))
+            {
+                let c1_raw = caller.trim();
+                let c2_raw = callee.trim();
+                if !c1_raw.is_empty()
+                    && !c2_raw.is_empty()
+                    && !c1_raw.contains(' ')
+                    && !c2_raw.contains(' ')
+                {
+                    let c1 = match resolve_endpoint(c1_raw, title, &sym_map) {
+                        Some(resolved) => resolved,
+                        None => {
+                            let q = c1_raw.to_string();
+                            let bare = q.rsplit("::").next().unwrap_or(&q).to_string();
+                            let is_test = bare.starts_with("test_");
+                            sym_map.entry(q.clone()).or_insert_with(|| Symbol {
+                                qualified: q.clone(),
+                                name: bare,
+                                kind: "function",
+                                file: title.clone(),
+                                line: 0,
+                                signature: String::new(),
+                                doc: None,
+                                is_test,
+                            });
+                            q
+                        }
+                    };
+                    let c2 = match resolve_endpoint(c2_raw, title, &sym_map) {
+                        Some(resolved) => resolved,
+                        None => {
+                            let q = c2_raw.to_string();
+                            let bare = q.rsplit("::").next().unwrap_or(&q).to_string();
+                            let is_test = bare.starts_with("test_");
+                            sym_map.entry(q.clone()).or_insert_with(|| Symbol {
+                                qualified: q.clone(),
+                                name: bare,
+                                kind: "function",
+                                file: title.clone(),
+                                line: 0,
+                                signature: String::new(),
+                                doc: None,
+                                is_test,
+                            });
+                            q
+                        }
+                    };
+                    edges.push((c1, c2));
+                    structural_ids.insert(*d);
+                }
+            } else if let Some((sym_name, words)) = trimmed.split_once(" mentions ") {
+                let s = sym_name.trim().to_string();
+                if !s.is_empty() && !s.contains(' ') {
+                    mentions.push((s, words.trim().to_string()));
+                    structural_ids.insert(*d);
+                }
+            }
+        }
+
+        let mut sorted_syms: Vec<Symbol> = sym_map.into_values().collect();
+        sorted_syms.sort_by(|a, b| a.qualified.cmp(&b.qualified));
+
+        let mut relevant_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if sorted_syms.len() > MAX_BITSET_SYMBOLS {
+            if let Some(change) = target_change {
+                let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+                for (u, v) in &edges {
+                    adj.entry(u.clone()).or_default().push(v.clone());
+                    adj.entry(v.clone()).or_default().push(u.clone());
+                }
+                let mut queue: std::collections::VecDeque<String> =
+                    std::collections::VecDeque::new();
+
+                match change {
+                    HypotheticalChange::MutateSymbolSignature { symbol, .. } => {
+                        let target = symbol.trim();
+                        let suffix = format!("::{target}");
+                        for sym in &sorted_syms {
+                            if (sym.qualified == target
+                                || sym.name == target
+                                || sym.qualified.ends_with(&suffix)
+                                || target.ends_with(&format!("::{}", sym.qualified)))
+                                && relevant_set.insert(sym.qualified.clone())
+                            {
+                                queue.push_back(sym.qualified.clone());
+                            }
+                        }
+                    }
+                    HypotheticalChange::MutateSpecValue {
+                        statement,
+                        explicit_atoms,
+                        ..
+                    } => {
+                        let mut target_hashes: std::collections::HashSet<u32> =
+                            std::collections::HashSet::new();
+                        for a in explicit_atoms {
+                            target_hashes.insert(a.subj_hash32);
+                        }
+                        for tok in split_identifier_parts(statement) {
+                            if tok.len() >= 3 {
+                                target_hashes.insert(canonical_subject_hash32(&tok));
+                            }
+                        }
+                        for sym in &sorted_syms {
+                            let mut matched = target_hashes
+                                .contains(&canonical_subject_hash32(&sym.qualified))
+                                || target_hashes.contains(&canonical_subject_hash32(&sym.name));
+                            if !matched {
+                                for part in split_identifier_parts(&sym.qualified) {
+                                    if part.len() >= 3
+                                        && target_hashes.contains(&canonical_subject_hash32(&part))
+                                    {
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if matched && relevant_set.insert(sym.qualified.clone()) {
+                                queue.push_back(sym.qualified.clone());
+                            }
+                        }
+                    }
+                }
+
+                while let Some(cur) = queue.pop_front() {
+                    if let Some(nbrs) = adj.get(&cur) {
+                        for nb in nbrs {
+                            if relevant_set.insert(nb.clone()) {
+                                queue.push_back(nb.clone());
+                            }
+                        }
+                    }
+                }
+
+                let mut prioritized = Vec::with_capacity(sorted_syms.len());
+                let mut rest = Vec::new();
+                for sym in sorted_syms {
+                    if relevant_set.contains(&sym.qualified) {
+                        prioritized.push(sym);
+                    } else {
+                        rest.push(sym);
+                    }
+                }
+                prioritized.extend(rest);
+                sorted_syms = prioritized;
+            }
+        }
+
+        let mut dropped = 0usize;
+        for sym in sorted_syms {
+            if ws.add_symbol(sym).is_none() {
+                dropped += 1;
+            }
+        }
+        ws.dropped_symbols = dropped;
+        if dropped > 0 {
+            ws.relevant_subgraph_truncated = match target_change {
+                None => true,
+                Some(_) => relevant_set.len() > MAX_BITSET_SYMBOLS || relevant_set.is_empty(),
+            };
+        }
+
+        for (caller, callee) in edges {
+            ws.add_call_edge_names(&caller, &callee);
+        }
+        for (sym_name, mentioned) in mentions {
+            let indices = ws.resolve_symbol_indices(&sym_name);
+            let words: Vec<&str> = mentioned.split_whitespace().collect();
+            for &idx in &indices {
+                for &w in &words {
+                    if w.len() >= 3 {
+                        ws.bind_subject_hash_to_symbol(canonical_subject_hash32(w), idx);
+                    }
+                }
+                for pair in words.windows(2) {
+                    let joined = format!("{}_{}", pair[0], pair[1]);
+                    ws.bind_subject_hash_to_symbol(canonical_subject_hash32(&joined), idx);
+                }
+            }
+        }
+
+        for (d, title, text, rec_day) in decoded {
+            if structural_ids.contains(&d) {
+                continue;
+            }
+            let atoms = compile_constraint_atoms(d, &text);
+            if !atoms.is_empty() {
+                ws.add_spec_record(SpecConstraintRecord {
+                    dense_id: d,
+                    doc_title: if title.is_empty() {
+                        format!("fact#{d}")
+                    } else {
+                        title
+                    },
+                    byte_span: (0, text.len()),
+                    verbatim_text: text,
+                    atoms,
+                    diff_edges: Vec::new(),
+                    linked_symbols: Vec::new(),
+                });
+            } else if !text.trim().is_empty() {
+                ws.add_decision_record(DecisionMemoryRecord {
+                    session_id: if title.is_empty() {
+                        "bpack".to_string()
+                    } else {
+                        title
+                    },
+                    turn_id: format!("f{d}"),
+                    day: rec_day,
+                    verbatim_text: text,
+                    linked_subjects: Vec::new(),
+                    linked_symbols: Vec::new(),
+                });
+            }
+        }
+
+        ws
     }
 
     /// Register one [`Symbol`] into the `[u64; 8]` bit-parallel graph (capped at 512 symbols).
@@ -1614,6 +2270,78 @@ where
         budget_tokens: budget,
         signature_breaking_change,
         elapsed_micros,
+    }
+}
+
+
+fn parse_defined_in_tail(rest: &str) -> (&str, usize, &str) {
+    // Expected: "<file> at line <N> as a <kind>"
+    let Some((file, after_line)) = rest.split_once(" at line ") else {
+        return (rest.trim(), 0, "function");
+    };
+    let Some((line_str, kind_str)) = after_line.split_once(" as a ") else {
+        let line = after_line.trim().parse::<usize>().unwrap_or(0);
+        return (file.trim(), line, "function");
+    };
+    let line = line_str.trim().parse::<usize>().unwrap_or(0);
+    (file.trim(), line, kind_str.trim())
+}
+
+fn parse_cross_lang_define_fact(
+    trimmed: &str,
+) -> Option<(String, String, String, &'static str, String)> {
+    let (file_raw, rest) = trimmed.split_once(" defines ")?;
+    let file = file_raw.trim().to_string();
+    let (kind, after_kind): (&'static str, &str) =
+        if let Some(r) = rest.strip_prefix("Python function ") {
+            ("function", r)
+        } else if let Some(r) = rest.strip_prefix("method ") {
+            ("method", r)
+        } else if let Some(r) = rest.strip_prefix("TS/JS function ") {
+            ("function", r)
+        } else if let Some(r) = rest.strip_prefix("TS/JS symbol ") {
+            ("struct", r)
+        } else if let Some(r) = rest.strip_prefix("Go func ") {
+            ("function", r)
+        } else {
+            let r = rest.strip_prefix("Go type ")?;
+            ("struct", r)
+        };
+
+    let open_paren = after_kind.find(" (")?;
+    let name_part = after_kind[..open_paren].trim();
+    if name_part.is_empty() {
+        return None;
+    }
+    let sig_part = after_kind[open_paren + 2..]
+        .strip_suffix(')')
+        .unwrap_or(&after_kind[open_paren + 2..])
+        .trim()
+        .to_string();
+    let bare = name_part
+        .rsplit('.')
+        .next()
+        .unwrap_or(name_part)
+        .rsplit("::")
+        .next()
+        .unwrap_or(name_part)
+        .to_string();
+    let qualified = name_part.to_string();
+    Some((file, qualified, bare, kind, sig_part))
+}
+
+fn static_symbol_kind(kind: &str) -> &'static str {
+    match kind {
+        "function" => "function",
+        "method" => "method",
+        "struct" => "struct",
+        "enum" => "enum",
+        "trait" => "trait",
+        "type" => "type",
+        "constant" => "constant",
+        "static" => "static",
+        "module" => "module",
+        _ => "function",
     }
 }
 

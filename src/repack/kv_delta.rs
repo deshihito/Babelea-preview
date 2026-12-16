@@ -29,6 +29,9 @@ use crate::tokenizer::Tokenizer;
 /// (actual cost is always measured via [`Tokenizer::encode_text`] before admission).
 pub const PATCH_HEADER_TOKENS: usize = 6;
 
+/// Binary magic header (`8` bytes) for persisted [`KvMonotonicSessionLedger`] snapshots.
+pub const KV_LEDGER_MAGIC: [u8; 8] = *b"BKVL\x00\x01\x00\x00";
+
 /// Representation fidelity at which a `(FactId, version_serial)` has been emitted
 /// into the session KV context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -178,6 +181,20 @@ pub struct KvTurnFrame {
     pub patches: Vec<StateTransitionPatch>,
     /// Serialized tail Δ-Frame text (`""` on Turn 1 or on a `0`-token covered turn).
     pub tail_delta_payload: String,
+    /// Prefix retention ratio in basis points (`10_000` = `100.00%` byte-identical).
+    pub prefix_retention_bps: u16,
+    /// Estimated duplicate tokens suppressed because matching facts were already emitted verbatim.
+    pub suppressed_duplicate_tokens: usize,
+    /// Number of already-emitted duplicate candidate facts suppressed in this turn.
+    pub suppressed_duplicate_facts: usize,
+}
+
+impl KvTurnFrame {
+    /// Returns prefix retention ratio in `[0.0, 1.0]` (`1.0` = 100% Turn-1 prefix preserved).
+    #[inline]
+    pub fn prefix_retention_ratio(&self) -> f64 {
+        (self.prefix_retention_bps as f64) / 10_000.0
+    }
 }
 
 /// Session-scoped KV-Monotonic Ledger (`Frozen Prefix Pinning + Tail Δ-Frame`).
@@ -202,6 +219,8 @@ pub struct KvMonotonicSessionLedger {
     pub turn_count: u32,
     /// Cumulative count of prefix KV-cache invalidations (invariant: always `0`).
     pub prefix_kv_invalidations: usize,
+    /// Cumulative duplicate tokens suppressed across turns $t \ge 2$.
+    pub total_suppressed_duplicate_tokens: usize,
     pinned_prefix_digest: u64,
     /// Maps normalized `(subject, attribute_key)` slot hash -> `(active_fact_id, version_serial)`.
     slot_active_revision: HashMap<u64, (FactId, u64)>,
@@ -216,6 +235,303 @@ impl KvMonotonicSessionLedger {
     #[inline]
     pub fn prefix_bytes(&self) -> &[u8] {
         &self.pinned_prefix_bytes
+    }
+
+    /// Returns the immutable Turn-1 prefix as UTF-8 text (empty before Turn 1).
+    #[inline]
+    pub fn prefix_text(&self) -> &str {
+        std::str::from_utf8(&self.pinned_prefix_bytes).unwrap_or("")
+    }
+
+    /// Returns cumulative Turn-1 prefix retention ratio in `[0.0, 1.0]`.
+    #[inline]
+    pub fn prefix_retention_ratio(&self) -> f64 {
+        if self.turn_count == 0 || self.prefix_kv_invalidations == 0 {
+            1.0
+        } else {
+            let intact = (self.turn_count as usize).saturating_sub(self.prefix_kv_invalidations);
+            (intact as f64) / (self.turn_count as f64)
+        }
+    }
+
+    /// Encode this ledger into a deterministic, FNV-1a checksummed binary snapshot.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(
+            64 + self.pinned_prefix_bytes.len()
+                + self.pinned_fact_ids.len() * 8
+                + self.fact_version_serials.len() * 17
+                + self.slot_active_revision.len() * 24,
+        );
+        buf.extend_from_slice(&KV_LEDGER_MAGIC);
+        buf.extend_from_slice(&(self.pinned_prefix_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.pinned_prefix_bytes);
+        buf.extend_from_slice(&self.pinned_bloom40_union.to_le_bytes());
+        buf.extend_from_slice(&(self.frozen_prefix_fact_count as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.pinned_prefix_tokens as u32).to_le_bytes());
+        buf.extend_from_slice(&self.turn_count.to_le_bytes());
+        buf.extend_from_slice(&(self.prefix_kv_invalidations as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.total_suppressed_duplicate_tokens as u64).to_le_bytes());
+        buf.extend_from_slice(&self.pinned_prefix_digest.to_le_bytes());
+
+        buf.extend_from_slice(&(self.pinned_fact_ids.len() as u32).to_le_bytes());
+        for &fid in &self.pinned_fact_ids {
+            buf.extend_from_slice(&fid.to_le_bytes());
+        }
+
+        let mut serials: Vec<(FactId, u64, u8)> = self
+            .fact_version_serials
+            .iter()
+            .map(|(&fid, &ser)| {
+                let tier_byte = match self
+                    .fact_emitted_tiers
+                    .get(&fid)
+                    .copied()
+                    .unwrap_or(EmittedTier::FullVerbatim)
+                {
+                    EmittedTier::Skeleton => 0u8,
+                    EmittedTier::FullVerbatim => 1u8,
+                };
+                (fid, ser, tier_byte)
+            })
+            .collect();
+        serials.sort_unstable_by_key(|&(fid, _, _)| fid);
+        buf.extend_from_slice(&(serials.len() as u32).to_le_bytes());
+        for (fid, ser, tier_byte) in serials {
+            buf.extend_from_slice(&fid.to_le_bytes());
+            buf.extend_from_slice(&ser.to_le_bytes());
+            buf.push(tier_byte);
+        }
+
+        let mut slots: Vec<(u64, FactId, u64)> = self
+            .slot_active_revision
+            .iter()
+            .map(|(&slot, &(fid, ser))| (slot, fid, ser))
+            .collect();
+        slots.sort_unstable_by_key(|&(slot, _, _)| slot);
+        buf.extend_from_slice(&(slots.len() as u32).to_le_bytes());
+        for (slot, fid, ser) in slots {
+            buf.extend_from_slice(&slot.to_le_bytes());
+            buf.extend_from_slice(&fid.to_le_bytes());
+            buf.extend_from_slice(&ser.to_le_bytes());
+        }
+
+        let crc = fnv1a(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    /// Decode a binary snapshot produced by [`KvMonotonicSessionLedger::encode`].
+    pub fn decode(buf: &[u8]) -> std::io::Result<Self> {
+        use std::io;
+        if buf.len() < 16 || buf[..8] != KV_LEDGER_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid kv-ledger magic or truncated header",
+            ));
+        }
+        let payload_end = buf.len() - 8;
+        let mut crc_arr = [0u8; 8];
+        crc_arr.copy_from_slice(&buf[payload_end..]);
+        if fnv1a(&buf[..payload_end]) != u64::from_le_bytes(crc_arr) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "kv-ledger checksum mismatch",
+            ));
+        }
+        let payload = &buf[..payload_end];
+        let mut pos = 8usize;
+        let read_u8 = |p: &mut usize| -> io::Result<u8> {
+            let b = *payload
+                .get(*p)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated u8"))?;
+            *p += 1;
+            Ok(b)
+        };
+        let read_u32 = |p: &mut usize| -> io::Result<u32> {
+            let end = p
+                .checked_add(4)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "offset overflow"))?;
+            let sl = payload
+                .get(*p..end)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated u32"))?;
+            *p = end;
+            let mut a = [0u8; 4];
+            a.copy_from_slice(sl);
+            Ok(u32::from_le_bytes(a))
+        };
+        let read_u64 = |p: &mut usize| -> io::Result<u64> {
+            let end = p
+                .checked_add(8)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "offset overflow"))?;
+            let sl = payload
+                .get(*p..end)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated u64"))?;
+            *p = end;
+            let mut a = [0u8; 8];
+            a.copy_from_slice(sl);
+            Ok(u64::from_le_bytes(a))
+        };
+
+        let prefix_len = read_u32(&mut pos)? as usize;
+        let prefix_end = pos
+            .checked_add(prefix_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "prefix overflow"))?;
+        let pinned_prefix_bytes = payload
+            .get(pos..prefix_end)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated prefix bytes"))?
+            .to_vec();
+        pos = prefix_end;
+
+        let pinned_bloom40_union = read_u64(&mut pos)? & BLOOM40_MASK;
+        let frozen_prefix_fact_count = read_u32(&mut pos)? as usize;
+        let pinned_prefix_tokens = read_u32(&mut pos)? as usize;
+        let turn_count = read_u32(&mut pos)?;
+        let prefix_kv_invalidations = read_u32(&mut pos)? as usize;
+        let total_suppressed_duplicate_tokens = read_u64(&mut pos)? as usize;
+        let pinned_prefix_digest = read_u64(&mut pos)?;
+
+        let num_pinned = read_u32(&mut pos)? as usize;
+        let mut pinned_fact_ids = Vec::with_capacity(num_pinned.min(65_536));
+        for _ in 0..num_pinned {
+            pinned_fact_ids.push(read_u64(&mut pos)?);
+        }
+
+        let num_serials = read_u32(&mut pos)? as usize;
+        let mut fact_version_serials = HashMap::with_capacity(num_serials.min(65_536));
+        let mut fact_emitted_tiers = HashMap::with_capacity(num_serials.min(65_536));
+        for _ in 0..num_serials {
+            let fid = read_u64(&mut pos)?;
+            let ser = read_u64(&mut pos)?;
+            let tier = match read_u8(&mut pos)? {
+                0 => EmittedTier::Skeleton,
+                _ => EmittedTier::FullVerbatim,
+            };
+            fact_version_serials.insert(fid, ser);
+            fact_emitted_tiers.insert(fid, tier);
+        }
+
+        let num_slots = read_u32(&mut pos)? as usize;
+        let mut slot_active_revision = HashMap::with_capacity(num_slots.min(65_536));
+        for _ in 0..num_slots {
+            let slot = read_u64(&mut pos)?;
+            let fid = read_u64(&mut pos)?;
+            let ser = read_u64(&mut pos)?;
+            slot_active_revision.insert(slot, (fid, ser));
+        }
+
+        if pos != payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes in kv-ledger payload",
+            ));
+        }
+
+        Ok(Self {
+            pinned_prefix_bytes,
+            pinned_fact_ids,
+            pinned_bloom40_union,
+            fact_version_serials,
+            fact_emitted_tiers,
+            frozen_prefix_fact_count: frozen_prefix_fact_count.min(num_pinned),
+            pinned_prefix_tokens,
+            turn_count,
+            prefix_kv_invalidations,
+            total_suppressed_duplicate_tokens,
+            pinned_prefix_digest,
+            slot_active_revision,
+        })
+    }
+
+    /// Persist this ledger atomically to `path` with owner-only (`0600`) permissions on Unix
+    /// so private memory pack contents are never exposed to other local users.
+    pub fn save_atomic(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let existed = parent.exists();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                    if !existed {
+                        std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .mode(0o700)
+                            .create(parent)?;
+                    }
+                    if parent
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n == ".babelea_kv_sessions")
+                    {
+                        let _ = std::fs::set_permissions(
+                            parent,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    if !existed {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+            }
+        }
+
+        let bytes = self.encode();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::path::PathBuf::from(format!(
+            "{}.tmp.{}.{}",
+            path.display(),
+            std::process::id(),
+            seq
+        ));
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Look up the active `(FactId, version_serial)` for a `(subject, attribute_key)` slot, if any.
+    #[inline]
+    pub fn slot_active_revision_for(
+        &self,
+        subject: &str,
+        attribute_key: &str,
+    ) -> Option<(FactId, u64)> {
+        if subject.is_empty() || attribute_key.is_empty() {
+            return None;
+        }
+        let slot = slot_key_hash(subject, attribute_key);
+        self.slot_active_revision.get(&slot).copied()
+    }
+
+    /// Load a persisted ledger from `path`.
+    pub fn load_from_path(path: &std::path::Path) -> std::io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        Self::decode(&bytes)
     }
 
     /// Returns the slice of `FactId`s frozen inside the Turn-1 prefix.
@@ -422,6 +738,9 @@ impl KvMonotonicSessionLedger {
             newly_emitted_fact_ids: emitted,
             patches: Vec::new(),
             tail_delta_payload: String::new(),
+            prefix_retention_bps: 10_000,
+            suppressed_duplicate_tokens: 0,
+            suppressed_duplicate_facts: 0,
         }
     }
 
@@ -440,14 +759,18 @@ impl KvMonotonicSessionLedger {
         self.turn_count = self.turn_count.saturating_add(1);
         let delta_budget = cfg.delta_budget;
         if delta_budget == 0 || candidates.is_empty() {
+            let identical = intact_before && self.verify_prefix_integrity();
             return KvTurnFrame {
                 turn: self.turn_count,
-                prefix_byte_identical: intact_before && self.verify_prefix_integrity(),
+                prefix_byte_identical: identical,
                 prefix_tokens: self.pinned_prefix_tokens,
                 delta_tokens: 0,
                 newly_emitted_fact_ids: Vec::new(),
                 patches: Vec::new(),
                 tail_delta_payload: String::new(),
+                prefix_retention_bps: if identical { 10_000 } else { 0 },
+                suppressed_duplicate_tokens: 0,
+                suppressed_duplicate_facts: 0,
             };
         }
 
@@ -471,6 +794,8 @@ impl KvMonotonicSessionLedger {
         // Deduplicate per superseded `old_id` / slot keeping the newest serial,
         // and tokenize the joined payload BEFORE committing to the ledger!
         // ====================================================================
+        let mut suppressed_duplicate_tokens = 0usize;
+        let mut suppressed_duplicate_facts = 0usize;
         let mut raw_patches: Vec<(usize, FactId)> = Vec::new();
         for (idx, c) in candidates.iter().enumerate() {
             if c.is_superseded {
@@ -479,6 +804,14 @@ impl KvMonotonicSessionLedger {
             }
             if let Some((recorded_ser, recorded_tier)) = self.emitted_record(c.fact_id) {
                 if c.version_serial <= recorded_ser && recorded_tier == EmittedTier::FullVerbatim {
+                    let span_real = if c.verbatim_span.is_empty() {
+                        0
+                    } else {
+                        tokenizer.encode_text(&c.verbatim_span).len()
+                    };
+                    let dup_tok = c.verbatim_tokens.max(span_real).max(1);
+                    suppressed_duplicate_tokens = suppressed_duplicate_tokens.saturating_add(dup_tok);
+                    suppressed_duplicate_facts = suppressed_duplicate_facts.saturating_add(1);
                     handled[idx] = true;
                     continue;
                 }
@@ -727,19 +1060,26 @@ impl KvMonotonicSessionLedger {
         }
 
         self.pinned_bloom40_union = working_bloom40 & BLOOM40_MASK;
+        self.total_suppressed_duplicate_tokens = self
+            .total_suppressed_duplicate_tokens
+            .saturating_add(suppressed_duplicate_tokens);
         let intact_after = self.verify_prefix_integrity();
         if !intact_after {
             self.prefix_kv_invalidations += 1;
         }
+        let identical = intact_before && intact_after;
 
         KvTurnFrame {
             turn: self.turn_count,
-            prefix_byte_identical: intact_before && intact_after,
+            prefix_byte_identical: identical,
             prefix_tokens: self.pinned_prefix_tokens,
             delta_tokens: verified_tokens,
             newly_emitted_fact_ids: emitted_ids,
             patches,
             tail_delta_payload: verified_payload,
+            prefix_retention_bps: if identical { 10_000 } else { 0 },
+            suppressed_duplicate_tokens,
+            suppressed_duplicate_facts,
         }
     }
 
