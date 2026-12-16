@@ -15,9 +15,14 @@
 //! - `babelea mem-index <repo_dir>`
 //! - `babelea diff <old.bpack> <new.bpack> [--json]`
 //! - `babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json]`
+//! - `babelea what-if <file.bpack> --change <expr|signature> [--json]`
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{write_bpack, write_bpack_bytes_atomic, Bpack, BsrcStore, BuildOptions, Tombstone};
+use babelea::code::what_if::{
+    analyze_counterfactual_what_if_with_tokenizer, CounterfactualWorkspace, HypotheticalChange,
+    WhatIfConfig,
+};
 use babelea::code::{
     atomize_source_auto, call_edges_to_raw_facts, extract_call_edges, SyncManifest,
 };
@@ -1792,6 +1797,75 @@ fn run_merge_cmd(
     }
 }
 
+fn run_what_if_cmd(pack_path: &str, change_raw: &str, budget: usize, as_json: bool) {
+    let pack = Bpack::open(Path::new(pack_path)).unwrap_or_else(|e| {
+        eprintln!("cannot open {pack_path}: {e}");
+        std::process::exit(1);
+    });
+    let hypothetical_id = pack.num_facts().saturating_add(1);
+    let change = HypotheticalChange::parse_cli_change(hypothetical_id, change_raw);
+    let cfg = WhatIfConfig {
+        budget_tokens: budget,
+        ..WhatIfConfig::default()
+    };
+
+    let tok = resolve_cli_pack_tokenizer(&[(pack_path, &pack)]).unwrap_or_else(|e| {
+        eprintln!("what-if error: {e}");
+        std::process::exit(1);
+    });
+    let (ws_truncated, ws_loaded, ws_dropped, report) = match tok {
+        CliPackTokenizer::O200k(t) => {
+            let ws =
+                CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(&pack, &t, &change);
+            let r = analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &t);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
+        }
+        CliPackTokenizer::Cl100k(t) => {
+            let ws =
+                CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(&pack, &t, &change);
+            let r = analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &t);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
+        }
+        CliPackTokenizer::NoDecode => {
+            let ws = CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(
+                &pack,
+                &NaiveTokenizer,
+                &change,
+            );
+            let r =
+                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
+        }
+    };
+    if ws_truncated {
+        eprintln!(
+            "what-if error: pack symbol graph exceeds the 512-symbol bitset capacity (loaded={ws_loaded}, dropped={ws_dropped}); narrow the pack or split by module"
+        );
+        std::process::exit(1);
+    }
+
+    if as_json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_markdown());
+    }
+}
+
 const USAGE_TEXT: &str = "usage:\n  \
      babelea --version | -V\n  \
      babelea --help | -h\n  \
@@ -1813,6 +1887,7 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea mem-index <repo_dir>\n  \
      babelea diff <old.bpack> <new.bpack> [--json] [--allow-disjoint-packs]\n  \
      babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json] [--allow-disjoint-packs]\n  \
+     babelea what-if <file.bpack> --change <expr|signature> [--budget N] [--json]\n  \
      note: pass a fixed --pack NAME to `babelea export` across revisions for diff/merge.";
 
 fn usage() -> ! {
@@ -2785,6 +2860,45 @@ fn main() {
                 as_json,
                 allow_disjoint,
             );
+        }
+        "what-if" => {
+            if args.len() < 4 {
+                usage();
+            }
+            let pack_path = expand_tilde_path(require_positional(&args, 1));
+            let mut change_raw: Option<String> = None;
+            let mut budget = WhatIfConfig::default().budget_tokens;
+            let mut as_json = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--change" => {
+                        let Some(val) = args.get(i + 1) else {
+                            usage();
+                        };
+                        if val.is_empty() {
+                            usage();
+                        }
+                        change_raw = Some(val.clone());
+                        i += 2;
+                    }
+                    "--budget" => {
+                        budget = require_flag_value(&args, i)
+                            .parse()
+                            .unwrap_or_else(|_| usage());
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            let Some(ch) = change_raw else {
+                usage();
+            };
+            run_what_if_cmd(&pack_path, &ch, budget, as_json);
         }
         "run" => {
             if args.len() < 3 {

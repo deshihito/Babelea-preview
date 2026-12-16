@@ -629,3 +629,309 @@ fn cli_merge_overwrites_existing_output_atomically_without_leaving_tmp_files() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_help_lists_what_if() {
+    let out = run_cli(&["--help"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("babelea what-if <file.bpack> --change <expr|signature>"),
+        "help must list what-if subcommand, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn cli_what_if_spec_contradiction_returns_muc_and_is_strictly_read_only() {
+    let dir = temp_dir("what_if_spec");
+    let pack = export_txt_to_bpack(
+        &dir,
+        "spec",
+        "valve max_pressure <= 10 MPa.\nvalve min_pressure >= 2 MPa.\n",
+    );
+    let bytes_before = std::fs::read(&pack).expect("read bpack bytes before");
+
+    // JSON output with contradicting counterfactual spec change
+    let out_json = run_cli(&[
+        "what-if",
+        pack.to_str().unwrap(),
+        "--change",
+        "valve max_pressure >= 15 MPa",
+        "--json",
+    ]);
+    assert!(
+        out_json.status.success(),
+        "babelea what-if --json failed: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let json_str = String::from_utf8_lossy(&out_json.stdout);
+    let parsed = parse_json(json_str.trim()).expect("what-if --json must emit valid JSON");
+    assert_eq!(
+        parsed.get("has_violations").and_then(|v| v.as_bool()),
+        Some(true),
+        "contradicting pressure bound must trigger MUC violation, json={json_str}"
+    );
+    let mucs = parsed
+        .get("violated_mucs")
+        .and_then(|v| v.as_arr())
+        .expect("violated_mucs array");
+    assert!(!mucs.is_empty(), "expected at least one MUC");
+    assert_eq!(
+        mucs[0].get("verified_minimal").and_then(|v| v.as_bool()),
+        Some(true),
+        "MUC must be verified minimal"
+    );
+    let trace = mucs[0]
+        .get("trace")
+        .and_then(|v| v.as_str())
+        .expect("trace string");
+    assert!(
+        trace.starts_with("[UNSAT "),
+        "expected [UNSAT ...] trace, got {trace}"
+    );
+
+    // Markdown output
+    let out_md = run_cli(&[
+        "what-if",
+        pack.to_str().unwrap(),
+        "--change",
+        "valve max_pressure >= 15 MPa",
+    ]);
+    assert!(out_md.status.success());
+    let md_txt = String::from_utf8_lossy(&out_md.stdout);
+    assert!(
+        md_txt.contains("# Counterfactual What-If Report") && md_txt.contains("[UNSAT "),
+        "expected markdown report with UNSAT trace, got:\n{md_txt}"
+    );
+
+    // Verify strictly read-only on `<file.bpack>`
+    let bytes_after = std::fs::read(&pack).expect("read bpack bytes after");
+    assert_eq!(
+        bytes_before, bytes_after,
+        "babelea what-if must never modify the input .bpack file"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_what_if_signature_mutation_computes_transitive_blast_radius() {
+    let dir = temp_dir("what_if_sig");
+    let repo_dir = dir.join("repo");
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::write(
+        repo_dir.join("src/valve.rs"),
+        "pub fn check_pressure(p: f64) -> bool { p <= 10.0 }\n\
+         pub fn handle_valve(p: f64) -> bool { check_pressure(p) }\n\
+         #[test]\n\
+         fn test_valve_pressure() { assert!(handle_valve(5.0)); }\n",
+    )
+    .unwrap();
+
+    let pack_path = dir.join("repo.bpack");
+    let sync_out = run_cli(&[
+        "sync",
+        repo_dir.to_str().unwrap(),
+        pack_path.to_str().unwrap(),
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "babelea sync failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let bytes_before = std::fs::read(&pack_path).unwrap();
+
+    let out = run_cli(&[
+        "what-if",
+        pack_path.to_str().unwrap(),
+        "--change",
+        "pub fn check_pressure(p: f64, unit: u8) -> bool",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "babelea what-if signature mutation failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json_str = String::from_utf8_lossy(&out.stdout);
+    let parsed = parse_json(json_str.trim()).expect("valid JSON");
+    assert_eq!(
+        parsed
+            .get("signature_breaking_change")
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "adding a parameter must be flagged as signature_breaking_change, json={json_str}"
+    );
+    let syms = parsed
+        .get("affected_symbols")
+        .and_then(|v| v.as_arr())
+        .expect("affected_symbols array");
+    let names: Vec<&str> = syms
+        .iter()
+        .filter_map(|s| s.get("qualified").and_then(|v| v.as_str()))
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("check_pressure")),
+        "expected check_pressure in affected_symbols, got {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.contains("handle_valve")),
+        "expected caller handle_valve in affected_symbols, got {names:?}"
+    );
+
+    let bytes_after = std::fs::read(&pack_path).unwrap();
+    assert_eq!(bytes_before, bytes_after);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_what_if_bare_call_edge_does_not_shadow_qualified_rust_definition() {
+    let dir = temp_dir("what_if_bare_shadow");
+    let src_dir = dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        src_dir.join("valve.rs"),
+        "pub fn check_pressure(p: f64) -> bool {\n    p <= 10.0\n}\n\n\
+         pub fn handle_valve(p: f64) -> bool {\n    check_pressure(p)\n}\n",
+    )
+    .unwrap();
+    let pack_path = dir.join("code.bpack");
+    assert!(run_cli(&["sync", src_dir.to_str().unwrap(), pack_path.to_str().unwrap()]).status.success());
+
+    let same_sig = run_cli(&[
+        "what-if",
+        pack_path.to_str().unwrap(),
+        "--change",
+        "pub fn check_pressure(p: f64) -> bool",
+        "--json",
+    ]);
+    assert!(same_sig.status.success());
+    let same_json = String::from_utf8_lossy(&same_sig.stdout);
+    let parsed_same = parse_json(same_json.trim()).expect("valid JSON");
+    assert_eq!(
+        parsed_same.get("signature_breaking_change").and_then(|v| v.as_bool()),
+        Some(false),
+        "identical signature must not be flagged as breaking, json={same_json}"
+    );
+
+    let breaking = run_cli(&[
+        "what-if",
+        pack_path.to_str().unwrap(),
+        "--change",
+        "pub fn check_pressure(p: f64, unit: u8) -> bool",
+        "--json",
+    ]);
+    assert!(breaking.status.success());
+    let brk_json = String::from_utf8_lossy(&breaking.stdout);
+    assert!(brk_json.contains("valve::check_pressure") && brk_json.contains("handle_valve"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_what_if_preserves_dotted_spec_identifier_from_txt_export_and_detects_muc() {
+    let dir = temp_dir("what_if_dotted_spec");
+    let spec_pack = export_txt_to_bpack(
+        &dir,
+        "spec",
+        "valve.max_pressure <= 10 MPa.\nBackup pump stays idle.\n",
+    );
+
+    let out = run_cli(&[
+        "what-if",
+        spec_pack.to_str().unwrap(),
+        "--change",
+        "valve.max_pressure >= 15 MPa",
+        "--json",
+    ]);
+    assert!(out.status.success());
+    let json_str = String::from_utf8_lossy(&out.stdout);
+    let parsed = parse_json(json_str.trim()).expect("valid JSON");
+    assert_eq!(parsed.get("has_violations").and_then(|v| v.as_bool()), Some(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_what_if_handles_over_512_symbols_with_subgraph_selection_and_rejects_overflow() {
+    let dir = temp_dir("what_if_over_512");
+    let src_dir = dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let mut code = String::new();
+    for i in 0..560 {
+        code.push_str(&format!("pub fn aaa_filler_{i:04}(x: i32) -> i32 {{ x + 1 }}\n"));
+    }
+    code.push_str("pub fn zzz_target_600(x: i32) -> i32 { x * 2 }\n");
+    code.push_str("pub fn zzz_caller_600(x: i32) -> i32 { zzz_target_600(x) }\n");
+    std::fs::write(src_dir.join("big.rs"), &code).unwrap();
+
+    let big_pack = dir.join("big.bpack");
+    assert!(run_cli(&["sync", src_dir.to_str().unwrap(), big_pack.to_str().unwrap()]).status.success());
+
+    let ok = run_cli(&[
+        "what-if",
+        big_pack.to_str().unwrap(),
+        "--change",
+        "pub fn zzz_target_600(x: i32, y: i32) -> i32",
+        "--json",
+    ]);
+    assert!(ok.status.success());
+    let ok_json = String::from_utf8_lossy(&ok.stdout);
+    assert!(ok_json.contains("zzz_target_600") && ok_json.contains("zzz_caller_600"));
+
+    let chain_dir = dir.join("chain_src");
+    std::fs::create_dir_all(&chain_dir).unwrap();
+    let mut chain = String::from("pub fn chain_0000(x: i32) -> i32 { x }\n");
+    for i in 1..530 {
+        chain.push_str(&format!(
+            "pub fn chain_{i:04}(x: i32) -> i32 {{ chain_{:04}(x) }}\n",
+            i - 1
+        ));
+    }
+    std::fs::write(chain_dir.join("chain.rs"), &chain).unwrap();
+    let chain_pack = dir.join("chain.bpack");
+    assert!(run_cli(&["sync", chain_dir.to_str().unwrap(), chain_pack.to_str().unwrap()]).status.success());
+
+    let overflow = run_cli(&[
+        "what-if",
+        chain_pack.to_str().unwrap(),
+        "--change",
+        "pub fn chain_0000(x: i32, y: i32) -> i32",
+        "--json",
+    ]);
+    assert_eq!(overflow.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&overflow.stderr).contains("512-symbol"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_what_if_analyzes_standalone_python_function_without_call_edges_and_stays_read_only() {
+    let dir = temp_dir("what_if_python_readonly");
+    let src_dir = dir.join("py_src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(src_dir.join("calc.py"), "def compute(x):\n    return x * 2\n").unwrap();
+    let pack_path = dir.join("py.bpack");
+    assert!(run_cli(&["sync", src_dir.to_str().unwrap(), pack_path.to_str().unwrap()]).status.success());
+
+    let before_bytes = std::fs::read(&pack_path).unwrap();
+    let before_entries: usize = std::fs::read_dir(&dir).unwrap().count();
+
+    let out = run_cli(&[
+        "what-if",
+        pack_path.to_str().unwrap(),
+        "--change",
+        "def compute(x, y):",
+        "--json",
+    ]);
+    assert!(out.status.success());
+    let json_str = String::from_utf8_lossy(&out.stdout);
+    let parsed = parse_json(json_str.trim()).expect("valid JSON");
+    assert_eq!(parsed.get("signature_breaking_change").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(std::fs::read(&pack_path).unwrap(), before_bytes);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before_entries);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
