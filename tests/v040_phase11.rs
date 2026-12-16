@@ -326,6 +326,311 @@ fn cli_merge_conflict_reports_deterministic_disputed_by_fork() {
 }
 
 #[test]
+fn cli_diff_and_merge_reject_disjoint_pack_names_by_default_and_allow_opt_in() {
+    let dir = temp_dir("disjoint_packs");
+    let base_txt = dir.join("base.txt");
+    let ours_txt = dir.join("ours.txt");
+    let theirs_txt = dir.join("theirs.txt");
+    std::fs::write(&base_txt, "Router timeout is 30 seconds.\nAlpha node is active.\n").unwrap();
+    std::fs::write(&ours_txt, "Alpha node is active.\n").unwrap();
+    std::fs::write(&theirs_txt, "Router timeout is 30 seconds.\nAlpha node is active.\n").unwrap();
+
+    // Export WITHOUT --pack so each file gets its own path as pack name.
+    let base_pack = dir.join("base.bpack");
+    let ours_pack = dir.join("ours.bpack");
+    let theirs_pack = dir.join("theirs.bpack");
+    for (src, dst) in [
+        (&base_txt, &base_pack),
+        (&ours_txt, &ours_pack),
+        (&theirs_txt, &theirs_pack),
+    ] {
+        let out = run_cli(&["export", src.to_str().unwrap(), dst.to_str().unwrap()]);
+        assert!(out.status.success());
+    }
+
+    // Default diff must fail with exit 1 because packs share no pack names.
+    let diff_fail = run_cli(&[
+        "diff",
+        base_pack.to_str().unwrap(),
+        ours_pack.to_str().unwrap(),
+    ]);
+    assert_eq!(diff_fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&diff_fail.stderr).contains("--allow-disjoint-packs"),
+        "stderr should mention --allow-disjoint-packs"
+    );
+
+    // Explicit opt-in succeeds.
+    let diff_ok = run_cli(&[
+        "diff",
+        base_pack.to_str().unwrap(),
+        ours_pack.to_str().unwrap(),
+        "--allow-disjoint-packs",
+        "--json",
+    ]);
+    assert!(diff_ok.status.success());
+
+    // Default merge must fail with exit 1.
+    let merged = dir.join("merged.bpack");
+    let merge_fail = run_cli(&[
+        "merge",
+        base_pack.to_str().unwrap(),
+        ours_pack.to_str().unwrap(),
+        theirs_pack.to_str().unwrap(),
+        "-o",
+        merged.to_str().unwrap(),
+    ]);
+    assert_eq!(merge_fail.status.code(), Some(1));
+    assert!(!merged.exists(), "failed merge must not create output file");
+
+    // Opt-in merge succeeds.
+    let merge_ok = run_cli(&[
+        "merge",
+        base_pack.to_str().unwrap(),
+        ours_pack.to_str().unwrap(),
+        theirs_pack.to_str().unwrap(),
+        "-o",
+        merged.to_str().unwrap(),
+        "--allow-disjoint-packs",
+    ]);
+    assert!(merge_ok.status.success());
+    assert!(merged.is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_merge_detects_delete_vs_search_alias_update_conflict_and_preserves_update() {
+    let dir = temp_dir("delete_vs_alias_conflict");
+    let base_bfacts = dir.join("base.bfacts");
+    let ours_bfacts = dir.join("ours.bfacts");
+    let theirs_bfacts = dir.join("theirs.bfacts");
+
+    std::fs::write(
+        &base_bfacts,
+        "net\tRouter\t0\t32\tCore router listens on port 8080.\trouter::core router\n\
+         net\tAuth\t33\t67\tAuth service validates JWT tokens.\tauth::jwt auth\n",
+    )
+    .unwrap();
+    // `ours` deletes the Router fact.
+    std::fs::write(
+        &ours_bfacts,
+        "net\tAuth\t33\t67\tAuth service validates JWT tokens.\tauth::jwt auth\n",
+    )
+    .unwrap();
+    // `theirs` keeps the Router fact with identical body/title (same FactId) but updates its search alias.
+    std::fs::write(
+        &theirs_bfacts,
+        "net\tRouter\t0\t32\tCore router listens on port 8080.\trouter::edge router\n\
+         net\tAuth\t33\t67\tAuth service validates JWT tokens.\tauth::jwt auth\n",
+    )
+    .unwrap();
+
+    let base_pack = dir.join("base.bpack");
+    let ours_pack = dir.join("ours.bpack");
+    let theirs_pack = dir.join("theirs.bpack");
+    for (src, dst) in [
+        (&base_bfacts, &base_pack),
+        (&ours_bfacts, &ours_pack),
+        (&theirs_bfacts, &theirs_pack),
+    ] {
+        let out = run_cli(&[
+            "export",
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            "--pack",
+            "net",
+        ]);
+        assert!(
+            out.status.success(),
+            "export failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let merged_path = dir.join("merged.bpack");
+    let merge_out = run_cli(&[
+        "merge",
+        base_pack.to_str().unwrap(),
+        ours_pack.to_str().unwrap(),
+        theirs_pack.to_str().unwrap(),
+        "-o",
+        merged_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        merge_out.status.success(),
+        "merge failed: {}",
+        String::from_utf8_lossy(&merge_out.stderr)
+    );
+    let json_str = String::from_utf8_lossy(&merge_out.stdout);
+    let parsed = parse_json(json_str.trim()).expect("valid JSON");
+    assert_eq!(
+        parsed.get("has_conflicts").and_then(|v| v.as_bool()),
+        Some(true),
+        "delete vs search-alias update must raise a conflict fork, json={json_str}"
+    );
+    let stats = parsed.get("stats").expect("stats");
+    assert_eq!(
+        stats.get("merged_live_facts").and_then(|v| v.as_f64()),
+        Some(2.0),
+        "updated Router fact must be preserved until adjudication"
+    );
+
+    // The preserved fact should be discoverable via its updated alias `edge router`.
+    let qp = run_cli(&[
+        "query-pack",
+        merged_path.to_str().unwrap(),
+        "edge router",
+        "--show-pack",
+    ]);
+    assert!(qp.status.success());
+    let qp_out = String::from_utf8_lossy(&qp.stdout);
+    assert!(
+        qp_out.contains("8080"),
+        "merged pack should retain Router fact searchable by updated alias, got:\n{qp_out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_diff_and_merge_respect_pack_tokenizer_cl100k_naive_and_reject_mismatch() {
+    use babelea::bpack::{write_bpack, BuildOptions};
+    use babelea::index::Index;
+    use babelea::ingest::{ingest_raw_facts, RawFact};
+    use babelea::store::Store;
+    use babelea::tokenizer::{NaiveTokenizer, PluggableBpeTokenizer};
+
+    let dir = temp_dir("tokenizer_verify");
+    let cl100k = PluggableBpeTokenizer::cl100k_base().expect("cl100k_base");
+
+    let build_with_tok = |path: &Path, text: &str, use_cl100k: bool| {
+        let mut store = Store::new();
+        let mut index = Index::new();
+        let raw = vec![RawFact {
+            statement: text.to_string(),
+            title: None,
+            aliases: Vec::new(),
+            source_span: (0, text.len()),
+        }];
+        if use_cl100k {
+            ingest_raw_facts(&mut store, &mut index, &cl100k, &raw, "spec", 20260101);
+            write_bpack(path, &store, &index, &cl100k, &BuildOptions::default()).unwrap();
+        } else {
+            ingest_raw_facts(&mut store, &mut index, &NaiveTokenizer, &raw, "spec", 20260101);
+            write_bpack(path, &store, &index, &NaiveTokenizer, &BuildOptions::default()).unwrap();
+        }
+    };
+
+    let cl_old = dir.join("cl_old.bpack");
+    let cl_new = dir.join("cl_new.bpack");
+    let naive_pack = dir.join("naive.bpack");
+    build_with_tok(&cl_old, "Gateway timeout is 30 seconds.", true);
+    build_with_tok(&cl_new, "Gateway timeout is 45 seconds.", true);
+    build_with_tok(&naive_pack, "Gateway timeout is 45 seconds.", false);
+
+    // cl100k_base diff decodes with cl100k_base (NOT O200k), so decoded text contains "Gateway" and "45".
+    let diff_cl = run_cli(&[
+        "diff",
+        cl_old.to_str().unwrap(),
+        cl_new.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        diff_cl.status.success(),
+        "cl100k diff failed: {}",
+        String::from_utf8_lossy(&diff_cl.stderr)
+    );
+    let cl_json = String::from_utf8_lossy(&diff_cl.stdout);
+    assert!(
+        cl_json.contains("Gateway") && cl_json.contains("45"),
+        "cl100k_base diff must decode with cl100k_base, got:\n{cl_json}"
+    );
+
+    // Mismatched tokenizers (cl100k_base vs Naive) must fail with exit 1.
+    let diff_mismatch = run_cli(&[
+        "diff",
+        cl_old.to_str().unwrap(),
+        naive_pack.to_str().unwrap(),
+    ]);
+    assert_eq!(diff_mismatch.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&diff_mismatch.stderr).contains("tokenizer mismatch"),
+        "stderr should report tokenizer mismatch"
+    );
+
+    // Naive vs Naive uses decode-free path (no `<tok:` placeholders).
+    let naive_old = dir.join("naive_old.bpack");
+    build_with_tok(&naive_old, "Gateway timeout is 30 seconds.", false);
+    let diff_naive = run_cli(&[
+        "diff",
+        naive_old.to_str().unwrap(),
+        naive_pack.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(diff_naive.status.success());
+    let naive_json = String::from_utf8_lossy(&diff_naive.stdout);
+    assert!(
+        !naive_json.contains("<tok:"),
+        "naive diff must use decode-free path without <tok:> placeholders, got:\n{naive_json}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_merge_overwrites_existing_output_atomically_without_leaving_tmp_files() {
+    let dir = temp_dir("atomic_overwrite");
+    let base_pack = export_txt_to_bpack(&dir, "base", "Alpha service runs in Tokyo.\n");
+    let ours_pack = export_txt_to_bpack(
+        &dir,
+        "ours",
+        "Alpha service runs in Tokyo.\nBeta service runs in Osaka.\n",
+    );
+    let theirs_pack = export_txt_to_bpack(
+        &dir,
+        "theirs",
+        "Alpha service runs in Tokyo.\nGamma service runs in Kyoto.\n",
+    );
+    let merged_path = dir.join("merged.bpack");
+
+    // First write + keep an open mmap reader to verify atomic inode replacement.
+    let first = run_cli(&[
+        "merge",
+        base_pack.to_str().unwrap(),
+        ours_pack.to_str().unwrap(),
+        theirs_pack.to_str().unwrap(),
+        "-o",
+        merged_path.to_str().unwrap(),
+    ]);
+    assert!(first.status.success());
+    let old_reader = babelea::bpack::Bpack::open(&merged_path).expect("open first merged pack");
+    assert_eq!(old_reader.num_facts(), 3);
+
+    // Overwrite existing output path atomically.
+    let second = run_cli(&[
+        "merge",
+        base_pack.to_str().unwrap(),
+        ours_pack.to_str().unwrap(),
+        theirs_pack.to_str().unwrap(),
+        "-o",
+        merged_path.to_str().unwrap(),
+    ]);
+    assert!(second.status.success());
+    // Old mmap reader remains valid (inode preserved), and no .tmp.* files remain.
+    assert_eq!(old_reader.num_facts(), 3);
+    let tmp_files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(tmp_files.is_empty(), "no stray .tmp files should remain");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_help_lists_what_if() {
     let out = run_cli(&["--help"]);
     assert!(out.status.success());
