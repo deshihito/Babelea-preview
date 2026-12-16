@@ -38,6 +38,7 @@ pub mod store;
 pub mod text_norm;
 pub mod tokenizer;
 pub mod tune;
+pub mod web;
 
 // Core v0.4.0 high-level re-exports.
 pub use bpack::{Bpack, BsrcStore, BuildOptions, Tombstone};
