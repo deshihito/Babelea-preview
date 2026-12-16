@@ -839,6 +839,21 @@ fn tools_list_result() -> JsonVal {
             ),
         ];
     tools.extend(sigma_rpc::sigma_tool_schemas());
+    tools.push(tool_schema(
+        "babelea_web_search",
+        "Zero-dependency localhost RustXNG web search with Phase 6A quarantine (L0/L1), local .bpack/.bsrc TTL cache, strict token-budget packing, and offline-verifiable Bproof provenance.",
+        vec![
+            ("query", "string", "Web search query."),
+            ("rustxng_url", "string", "Loopback RustXNG base URL (default http://127.0.0.1:29483)."),
+            ("budget_tokens", "integer", "Strict maximum token budget (default 500, max 131072)."),
+            ("include_domains", "array", "Optional list of allowed domains to restrict search results."),
+            ("max_results", "integer", "Optional maximum number of upstream results to request."),
+            ("ttl_secs", "integer", "Local .bpack/.bsrc cache TTL in seconds (default 900)."),
+            ("cache_dir", "string", "Optional local cache directory for .bpack/.bsrc/.bproof files."),
+            ("force_refresh", "boolean", "If true, bypass cache and refresh from RustXNG (web-sync mode)."),
+        ],
+        &["query"],
+    ));
     obj(vec![("tools", JsonVal::Arr(tools))])
 }
 
@@ -2131,6 +2146,167 @@ fn dispatch_tool<T: Tokenizer>(
                 ("base_shards", JsonVal::Num(engine.num_shards() as f64)),
                 ("memory_shards", JsonVal::Num(engine.num_memory_shards() as f64)),
             ]))
+        }
+        "babelea_web_search" | "babelea/web_search" => {
+            use crate::web::{
+                current_epoch_secs, default_web_cache_dir, search_with_provider,
+                sync_with_provider, web_search_result_to_json, ProviderSearchResponse,
+                RustXngClient, RustXngError, RustXngSearchRequest, WebCacheConfig, WebCacheError,
+                WebCachePacker, WebSearchProvider, DEFAULT_RUSTXNG_BASE_URL,
+                DEFAULT_WEB_BUDGET_TOKENS, DEFAULT_WEB_CACHE_TTL_SECS,
+            };
+
+            struct VerifiedRustXngProvider<'a>(&'a RustXngClient);
+
+            impl WebSearchProvider for VerifiedRustXngProvider<'_> {
+                fn provider_name(&self) -> &'static str {
+                    self.0.provider_name()
+                }
+
+                fn cache_namespace(&self) -> String {
+                    self.0.cache_namespace()
+                }
+
+                fn search_hits(
+                    &self,
+                    req: &RustXngSearchRequest,
+                ) -> Result<ProviderSearchResponse, RustXngError> {
+                    // Verify the target loopback endpoint is actually RustXNG before /search
+                    // so MCP callers cannot probe unrelated local HTTP services.
+                    self.0.fetch_config()?;
+                    self.0.search_hits(req)
+                }
+            }
+
+            let query = args
+                .get("query")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .ok_or_else(|| "missing non-empty 'query'".to_string())?
+                .to_string();
+
+            let rustxng_url = args
+                .get("rustxng_url")
+                .or_else(|| args.get("rustxng"))
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .unwrap_or(DEFAULT_RUSTXNG_BASE_URL)
+                .to_string();
+
+            let budget_tokens = args
+                .get("budget_tokens")
+                .or_else(|| args.get("budget"))
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(DEFAULT_WEB_BUDGET_TOKENS)
+                .min(131_072);
+
+            let ttl_secs = args
+                .get("ttl_secs")
+                .or_else(|| args.get("ttl"))
+                .and_then(JsonVal::as_u64)
+                .unwrap_or(DEFAULT_WEB_CACHE_TTL_SECS);
+
+            let max_results = args.get("max_results").and_then(JsonVal::as_usize);
+
+            let mut include_domains = Vec::new();
+            if let Some(dom_val) = args.get("include_domains") {
+                if let Some(arr) = dom_val.as_arr() {
+                    for item in arr {
+                        if let Some(d) = item.as_str() {
+                            let dt = d.trim();
+                            if !dt.is_empty() {
+                                include_domains.push(dt.to_string());
+                            }
+                        }
+                    }
+                } else if let Some(csv) = dom_val.as_str() {
+                    for part in csv.split(',') {
+                        let dt = part.trim();
+                        if !dt.is_empty() {
+                            include_domains.push(dt.to_string());
+                        }
+                    }
+                }
+            }
+
+            let force_refresh = args
+                .get("force_refresh")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+
+            let default_dir = default_web_cache_dir();
+            let mut cache_cfg = WebCacheConfig {
+                cache_dir: default_dir.clone(),
+                ttl_secs,
+                budget_tokens,
+                ..WebCacheConfig::default()
+            };
+            if let Some(dir) = args
+                .get("cache_dir")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            {
+                let raw_path = Path::new(dir);
+                if raw_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(DispatchError::InvalidParams(
+                        "cache_dir must not contain '..' path traversal components".to_string(),
+                    ));
+                }
+                let candidate = if raw_path.is_absolute() {
+                    raw_path.to_path_buf()
+                } else {
+                    default_dir.join(raw_path)
+                };
+                let mut allowed_roots = Vec::new();
+                if let Some(norm_def) = normalize_for_compare(&default_dir) {
+                    allowed_roots.push(norm_def);
+                }
+                if let Some(engine_dir) = engine.bpack_path().and_then(|p| p.parent()) {
+                    if let Some(norm_eng) = normalize_for_compare(engine_dir) {
+                        allowed_roots.push(norm_eng);
+                    }
+                }
+                let norm_cand = normalize_for_compare(&candidate).ok_or_else(|| {
+                    DispatchError::InvalidParams("invalid cache_dir path".to_string())
+                })?;
+                if !allowed_roots.iter().any(|root| norm_cand.starts_with(root)) {
+                    return Err(DispatchError::InvalidParams(
+                        "cache_dir must reside within the server's allowed web cache or engine directory"
+                            .to_string(),
+                    ));
+                }
+                cache_cfg.cache_dir = candidate;
+            }
+
+            let client = RustXngClient::new(rustxng_url).map_err(|e| e.to_string())?;
+            let verified_provider = VerifiedRustXngProvider(&client);
+            let packer = WebCachePacker::new(cache_cfg);
+            let req = RustXngSearchRequest {
+                query,
+                max_results,
+                include_domains,
+                ..RustXngSearchRequest::default()
+            };
+            let now = current_epoch_secs();
+            let res = if force_refresh {
+                sync_with_provider(&packer, &verified_provider, &req, tokenizer, now)
+            } else {
+                search_with_provider(&packer, &verified_provider, &req, tokenizer, now)
+            }
+            .map_err(|e| match e {
+                WebCacheError::Client(RustXngError::HttpStatus { status, reason, .. }) => {
+                    format!("web search client error: HTTP {status} {reason}")
+                }
+                other => other.to_string(),
+            })?;
+
+            Ok(web_search_result_to_json(&res, verified_provider.provider_name()))
         }
         other => match sigma_rpc::try_dispatch_sigma_tool(engine, tokenizer, other, args) {
             Some(Ok(val)) => Ok(val),

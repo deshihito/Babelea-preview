@@ -2311,6 +2311,8 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea what-if <file.bpack> --change <expr|signature> [--budget N] [--json]\n  \
      babelea verify-proof <proof.bproof> --bsrc <file.bsrc> [--bpack <file.bpack>] [--tombstone FILE] [--expected-commitment HEX] [--expected-merkle-root HEX] [--expected-manifest-gen N] [--as-of-day D] [--no-full-source-audit] [--json]\n  \
      babelea sigma-bench [--seed N] [--json]\n  \
+     babelea web-search <query> [--rustxng <url>] [--budget N] [--include-domains d1,d2] [--max-results N] [--ttl SECS] [--cache-dir DIR] [--json]\n  \
+     babelea web-sync <query> [--rustxng <url>] [--budget N] [--include-domains d1,d2] [--max-results N] [--ttl SECS] [--cache-dir DIR] [--json]\n  \
      note: pass a fixed --pack NAME to `babelea export` across revisions for diff/merge.";
 
 fn usage() -> ! {
@@ -3489,6 +3491,143 @@ fn main() {
                 }
             }
             run_sigma_bench_cmd(seed, as_json);
+        }
+        "web-search" | "web-sync" => {
+            use babelea::web::{
+                current_epoch_secs, search_with_provider, sync_with_provider,
+                web_search_result_to_json, RustXngClient, RustXngSearchRequest, WebCacheConfig,
+                WebCachePacker, WebSearchProvider, DEFAULT_RUSTXNG_BASE_URL,
+                DEFAULT_WEB_BUDGET_TOKENS, DEFAULT_WEB_CACHE_TTL_SECS,
+            };
+
+            let force_sync = args[0] == "web-sync";
+            if args.len() < 2 {
+                usage();
+            }
+            let query = require_positional(&args, 1).to_string();
+            let mut rustxng_url = DEFAULT_RUSTXNG_BASE_URL.to_string();
+            let mut budget = DEFAULT_WEB_BUDGET_TOKENS;
+            let mut include_domains: Vec<String> = Vec::new();
+            let mut max_results: Option<usize> = None;
+            let mut ttl_secs = DEFAULT_WEB_CACHE_TTL_SECS;
+            let mut cache_dir: Option<String> = None;
+            let mut json_output = false;
+
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--rustxng" => {
+                        rustxng_url = require_flag_value(&args, i).to_string();
+                        i += 2;
+                    }
+                    "--budget" => {
+                        budget = require_flag_value(&args, i)
+                            .parse()
+                            .unwrap_or_else(|_| usage());
+                        i += 2;
+                    }
+                    "--include-domains" => {
+                        let raw = require_flag_value(&args, i);
+                        for d in raw.split(',') {
+                            let dt = d.trim();
+                            if !dt.is_empty() {
+                                include_domains.push(dt.to_string());
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--max-results" => {
+                        max_results = Some(
+                            require_flag_value(&args, i)
+                                .parse()
+                                .unwrap_or_else(|_| usage()),
+                        );
+                        i += 2;
+                    }
+                    "--ttl" => {
+                        ttl_secs = require_flag_value(&args, i)
+                            .parse()
+                            .unwrap_or_else(|_| usage());
+                        i += 2;
+                    }
+                    "--cache-dir" => {
+                        cache_dir = Some(expand_tilde_path(require_flag_value(&args, i)));
+                        i += 2;
+                    }
+                    "--json" => {
+                        json_output = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+
+            let client = RustXngClient::new(rustxng_url).unwrap_or_else(|e| {
+                eprintln!("web-search client error: {e}");
+                std::process::exit(1);
+            });
+            let mut cfg = WebCacheConfig {
+                ttl_secs,
+                budget_tokens: budget,
+                ..WebCacheConfig::default()
+            };
+            if let Some(dir) = cache_dir {
+                cfg.cache_dir = std::path::PathBuf::from(dir);
+            }
+            let packer = WebCachePacker::new(cfg);
+            let req = RustXngSearchRequest {
+                query,
+                max_results,
+                include_domains,
+                ..RustXngSearchRequest::default()
+            };
+            let now = current_epoch_secs();
+            let run_exec = |res: Result<babelea::web::WebSearchPackedResult, babelea::web::WebCacheError>| {
+                let packed = res.unwrap_or_else(|e| {
+                    eprintln!("web-search error: {e}");
+                    std::process::exit(1);
+                });
+                if json_output {
+                    println!(
+                        "{}",
+                        web_search_result_to_json(&packed, client.provider_name()).to_json_string()
+                    );
+                } else {
+                    println!(
+                        "babelea {} [provider={} cache_hit={} tokens={}/{} l1={} quarantined={} unresponsive={}]",
+                        if force_sync { "web-sync" } else { "web-search" },
+                        client.provider_name(),
+                        packed.cache_hit,
+                        packed.used_tokens,
+                        packed.budget_tokens,
+                        packed.promoted_l1_count,
+                        packed.quarantined_injection_count,
+                        packed.unresponsive_engines.len(),
+                    );
+                    if !packed.packed_text.is_empty() {
+                        println!("{}", packed.packed_text);
+                    }
+                }
+            };
+
+            match O200kTokenizer::try_new() {
+                Some(tok) => {
+                    let res = if force_sync {
+                        sync_with_provider(&packer, &client, &req, &tok, now)
+                    } else {
+                        search_with_provider(&packer, &client, &req, &tok, now)
+                    };
+                    run_exec(res);
+                }
+                None => {
+                    let res = if force_sync {
+                        sync_with_provider(&packer, &client, &req, &NaiveTokenizer, now)
+                    } else {
+                        search_with_provider(&packer, &client, &req, &NaiveTokenizer, now)
+                    };
+                    run_exec(res);
+                }
+            }
         }
         "run" => {
             if args.len() < 3 {

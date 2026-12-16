@@ -373,7 +373,7 @@ impl WebCachePacker {
             .provider_namespace
             .clone()
             .unwrap_or_else(|| normalize_endpoint_namespace("rustxng", &client.config().base_url));
-        self.execute_with_fetcher_namespaced(req, &ns, tokenizer, now_epoch_secs, || {
+        self.execute_with_fetcher_namespaced_mode(req, &ns, tokenizer, now_epoch_secs, false, || {
             client.search(req)
         })
     }
@@ -392,12 +392,35 @@ impl WebCachePacker {
         T: Tokenizer,
         F: FnOnce() -> Result<RustXngSearchResponse, RustXngError>,
     {
+        self.execute_with_fetcher_mode(req, tokenizer, now_epoch_secs, false, fetch_fn)
+    }
+
+    /// Provider-agnostic cache execution with explicit `force_refresh` control (`web-sync` mode).
+    pub fn execute_with_fetcher_mode<T, F>(
+        &self,
+        req: &RustXngSearchRequest,
+        tokenizer: &T,
+        now_epoch_secs: u64,
+        force_refresh: bool,
+        fetch_fn: F,
+    ) -> Result<WebSearchPackedResult, WebCacheError>
+    where
+        T: Tokenizer,
+        F: FnOnce() -> Result<RustXngSearchResponse, RustXngError>,
+    {
         let ns = self
             .config
             .provider_namespace
             .as_deref()
             .unwrap_or("default");
-        self.execute_with_fetcher_namespaced(req, ns, tokenizer, now_epoch_secs, fetch_fn)
+        self.execute_with_fetcher_namespaced_mode(
+            req,
+            ns,
+            tokenizer,
+            now_epoch_secs,
+            force_refresh,
+            fetch_fn,
+        )
     }
 
     /// Provider-agnostic execution entry point with an explicit provider/endpoint namespace.
@@ -413,12 +436,36 @@ impl WebCachePacker {
         T: Tokenizer,
         F: FnOnce() -> Result<RustXngSearchResponse, RustXngError>,
     {
+        self.execute_with_fetcher_namespaced_mode(
+            req,
+            provider_namespace,
+            tokenizer,
+            now_epoch_secs,
+            false,
+            fetch_fn,
+        )
+    }
+
+    /// Provider-agnostic execution entry point with explicit namespace and `force_refresh` control.
+    pub fn execute_with_fetcher_namespaced_mode<T, F>(
+        &self,
+        req: &RustXngSearchRequest,
+        provider_namespace: &str,
+        tokenizer: &T,
+        now_epoch_secs: u64,
+        force_refresh: bool,
+        fetch_fn: F,
+    ) -> Result<WebSearchPackedResult, WebCacheError>
+    where
+        T: Tokenizer,
+        F: FnOnce() -> Result<RustXngSearchResponse, RustXngError>,
+    {
         ensure_private_cache_dir(&self.config.cache_dir)?;
         let key = cache_key_for_context(req, provider_namespace, tokenizer.id(), &self.config);
         let pointer_path = self.config.cache_dir.join(format!("{key}.current"));
 
-        // 1. Check warm TTL cache via atomic generation pointer.
-        if self.config.ttl_secs > 0 {
+        // 1. Check warm TTL cache via atomic generation pointer unless force_refresh is requested.
+        if !force_refresh && self.config.ttl_secs > 0 {
             if let Some(gen_id) = read_generation_pointer(&pointer_path)? {
                 let bpack_path = self.config.cache_dir.join(format!("{key}.{gen_id}.bpack"));
                 let bsrc_path = self.config.cache_dir.join(format!("{key}.{gen_id}.bsrc"));

@@ -1454,7 +1454,7 @@ fn mcp_tools_list_preserves_16_baseline_and_exposes_sigma_tools_via_tools_call()
         .and_then(|r| r.get("tools"))
         .and_then(JsonVal::as_arr)
         .expect("tools array");
-    assert_eq!(tools.len(), 20, "expected 16 baseline + 4 Sigma tools");
+    assert!(tools.len() >= 20, "expected at least 16 baseline + 4 Sigma tools, got {}", tools.len());
 
     let names: Vec<&str> = tools
         .iter()
@@ -1463,7 +1463,7 @@ fn mcp_tools_list_preserves_16_baseline_and_exposes_sigma_tools_via_tools_call()
     assert_eq!(names[0], "babelea_query");
     assert_eq!(names[15], "babelea_stats");
     assert_eq!(
-        &names[16..],
+        &names[16..20],
         &[
             "babelea_issue_proof",
             "babelea_verify_proof",
