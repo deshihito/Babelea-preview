@@ -20,7 +20,7 @@
 //! - `babelea sigma-bench [--seed N] [--json]`
 
 use babelea::atomize::SentenceAtomizer;
-use babelea::bpack::{write_bpack, Bpack, BsrcStore, BuildOptions, Tombstone};
+use babelea::bpack::{write_bpack, write_bpack_bytes_atomic, Bpack, BsrcStore, BuildOptions, Tombstone};
 use babelea::code::what_if::{
     analyze_counterfactual_what_if_with_tokenizer, CounterfactualWorkspace, HypotheticalChange,
     WhatIfConfig,
@@ -29,9 +29,9 @@ use babelea::code::{
     atomize_source_auto, call_edges_to_raw_facts, extract_call_edges, SyncManifest,
 };
 use babelea::fact::{Day, TokenId};
-use babelea::federated::epistemic_diff::diff_bpacks_with_tokenizer;
+use babelea::federated::epistemic_diff::{diff_bpacks, diff_bpacks_with_tokenizer};
 use babelea::federated::epistemic_merge::{
-    three_way_merge_epistemic_with_tokenizer, EpistemicBranchInput,
+    three_way_merge_epistemic, three_way_merge_epistemic_with_tokenizer, EpistemicBranchInput,
 };
 use babelea::index::Index;
 use babelea::ingest::{ingest, ingest_raw_facts, RawFact};
@@ -60,7 +60,7 @@ use babelea::serve::sigma_rpc::DEFAULT_SIGMA_BENCH_SEED;
 use babelea::serve::{parse_json, serve_stdio, JsonVal};
 use babelea::store::Store;
 use babelea::text_norm::{DedupSignature, DEFAULT_DEDUP_THRESHOLD};
-use babelea::tokenizer::{NaiveTokenizer, O200kTokenizer, Tokenizer};
+use babelea::tokenizer::{NaiveTokenizer, O200kTokenizer, PluggableBpeTokenizer, Tokenizer};
 use babelea::tune::{
     build_synthetic_bpack, load_qa_tune_jsonl, pack_bpack_with_profile, run_bpack_benchmark,
     tune_bpack_profile, BpackTuningProfile,
@@ -1592,7 +1592,98 @@ fn run_hook_ingest<T: Tokenizer>(
     }
 }
 
-fn run_diff_cmd(old_path: &str, new_path: &str, as_json: bool) {
+enum CliPackTokenizer {
+    O200k(O200kTokenizer),
+    Cl100k(PluggableBpeTokenizer),
+    NoDecode,
+}
+
+fn resolve_cli_pack_tokenizer(packs: &[(&str, &Bpack)]) -> Result<CliPackTokenizer, String> {
+    let mut ref_pack: Option<(&str, &Bpack)> = None;
+    for &(label, pack) in packs {
+        if pack.num_facts() == 0 {
+            continue;
+        }
+        match ref_pack {
+            None => ref_pack = Some((label, pack)),
+            Some((prev_label, prev_pack)) => {
+                if prev_pack.header().tokenizer_hash != pack.header().tokenizer_hash {
+                    return Err(format!(
+                        "tokenizer mismatch between {prev_label} (hash=0x{:016x}) and {label} (hash=0x{:016x}); all inputs must use the same tokenizer",
+                        prev_pack.header().tokenizer_hash,
+                        pack.header().tokenizer_hash
+                    ));
+                }
+            }
+        }
+    }
+    let Some((_, sample)) = ref_pack.or_else(|| packs.first().copied()) else {
+        return Ok(CliPackTokenizer::NoDecode);
+    };
+    if sample.verify_tokenizer(&NaiveTokenizer) {
+        return Ok(CliPackTokenizer::NoDecode);
+    }
+    if let Some(tok) = O200kTokenizer::try_new() {
+        if sample.verify_tokenizer(&tok) {
+            return Ok(CliPackTokenizer::O200k(tok));
+        }
+    }
+    if let Ok(tok) = PluggableBpeTokenizer::cl100k_base() {
+        if sample.verify_tokenizer(&tok) {
+            return Ok(CliPackTokenizer::Cl100k(tok));
+        }
+    }
+    Ok(CliPackTokenizer::NoDecode)
+}
+
+fn packs_share_any_pack_name(a: &Bpack, b: &Bpack) -> bool {
+    a.facet_names()
+        .iter()
+        .any(|(_, name_a)| b.facet_names().iter().any(|(_, name_b)| name_a == name_b))
+}
+
+fn check_shared_pack_names_diff(
+    old_path: &str,
+    old_pack: &Bpack,
+    new_path: &str,
+    new_pack: &Bpack,
+    allow_disjoint: bool,
+) -> Result<(), String> {
+    if allow_disjoint || old_pack.num_facts() == 0 || new_pack.num_facts() == 0 {
+        return Ok(());
+    }
+    if !packs_share_any_pack_name(old_pack, new_pack) {
+        return Err(format!(
+            "input packs {old_path} and {new_path} share no pack names; FactId matching requires a consistent --pack NAME across revisions (or pass --allow-disjoint-packs to compare intentionally disjoint packs)"
+        ));
+    }
+    Ok(())
+}
+
+fn check_shared_pack_names_merge(
+    base_path: &str,
+    base_pack: &Bpack,
+    ours_path: &str,
+    ours_pack: &Bpack,
+    theirs_path: &str,
+    theirs_pack: &Bpack,
+    allow_disjoint: bool,
+) -> Result<(), String> {
+    if allow_disjoint || base_pack.num_facts() == 0 {
+        return Ok(());
+    }
+    let ours_ok = ours_pack.num_facts() == 0 || packs_share_any_pack_name(base_pack, ours_pack);
+    let theirs_ok =
+        theirs_pack.num_facts() == 0 || packs_share_any_pack_name(base_pack, theirs_pack);
+    if !ours_ok || !theirs_ok {
+        return Err(format!(
+            "merge inputs ({base_path}, {ours_path}, {theirs_path}) do not share a common pack name with base; re-export revisions with the same --pack NAME so deletions correlate properly (or pass --allow-disjoint-packs to merge disjoint packs)"
+        ));
+    }
+    Ok(())
+}
+
+fn run_diff_cmd(old_path: &str, new_path: &str, as_json: bool, allow_disjoint: bool) {
     let old_pack = Bpack::open(Path::new(old_path)).unwrap_or_else(|e| {
         eprintln!("cannot open {old_path}: {e}");
         std::process::exit(1);
@@ -1601,15 +1692,25 @@ fn run_diff_cmd(old_path: &str, new_path: &str, as_json: bool) {
         eprintln!("cannot open {new_path}: {e}");
         std::process::exit(1);
     });
-    let use_naive =
-        old_pack.verify_tokenizer(&NaiveTokenizer) && new_pack.verify_tokenizer(&NaiveTokenizer);
-    let report = if use_naive {
-        diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &NaiveTokenizer)
-    } else {
-        match O200kTokenizer::try_new() {
-            Some(tok) => diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &tok),
-            None => diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &NaiveTokenizer),
+    if let Err(e) =
+        check_shared_pack_names_diff(old_path, &old_pack, new_path, &new_pack, allow_disjoint)
+    {
+        eprintln!("diff error: {e}");
+        std::process::exit(1);
+    }
+    let tok = resolve_cli_pack_tokenizer(&[(old_path, &old_pack), (new_path, &new_pack)])
+        .unwrap_or_else(|e| {
+            eprintln!("diff error: {e}");
+            std::process::exit(1);
+        });
+    let report = match tok {
+        CliPackTokenizer::O200k(t) => {
+            diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &t)
         }
+        CliPackTokenizer::Cl100k(t) => {
+            diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &t)
+        }
+        CliPackTokenizer::NoDecode => diff_bpacks(&old_pack, None, &new_pack, None),
     };
     if as_json {
         println!("{}", report.to_json());
@@ -1624,6 +1725,7 @@ fn run_merge_cmd(
     theirs_path: &str,
     out_path: &str,
     as_json: bool,
+    allow_disjoint: bool,
 ) {
     let base_pack = Bpack::open(Path::new(base_path)).unwrap_or_else(|e| {
         eprintln!("cannot open {base_path}: {e}");
@@ -1637,46 +1739,55 @@ fn run_merge_cmd(
         eprintln!("cannot open {theirs_path}: {e}");
         std::process::exit(1);
     });
+    if let Err(e) = check_shared_pack_names_merge(
+        base_path,
+        &base_pack,
+        ours_path,
+        &ours_pack,
+        theirs_path,
+        &theirs_pack,
+        allow_disjoint,
+    ) {
+        eprintln!("merge error: {e}");
+        std::process::exit(1);
+    }
+    let tok = resolve_cli_pack_tokenizer(&[
+        (base_path, &base_pack),
+        (ours_path, &ours_pack),
+        (theirs_path, &theirs_pack),
+    ])
+    .unwrap_or_else(|e| {
+        eprintln!("merge error: {e}");
+        std::process::exit(1);
+    });
     let base_in = EpistemicBranchInput::new(&base_pack);
     let ours_in = EpistemicBranchInput::new(&ours_pack);
     let theirs_in = EpistemicBranchInput::new(&theirs_pack);
     let opts = BuildOptions::default();
 
-    let use_naive = base_pack.verify_tokenizer(&NaiveTokenizer)
-        && ours_pack.verify_tokenizer(&NaiveTokenizer)
-        && theirs_pack.verify_tokenizer(&NaiveTokenizer);
-    let merged = if use_naive {
-        three_way_merge_epistemic_with_tokenizer(
+    let merged = match tok {
+        CliPackTokenizer::O200k(t) => three_way_merge_epistemic_with_tokenizer(
             base_in,
             ours_in,
             theirs_in,
-            Some(&NaiveTokenizer),
+            Some(&t),
             &opts,
-        )
-    } else {
-        match O200kTokenizer::try_new() {
-            Some(tok) => three_way_merge_epistemic_with_tokenizer(
-                base_in,
-                ours_in,
-                theirs_in,
-                Some(&tok),
-                &opts,
-            ),
-            None => three_way_merge_epistemic_with_tokenizer(
-                base_in,
-                ours_in,
-                theirs_in,
-                Some(&NaiveTokenizer),
-                &opts,
-            ),
-        }
+        ),
+        CliPackTokenizer::Cl100k(t) => three_way_merge_epistemic_with_tokenizer(
+            base_in,
+            ours_in,
+            theirs_in,
+            Some(&t),
+            &opts,
+        ),
+        CliPackTokenizer::NoDecode => three_way_merge_epistemic(base_in, ours_in, theirs_in, &opts),
     }
     .unwrap_or_else(|e| {
         eprintln!("merge failed: {e}");
         std::process::exit(1);
     });
 
-    std::fs::write(Path::new(out_path), &merged.merged_bpack_bytes).unwrap_or_else(|e| {
+    write_bpack_bytes_atomic(Path::new(out_path), &merged.merged_bpack_bytes).unwrap_or_else(|e| {
         eprintln!("cannot write {out_path}: {e}");
         std::process::exit(1);
     });
@@ -1705,22 +1816,55 @@ fn run_what_if_cmd(pack_path: &str, change_raw: &str, budget: usize, as_json: bo
         ..WhatIfConfig::default()
     };
 
-    let use_naive = pack.verify_tokenizer(&NaiveTokenizer);
-    let report = if use_naive {
-        let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &NaiveTokenizer);
-        analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer)
-    } else {
-        match O200kTokenizer::try_new() {
-            Some(tok) => {
-                let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &tok);
-                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &tok)
-            }
-            None => {
-                let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &NaiveTokenizer);
-                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer)
-            }
+    let tok = resolve_cli_pack_tokenizer(&[(pack_path, &pack)]).unwrap_or_else(|e| {
+        eprintln!("what-if error: {e}");
+        std::process::exit(1);
+    });
+    let (ws_truncated, ws_loaded, ws_dropped, report) = match tok {
+        CliPackTokenizer::O200k(t) => {
+            let ws =
+                CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(&pack, &t, &change);
+            let r = analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &t);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
+        }
+        CliPackTokenizer::Cl100k(t) => {
+            let ws =
+                CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(&pack, &t, &change);
+            let r = analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &t);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
+        }
+        CliPackTokenizer::NoDecode => {
+            let ws = CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(
+                &pack,
+                &NaiveTokenizer,
+                &change,
+            );
+            let r =
+                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer);
+            (
+                ws.is_relevant_subgraph_truncated(),
+                ws.symbol_count(),
+                ws.dropped_symbol_count(),
+                r,
+            )
         }
     };
+    if ws_truncated {
+        eprintln!(
+            "what-if error: pack symbol graph exceeds the 512-symbol bitset capacity (loaded={ws_loaded}, dropped={ws_dropped}); narrow the pack or split by module"
+        );
+        std::process::exit(1);
+    }
 
     if as_json {
         println!("{}", report.to_json());
@@ -1912,11 +2056,12 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea mem-ingest <repo_dir> [<input_file_or_text>] [--today YYYY-MM-DD] [--subject S] [--core] [--pin]\n  \
      babelea mem-decay <repo_dir> [--today YYYY-MM-DD]\n  \
      babelea mem-index <repo_dir>\n  \
-     babelea diff <old.bpack> <new.bpack> [--json]\n  \
-     babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json]\n  \
+     babelea diff <old.bpack> <new.bpack> [--json] [--allow-disjoint-packs]\n  \
+     babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json] [--allow-disjoint-packs]\n  \
      babelea what-if <file.bpack> --change <expr|signature> [--budget N] [--json]\n  \
-     babelea verify-proof <proof.bproof> --bsrc <file.bsrc> [--bpack <file.bpack>] [--tombstone FILE] [--json]\n  \
-     babelea sigma-bench [--seed N] [--json]";
+     babelea verify-proof <file.bproof> --bsrc <file.bsrc> [--bpack <file.bpack>] [--tombstone <file.btomb>] [--commitment <hex>] [--json]\n  \
+     babelea sigma-bench [<file.bpack>...] [--synthetic N] [--iters N] [--json]\n  \
+     note: pass a fixed --pack NAME to `babelea export` across revisions for diff/merge.";
 
 fn usage() -> ! {
     eprintln!("{USAGE_TEXT}");
@@ -2832,6 +2977,7 @@ fn main() {
             let old_path = expand_tilde_path(require_positional(&args, 1));
             let new_path = expand_tilde_path(require_positional(&args, 2));
             let mut as_json = false;
+            let mut allow_disjoint = false;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -2839,10 +2985,14 @@ fn main() {
                         as_json = true;
                         i += 1;
                     }
+                    "--allow-disjoint-packs" => {
+                        allow_disjoint = true;
+                        i += 1;
+                    }
                     _ => usage(),
                 }
             }
-            run_diff_cmd(&old_path, &new_path, as_json);
+            run_diff_cmd(&old_path, &new_path, as_json, allow_disjoint);
         }
         "merge" => {
             if args.len() < 6 {
@@ -2853,6 +3003,7 @@ fn main() {
             let theirs_path = expand_tilde_path(require_positional(&args, 3));
             let mut out_path: Option<String> = None;
             let mut as_json = false;
+            let mut allow_disjoint = false;
             let mut i = 4;
             while i < args.len() {
                 match args[i].as_str() {
@@ -2864,13 +3015,24 @@ fn main() {
                         as_json = true;
                         i += 1;
                     }
+                    "--allow-disjoint-packs" => {
+                        allow_disjoint = true;
+                        i += 1;
+                    }
                     _ => usage(),
                 }
             }
             let Some(out_p) = out_path else {
                 usage();
             };
-            run_merge_cmd(&base_path, &ours_path, &theirs_path, &out_p, as_json);
+            run_merge_cmd(
+                &base_path,
+                &ours_path,
+                &theirs_path,
+                &out_p,
+                as_json,
+                allow_disjoint,
+            );
         }
         "what-if" => {
             if args.len() < 4 {

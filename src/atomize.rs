@@ -48,8 +48,10 @@ impl Atomizer for SentenceAtomizer {
                 sentence_start = Some(b);
             }
             let is_decimal_or_version_dot = c == '.'
-                && prev_char.is_some_and(|p| p.is_ascii_digit())
-                && chars.peek().is_some_and(|&(_, nc)| nc.is_ascii_digit());
+                && prev_char.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_')
+                && chars
+                    .peek()
+                    .is_some_and(|&(_, nc)| nc.is_ascii_alphanumeric() || nc == '_');
             if c == '\n' {
                 if let Some(s) = sentence_start.take() {
                     Self::push_fact(&mut out, source, s, b);
