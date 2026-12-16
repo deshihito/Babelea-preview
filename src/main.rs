@@ -3492,43 +3492,6 @@ fn main() {
             }
             run_sigma_bench_cmd(seed, as_json);
         }
-        "run" => {
-            if args.len() < 3 {
-                usage();
-            }
-            let path = expand_tilde_path(require_positional(&args, 1));
-            let query = require_positional(&args, 2).to_string();
-            let mut budget = 500usize;
-            let mut show_pack = false;
-            let mut i = 3;
-            while i < args.len() {
-                if args[i] == "--budget" {
-                    budget = require_flag_value(&args, i)
-                        .parse()
-                        .unwrap_or_else(|_| usage());
-                    i += 2;
-                } else if args[i] == "--show-pack" {
-                    show_pack = true;
-                    i += 1;
-                } else {
-                    usage();
-                }
-            }
-            match O200kTokenizer::try_new() {
-                Some(tok) => run(&tok, &path, &query, budget, show_pack, ""),
-                None => {
-                    eprintln!("warning: o200k_base failed to load; falling back to NaiveTokenizer");
-                    run(
-                        &NaiveTokenizer,
-                        &path,
-                        &query,
-                        budget,
-                        show_pack,
-                        " (fallback)",
-                    );
-                }
-            }
-        }
         "web-search" | "web-sync" => {
             use babelea::web::{
                 current_epoch_secs, search_with_provider, sync_with_provider,
