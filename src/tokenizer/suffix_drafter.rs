@@ -70,8 +70,6 @@ const MAX_BRANCH_CAP: usize = 16;
 const SESSION_HASH_BITS: u32 = 13;
 const SESSION_HASH_BUCKETS: usize = 1 << SESSION_HASH_BITS; // 8,192 buckets
 const SESSION_HASH_MASK: usize = SESSION_HASH_BUCKETS - 1;
-const SESSION_MAX_SPANS: usize = 1024;
-const SESSION_SPAN_MASK: usize = SESSION_MAX_SPANS - 1;
 const SESSION_MAX_CHAIN_PROBES: usize = 512;
 const DEFAULT_SESSION_RING_CAPACITY: usize = 16_384;
 const NO_SEQ: u64 = u64::MAX;
@@ -306,7 +304,7 @@ impl ActiveEpochFilter {
 /// Borrowed input span passed to [`GlobalSuffixIndex::build_from_spans`].
 #[derive(Clone, Copy, Debug)]
 pub struct CorpusSpan<'a> {
-    /// Token sequence for this span (each token is masked to `u24`: `0..=0xFF_FFFF`).
+    /// Token sequence for this span (valid `u24` tokens `0..=0xFF_FFFF`; out-of-range `> 0xFF_FFFF` tokens act as non-indexable span boundaries rather than truncating).
     pub tokens: &'a [TokenId],
     /// Bi-temporal and Biba trust metadata for this span.
     pub meta: SpanValidityMeta,
@@ -632,10 +630,12 @@ impl SuffixDraftTree {
         let mut cur_parent: i16 = -1;
         let mut accepted = 0usize;
         for &raw_target in oracle_continuation {
-            let target_tok = raw_target & U24_TOKEN_MASK;
+            if raw_target > U24_TOKEN_MASK {
+                break;
+            }
             let mut next_parent: Option<i16> = None;
             for (idx, node) in active.iter().enumerate() {
-                if node.parent == cur_parent && node.token == target_tok {
+                if node.parent == cur_parent && node.token == raw_target {
                     next_parent = Some(idx as i16);
                     break;
                 }
@@ -1073,43 +1073,53 @@ impl GlobalSuffixIndex {
             | ((self.arena_u24[off + 2] as u32) << 16)
     }
 
-    /// Build a linear-space [`GlobalSuffixIndex`] in $O(N \log N)$ over `u24`-masked token spans.
+    /// Build a linear-space [`GlobalSuffixIndex`] in $O(N \log N)$ over `u24` (`0..=0xFF_FFFF`) token spans.
+    ///
+    /// Any out-of-range token ID (`> 0xFF_FFFF`) acts as a non-indexable span boundary rather than
+    /// truncating to 24 bits, preventing false token aliasing in proposed drafts.
     pub fn build_from_spans(input_spans: &[CorpusSpan<'_>]) -> Self {
-        let total_tokens: usize = input_spans
-            .iter()
-            .filter(|s| !s.tokens.is_empty())
-            .map(|s| s.tokens.len())
-            .sum();
-        if total_tokens == 0 || total_tokens > (u32::MAX as usize) {
+        let mut total_tokens_u64 = 0u64;
+        let mut subspan_count = 0usize;
+        for sp in input_spans {
+            for seg in sp.tokens.split(|&t| t > U24_TOKEN_MASK) {
+                if !seg.is_empty() {
+                    total_tokens_u64 = total_tokens_u64.saturating_add(seg.len() as u64);
+                    subspan_count = subspan_count.saturating_add(1);
+                }
+            }
+        }
+        if total_tokens_u64 == 0 || total_tokens_u64 > (MAX_WIRE_TOKENS as u64) {
             return Self::empty();
         }
+        let total_tokens = total_tokens_u64 as usize;
 
         let mut arena_u24 = Vec::with_capacity(total_tokens * 3);
         let mut unpacked = Vec::with_capacity(total_tokens);
-        let mut spans = Vec::with_capacity(input_spans.len());
+        let mut spans = Vec::with_capacity(subspan_count);
         let mut continuation_count = 0usize;
 
         for sp in input_spans {
-            if sp.tokens.is_empty() {
-                continue;
+            for seg in sp.tokens.split(|&t| t > U24_TOKEN_MASK) {
+                if seg.is_empty() {
+                    continue;
+                }
+                let start_pos = unpacked.len() as u32;
+                let len = seg.len() as u32;
+                for &u24_tok in seg {
+                    arena_u24.push((u24_tok & 0xFF) as u8);
+                    arena_u24.push(((u24_tok >> 8) & 0xFF) as u8);
+                    arena_u24.push(((u24_tok >> 16) & 0xFF) as u8);
+                    unpacked.push(u24_tok);
+                }
+                if seg.len() >= 2 {
+                    continuation_count += seg.len() - 1;
+                }
+                spans.push(GlobalSpanRecord {
+                    start_pos,
+                    token_len: len,
+                    meta: sp.meta,
+                });
             }
-            let start_pos = unpacked.len() as u32;
-            let len = sp.tokens.len() as u32;
-            for &raw_tok in sp.tokens {
-                let u24_tok = raw_tok & U24_TOKEN_MASK;
-                arena_u24.push((u24_tok & 0xFF) as u8);
-                arena_u24.push(((u24_tok >> 8) & 0xFF) as u8);
-                arena_u24.push(((u24_tok >> 16) & 0xFF) as u8);
-                unpacked.push(u24_tok);
-            }
-            if sp.tokens.len() >= 2 {
-                continuation_count += sp.tokens.len() - 1;
-            }
-            spans.push(GlobalSpanRecord {
-                start_pos,
-                token_len: len,
-                meta: sp.meta,
-            });
         }
 
         // Build packed 64-bit sort keys `(t0:24 | has_t1:1 | t1:24 | has_t2:1 | t2_hi:14)` for
@@ -1211,21 +1221,26 @@ impl GlobalSuffixIndex {
         idx
     }
 
-    /// Build a [`GlobalSuffixIndex`] from all facts in an in-memory [`Store`], mapping
-    /// `Fact::validity` `[from, to)` days to `i64` epochs (excluding already-superseded facts
-    /// when they carry explicit end bounds, or marking superseded facts with `invalid_at = valid_from`).
+    /// Build a [`GlobalSuffixIndex`] from all facts in an in-memory [`Store`], converting inclusive
+    /// explicit `Fact::valid_to` days (`[valid_from, valid_to]`) to half-open `[valid_from, valid_to + 1)`
+    /// epochs while keeping `Store::apply_supersession` handover days (`old.valid_to = new.valid_from`)
+    /// exclusive so superseded facts never revive on the handover day.
     pub fn build_from_store(store: &Store, default_tier: TrustTier) -> Self {
         let mut owned_spans: Vec<(Vec<TokenId>, SpanValidityMeta)> = Vec::with_capacity(store.len());
         for fact in store.all_facts() {
             if fact.block.tokens.is_empty() {
                 continue;
             }
-            let valid_from = fact.valid_from.unwrap_or(i64::MIN);
-            let invalid_at = if fact.superseded_by.is_some() {
-                fact.valid_to.unwrap_or(valid_from)
-            } else {
-                fact.valid_to.unwrap_or(i64::MAX)
-            };
+            let superseder_vf = fact
+                .superseded_by
+                .and_then(|sup_id| store.get(sup_id))
+                .and_then(|sup_fact| sup_fact.valid_from);
+            let (valid_from, invalid_at) = resolve_fact_validity_bounds(
+                fact.valid_from,
+                fact.valid_to,
+                fact.superseded_by.is_some(),
+                superseder_vf,
+            );
             let meta = SpanValidityMeta::new(fact.id, valid_from, invalid_at, default_tier);
             owned_spans.push((fact.block.tokens.clone(), meta));
         }
@@ -1237,7 +1252,9 @@ impl GlobalSuffixIndex {
         Self::build_from_spans(&borrowed)
     }
 
-    /// Build a [`GlobalSuffixIndex`] directly from a `.bpack` `u24` `TokenArena` and `FactMeta` table.
+    /// Build a [`GlobalSuffixIndex`] directly from a `.bpack` `u24` `TokenArena` and `FactMeta` table,
+    /// converting inclusive explicit `valid_to` bounds to half-open `[valid_from, valid_to + 1)` while
+    /// preserving exclusive supersession handover boundaries (`FLAG_SUPERSEDED`).
     pub fn build_from_bpack(
         bpack: &Bpack,
         tombstones: Option<&Tombstone>,
@@ -1261,12 +1278,16 @@ impl GlobalSuffixIndex {
             if buf.is_empty() {
                 continue;
             }
-            let valid_from = meta_rec.valid_from_day().unwrap_or(i64::MIN);
-            let invalid_at = if meta_rec.is_superseded() {
-                meta_rec.valid_to_day().unwrap_or(valid_from)
-            } else {
-                meta_rec.valid_to_day().unwrap_or(i64::MAX)
+            let bpack_valid_to = match meta_rec.valid_to_day() {
+                Some(vt) if !meta_rec.is_superseded() && vt >= (i32::MAX as i64) => Some(i64::MAX),
+                other => other,
             };
+            let (valid_from, invalid_at) = resolve_fact_validity_bounds(
+                meta_rec.valid_from_day(),
+                bpack_valid_to,
+                meta_rec.is_superseded(),
+                None,
+            );
             let span_meta = SpanValidityMeta::new(
                 meta_rec.fact_id_hash,
                 valid_from,
@@ -1429,46 +1450,58 @@ impl GlobalSuffixIndex {
             ));
         }
 
-        let num_spans = read_u32_le(bytes, 20) as usize;
-        let num_tokens = read_u32_le(bytes, 24) as usize;
-        let num_sa = read_u32_le(bytes, 28) as usize;
-        let max_suffix_match = read_u32_le(bytes, 32) as usize;
-        if max_suffix_match == 0 || max_suffix_match > MAX_INFINITE_SUFFIX_MATCH {
+        let num_spans_u64 = read_u32_le(bytes, 20) as u64;
+        let num_tokens_u64 = read_u32_le(bytes, 24) as u64;
+        let num_sa_u64 = read_u32_le(bytes, 28) as u64;
+        let max_suffix_match_u32 = read_u32_le(bytes, 32);
+        if max_suffix_match_u32 == 0 || (max_suffix_match_u32 as usize) > MAX_INFINITE_SUFFIX_MATCH
+        {
             return Err(SuffixWireError::InvalidHeaderFields(
                 "max_suffix_match out of 1..=64 bounds",
             ));
         }
-        if num_tokens > MAX_WIRE_TOKENS {
+        let max_suffix_match = max_suffix_match_u32 as usize;
+        if num_tokens_u64 > (MAX_WIRE_TOKENS as u64) {
             return Err(SuffixWireError::ResourceLimitExceeded(
                 "num_tokens exceeds MAX_WIRE_TOKENS",
             ));
         }
-        if num_spans > num_tokens || num_sa > num_tokens {
+        if num_spans_u64 > num_tokens_u64 || num_sa_u64 > num_tokens_u64 {
             return Err(SuffixWireError::CorruptStructure(
                 "num_spans or num_sa_entries exceeds num_tokens",
             ));
         }
-        if num_tokens > 0 && num_spans == 0 {
+        if num_tokens_u64 > 0 && num_spans_u64 == 0 {
             return Err(SuffixWireError::CorruptStructure(
                 "non-empty token arena with zero spans",
             ));
         }
 
-        let spans_bytes = num_spans
-            .checked_mul(SUFFIX_WIRE_SPAN_RECORD_BYTES)
+        // Compute total wire byte length in 64-bit arithmetic and validate against target
+        // `isize::MAX` so crafted headers cannot overflow 32-bit `wasm32` `usize` arithmetic.
+        let spans_bytes_u64 = num_spans_u64
+            .checked_mul(SUFFIX_WIRE_SPAN_RECORD_BYTES as u64)
             .ok_or(SuffixWireError::ResourceLimitExceeded("span table overflow"))?;
-        let arena_bytes = num_tokens
+        let arena_bytes_u64 = num_tokens_u64
             .checked_mul(3)
             .ok_or(SuffixWireError::ResourceLimitExceeded("arena bytes overflow"))?;
-        let sa_bytes = num_sa
+        let sa_bytes_u64 = num_sa_u64
             .checked_mul(4)
             .ok_or(SuffixWireError::ResourceLimitExceeded("SA bytes overflow"))?;
-        let expected_total = SUFFIX_WIRE_HEADER_BYTES
-            .checked_add(spans_bytes)
-            .and_then(|v| v.checked_add(arena_bytes))
-            .and_then(|v| v.checked_add(sa_bytes))
-            .and_then(|v| v.checked_add(num_sa))
+        let expected_total_u64 = (SUFFIX_WIRE_HEADER_BYTES as u64)
+            .checked_add(spans_bytes_u64)
+            .and_then(|v| v.checked_add(arena_bytes_u64))
+            .and_then(|v| v.checked_add(sa_bytes_u64))
+            .and_then(|v| v.checked_add(num_sa_u64))
             .ok_or(SuffixWireError::ResourceLimitExceeded("total length overflow"))?;
+        let expected_total = usize::try_from(expected_total_u64).map_err(|_| {
+            SuffixWireError::ResourceLimitExceeded("total length exceeds target address space")
+        })?;
+        if expected_total > (isize::MAX as usize) {
+            return Err(SuffixWireError::ResourceLimitExceeded(
+                "total length exceeds target allocation bound",
+            ));
+        }
 
         if bytes.len() != expected_total {
             return Err(SuffixWireError::LengthMismatch {
@@ -1476,6 +1509,11 @@ impl GlobalSuffixIndex {
                 actual: bytes.len(),
             });
         }
+
+        let num_spans = num_spans_u64 as usize;
+        let num_tokens = num_tokens_u64 as usize;
+        let num_sa = num_sa_u64 as usize;
+        let arena_bytes = arena_bytes_u64 as usize;
 
         let expected_payload_crc = read_u32_le(bytes, 40);
         let actual_payload_crc = crc32(&bytes[SUFFIX_WIRE_HEADER_BYTES..]);
@@ -1873,7 +1911,7 @@ struct SessionSpanEntry {
 struct SessionTokenSlot {
     token: TokenId,
     seq: u64,
-    span_slot: u16,
+    span_slot: u32,
     span_gen: u32,
     prev_seq1: u64,
     prev_seq2: u64,
@@ -1904,6 +1942,7 @@ pub struct SessionSuffixRing {
     cap_mask: usize,
     write_seq: u64,
     spans: Vec<SessionSpanEntry>,
+    span_mask: usize,
     span_cursor: usize,
     span_gen_counter: u32,
     has_active_span: bool,
@@ -1920,13 +1959,21 @@ impl Default for SessionSuffixRing {
 
 impl SessionSuffixRing {
     /// Construct a pre-allocated session ring buffer (capacity rounded up to a power of two `>= 64`).
+    ///
+    /// Couples span metadata ring capacity 1-to-1 with token capacity (`span_capacity == capacity`),
+    /// guaranteeing that even a stream of 1-token spans can never overwrite metadata for any token
+    /// still resident in the token ring.
     pub fn new(capacity_tokens: usize) -> Self {
-        let cap = capacity_tokens.max(64).next_power_of_two();
+        let cap = capacity_tokens
+            .max(64)
+            .checked_next_power_of_two()
+            .unwrap_or(1 << 24);
         Self {
             slots: vec![SessionTokenSlot::default(); cap],
             cap_mask: cap - 1,
             write_seq: 0,
-            spans: vec![SessionSpanEntry::default(); SESSION_MAX_SPANS],
+            spans: vec![SessionSpanEntry::default(); cap],
+            span_mask: cap - 1,
             span_cursor: 0,
             span_gen_counter: 1,
             has_active_span: false,
@@ -1942,31 +1989,60 @@ impl SessionSuffixRing {
         self.slots.len()
     }
 
+    /// Span metadata ring capacity (coupled 1-to-1 with [`Self::capacity`]).
+    #[inline]
+    pub fn span_capacity(&self) -> usize {
+        self.spans.len()
+    }
+
     /// Number of currently resident tokens in the ring (`0..=capacity()`).
     #[inline]
     pub fn active_tokens_len(&self) -> usize {
-        (self.write_seq as usize).min(self.slots.len())
+        (self.write_seq.min(self.slots.len() as u64)) as usize
     }
 
-    /// Reset the session ring in $O(\text{buckets})$ without deallocating backing storage.
+    /// Reset the session ring without deallocating backing storage.
     pub fn clear(&mut self) {
         self.write_seq = 0;
+        self.span_cursor = 0;
         self.has_active_span = false;
+        self.spans.fill(SessionSpanEntry::default());
         self.head1.fill(NO_SEQ);
         self.head2.fill(NO_SEQ);
         self.head4.fill(NO_SEQ);
     }
 
     /// Append ongoing verified session tokens into the active continuous session stream (`O(1)` per token).
+    ///
+    /// Empty slices are a no-op; out-of-range tokens (`> 0xFF_FFFF`) split contiguous segments
+    /// rather than truncating to 24 bits.
     pub fn append_tokens(&mut self, tokens: &[TokenId]) {
         if tokens.is_empty() {
             return;
         }
-        let need_new_span = !self.has_active_span || !self.spans[self.span_cursor].is_default_stream;
-        if need_new_span {
-            self.open_span(SpanValidityMeta::active_verified(0), true);
+        if tokens.iter().all(|&t| t <= U24_TOKEN_MASK) {
+            let need_new_span =
+                !self.has_active_span || !self.spans[self.span_cursor].is_default_stream;
+            if need_new_span {
+                self.open_span(SpanValidityMeta::active_verified(0), true);
+            }
+            self.push_tokens_into_current_span(tokens);
+            return;
         }
-        self.push_tokens_into_current_span(tokens);
+        for (seg_idx, seg) in tokens.split(|&t| t > U24_TOKEN_MASK).enumerate() {
+            if seg_idx > 0 && self.has_active_span {
+                self.spans[self.span_cursor].is_default_stream = false;
+            }
+            if seg.is_empty() {
+                continue;
+            }
+            let need_new_span =
+                !self.has_active_span || !self.spans[self.span_cursor].is_default_stream;
+            if need_new_span {
+                self.open_span(SpanValidityMeta::active_verified(0), true);
+            }
+            self.push_tokens_into_current_span(seg);
+        }
     }
 
     /// Append an isolated session span carrying explicit bi-temporal & Biba [`SpanValidityMeta`]
@@ -1975,15 +2051,33 @@ impl SessionSuffixRing {
         if tokens.is_empty() {
             return;
         }
-        self.open_span(meta, false);
-        self.push_tokens_into_current_span(tokens);
+        if tokens.iter().all(|&t| t <= U24_TOKEN_MASK) {
+            self.open_span(meta, false);
+            self.push_tokens_into_current_span(tokens);
+            return;
+        }
+        for seg in tokens.split(|&t| t > U24_TOKEN_MASK) {
+            if seg.is_empty() {
+                continue;
+            }
+            self.open_span(meta, false);
+            self.push_tokens_into_current_span(seg);
+        }
     }
 
     /// Dynamically expire all resident session spans matching `fact_id`.
     pub fn invalidate_fact(&mut self, fact_id: FactId, invalid_at: i64) -> usize {
+        if !self.has_active_span {
+            return 0;
+        }
+        let min_live = self.min_live_seq();
         let mut count = 0usize;
         for sp in &mut self.spans {
-            if sp.generation != 0 && sp.meta.fact_id == fact_id && invalid_at < sp.meta.invalid_at {
+            if sp.generation != 0
+                && sp.end_seq > min_live
+                && sp.meta.fact_id == fact_id
+                && invalid_at < sp.meta.invalid_at
+            {
                 sp.meta.invalid_at = invalid_at;
                 count += 1;
             }
@@ -1993,7 +2087,7 @@ impl SessionSuffixRing {
 
     fn open_span(&mut self, meta: SpanValidityMeta, is_default_stream: bool) {
         if self.has_active_span {
-            self.span_cursor = (self.span_cursor + 1) & SESSION_SPAN_MASK;
+            self.span_cursor = (self.span_cursor + 1) & self.span_mask;
         } else {
             self.has_active_span = true;
         }
@@ -2008,12 +2102,11 @@ impl SessionSuffixRing {
     }
 
     fn push_tokens_into_current_span(&mut self, tokens: &[TokenId]) {
-        let span_slot = self.span_cursor as u16;
+        let span_slot = self.span_cursor as u32;
         let span_gen = self.spans[self.span_cursor].generation;
         let span_start = self.spans[self.span_cursor].start_seq;
 
-        for &raw_tok in tokens {
-            let tok = raw_tok & U24_TOKEN_MASK;
+        for &tok in tokens {
             let seq = self.write_seq;
             let slot_idx = (seq as usize) & self.cap_mask;
 
@@ -2212,7 +2305,7 @@ impl SessionSuffixRing {
                     cont_seq,
                     avail_len: avail,
                     first_tok,
-                    fact_ord: slot.span_slot,
+                    fact_ord: (slot.span_slot.min(u16::MAX as u32)) as u16,
                     fact_id: sp.meta.fact_id,
                 });
             }
@@ -2361,9 +2454,18 @@ impl InfiniteSuffixDrafter {
             return;
         }
 
-        let qlen = plen.min(cfg.max_suffix_len);
-        for k in 0..qlen {
-            scratch.rev_query[k] = prefix_tokens[plen - 1 - k] & U24_TOKEN_MASK;
+        let max_qlen = plen.min(cfg.max_suffix_len);
+        let mut qlen = 0usize;
+        while qlen < max_qlen {
+            let raw_tok = prefix_tokens[plen - 1 - qlen];
+            if raw_tok > U24_TOKEN_MASK {
+                break;
+            }
+            scratch.rev_query[qlen] = raw_tok;
+            qlen += 1;
+        }
+        if qlen < cfg.min_suffix_len {
+            return;
         }
 
         let mut best_len = 0usize;
@@ -2682,6 +2784,33 @@ fn compute_adaptive_budgets(
     };
 
     (eff_depth, eff_nodes)
+}
+
+/// Convert `Store` / `Bpack` inclusive `[valid_from, valid_to]` validity bounds into half-open
+/// `[valid_from, invalid_at)` drafter epochs while keeping `Store::apply_supersession` handover
+/// days (`old.valid_to = new.valid_from`) exclusive so superseded facts never revive on handover.
+#[inline]
+fn resolve_fact_validity_bounds(
+    valid_from: Option<crate::fact::Day>,
+    valid_to: Option<crate::fact::Day>,
+    is_superseded: bool,
+    superseder_valid_from: Option<crate::fact::Day>,
+) -> (i64, i64) {
+    let vf = valid_from.unwrap_or(i64::MIN);
+    let invalid_at = if is_superseded {
+        match (valid_to, superseder_valid_from) {
+            (Some(vt), Some(sup_vf)) => vt.saturating_add(1).min(sup_vf),
+            (Some(vt), None) => vt,
+            (None, Some(sup_vf)) => sup_vf,
+            (None, None) => vf,
+        }
+    } else {
+        match valid_to {
+            Some(vt) => vt.saturating_add(1),
+            None => i64::MAX,
+        }
+    };
+    (vf, invalid_at)
 }
 
 #[inline]

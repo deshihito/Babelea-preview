@@ -3,7 +3,8 @@
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions};
-use babelea::fact::TokenId;
+use babelea::fact::{Day, TokenId};
+use babelea::resolve::days_from_civil;
 use babelea::federated::epistemic_diff::TrustTier as EpistemicDiffTrustTier;
 use babelea::index::Index;
 use babelea::ingest::ingest;
@@ -847,5 +848,452 @@ fn empty_wire_roundtrip_and_forged_unsorted_rsa_or_wrong_rlcp_rejected() {
     assert!(matches!(
         GlobalSuffixIndex::from_wire_bytes(&swapped_rsa),
         Err(SuffixWireError::CorruptStructure(_))
+    ));
+}
+
+#[test]
+fn store_and_bpack_single_day_final_day_and_supersession_handover_parity() {
+    let tok = O200kTokenizer::new();
+    let mut store = Store::new();
+    let mut index = Index::new();
+
+    // 1. Single-day explicit validity: `(on 1889, May 6)` -> valid_from == valid_to == day_1889_05_06.
+    let single_stmt =
+        "Eiffel Tower Universal Exposition inauguration gala opened to the public (on 1889, May 6).";
+    let single_id = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        single_stmt,
+        "history",
+        days_from_civil(1889, 5, 6),
+    )[0];
+    let day_1889_05_06 = days_from_civil(1889, 5, 6);
+    {
+        let f = store.get(single_id).expect("single-day fact stored");
+        assert_eq!(f.valid_from, Some(day_1889_05_06));
+        assert_eq!(f.valid_to, Some(day_1889_05_06));
+        assert!(f.validity_explicit);
+        assert!(f.superseded_by.is_none());
+    }
+
+    // 2. Multi-day explicit validity: `(from 1940, July 10 to 1944, August 20)`.
+    let multi_stmt =
+        "Provisional wartime broadcast relay operated from Clermont station (from 1940, July 10 to 1944, August 20).";
+    let multi_id = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        multi_stmt,
+        "history",
+        days_from_civil(1944, 9, 1),
+    )[0];
+    let day_1940_07_10 = days_from_civil(1940, 7, 10);
+    let day_1944_08_20 = days_from_civil(1944, 8, 20);
+    {
+        let f = store.get(multi_id).expect("multi-day fact stored");
+        assert_eq!(f.valid_from, Some(day_1940_07_10));
+        assert_eq!(f.valid_to, Some(day_1944_08_20));
+        assert!(f.validity_explicit);
+        assert!(f.superseded_by.is_none());
+    }
+
+    // 3. Next-day automatic supersession: old valid on 2026-05-01, superseded on 2026-05-02.
+    let kyoto_stmt = "Alice Smith works in Kyoto on 2026-05-01.";
+    let tokyo_stmt = "Alice Smith works in Tokyo on 2026-05-02.";
+    let kyoto_id = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        kyoto_stmt,
+        "hr-p1",
+        days_from_civil(2026, 5, 1),
+    )[0];
+    let tokyo_id = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        tokyo_stmt,
+        "hr-p2",
+        days_from_civil(2026, 5, 2),
+    )[0];
+    let day_2026_05_01 = days_from_civil(2026, 5, 1);
+    let day_2026_05_02 = days_from_civil(2026, 5, 2);
+    {
+        let old_f = store.get(kyoto_id).unwrap();
+        assert_eq!(old_f.superseded_by, Some(tokyo_id));
+        assert_eq!(old_f.valid_from, Some(day_2026_05_01));
+        assert_eq!(old_f.valid_to, Some(day_2026_05_02));
+    }
+
+    // 4. Same-day automatic supersession: both on 2026-06-10, second supersedes first immediately.
+    let same_old_stmt = "Bob Jones works in Osaka on 2026-06-10.";
+    let same_new_stmt = "Bob Jones works in Sapporo on 2026-06-10.";
+    let same_old_id = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        same_old_stmt,
+        "net-p1",
+        days_from_civil(2026, 6, 10),
+    )[0];
+    let same_new_id = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        same_new_stmt,
+        "net-p2",
+        days_from_civil(2026, 6, 11),
+    )[0];
+    let day_2026_06_10 = days_from_civil(2026, 6, 10);
+    {
+        let old_f = store.get(same_old_id).unwrap();
+        assert_eq!(old_f.superseded_by, Some(same_new_id));
+        assert_eq!(old_f.valid_from, Some(day_2026_06_10));
+        assert_eq!(old_f.valid_to, Some(day_2026_06_10));
+    }
+
+    // 5. Explicit `Day::MAX` open-ended sentinel fact (must not wrap on `saturating_add(1)`).
+    let sentinel_stmt = "Immutable root cryptographic anchor uses ed25519-v1.";
+    let sentinel_id = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        sentinel_stmt,
+        "crypto",
+        days_from_civil(2026, 1, 1),
+    )[0];
+    if let Some(f) = store.fact_mut(sentinel_id) {
+        f.valid_from = Some(0);
+        f.valid_to = Some(Day::MAX);
+        f.validity_explicit = true;
+    }
+
+    let drafter_store = InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_store(
+        &store,
+        TrustTier::L2Verified,
+    ));
+    let bpack_bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let bpack = Bpack::from_bytes(bpack_bytes).expect("open compiled bpack");
+    let drafter_bpack = InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_bpack(
+        &bpack,
+        None,
+        TrustTier::L2Verified,
+    ));
+
+    let single_prefix = tok.encode_text("Eiffel Tower Universal Exposition inauguration");
+    let single_full = store.get(single_id).unwrap().block.tokens.clone();
+    let single_tail = &single_full[single_prefix.len()..];
+
+    let multi_prefix = tok.encode_text("Provisional wartime broadcast relay");
+    let multi_full = store.get(multi_id).unwrap().block.tokens.clone();
+    let multi_tail = &multi_full[multi_prefix.len()..];
+
+    let alice_prefix = tok.encode_text("Alice Smith works in");
+    let kyoto_full = store.get(kyoto_id).unwrap().block.tokens.clone();
+    let kyoto_tail = &kyoto_full[alice_prefix.len()..];
+    let tokyo_full = store.get(tokyo_id).unwrap().block.tokens.clone();
+    let tokyo_tail = &tokyo_full[alice_prefix.len()..];
+
+    let bob_prefix = tok.encode_text("Bob Jones works in");
+    let same_old_full = store.get(same_old_id).unwrap().block.tokens.clone();
+    let same_old_tail = &same_old_full[bob_prefix.len()..];
+    let same_new_full = store.get(same_new_id).unwrap().block.tokens.clone();
+    let same_new_tail = &same_new_full[bob_prefix.len()..];
+
+    let sentinel_prefix = tok.encode_text("Immutable root cryptographic anchor");
+    let sentinel_full = store.get(sentinel_id).unwrap().block.tokens.clone();
+    let sentinel_tail = &sentinel_full[sentinel_prefix.len()..];
+    assert!(
+        !single_tail.is_empty()
+            && !multi_tail.is_empty()
+            && !kyoto_tail.is_empty()
+            && !tokyo_tail.is_empty()
+            && !same_old_tail.is_empty()
+            && !same_new_tail.is_empty()
+            && !sentinel_tail.is_empty()
+    );
+
+    for (label, drafter) in [("Store", &drafter_store), ("Bpack", &drafter_bpack)] {
+        // (a) Single-day `(on 1889, May 6)`: absent on May 5, present on May 6, absent on May 7.
+        assert!(
+            drafter
+                .propose(&single_prefix, &ActiveEpochFilter::new(day_1889_05_06 - 1))
+                .is_empty(),
+            "{label}: single-day fact must not draft before valid day"
+        );
+        let on_single = drafter.propose(&single_prefix, &ActiveEpochFilter::new(day_1889_05_06));
+        assert_tree_topological_invariants(&on_single);
+        assert_eq!(
+            on_single.verify_greedy_continuation(single_tail),
+            single_tail.len(),
+            "{label}: single-day fact MUST draft on its valid day (1889-05-06)"
+        );
+        assert!(
+            drafter
+                .propose(&single_prefix, &ActiveEpochFilter::new(day_1889_05_06 + 1))
+                .is_empty(),
+            "{label}: single-day fact must expire on the day after (1889-05-07)"
+        );
+
+        // (b) Multi-day `[1940-07-10, 1944-08-20]`: present on final day, absent day after.
+        assert!(
+            drafter
+                .propose(&multi_prefix, &ActiveEpochFilter::new(day_1940_07_10 - 1))
+                .is_empty(),
+            "{label}: multi-day fact must not draft before start day"
+        );
+        let on_first = drafter.propose(&multi_prefix, &ActiveEpochFilter::new(day_1940_07_10));
+        assert_eq!(on_first.verify_greedy_continuation(multi_tail), multi_tail.len());
+        let on_final = drafter.propose(&multi_prefix, &ActiveEpochFilter::new(day_1944_08_20));
+        assert_eq!(
+            on_final.verify_greedy_continuation(multi_tail),
+            multi_tail.len(),
+            "{label}: multi-day fact MUST draft on its inclusive final valid day"
+        );
+        assert!(
+            drafter
+                .propose(&multi_prefix, &ActiveEpochFilter::new(day_1944_08_20 + 1))
+                .is_empty(),
+            "{label}: multi-day fact must expire on day after final valid day"
+        );
+
+        // (c) Next-day supersession: Kyoto drafts on May 1, does NOT revive on handover May 2.
+        let on_may1 = drafter.propose(&alice_prefix, &ActiveEpochFilter::new(day_2026_05_01));
+        assert_eq!(on_may1.active_match_count(), 1, "{label}: only Kyoto active on May 1");
+        assert_eq!(
+            on_may1.verify_greedy_continuation(kyoto_tail),
+            kyoto_tail.len(),
+            "{label}: historical Kyoto fact should still draft at May 1 snapshot"
+        );
+        let on_may2 = drafter.propose(&alice_prefix, &ActiveEpochFilter::new(day_2026_05_02));
+        assert_eq!(
+            on_may2.active_match_count(),
+            1,
+            "{label}: superseded Kyoto fact MUST NOT revive alongside Tokyo on handover day May 2"
+        );
+        assert_eq!(on_may2.verify_greedy_continuation(tokyo_tail), tokyo_tail.len());
+        assert_eq!(on_may2.verify_greedy_continuation(kyoto_tail), 0);
+
+        // (d) Same-day supersession: old Osaka fact contributes 0 tokens on 2026-06-10.
+        let on_jun10 = drafter.propose(&bob_prefix, &ActiveEpochFilter::new(day_2026_06_10));
+        assert_eq!(
+            on_jun10.active_match_count(),
+            1,
+            "{label}: same-day superseded fact must be immediately inactive on 2026-06-10"
+        );
+        assert_eq!(on_jun10.verify_greedy_continuation(same_new_tail), same_new_tail.len());
+        assert_eq!(on_jun10.verify_greedy_continuation(same_old_tail), 0);
+
+        // (e) Open-ended `Day::MAX` sentinel remains active at high epochs.
+        let on_far_future =
+            drafter.propose(&sentinel_prefix, &ActiveEpochFilter::new(days_from_civil(2999, 12, 31)));
+        assert_eq!(
+            on_far_future.verify_greedy_continuation(sentinel_tail),
+            sentinel_tail.len(),
+            "{label}: Day::MAX sentinel must remain open-ended"
+        );
+    }
+}
+
+#[test]
+fn session_ring_many_short_spans_preserve_un_evicted_matches_and_zero_alloc() {
+    let mut drafter = InfiniteSuffixDrafter::default();
+    assert_eq!(drafter.session_ring().capacity(), 16_384);
+    assert_eq!(drafter.session_ring().span_capacity(), 16_384);
+
+    // 1. Seed `[10, 20, 30]` as an isolated verified session span (`3` tokens).
+    drafter.append_session_span(&[10, 20, 30], SpanValidityMeta::active_verified(1));
+
+    // Empty 0-token spans must be pure no-ops that consume neither token slots nor span metadata slots.
+    for _ in 0..2_000 {
+        drafter.append_session_span(&[], SpanValidityMeta::active_verified(999_999));
+        drafter.append_session_tokens(&[]);
+    }
+    assert_eq!(drafter.session_ring().active_tokens_len(), 3);
+
+    // 2. Push `1,100` distinct 1-token spans (`> 1,024` legacy fixed span ring limit).
+    for i in 0..1_100u32 {
+        let single_tok = [1_000 + i];
+        drafter.append_session_span(&single_tok, SpanValidityMeta::active_verified(100 + i as u64));
+    }
+    assert_eq!(drafter.session_ring().active_tokens_len(), 1_103);
+
+    let filter = ActiveEpochFilter::new(0);
+    let mut scratch = SuffixDraftScratch::new();
+    let mut tree = SuffixDraftTree::empty();
+
+    let allocs = measure_thread_allocs(|| {
+        drafter.propose_into_scratch(&[10, 20], &filter, &mut scratch, &mut tree);
+    });
+    assert_eq!(allocs, 0, "propose_into_scratch must allocate 0 heap bytes");
+    assert_tree_topological_invariants(&tree);
+    assert_eq!(tree.matched_suffix_len(), 2);
+    assert_eq!(tree.len(), 1);
+    assert_eq!(
+        tree.nodes()[0].token,
+        30,
+        "[10, 20] must STILL propose 30 after 1,100 short 1-token spans"
+    );
+
+    // 3. Fill up to exact 16,384-token capacity (`1,103 + 15,281 = 16,384` tokens across `16,382` spans).
+    for i in 1_100..16_381u32 {
+        let single_tok = [1_000 + i];
+        drafter.append_session_span(&single_tok, SpanValidityMeta::active_verified(100 + i as u64));
+    }
+    assert_eq!(drafter.session_ring().active_tokens_len(), 16_384);
+    drafter.propose_into_scratch(&[10, 20], &filter, &mut scratch, &mut tree);
+    assert_eq!(
+        tree.nodes().first().map(|n| n.token),
+        Some(30),
+        "[10, 20] must remain live right up to exact 16,384-token ring capacity"
+    );
+
+    // 4. Pushing 1 more token (`16,385`th token) evicts `seq = 0` (`10`), retiring `[10, 20]`.
+    drafter.append_session_span(&[999_001], SpanValidityMeta::active_verified(99_999));
+    drafter.propose_into_scratch(&[10, 20], &filter, &mut scratch, &mut tree);
+    assert!(
+        tree.is_empty(),
+        "once token seq=0 is evicted past capacity, [10, 20] must cleanly expire"
+    );
+
+    // 5. Large >65,535-token session ring (`131,072` tokens) handles >65,536 spans without u16 slot wrap.
+    let mut large_drafter = InfiniteSuffixDrafter::new(
+        GlobalSuffixIndex::empty(),
+        131_072,
+        SuffixDrafterConfig::default(),
+    );
+    large_drafter.append_session_span(&[10, 20, 30], SpanValidityMeta::active_verified(1));
+    for i in 0..66_000u32 {
+        large_drafter.append_session_span(
+            &[10_000 + i],
+            SpanValidityMeta::active_verified(1_000 + i as u64),
+        );
+    }
+    let large_tree = large_drafter.propose(&[10, 20], &filter);
+    assert_eq!(
+        large_tree.nodes().first().map(|n| n.token),
+        Some(30),
+        "131,072-token ring must preserve [10, 20] -> 30 across >65,536 1-token spans"
+    );
+}
+
+#[test]
+fn adversarial_u24_overflow_empty_roundtrip_and_32bit_wire_bounds() {
+    // 1. Empty index (`0` spans / `0` tokens) AND single-token (`1` span / `1` token / `0` SA) roundtrips.
+    let empty_from_spans = GlobalSuffixIndex::build_from_spans(&[]);
+    assert_eq!(empty_from_spans.num_spans(), 0);
+    assert_eq!(empty_from_spans.num_tokens(), 0);
+    assert_eq!(empty_from_spans.num_indexed_positions(), 0);
+    let empty_wire = empty_from_spans.to_wire_bytes();
+    assert_eq!(empty_wire.len(), 48);
+    let empty_decoded =
+        GlobalSuffixIndex::from_wire_bytes(&empty_wire).expect("0-span/0-token wire roundtrip");
+    assert_eq!(empty_decoded, GlobalSuffixIndex::empty());
+    assert!(
+        InfiniteSuffixDrafter::from_global(empty_decoded)
+            .propose(&[1, 2, 3], &ActiveEpochFilter::new(0))
+            .is_empty()
+    );
+
+    let one_tok = [0xFF_FFFFu32];
+    let single_tok_idx =
+        GlobalSuffixIndex::build_from_spans(&[CorpusSpan::active_verified(7, &one_tok)]);
+    assert_eq!(single_tok_idx.num_spans(), 1);
+    assert_eq!(single_tok_idx.num_tokens(), 1);
+    assert_eq!(single_tok_idx.num_indexed_positions(), 0);
+    let single_wire = single_tok_idx.to_wire_bytes();
+    let single_decoded =
+        GlobalSuffixIndex::from_wire_bytes(&single_wire).expect("1-token/0-SA wire roundtrip");
+    assert_eq!(single_decoded, single_tok_idx);
+
+    // 2. `u24` overflow handling (`> 0xFF_FFFF`): never aliases lower 24 bits in build, session, query, or oracle.
+    let global_span_with_overflow = [10u32, 20, 0x0100_001E, 40, 50, 60];
+    let normal_span = [100u32, 200, 30];
+    let global = GlobalSuffixIndex::build_from_spans(&[
+        CorpusSpan::active_verified(1, &global_span_with_overflow),
+        CorpusSpan::active_verified(2, &normal_span),
+    ]);
+    let mut drafter = InfiniteSuffixDrafter::from_global(global);
+    drafter.append_session_tokens(&[70, 80, 0x0200_005A, 90, 91, 92]);
+
+    let filter = ActiveEpochFilter::new(0);
+    // `[10, 20]` was followed by `0x0100_001E` (`> 0xFF_FFFF`), NOT `0x1E` (`30`): must emit 0 tokens!
+    assert!(
+        drafter.propose(&[10, 20], &filter).is_empty(),
+        "out-of-range >0xFF_FFFF continuation token must not truncate into 0x1E"
+    );
+    // `[70, 80]` in session stream was followed by `0x0200_005A`: must emit 0 tokens (neither 0x5A nor 90)!
+    assert!(
+        drafter.propose(&[70, 80], &filter).is_empty(),
+        "session stream must split cleanly at >0xFF_FFFF token without stitching 80 -> 90"
+    );
+    // Valid sub-spans after the `> 0xFF_FFFF` boundary still draft normally!
+    assert_eq!(
+        drafter.propose(&[40, 50], &filter).nodes().first().map(|n| n.token),
+        Some(60)
+    );
+    assert_eq!(
+        drafter.propose(&[90, 91], &filter).nodes().first().map(|n| n.token),
+        Some(92)
+    );
+    // Query containing `0x0100_0064` (`0x0100_0064 & 0xFF_FFFF == 100`) before `200` MUST NOT alias `[100, 200]`!
+    assert!(
+        drafter.propose(&[0x0100_0064, 200], &filter).is_empty(),
+        "query token >0xFF_FFFF must not alias lower-24-bit corpus token 100"
+    );
+    // `verify_greedy_continuation` must reject oracle tokens `> 0xFF_FFFF` instead of masking to 24 bits!
+    let valid_tree = drafter.propose(&[100, 200], &filter);
+    assert_eq!(valid_tree.verify_greedy_continuation(&[30]), 1);
+    assert_eq!(
+        valid_tree.verify_greedy_continuation(&[0x0100_0000 | 30]),
+        0,
+        "oracle token >0xFF_FFFF must never verify against u24 draft token 30"
+    );
+
+    // 3. Adversarial wire headers: `MAX_WIRE_TOKENS + 1` and >2 GiB 32-bit wasm32 overflow headers fail closed.
+    let build_forged_header = |num_spans: u32, num_tokens: u32, num_sa: u32| -> Vec<u8> {
+        let mut hdr = Vec::with_capacity(48);
+        hdr.extend_from_slice(b"BSAU\x00\x01\x00\x00");
+        hdr.extend_from_slice(&TAG_SUFFIX_AUTOMATON.to_le_bytes());
+        hdr.extend_from_slice(&1u32.to_le_bytes()); // version
+        hdr.extend_from_slice(&1u32.to_le_bytes()); // flags = U24_PACKED
+        hdr.extend_from_slice(&num_spans.to_le_bytes());
+        hdr.extend_from_slice(&num_tokens.to_le_bytes());
+        hdr.extend_from_slice(&num_sa.to_le_bytes());
+        hdr.extend_from_slice(&64u32.to_le_bytes()); // max_suffix_match
+        let h_crc = crc32(&hdr[..36]);
+        hdr.extend_from_slice(&h_crc.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // payload_crc
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        hdr
+    };
+
+    // Exceeds MAX_WIRE_TOKENS (64M + 1).
+    let over_max_toks = build_forged_header(1, 64 * 1024 * 1024 + 1, 64 * 1024 * 1024);
+    assert!(matches!(
+        GlobalSuffixIndex::from_wire_bytes(&over_max_toks),
+        Err(SuffixWireError::ResourceLimitExceeded(_))
+    ));
+
+    // `num_spans > num_tokens` rejected before allocation.
+    let spans_gt_toks = build_forged_header(10, 5, 0);
+    assert!(matches!(
+        GlobalSuffixIndex::from_wire_bytes(&spans_gt_toks),
+        Err(SuffixWireError::CorruptStructure(_))
+    ));
+
+    // 60M spans * 36B + 60M * 3B = 2.34 GB (> i32::MAX on wasm32; LengthMismatch on 64-bit, ResourceLimitExceeded on wasm32).
+    let huge_32bit = build_forged_header(60_000_000, 60_000_000, 0);
+    assert!(matches!(
+        GlobalSuffixIndex::from_wire_bytes(&huge_32bit),
+        Err(SuffixWireError::LengthMismatch { .. } | SuffixWireError::ResourceLimitExceeded(_))
     ));
 }
