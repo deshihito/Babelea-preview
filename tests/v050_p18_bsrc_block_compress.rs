@@ -509,3 +509,205 @@ fn test_compression_ratio_benchmark_markdown_latex_corpus() {
         );
     }
 }
+
+/// Helper to build a raw 48-byte BSRCZ header with a valid header CRC-32.
+fn build_bsrcz_header(
+    block_size_bytes: u32,
+    total_uncompressed_len: u64,
+    block_count: u32,
+    flags: u32,
+    index_offset: u64,
+    reserved: u32,
+) -> Vec<u8> {
+    let mut hdr = Vec::with_capacity(BSRCZ_HEADER_LEN);
+    hdr.extend_from_slice(&BSRCZ_MAGIC);
+    hdr.extend_from_slice(&1u32.to_le_bytes()); // version
+    hdr.extend_from_slice(&block_size_bytes.to_le_bytes());
+    hdr.extend_from_slice(&total_uncompressed_len.to_le_bytes());
+    hdr.extend_from_slice(&block_count.to_le_bytes());
+    hdr.extend_from_slice(&flags.to_le_bytes());
+    hdr.extend_from_slice(&index_offset.to_le_bytes());
+    hdr.extend_from_slice(&reserved.to_le_bytes());
+    let hcrc = crc32(&hdr[..44]);
+    hdr.extend_from_slice(&hcrc.to_le_bytes());
+    assert_eq!(hdr.len(), BSRCZ_HEADER_LEN);
+    hdr
+}
+
+#[test]
+fn test_adversarial_malformed_headers_no_oom_or_panic() {
+    // 1. Huge block_count = u32::MAX in a tiny 48-byte buffer must NEVER trigger OOM.
+    let huge_blocks = build_bsrcz_header(
+        MAX_BLOCK_SIZE_BYTES,
+        u64::from(u32::MAX) * u64::from(MAX_BLOCK_SIZE_BYTES),
+        u32::MAX,
+        0,
+        BSRCZ_HEADER_LEN as u64,
+        0,
+    );
+    assert!(matches!(
+        CompressedBsrcReader::from_bytes(huge_blocks),
+        Err(
+            BsrcCompressError::TruncatedData { .. }
+                | BsrcCompressError::MalformedBlockTable(_)
+        )
+    ));
+
+    // 2. Huge total_uncompressed_len = u64::MAX with block_count = 0.
+    let huge_uncomp = build_bsrcz_header(
+        DEFAULT_BLOCK_SIZE_BYTES,
+        u64::MAX,
+        0,
+        0,
+        BSRCZ_HEADER_LEN as u64,
+        0,
+    );
+    assert!(matches!(
+        CompressedBsrcReader::from_bytes(huge_uncomp),
+        Err(BsrcCompressError::MalformedBlockTable(_))
+    ));
+
+    // 3. index_offset = u64::MAX (overflows usize on 32-bit, out of bounds on 64-bit).
+    let huge_idx_off = build_bsrcz_header(DEFAULT_BLOCK_SIZE_BYTES, 0, 0, 0, u64::MAX, 0);
+    assert!(matches!(
+        CompressedBsrcReader::from_bytes(huge_idx_off),
+        Err(BsrcCompressError::MalformedBlockTable(_))
+    ));
+
+    // 4. index_offset < BSRCZ_HEADER_LEN.
+    let small_idx_off = build_bsrcz_header(DEFAULT_BLOCK_SIZE_BYTES, 0, 0, 0, 16, 0);
+    assert!(matches!(
+        CompressedBsrcReader::from_bytes(small_idx_off),
+        Err(BsrcCompressError::MalformedBlockTable(_))
+    ));
+
+    // 5. Non-zero header reserved field with valid header CRC-32.
+    let bad_reserved =
+        build_bsrcz_header(DEFAULT_BLOCK_SIZE_BYTES, 0, 0, 0, BSRCZ_HEADER_LEN as u64, 1);
+    assert!(matches!(
+        CompressedBsrcReader::from_bytes(bad_reserved),
+        Err(BsrcCompressError::MalformedBlockTable(_))
+    ));
+
+    // 6. Gap between header and index_offset for empty 0-block container.
+    let mut gap_empty =
+        build_bsrcz_header(DEFAULT_BLOCK_SIZE_BYTES, 0, 0, 0, (BSRCZ_HEADER_LEN + 16) as u64, 0);
+    gap_empty.extend_from_slice(&[0u8; 16]);
+    assert!(matches!(
+        CompressedBsrcReader::from_bytes(gap_empty),
+        Err(BsrcCompressError::MalformedBlockTable(_))
+    ));
+
+    // 7. RawDeflateFixedHuffman block with zero compressed_len must be rejected up front.
+    let mut zero_deflate = build_bsrcz_header(
+        DEFAULT_BLOCK_SIZE_BYTES,
+        1024,
+        1,
+        0,
+        BSRCZ_HEADER_LEN as u64,
+        0,
+    );
+    zero_deflate.extend_from_slice(&(BSRCZ_HEADER_LEN as u64).to_le_bytes()); // compressed_offset
+    zero_deflate.extend_from_slice(&0u32.to_le_bytes()); // compressed_len = 0 (invalid)
+    zero_deflate.extend_from_slice(&1024u32.to_le_bytes()); // uncompressed_len
+    zero_deflate.extend_from_slice(&0u32.to_le_bytes()); // block_crc32
+    zero_deflate.push(BlockCodec::RawDeflateFixedHuffman as u8);
+    zero_deflate.extend_from_slice(&[0u8; 3]);
+    assert!(matches!(
+        CompressedBsrcReader::from_bytes(zero_deflate),
+        Err(BsrcCompressError::MalformedBlockTable(_))
+    ));
+
+    // 8. Stored block with compressed_len != uncompressed_len must be rejected.
+    let mut bad_stored = build_bsrcz_header(
+        DEFAULT_BLOCK_SIZE_BYTES,
+        100,
+        1,
+        0,
+        (BSRCZ_HEADER_LEN + 50) as u64,
+        0,
+    );
+    bad_stored.extend_from_slice(&[0u8; 50]);
+    bad_stored.extend_from_slice(&(BSRCZ_HEADER_LEN as u64).to_le_bytes());
+    bad_stored.extend_from_slice(&50u32.to_le_bytes()); // != 100
+    bad_stored.extend_from_slice(&100u32.to_le_bytes());
+    bad_stored.extend_from_slice(&0u32.to_le_bytes());
+    bad_stored.push(BlockCodec::Stored as u8);
+    bad_stored.extend_from_slice(&[0u8; 3]);
+    assert!(matches!(
+        CompressedBsrcReader::from_bytes(bad_stored),
+        Err(BsrcCompressError::MalformedBlockTable(_))
+    ));
+}
+
+#[test]
+fn test_oversized_span_allocation_fails_closed_without_panic() {
+    // Construct a compact (~53 KiB) structurally valid BSRCZ container whose
+    // declared total_uncompressed_len is 2049 * 1 MiB (> 2 GiB, i.e., > i32::MAX),
+    // reproducing the 32-bit/wasm32 allocation boundary from Devin Review #147.1.
+    let block_count: u32 = 2049;
+    let block_size: u32 = MAX_BLOCK_SIZE_BYTES;
+    let total_uncompressed_len = u64::from(block_count) * u64::from(block_size);
+    assert!(total_uncompressed_len > i32::MAX as u64);
+
+    let payload_per_block: [u8; 2] = [0x03, 0x00];
+    let index_offset = BSRCZ_HEADER_LEN as u64 + u64::from(block_count) * 2;
+    let mut container = build_bsrcz_header(
+        block_size,
+        total_uncompressed_len,
+        block_count,
+        0,
+        index_offset,
+        0,
+    );
+    for _ in 0..block_count {
+        container.extend_from_slice(&payload_per_block);
+    }
+    for i in 0..block_count {
+        let off = BSRCZ_HEADER_LEN as u64 + u64::from(i) * 2;
+        container.extend_from_slice(&off.to_le_bytes());
+        container.extend_from_slice(&2u32.to_le_bytes());
+        container.extend_from_slice(&block_size.to_le_bytes());
+        container.extend_from_slice(&0u32.to_le_bytes());
+        container.push(BlockCodec::RawDeflateFixedHuffman as u8);
+        container.extend_from_slice(&[0u8; 3]);
+    }
+
+    let reader = CompressedBsrcReader::from_bytes(container).unwrap();
+    assert_eq!(reader.total_uncompressed_len(), total_uncompressed_len);
+    assert_eq!(reader.block_count(), block_count as usize);
+
+    // On 32-bit targets (wasm32), read_all() itself must return AllocationLimitExceeded.
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert!(matches!(
+            reader.read_all(),
+            Err(BsrcCompressError::AllocationLimitExceeded { requested })
+                if requested == total_uncompressed_len
+        ));
+    }
+
+    // On any architecture (32-bit or 64-bit), enforcing the 32-bit isize::MAX cap
+    // via read_span_bounded fails closed before allocating or decompressing.
+    let req_len = total_uncompressed_len as usize;
+    assert!(matches!(
+        reader.read_span_bounded(0, req_len, i32::MAX as usize),
+        Err(BsrcCompressError::AllocationLimitExceeded { requested })
+            if requested == total_uncompressed_len
+    ));
+
+    // Empty spans always succeed even with a 0-byte allocation cap.
+    assert_eq!(reader.read_span_bounded(0, 0, 0).unwrap(), b"");
+
+    // Arithmetic boundary: touched_block_range on the final byte of the >2 GiB container.
+    assert_eq!(
+        reader
+            .touched_block_range(total_uncompressed_len - 1, 1)
+            .unwrap(),
+        Some((block_count as usize - 1)..=(block_count as usize - 1))
+    );
+    assert!(matches!(
+        reader.touched_block_range(total_uncompressed_len, 1),
+        Err(BsrcCompressError::SpanOutOfBounds { .. })
+    ));
+}

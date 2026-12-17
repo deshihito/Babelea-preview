@@ -162,6 +162,8 @@ pub enum BsrcCompressError {
         len: usize,
         total_len: u64,
     },
+    /// Requested output buffer allocation exceeded platform limits (`isize::MAX`) or failed.
+    AllocationLimitExceeded { requested: u64 },
     /// Requested UTF-8 span contained invalid UTF-8 bytes.
     InvalidUtf8(String),
     /// Legacy `BSRC`/`BSRM` container failed validation.
@@ -214,6 +216,10 @@ impl fmt::Display for BsrcCompressError {
             } => write!(
                 f,
                 "requested span [{offset}, +{len}) is out of bounds (total_len={total_len})"
+            ),
+            Self::AllocationLimitExceeded { requested } => write!(
+                f,
+                "requested allocation of {requested} bytes exceeds platform limit or available memory"
             ),
             Self::InvalidUtf8(reason) => write!(f, "span is not valid UTF-8: {reason}"),
             Self::LegacyFormatError(reason) => write!(f, "invalid legacy .bsrc container: {reason}"),
@@ -585,13 +591,18 @@ impl CompressedBsrcWriter {
             return;
         }
         let block_crc32 = crc32(&self.pending);
-        let uncompressed_len = self.pending.len() as u32;
-        let compressed_offset = (BSRCZ_HEADER_LEN + self.payloads.len()) as u64;
+        let uncompressed_len =
+            u32::try_from(self.pending.len()).expect("pending block exceeds u32::MAX");
+        let compressed_offset = (BSRCZ_HEADER_LEN as u64)
+            .checked_add(self.payloads.len() as u64)
+            .expect("compressed payload offset overflow");
 
         let deflated = compress_raw_deflate_fixed(&self.pending);
         let (codec, compressed_len) = if deflated.len() < self.pending.len() {
+            let deflated_len =
+                u32::try_from(deflated.len()).expect("deflated block exceeds u32::MAX");
             self.payloads.extend_from_slice(&deflated);
-            (BlockCodec::RawDeflateFixedHuffman, deflated.len() as u32)
+            (BlockCodec::RawDeflateFixedHuffman, deflated_len)
         } else {
             self.payloads.extend_from_slice(&self.pending);
             (BlockCodec::Stored, uncompressed_len)
@@ -604,7 +615,10 @@ impl CompressedBsrcWriter {
             block_crc32,
             codec,
         });
-        self.total_uncompressed_len += u64::from(uncompressed_len);
+        self.total_uncompressed_len = self
+            .total_uncompressed_len
+            .checked_add(u64::from(uncompressed_len))
+            .expect("total uncompressed length overflow");
         self.pending.clear();
     }
 
@@ -616,10 +630,20 @@ impl CompressedBsrcWriter {
             self.flush_pending_block();
         }
 
-        let block_count = self.entries.len() as u32;
-        let index_offset = (BSRCZ_HEADER_LEN + self.payloads.len()) as u64;
-        let total_len =
-            BSRCZ_HEADER_LEN + self.payloads.len() + self.entries.len() * BSRCZ_BLOCK_ENTRY_LEN;
+        let block_count =
+            u32::try_from(self.entries.len()).expect("block count exceeds u32::MAX");
+        let index_offset = (BSRCZ_HEADER_LEN as u64)
+            .checked_add(self.payloads.len() as u64)
+            .expect("index offset overflow");
+        let index_len = self
+            .entries
+            .len()
+            .checked_mul(BSRCZ_BLOCK_ENTRY_LEN)
+            .expect("index table length overflow");
+        let total_len = BSRCZ_HEADER_LEN
+            .checked_add(self.payloads.len())
+            .and_then(|n| n.checked_add(index_len))
+            .expect("container total length overflow");
 
         let mut out = Vec::with_capacity(total_len);
 
@@ -729,7 +753,9 @@ impl CompressedBsrcReader {
             ));
         }
 
-        let block_count_usize = block_count as usize;
+        let block_count_usize = usize::try_from(block_count).map_err(|_| {
+            BsrcCompressError::MalformedBlockTable("block_count overflows usize")
+        })?;
         let expected_index_bytes = block_count_usize
             .checked_mul(BSRCZ_BLOCK_ENTRY_LEN)
             .ok_or(BsrcCompressError::MalformedBlockTable(
@@ -765,7 +791,7 @@ impl CompressedBsrcReader {
         }
 
         // Parse and validate every block index entry.
-        let mut blocks = Vec::with_capacity(block_count_usize);
+        let mut blocks = try_alloc_vec::<BlockIndexEntry>(block_count_usize)?;
         let mut expected_payload_offset = BSRCZ_HEADER_LEN as u64;
         let mut sum_uncompressed = 0u64;
 
@@ -795,6 +821,11 @@ impl CompressedBsrcReader {
             if codec == BlockCodec::Stored && compressed_len != uncompressed_len {
                 return Err(BsrcCompressError::MalformedBlockTable(
                     "stored block has compressed_len != uncompressed_len",
+                ));
+            }
+            if codec == BlockCodec::RawDeflateFixedHuffman && compressed_len == 0 {
+                return Err(BsrcCompressError::MalformedBlockTable(
+                    "compressed block has zero compressed_len",
                 ));
             }
             if compressed_offset != expected_payload_offset {
@@ -941,8 +972,17 @@ impl CompressedBsrcReader {
             return Ok(None);
         }
         let bs = u64::from(self.header.block_size_bytes);
-        let first = (offset / bs) as usize;
-        let last = ((end - 1) / bs) as usize;
+        let first = usize::try_from(offset / bs).map_err(|_| {
+            BsrcCompressError::MalformedBlockTable("first block index overflows usize")
+        })?;
+        let last = usize::try_from((end - 1) / bs).map_err(|_| {
+            BsrcCompressError::MalformedBlockTable("last block index overflows usize")
+        })?;
+        if last >= self.blocks.len() {
+            return Err(BsrcCompressError::MalformedBlockTable(
+                "computed block index out of range",
+            ));
+        }
         Ok(Some(first..=last))
     }
 
@@ -954,13 +994,31 @@ impl CompressedBsrcReader {
             .ok_or(BsrcCompressError::MalformedBlockTable(
                 "block index out of range",
             ))?;
-        let start = entry.compressed_offset as usize;
-        let end = start + entry.compressed_len as usize;
-        let payload = &self.data[start..end];
-        let expected_len = entry.uncompressed_len as usize;
+        let start = usize::try_from(entry.compressed_offset).map_err(|_| {
+            BsrcCompressError::MalformedBlockTable("block offset overflows usize")
+        })?;
+        let compressed_len = usize::try_from(entry.compressed_len).map_err(|_| {
+            BsrcCompressError::MalformedBlockTable("block compressed_len overflows usize")
+        })?;
+        let end = start.checked_add(compressed_len).ok_or(
+            BsrcCompressError::MalformedBlockTable("block payload end overflows usize"),
+        )?;
+        let payload = self
+            .data
+            .get(start..end)
+            .ok_or(BsrcCompressError::MalformedBlockTable(
+                "block payload slice out of bounds",
+            ))?;
+        let expected_len = usize::try_from(entry.uncompressed_len).map_err(|_| {
+            BsrcCompressError::MalformedBlockTable("block uncompressed_len overflows usize")
+        })?;
 
         let raw = match entry.codec {
-            BlockCodec::Stored => payload.to_vec(),
+            BlockCodec::Stored => {
+                let mut buf = try_alloc_vec::<u8>(payload.len())?;
+                buf.extend_from_slice(payload);
+                buf
+            }
             BlockCodec::RawDeflateFixedHuffman => {
                 inflate_raw(payload, expected_len).map_err(|err| {
                     BsrcCompressError::DecompressionFailed {
@@ -991,22 +1049,50 @@ impl CompressedBsrcReader {
         Ok(raw)
     }
 
-    /// Reads an arbitrary byte span `[offset, offset + len)` on demand,
-    /// decompressing and CRC-verifying **only** the touched blocks.
-    pub fn read_span(&self, offset: u64, len: usize) -> Result<Vec<u8>, BsrcCompressError> {
+    /// Reads an arbitrary byte span `[offset, offset + len)` on demand while
+    /// enforcing an explicit upper bound `max_alloc_bytes` on the output buffer
+    /// allocation, failing closed with [`BsrcCompressError::AllocationLimitExceeded`]
+    /// instead of panicking on oversized spans or OOM.
+    pub fn read_span_bounded(
+        &self,
+        offset: u64,
+        len: usize,
+        max_alloc_bytes: usize,
+    ) -> Result<Vec<u8>, BsrcCompressError> {
         let Some(range) = self.touched_block_range(offset, len)? else {
             return Ok(Vec::new());
         };
+        if len > max_alloc_bytes {
+            return Err(BsrcCompressError::AllocationLimitExceeded {
+                requested: len as u64,
+            });
+        }
 
         let bs = u64::from(self.header.block_size_bytes);
-        let end = offset + len as u64;
-        let mut out = Vec::with_capacity(len);
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(BsrcCompressError::SpanOutOfBounds {
+                offset,
+                len,
+                total_len: self.header.total_uncompressed_len,
+            })?;
+        let mut out = try_alloc_vec::<u8>(len)?;
 
         for block_idx in range {
             let block_data = self.read_block(block_idx)?;
-            let block_start = (block_idx as u64) * bs;
-            let local_start = offset.saturating_sub(block_start) as usize;
-            let local_end = (end - block_start).min(block_data.len() as u64) as usize;
+            let block_start = (block_idx as u64).checked_mul(bs).ok_or(
+                BsrcCompressError::MalformedBlockTable("block start offset overflow"),
+            )?;
+            let local_start_u64 = offset.saturating_sub(block_start);
+            let local_end_u64 = end
+                .saturating_sub(block_start)
+                .min(block_data.len() as u64);
+            let local_start = usize::try_from(local_start_u64).map_err(|_| {
+                BsrcCompressError::MalformedBlockTable("local block start overflows usize")
+            })?;
+            let local_end = usize::try_from(local_end_u64).map_err(|_| {
+                BsrcCompressError::MalformedBlockTable("local block end overflows usize")
+            })?;
             out.extend_from_slice(&block_data[local_start..local_end]);
         }
 
@@ -1014,15 +1100,19 @@ impl CompressedBsrcReader {
         Ok(out)
     }
 
+    /// Reads an arbitrary byte span `[offset, offset + len)` on demand,
+    /// decompressing and CRC-verifying **only** the touched blocks.
+    pub fn read_span(&self, offset: u64, len: usize) -> Result<Vec<u8>, BsrcCompressError> {
+        self.read_span_bounded(offset, len, isize::MAX as usize)
+    }
+
     /// Decompresses and returns the entire uncompressed payload.
     pub fn read_all(&self) -> Result<Vec<u8>, BsrcCompressError> {
-        let len = usize::try_from(self.header.total_uncompressed_len).map_err(|_| {
-            BsrcCompressError::SpanOutOfBounds {
-                offset: 0,
-                len: usize::MAX,
-                total_len: self.header.total_uncompressed_len,
-            }
-        })?;
+        let total = self.header.total_uncompressed_len;
+        let len = usize::try_from(total)
+            .ok()
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(BsrcCompressError::AllocationLimitExceeded { requested: total })?;
         self.read_span(0, len)
     }
 
@@ -1110,10 +1200,43 @@ impl UnifiedBsrcView {
     pub fn read_all(&self) -> Result<Vec<u8>, BsrcCompressError> {
         match self {
             Self::Compressed(r) => r.read_all(),
-            Self::LegacyStore(s) => Ok(s.raw_bytes().to_vec()),
-            Self::RawUncompressed(v) => Ok(v.clone()),
+            Self::LegacyStore(s) => {
+                let raw = s.raw_bytes();
+                let mut out = try_alloc_vec::<u8>(raw.len())?;
+                out.extend_from_slice(raw);
+                Ok(out)
+            }
+            Self::RawUncompressed(v) => {
+                let mut out = try_alloc_vec::<u8>(v.len())?;
+                out.extend_from_slice(v);
+                Ok(out)
+            }
         }
     }
+}
+
+/// Safely allocates an empty `Vec<T>` with exact capacity `len`, failing closed
+/// with [`BsrcCompressError::AllocationLimitExceeded`] instead of panicking when
+/// `len * size_of::<T>() > isize::MAX as usize` (e.g., `>= 2 GiB` on 32-bit/wasm32)
+/// or when the allocator cannot satisfy the reservation.
+fn try_alloc_vec<T>(len: usize) -> Result<Vec<T>, BsrcCompressError> {
+    let byte_len = len
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or(BsrcCompressError::AllocationLimitExceeded {
+            requested: len as u64,
+        })?;
+    if byte_len > isize::MAX as usize {
+        return Err(BsrcCompressError::AllocationLimitExceeded {
+            requested: byte_len as u64,
+        });
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| {
+        BsrcCompressError::AllocationLimitExceeded {
+            requested: byte_len as u64,
+        }
+    })?;
+    Ok(out)
 }
 
 fn slice_raw_span(raw: &[u8], offset: u64, len: usize) -> Result<Vec<u8>, BsrcCompressError> {
@@ -1132,9 +1255,19 @@ fn slice_raw_span(raw: &[u8], offset: u64, len: usize) -> Result<Vec<u8>, BsrcCo
             total_len,
         });
     }
-    let start_usize = offset as usize;
-    let end_usize = end as usize;
-    Ok(raw[start_usize..end_usize].to_vec())
+    let start_usize = usize::try_from(offset).map_err(|_| BsrcCompressError::SpanOutOfBounds {
+        offset,
+        len,
+        total_len,
+    })?;
+    let end_usize = usize::try_from(end).map_err(|_| BsrcCompressError::SpanOutOfBounds {
+        offset,
+        len,
+        total_len,
+    })?;
+    let mut out = try_alloc_vec::<u8>(len)?;
+    out.extend_from_slice(&raw[start_usize..end_usize]);
+    Ok(out)
 }
 
 #[inline]
@@ -1145,4 +1278,27 @@ fn read_u32_le(data: &[u8], offset: usize) -> u32 {
 #[inline]
 fn read_u64_le(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_alloc_vec_rejects_above_isize_max_without_panicking() {
+        let over_limit = (isize::MAX as usize).saturating_add(1);
+        assert!(matches!(
+            try_alloc_vec::<u8>(over_limit),
+            Err(BsrcCompressError::AllocationLimitExceeded { .. })
+        ));
+        assert!(matches!(
+            try_alloc_vec::<u8>(usize::MAX),
+            Err(BsrcCompressError::AllocationLimitExceeded { .. })
+        ));
+        // Element size multiplication overflow on multi-byte types.
+        assert!(matches!(
+            try_alloc_vec::<BlockIndexEntry>(usize::MAX / 2),
+            Err(BsrcCompressError::AllocationLimitExceeded { .. })
+        ));
+    }
 }
