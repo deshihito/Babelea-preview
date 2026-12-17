@@ -1061,8 +1061,11 @@ fn compute_branch_posting_fingerprints(
             let doc = read_u32_le(rel_sec, rb + 16) as usize;
             let rk = rel_sec[rb + 20] as u64;
             let dir = rel_sec[rb + 21] as u64;
+            let eflags = u16::from_le_bytes([rel_sec[rb + 22], rel_sec[rb + 23]]) as u64;
             if let Some(slot) = hashes.get_mut(doc) {
-                let r_mix = splitmix64(src_h ^ dst_h.rotate_left(17) ^ (rk << 8) ^ dir);
+                let r_mix = splitmix64(
+                    src_h ^ dst_h.rotate_left(17) ^ (rk << 24) ^ (eflags << 8) ^ dir,
+                );
                 *slot = slot.wrapping_add(r_mix);
                 counts[doc] = counts[doc].saturating_add(1);
             }

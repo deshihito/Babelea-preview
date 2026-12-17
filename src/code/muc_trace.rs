@@ -721,30 +721,47 @@ pub fn extract_epistemic_muc_trace(
     edges: &[crate::bpack::CompactRelationEdge],
     failing_premises: &[u64],
 ) -> EpistemicMucTrace {
-    use crate::fact::{EpistemicProofEdgeKind, RelationKind};
+    use crate::fact::EpistemicProofEdgeKind;
 
-    let closure =
-        crate::code::unsat_engine::compute_epistemic_taint_closure(edges, failing_premises);
+    let trace = crate::code::unsat_engine::compute_epistemic_taint_closure_with_trace(
+        edges,
+        failing_premises,
+    );
+    let closure = trace.closure;
     let is_seed = |h: u64| closure.seed_entities.contains(&h);
 
-    let req_code = EpistemicProofEdgeKind::RequiresPremise.as_u8();
-    let contradicts_code = EpistemicProofEdgeKind::Contradicts.as_u8();
-    let taints_code = EpistemicProofEdgeKind::Taints.as_u8();
-    let supersedes_code = EpistemicProofEdgeKind::Supersedes.as_u8();
-    let dep_code = RelationKind::DependsOn.as_u8();
-
-    let mut core_fact_ids: Vec<u32> = closure.contradiction_fact_ids.clone();
-    for e in edges {
-        let touches_seed = is_seed(e.src_entity_hash) || is_seed(e.dst_entity_hash);
-        if touches_seed
-            && (e.rel_kind == contradicts_code
-                || e.rel_kind == supersedes_code
-                || e.rel_kind == taints_code
-                || (e.rel_kind == req_code || e.rel_kind == dep_code)
-                    && ((e.direction == 0 && is_seed(e.dst_entity_hash))
-                        || (e.direction == 1 && is_seed(e.src_entity_hash))))
+    let mut core_fact_ids: Vec<u32> = Vec::new();
+    if let Some(&(witness_u, contra_fid)) = trace
+        .tainted_contra_witnesses
+        .iter()
+        .min_by_key(|&&(u, fid)| (trace.depth_of[u], fid, trace.hash_of[u]))
+    {
+        // Strictly minimal unsatisfiable core: only the shortest-depth contradiction
+        // witness edge and its single BFS premise derivation chain back to the failing seed.
+        core_fact_ids.push(contra_fid);
+        let mut cur = witness_u;
+        let mut steps = 0usize;
+        while let Some((parent, edge_fid)) = trace.parent_of[cur] {
+            core_fact_ids.push(edge_fid);
+            cur = parent;
+            steps += 1;
+            if steps > trace.parent_of.len() {
+                break;
+            }
+        }
+    } else {
+        // No contradiction reachable; check only for a direct root `Supersedes` invalidation witness.
+        let supersedes_code = EpistemicProofEdgeKind::Supersedes.as_u8();
+        if let Some(root_sup_fid) = edges
+            .iter()
+            .filter(|e| {
+                e.rel_kind == supersedes_code
+                    && (is_seed(e.src_entity_hash) || is_seed(e.dst_entity_hash))
+            })
+            .map(|e| e.fact_dense_id)
+            .min()
         {
-            core_fact_ids.push(e.fact_dense_id);
+            core_fact_ids.push(root_sup_fid);
         }
     }
     core_fact_ids.sort_unstable();

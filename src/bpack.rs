@@ -2942,7 +2942,7 @@ impl Bpack {
         {
             return Vec::new();
         }
-        let mut visited_entities: std::collections::HashSet<u64> =
+        let mut visited_entities: std::collections::BTreeSet<u64> =
             seed_hashes.iter().copied().collect();
         let mut frontier: Vec<(u64, f32)> = visited_entities.iter().map(|&h| (h, 1.0f32)).collect();
         let mut best_scores: HashMap<u32, f32> = HashMap::new();
@@ -2951,7 +2951,8 @@ impl Bpack {
             if frontier.is_empty() {
                 break;
             }
-            let mut next_frontier: Vec<(u64, f32)> = Vec::new();
+            let mut next_scores: std::collections::BTreeMap<u64, f32> =
+                std::collections::BTreeMap::new();
             for (eh, base_score) in frontier {
                 let incident = self.relation_edges_by_hash(eh);
                 let deg = incident.len();
@@ -2975,12 +2976,23 @@ impl Bpack {
                             }
                         })
                         .or_insert(edge_score);
-                    if visited_entities.insert(edge.dst_entity_hash) {
-                        next_frontier.push((edge.dst_entity_hash, edge_score * 0.85));
+                    if !visited_entities.contains(&edge.dst_entity_hash) {
+                        let cand = edge_score * 0.85;
+                        next_scores
+                            .entry(edge.dst_entity_hash)
+                            .and_modify(|s| {
+                                if cand > *s {
+                                    *s = cand;
+                                }
+                            })
+                            .or_insert(cand);
                     }
                 }
             }
-            frontier = next_frontier;
+            for &dst_h in next_scores.keys() {
+                visited_entities.insert(dst_h);
+            }
+            frontier = next_scores.into_iter().collect();
         }
         let mut out: Vec<(u32, f32)> = best_scores.into_iter().collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

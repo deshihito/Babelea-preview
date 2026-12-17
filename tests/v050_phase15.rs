@@ -878,3 +878,683 @@ fn issue_120_diamond_dag_mutual_cycle_under_50us_and_epistemic_edge_diff() {
     let self_diff = diff_typed_edges_sorted(&edges_v1, &edges_v1);
     assert!(self_diff.is_empty());
 }
+
+// ============================================================================
+// Devin PR #125 Review Regression Tests ([125-1] through [125-8])
+// ============================================================================
+
+#[test]
+fn devin_125_1_incremental_sync_and_wal_replay_preserve_typed_edges() {
+    let tok = O200kTokenizer::default();
+    let dir = std::env::temp_dir().join(format!(
+        "babelea_devin_125_1_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bpack_path = dir.join("sync.bpack");
+    let tomb_path = dir.join("sync.btomb");
+    let wal_path = dir.join("sync.bwal");
+
+    let initial_bytes = compile_raws(
+        &tok,
+        "code",
+        &[RawFact {
+            statement: "src/app.rs old fact.".to_string(),
+            source_span: (0, 20),
+            title: Some("src/app.rs".to_string()),
+            ..Default::default()
+        }],
+    );
+    std::fs::write(&bpack_path, &initial_bytes).unwrap();
+
+    let mut engine = OverlayEngine::open_with_wal(&bpack_path, Some(&tomb_path), Some(&wal_path), &tok).unwrap();
+    let sync_fact = RawFact {
+        statement: "handler invokes validator and requires auth.".to_string(),
+        source_span: (0, 44),
+        title: Some("src/app.rs".to_string()),
+        extra_relations: vec![RelationEdge {
+            kind: RelationKind::DependsOn,
+            subject: "handler".to_string(),
+            object: "auth".to_string(),
+            label: Some("precondition".to_string()),
+        }],
+        typed_edges: vec![
+            TypedRelationEdge::code(
+                CodeEdgeKind::Calls,
+                "handler",
+                "validator",
+                EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED,
+            ),
+            TypedRelationEdge::epistemic(
+                EpistemicProofEdgeKind::RequiresPremise,
+                "handler",
+                "auth_token",
+                EDGE_FLAG_GUARDED | EDGE_FLAG_VERIFIED,
+            ),
+        ],
+        ..Default::default()
+    };
+
+    // 1. Incremental sync (`replace_file_facts`) must preserve `extra_relations` & `typed_edges`
+    let (removed, inserted) = engine
+        .refresh_file_raw_facts(&tok, "src/app.rs", "code", &[sync_fact])
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(inserted, 1);
+
+    // 2. Re-open a fresh engine from disk WITHOUT compacting first -> triggers WAL replay!
+    drop(engine);
+    let mut replayed =
+        OverlayEngine::open_with_wal(&bpack_path, Some(&tomb_path), Some(&wal_path), &tok).unwrap();
+    replayed.compact_to_path(&tok, &bpack_path).unwrap();
+
+    let compacted = Bpack::from_bytes(std::fs::read(&bpack_path).unwrap()).unwrap();
+    let edges = compacted.all_relation_edges(None);
+    let handler_h = fnv1a(b"handler");
+    let validator_h = fnv1a(b"validator");
+    let auth_h = fnv1a(b"auth");
+    let auth_token_h = fnv1a(b"auth_token");
+
+    assert!(
+        edges.iter().any(|e| {
+            e.is_forward()
+                && e.src_entity_hash == handler_h
+                && e.dst_entity_hash == validator_h
+                && e.code_kind() == Some(CodeEdgeKind::Calls)
+                && e.edge_flags == (EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED)
+        }),
+        "incremental sync + WAL replay must preserve typed_edges (Calls), got {edges:?}"
+    );
+    assert!(
+        edges.iter().any(|e| {
+            e.is_forward()
+                && e.src_entity_hash == handler_h
+                && e.dst_entity_hash == auth_token_h
+                && e.epistemic_kind() == Some(EpistemicProofEdgeKind::RequiresPremise)
+                && e.edge_flags == (EDGE_FLAG_GUARDED | EDGE_FLAG_VERIFIED)
+        }),
+        "incremental sync + WAL replay must preserve typed_edges (RequiresPremise + flags), got {edges:?}"
+    );
+    assert!(
+        edges.iter().any(|e| {
+            e.is_forward()
+                && e.src_entity_hash == handler_h
+                && e.dst_entity_hash == auth_h
+                && e.prose_kind() == Some(RelationKind::DependsOn)
+        }),
+        "incremental sync + WAL replay must preserve extra_relations (DependsOn), got {edges:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn devin_125_2_three_way_merge_detects_one_sided_edge_flags_update_and_delete_conflict() {
+    use babelea::federated::epistemic_merge::{
+        three_way_merge_epistemic_with_tokenizer, EpistemicBranchInput,
+    };
+
+    let tok = O200kTokenizer::default();
+    let make_pack = |flags: u16| -> Bpack {
+        let raw = RawFact {
+            statement: "Service depends on AuthPolicy.".to_string(),
+            source_span: (0, 30),
+            typed_edges: vec![TypedRelationEdge::epistemic(
+                EpistemicProofEdgeKind::RequiresPremise,
+                "Service",
+                "AuthPolicy",
+                flags,
+            )],
+            ..Default::default()
+        };
+        Bpack::from_bytes(compile_raws(&tok, "spec", &[raw])).unwrap()
+    };
+
+    let base_pack = make_pack(EDGE_FLAG_VERIFIED);
+    let updated_pack = make_pack(EDGE_FLAG_VERIFIED | EDGE_FLAG_GUARDED);
+    let empty_tomb = Tombstone::new(1);
+    let deleted_tomb = {
+        let mut t = Tombstone::new(1);
+        t.mark_dead(0);
+        t
+    };
+
+    // Case A: `ours`-only edge_flags update
+    let res_ours = three_way_merge_epistemic_with_tokenizer(
+        EpistemicBranchInput {
+            pack: &base_pack,
+            tombstone: Some(&empty_tomb),
+            sidecars: None,
+        },
+        EpistemicBranchInput {
+            pack: &updated_pack,
+            tombstone: Some(&empty_tomb),
+            sidecars: None,
+        },
+        EpistemicBranchInput {
+            pack: &base_pack,
+            tombstone: Some(&empty_tomb),
+            sidecars: None,
+        },
+        Some(&tok),
+        &BuildOptions::default(),
+    )
+    .unwrap();
+    let merged_ours = Bpack::from_bytes(res_ours.merged_bpack_bytes).unwrap();
+    let ours_edges = merged_ours.all_relation_edges(None);
+    assert!(
+        ours_edges.iter().any(|e| {
+            e.is_forward()
+                && e.epistemic_kind() == Some(EpistemicProofEdgeKind::RequiresPremise)
+                && e.edge_flags == (EDGE_FLAG_VERIFIED | EDGE_FLAG_GUARDED)
+        }),
+        "ours-only edge_flags update must win over unchanged theirs, got {ours_edges:?}"
+    );
+
+    // Case B: `theirs`-only edge_flags update
+    let res_theirs = three_way_merge_epistemic_with_tokenizer(
+        EpistemicBranchInput {
+            pack: &base_pack,
+            tombstone: Some(&empty_tomb),
+            sidecars: None,
+        },
+        EpistemicBranchInput {
+            pack: &base_pack,
+            tombstone: Some(&empty_tomb),
+            sidecars: None,
+        },
+        EpistemicBranchInput {
+            pack: &updated_pack,
+            tombstone: Some(&empty_tomb),
+            sidecars: None,
+        },
+        Some(&tok),
+        &BuildOptions::default(),
+    )
+    .unwrap();
+    let merged_theirs = Bpack::from_bytes(res_theirs.merged_bpack_bytes).unwrap();
+    let theirs_edges = merged_theirs.all_relation_edges(None);
+    assert!(
+        theirs_edges.iter().any(|e| {
+            e.is_forward()
+                && e.epistemic_kind() == Some(EpistemicProofEdgeKind::RequiresPremise)
+                && e.edge_flags == (EDGE_FLAG_VERIFIED | EDGE_FLAG_GUARDED)
+        }),
+        "theirs-only edge_flags update must win over unchanged ours, got {theirs_edges:?}"
+    );
+
+    // Case C: `ours` updates edge_flags vs `theirs` deletes fact -> delete-vs-modify conflict
+    let res_conflict = three_way_merge_epistemic_with_tokenizer(
+        EpistemicBranchInput {
+            pack: &base_pack,
+            tombstone: Some(&empty_tomb),
+            sidecars: None,
+        },
+        EpistemicBranchInput {
+            pack: &updated_pack,
+            tombstone: Some(&empty_tomb),
+            sidecars: None,
+        },
+        EpistemicBranchInput {
+            pack: &base_pack,
+            tombstone: Some(&deleted_tomb),
+            sidecars: None,
+        },
+        Some(&tok),
+        &BuildOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(res_conflict.stats.single_sided_retractions, 0);
+    assert!(
+        !res_conflict.conflict_forks.is_empty(),
+        "edge_flags update vs delete must emit a conflict fork instead of silent retraction"
+    );
+    let merged_conflict = Bpack::from_bytes(res_conflict.merged_bpack_bytes).unwrap();
+    assert!(merged_conflict.all_relation_edges(None).iter().any(|e| {
+        e.is_forward()
+            && e.epistemic_kind() == Some(EpistemicProofEdgeKind::RequiresPremise)
+            && e.edge_flags == (EDGE_FLAG_VERIFIED | EDGE_FLAG_GUARDED)
+    }));
+}
+
+#[test]
+fn devin_125_3_python_and_go_same_name_methods_and_go_receiver_types() {
+    use babelea::code::extract_call_edges;
+
+    // Python: CsvParser.parse() -> read_csv() vs JsonParser.parse() -> read_json()
+    let py_src = r#"
+def read_csv(data):
+    return data
+
+def read_json(data):
+    return data
+
+class CsvParser:
+    def parse(self, data):
+        return read_csv(data)
+
+class JsonParser:
+    def parse(self, data):
+        return read_json(data)
+"#;
+    let py_raws = atomize_python(&[("parsers.py".to_string(), py_src.to_string())]);
+    let py_calls: Vec<(&str, &str)> = py_raws
+        .iter()
+        .flat_map(|r| r.typed_edges.iter())
+        .filter(|e| e.kind == TypedEdgeKind::Code(CodeEdgeKind::Calls))
+        .map(|e| (e.subject.as_str(), e.object.as_str()))
+        .collect();
+    assert!(py_calls.contains(&("CsvParser.parse", "read_csv")), "{py_calls:?}");
+    assert!(!py_calls.contains(&("CsvParser.parse", "read_json")), "{py_calls:?}");
+    assert!(py_calls.contains(&("JsonParser.parse", "read_json")), "{py_calls:?}");
+    assert!(!py_calls.contains(&("JsonParser.parse", "read_csv")), "{py_calls:?}");
+
+    let py_ce = extract_call_edges("parsers.py", py_src, &std::collections::HashSet::new());
+    assert!(py_ce.iter().any(|e| e.caller == "CsvParser.parse" && e.callee == "read_csv"));
+    assert!(!py_ce.iter().any(|e| e.caller == "CsvParser.parse" && e.callee == "read_json"));
+    assert!(py_ce.iter().any(|e| e.caller == "JsonParser.parse" && e.callee == "read_json"));
+    assert!(!py_ce.iter().any(|e| e.caller == "JsonParser.parse" && e.callee == "read_csv"));
+
+    // Go: (c *CsvParser) Parse() -> readCsv() vs (j *JsonParser) Parse() -> readJson()
+    let go_src = r#"
+package parsers
+
+func readCsv(s string) string { return s }
+func readJson(s string) string { return s }
+
+func (c *CsvParser) Parse(s string) string {
+    return readCsv(s)
+}
+
+func (j *JsonParser) Parse(s string) string {
+    return readJson(s)
+}
+"#;
+    let go_raws = atomize_go(&[("parsers.go".to_string(), go_src.to_string())]);
+    let go_calls: Vec<(&str, &str)> = go_raws
+        .iter()
+        .flat_map(|r| r.typed_edges.iter())
+        .filter(|e| e.kind == TypedEdgeKind::Code(CodeEdgeKind::Calls))
+        .map(|e| (e.subject.as_str(), e.object.as_str()))
+        .collect();
+    assert!(go_calls.contains(&("CsvParser.Parse", "readCsv")), "{go_calls:?}");
+    assert!(!go_calls.contains(&("CsvParser.Parse", "readJson")), "{go_calls:?}");
+    assert!(go_calls.contains(&("JsonParser.Parse", "readJson")), "{go_calls:?}");
+    assert!(!go_calls.contains(&("JsonParser.Parse", "readCsv")), "{go_calls:?}");
+
+    let go_ce = extract_call_edges("parsers.go", go_src, &std::collections::HashSet::new());
+    assert!(go_ce.iter().any(|e| e.caller == "CsvParser.Parse" && e.callee == "readCsv"));
+    assert!(!go_ce.iter().any(|e| e.caller == "CsvParser.Parse" && e.callee == "readJson"));
+    assert!(go_ce.iter().any(|e| e.caller == "JsonParser.Parse" && e.callee == "readJson"));
+    assert!(!go_ce.iter().any(|e| e.caller == "JsonParser.Parse" && e.callee == "readCsv"));
+}
+
+#[test]
+fn devin_125_4_muc_core_strictly_minimal_separated_from_blast_radius() {
+    let base = fnv1a(b"base");
+    let feat_a = fnv1a(b"featurea");
+    let feat_b = fnv1a(b"featureb");
+    let policy = fnv1a(b"policy");
+    let unrelated = fnv1a(b"unrelated");
+
+    let req = EpistemicProofEdgeKind::RequiresPremise.as_u8();
+    let contra = EpistemicProofEdgeKind::Contradicts.as_u8();
+
+    let edges = vec![
+        // fact 1: FeatureA --RequiresPremise--> Base
+        CompactRelationEdge {
+            src_entity_hash: feat_a,
+            dst_entity_hash: base,
+            fact_dense_id: 1,
+            rel_kind: req,
+            direction: 0,
+            edge_flags: EDGE_FLAG_VERIFIED,
+        },
+        // fact 2: FeatureA --Contradicts--> Policy
+        CompactRelationEdge {
+            src_entity_hash: feat_a,
+            dst_entity_hash: policy,
+            fact_dense_id: 2,
+            rel_kind: contra,
+            direction: 0,
+            edge_flags: EDGE_FLAG_VERIFIED,
+        },
+        // fact 3: FeatureB --RequiresPremise--> Base (downstream blast radius, NO contradiction)
+        CompactRelationEdge {
+            src_entity_hash: feat_b,
+            dst_entity_hash: base,
+            fact_dense_id: 3,
+            rel_kind: req,
+            direction: 0,
+            edge_flags: EDGE_FLAG_VERIFIED,
+        },
+        // fact 4: Unrelated --Contradicts--> Policy (unrelated contradiction)
+        CompactRelationEdge {
+            src_entity_hash: unrelated,
+            dst_entity_hash: policy,
+            fact_dense_id: 4,
+            rel_kind: contra,
+            direction: 0,
+            edge_flags: EDGE_FLAG_VERIFIED,
+        },
+    ];
+
+    let muc = extract_epistemic_muc_trace(&edges, &[base]);
+    assert_eq!(
+        muc.core_fact_ids,
+        vec![1, 2],
+        "MUC core must contain ONLY minimal contradiction witness [1, 2], excluding FeatureB (3) and Unrelated (4)"
+    );
+    assert!(muc.impacted_fact_ids.contains(&1));
+    assert!(muc.impacted_fact_ids.contains(&3));
+    assert!(!muc.impacted_fact_ids.contains(&4));
+
+    let blast = simulate_epistemic_what_if(&edges, &[base]);
+    assert_eq!(blast.muc_trace.core_fact_ids, vec![1, 2]);
+    assert!(blast.impacted_entities.contains(&base));
+    assert!(blast.impacted_entities.contains(&feat_a));
+    assert!(blast.impacted_entities.contains(&feat_b));
+    assert!(!blast.impacted_entities.contains(&unrelated));
+    assert!(blast.impacted_fact_ids.contains(&1));
+    assert!(blast.impacted_fact_ids.contains(&3));
+}
+
+#[test]
+fn devin_125_5_taint_closure_mask_allows_forward_taints_and_reverse_requires_premise() {
+    let tok = O200kTokenizer::default();
+    let raws = vec![
+        RawFact {
+            statement: "Root taints DerivedClaim.".to_string(),
+            source_span: (0, 25),
+            typed_edges: vec![TypedRelationEdge::epistemic(
+                EpistemicProofEdgeKind::Taints,
+                "Root",
+                "DerivedClaim",
+                EDGE_FLAG_VERIFIED,
+            )],
+            ..Default::default()
+        },
+        RawFact {
+            statement: "Dependent requires premise Root.".to_string(),
+            source_span: (0, 32),
+            typed_edges: vec![TypedRelationEdge::epistemic(
+                EpistemicProofEdgeKind::RequiresPremise,
+                "Dependent",
+                "Root",
+                EDGE_FLAG_VERIFIED,
+            )],
+            ..Default::default()
+        },
+        RawFact {
+            statement: "Service depends on Root.".to_string(),
+            source_span: (0, 24),
+            typed_edges: vec![TypedRelationEdge {
+                kind: TypedEdgeKind::Prose(RelationKind::DependsOn),
+                subject: "Service".to_string(),
+                object: "Root".to_string(),
+                label: None,
+                edge_flags: EDGE_FLAG_VERIFIED,
+            }],
+            ..Default::default()
+        },
+    ];
+    let pack = Bpack::from_bytes(compile_raws(&tok, "taint_dir", &raws)).unwrap();
+    let mask = EdgeFilterMask::taint_closure();
+    let root_h = fnv1a(b"root");
+    let derived_h = fnv1a(b"derivedclaim");
+    let dep_h = fnv1a(b"dependent");
+    let svc_h = fnv1a(b"service");
+
+    let from_root = pack.relation_edges_by_hash_filtered(root_h, &mask);
+    assert!(
+        from_root.iter().any(|e| {
+            e.is_forward()
+                && e.epistemic_kind() == Some(EpistemicProofEdgeKind::Taints)
+                && e.dst_entity_hash == derived_h
+        }),
+        "taint_closure() must match forward Root --Taints--> DerivedClaim, got {from_root:?}"
+    );
+    assert!(
+        from_root.iter().any(|e| {
+            !e.is_forward()
+                && e.epistemic_kind() == Some(EpistemicProofEdgeKind::RequiresPremise)
+                && e.dst_entity_hash == dep_h
+        }),
+        "taint_closure() must match reverse RequiresPremise from Root -> Dependent, got {from_root:?}"
+    );
+    assert!(
+        from_root.iter().any(|e| {
+            !e.is_forward()
+                && e.prose_kind() == Some(RelationKind::DependsOn)
+                && e.dst_entity_hash == svc_h
+        }),
+        "taint_closure() must match reverse DependsOn from Root -> Service, got {from_root:?}"
+    );
+
+    // Must NOT reverse Taints from DerivedClaim back to Root
+    let from_derived = pack.relation_edges_by_hash_filtered(derived_h, &mask);
+    assert!(
+        !from_derived
+            .iter()
+            .any(|e| e.epistemic_kind() == Some(EpistemicProofEdgeKind::Taints)),
+        "taint_closure() must NOT traverse reverse Taints from DerivedClaim, got {from_derived:?}"
+    );
+}
+
+#[test]
+fn devin_125_6_bpack_filtered_closure_deterministic_on_converging_paths() {
+    let tok = O200kTokenizer::default();
+    let mut raws = vec![
+        // Low-degree seed A (deg 1): A -> X
+        RawFact {
+            statement: "SeedA calls NodeX.".to_string(),
+            source_span: (0, 18),
+            typed_edges: vec![TypedRelationEdge::code(
+                CodeEdgeKind::Calls,
+                "SeedA",
+                "NodeX",
+                EDGE_FLAG_VERIFIED,
+            )],
+            ..Default::default()
+        },
+        // High-degree seed B (deg 14): B -> X + 13 decoys
+        RawFact {
+            statement: "SeedB calls NodeX.".to_string(),
+            source_span: (0, 18),
+            typed_edges: vec![TypedRelationEdge::code(
+                CodeEdgeKind::Calls,
+                "SeedB",
+                "NodeX",
+                EDGE_FLAG_VERIFIED,
+            )],
+            ..Default::default()
+        },
+        // Converging downstream edge: X -> Y
+        RawFact {
+            statement: "NodeX calls TargetY.".to_string(),
+            source_span: (0, 20),
+            typed_edges: vec![TypedRelationEdge::code(
+                CodeEdgeKind::Calls,
+                "NodeX",
+                "TargetY",
+                EDGE_FLAG_VERIFIED,
+            )],
+            ..Default::default()
+        },
+    ];
+    for i in 0..13 {
+        let stmt = format!("SeedB calls Decoy{i}.");
+        raws.push(RawFact {
+            source_span: (0, stmt.len()),
+            statement: stmt,
+            typed_edges: vec![TypedRelationEdge::code(
+                CodeEdgeKind::Calls,
+                "SeedB",
+                format!("Decoy{i}"),
+                EDGE_FLAG_VERIFIED,
+            )],
+            ..Default::default()
+        });
+    }
+    let pack = Bpack::from_bytes(compile_raws(&tok, "det_bfs", &raws)).unwrap();
+    let mask = EdgeFilterMask::empty(EdgeDirectionFilter::Forward, 2)
+        .with_code(CodeEdgeKind::Calls)
+        .with_hub_degree_decay(true);
+    let a_h = fnv1a(b"seeda");
+    let b_h = fnv1a(b"seedb");
+
+    let baseline = pack.collect_filtered_relation_neighborhood(&[a_h, b_h], &mask, None);
+    for _ in 0..20 {
+        let r1 = pack.collect_filtered_relation_neighborhood(&[a_h, b_h], &mask, None);
+        let r2 = pack.collect_filtered_relation_neighborhood(&[b_h, a_h], &mask, None);
+        assert_eq!(r1, baseline, "closure must be 100% deterministic across runs");
+        assert_eq!(
+            r2, baseline,
+            "closure must be 100% deterministic regardless of seed order"
+        );
+    }
+
+    // Verify TargetY fact received score propagated from A (deg 1), not B (deg 14)
+    let expected_a_score = EdgeFilterMask::hub_decay_factor(1);
+    let expected_x_to_y_min = expected_a_score * 0.85 * EdgeFilterMask::hub_decay_factor(10);
+    let y_entry = baseline
+        .iter()
+        .find(|&&(d, _)| {
+            pack.fact_title(d).is_none()
+                && pack
+                    .all_relation_edges(None)
+                    .iter()
+                    .any(|e| e.fact_dense_id == d && e.dst_entity_hash == fnv1a(b"targety"))
+        })
+        .expect("TargetY fact must be reached");
+    assert!(
+        y_entry.1 >= expected_x_to_y_min,
+        "converging node X must propagate max score from low-degree A, got {}",
+        y_entry.1
+    );
+}
+
+#[test]
+fn devin_125_7_parallel_edge_deletion_emits_no_spurious_flag_change() {
+    let src = fnv1a(b"alpha");
+    let dst = fnv1a(b"beta");
+    let rk = EpistemicProofEdgeKind::RequiresPremise.as_u8();
+
+    let old_edges = vec![
+        CompactRelationEdge {
+            src_entity_hash: src,
+            dst_entity_hash: dst,
+            fact_dense_id: 1,
+            rel_kind: rk,
+            direction: 0,
+            edge_flags: 0,
+        },
+        CompactRelationEdge {
+            src_entity_hash: src,
+            dst_entity_hash: dst,
+            fact_dense_id: 2,
+            rel_kind: rk,
+            direction: 0,
+            edge_flags: EDGE_FLAG_GUARDED,
+        },
+    ];
+    let new_edges = vec![CompactRelationEdge {
+        src_entity_hash: src,
+        dst_entity_hash: dst,
+        fact_dense_id: 2,
+        rel_kind: rk,
+        direction: 0,
+        edge_flags: EDGE_FLAG_GUARDED,
+    }];
+
+    let diff = diff_typed_edges_sorted(&old_edges, &new_edges);
+    assert!(
+        diff.flag_changed_edges.is_empty(),
+        "deleting parallel edge [0] while keeping [GUARDED] must emit 0 flag changes, got {:?}",
+        diff.flag_changed_edges
+    );
+    assert!(diff.added_edges.is_empty());
+    assert_eq!(diff.removed_edges.len(), 1);
+    assert_eq!(diff.removed_edges[0].edge_flags, 0);
+}
+
+#[test]
+fn devin_125_8_rust_type_refs_prefer_qualified_paths_and_avoid_ambiguous_bare_matches() {
+    let files = vec![
+        (
+            "src/cache.rs".to_string(),
+            "pub struct Config { pub ttl_secs: u64 }\n".to_string(),
+        ),
+        (
+            "src/network.rs".to_string(),
+            "pub struct Config { pub port: u16 }\n".to_string(),
+        ),
+        (
+            "src/app.rs".to_string(),
+            r#"
+pub struct CacheClient {
+    pub cfg: cache::Config,
+}
+
+pub struct NetClient {
+    pub cfg: crate::network::Config,
+}
+
+pub struct AmbiguousHolder {
+    pub cfg: Config,
+}
+
+pub fn build_net(cfg: network::Config) -> NetClient {
+    NetClient { cfg }
+}
+"#
+            .to_string(),
+        ),
+    ];
+
+    let out = atomize_rust(&files, CodeFactOptions::default());
+    let type_refs: Vec<(&str, &str, u16)> = out
+        .raws
+        .iter()
+        .flat_map(|r| r.typed_edges.iter())
+        .filter(|e| e.kind == TypedEdgeKind::Code(CodeEdgeKind::TypeRef))
+        .map(|e| (e.subject.as_str(), e.object.as_str(), e.edge_flags))
+        .collect();
+
+    assert!(
+        type_refs
+            .iter()
+            .any(|&(s, o, f)| s == "app::CacheClient" && o == "cache::Config" && (f & EDGE_FLAG_VERIFIED) != 0),
+        "CacheClient must resolve qualified cache::Config as verified: {type_refs:?}"
+    );
+    assert!(
+        !type_refs
+            .iter()
+            .any(|&(s, o, _)| s == "app::CacheClient" && o == "network::Config"),
+        "CacheClient must NOT resolve to network::Config: {type_refs:?}"
+    );
+    assert!(
+        type_refs
+            .iter()
+            .any(|&(s, o, f)| s == "app::NetClient" && o == "network::Config" && (f & EDGE_FLAG_VERIFIED) != 0),
+        "NetClient must resolve crate::network::Config as verified: {type_refs:?}"
+    );
+    assert!(
+        !type_refs.iter().any(|&(s, o, f)| {
+            s == "app::AmbiguousHolder"
+                && (o == "cache::Config" || o == "network::Config")
+                && (f & EDGE_FLAG_VERIFIED) != 0
+        }),
+        "Ambiguous bare Config must NOT produce a verified cross-module edge: {type_refs:?}"
+    );
+    assert!(
+        type_refs
+            .iter()
+            .any(|&(s, o, f)| s == "app::build_net" && o == "network::Config" && (f & EDGE_FLAG_VERIFIED) != 0),
+        "build_net signature must resolve network::Config as verified: {type_refs:?}"
+    );
+}

@@ -37,6 +37,7 @@ const WAL_TAG_UPSERT: u8 = 1;
 const WAL_TAG_TOMBSTONE: u8 = 2;
 const WAL_TAG_MEMORY_TURN: u8 = 3;
 const WAL_TAG_UPSERT_V2: u8 = 4;
+const WAL_TAG_UPSERT_V3: u8 = 5;
 
 const BMAN_V1_MAGIC: [u8; 8] = *b"BMAN\x00\x01\x00\x00";
 const BMAN_V2_MAGIC: [u8; 8] = *b"BMAN\x00\x02\x00\x00";
@@ -898,6 +899,9 @@ struct WalUpsertEntry {
     aliases: Vec<(String, String)>,
     text: String,
     trust_tier: TrustTier,
+    relation: Option<crate::fact::RelationEdge>,
+    extra_relations: Vec<crate::fact::RelationEdge>,
+    typed_edges: Vec<crate::fact::TypedRelationEdge>,
 }
 
 pub struct OverlayEngine {
@@ -2010,6 +2014,9 @@ impl OverlayEngine {
         let wal_text = raw.statement.clone();
         let wal_title = raw.title.clone();
         let wal_aliases = raw.aliases.clone();
+        let wal_relation = raw.relation.clone();
+        let wal_extra_relations = raw.extra_relations.clone();
+        let wal_typed_edges = raw.typed_edges.clone();
         let ids = self.upsert_raw_fact_internal_with_tier(tokenizer, raw, pack, day, trust_tier);
         if let Some(old_id) = supersede_base_fact_id {
             self.next_fact_version = self.next_fact_version.saturating_add(1);
@@ -2036,16 +2043,11 @@ impl OverlayEngine {
                 aliases: wal_aliases.clone(),
                 text: wal_text.clone(),
                 trust_tier,
+                relation: wal_relation,
+                extra_relations: wal_extra_relations,
+                typed_edges: wal_typed_edges,
             };
-            append_wal_upsert_with_tier(
-                &wp,
-                day,
-                pack,
-                wal_title.as_deref(),
-                &wal_text,
-                &wal_aliases,
-                trust_tier,
-            )?;
+            append_wal_upsert_entry(&wp, &wal_entry)?;
             if let Some(pending) = self.pending_compaction.as_mut() {
                 let h = fnv1a(&build_upsert_wal_frame(&wal_entry));
                 *pending.local_wal_frame_hashes.entry(h).or_insert(0) += 1;
@@ -2056,27 +2058,6 @@ impl OverlayEngine {
         }
         self.maybe_auto_compact_locked(tokenizer)?;
         Ok(ids)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn upsert_fact_internal_with_tier<T: Tokenizer>(
-        &mut self,
-        tokenizer: &T,
-        text: &str,
-        pack: &str,
-        title: Option<&str>,
-        aliases: Vec<(String, String)>,
-        day: Day,
-        trust_tier: TrustTier,
-    ) -> Vec<FactId> {
-        let raw = RawFact {
-            statement: text.to_string(),
-            source_span: (0, 0),
-            aliases,
-            title: title.map(str::to_string),
-            ..Default::default()
-        };
-        self.upsert_raw_fact_internal_with_tier(tokenizer, raw, pack, day, trust_tier)
     }
 
     fn upsert_raw_fact_internal_with_tier<T: Tokenizer>(
@@ -2090,6 +2071,9 @@ impl OverlayEngine {
         let saved_title = raw.title.clone();
         let saved_aliases = raw.aliases.clone();
         let saved_text = raw.statement.clone();
+        let saved_relation = raw.relation.clone();
+        let saved_extra_relations = raw.extra_relations.clone();
+        let saved_typed_edges = raw.typed_edges.clone();
         let ids = ingest_raw_facts(
             &mut self.delta_store,
             &mut self.delta_index,
@@ -2112,6 +2096,9 @@ impl OverlayEngine {
                 aliases: saved_aliases,
                 text: saved_text,
                 trust_tier,
+                relation: saved_relation,
+                extra_relations: saved_extra_relations,
+                typed_edges: saved_typed_edges,
             });
         }
         self.next_delta_salt = self.next_delta_salt.wrapping_add(1);
@@ -2769,9 +2756,9 @@ impl OverlayEngine {
             pos = rec_end;
 
             match tag {
-                WAL_TAG_UPSERT | WAL_TAG_UPSERT_V2 => {
+                WAL_TAG_UPSERT | WAL_TAG_UPSERT_V2 | WAL_TAG_UPSERT_V3 => {
                     let mut p = 0usize;
-                    let replayed_tier = if tag == WAL_TAG_UPSERT_V2 {
+                    let replayed_tier = if tag == WAL_TAG_UPSERT_V2 || tag == WAL_TAG_UPSERT_V3 {
                         read_u8(payload, &mut p)
                             .and_then(TrustTier::from_u8)
                             .unwrap_or(TrustTier::L2Verified)
@@ -2803,12 +2790,47 @@ impl OverlayEngine {
                                     }
                                 }
                             }
-                            let ids = self.upsert_fact_internal_with_tier(
-                                tokenizer,
-                                &text,
-                                &pack,
-                                title.as_deref(),
+                            let mut relation = None;
+                            let mut extra_relations = Vec::new();
+                            let mut typed_edges = Vec::new();
+                            if tag == WAL_TAG_UPSERT_V3 {
+                                if let Some(has_rel) = read_u8(payload, &mut p) {
+                                    if has_rel != 0 {
+                                        relation = read_wal_relation_edge(payload, &mut p);
+                                    }
+                                }
+                                if let Some(ne) = read_u32(payload, &mut p) {
+                                    for _ in 0..(ne as usize).min(4096) {
+                                        if let Some(re) = read_wal_relation_edge(payload, &mut p) {
+                                            extra_relations.push(re);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(nt) = read_u32(payload, &mut p) {
+                                    for _ in 0..(nt as usize).min(4096) {
+                                        if let Some(te) = read_wal_typed_edge(payload, &mut p) {
+                                            typed_edges.push(te);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let raw = RawFact {
+                                statement: text,
+                                source_span: (0, 0),
                                 aliases,
+                                title,
+                                relation,
+                                extra_relations,
+                                typed_edges,
+                            };
+                            let ids = self.upsert_raw_fact_internal_with_tier(
+                                tokenizer,
+                                raw,
+                                &pack,
                                 day,
                                 replayed_tier,
                             );
@@ -2919,13 +2941,10 @@ impl OverlayEngine {
         }
         let mut inserted = 0usize;
         for raw in new_facts {
-            let owned = RawFact {
-                statement: raw.statement.clone(),
-                source_span: raw.source_span,
-                aliases: raw.aliases.clone(),
-                title: raw.title.clone().or_else(|| Some(file_path.to_string())),
-                ..Default::default()
-            };
+            let mut owned = raw.clone();
+            if owned.title.is_none() {
+                owned.title = Some(file_path.to_string());
+            }
             let ids = self.upsert_raw_fact_locked(tokenizer, owned, pack, None)?;
             inserted += ids.len();
         }
@@ -5255,10 +5274,77 @@ fn collect_external_raw_wal_frames(
     extra
 }
 
-fn build_upsert_wal_frame(u: &WalUpsertEntry) -> Vec<u8> {
+fn write_wal_relation_edge(buf: &mut Vec<u8>, e: &crate::fact::RelationEdge) {
+    buf.push(e.kind.as_u8());
+    write_str(buf, &e.subject);
+    write_str(buf, &e.object);
+    match &e.label {
+        Some(lbl) => {
+            buf.push(1);
+            write_str(buf, lbl);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn read_wal_relation_edge(buf: &[u8], pos: &mut usize) -> Option<crate::fact::RelationEdge> {
+    let kind = crate::fact::RelationKind::from_u8(read_u8(buf, pos)?)?;
+    let subject = read_str(buf, pos)?;
+    let object = read_str(buf, pos)?;
+    let has_label = read_u8(buf, pos)?;
+    let label = if has_label != 0 {
+        Some(read_str(buf, pos)?)
+    } else {
+        None
+    };
+    Some(crate::fact::RelationEdge {
+        kind,
+        subject,
+        object,
+        label,
+    })
+}
+
+fn write_wal_typed_edge(buf: &mut Vec<u8>, e: &crate::fact::TypedRelationEdge) {
+    buf.push(e.kind.as_u8());
+    write_str(buf, &e.subject);
+    write_str(buf, &e.object);
+    match &e.label {
+        Some(lbl) => {
+            buf.push(1);
+            write_str(buf, lbl);
+        }
+        None => buf.push(0),
+    }
+    buf.extend_from_slice(&e.edge_flags.to_le_bytes());
+}
+
+fn read_wal_typed_edge(buf: &[u8], pos: &mut usize) -> Option<crate::fact::TypedRelationEdge> {
+    let kind = crate::fact::TypedEdgeKind::from_u8(read_u8(buf, pos)?)?;
+    let subject = read_str(buf, pos)?;
+    let object = read_str(buf, pos)?;
+    let has_label = read_u8(buf, pos)?;
+    let label = if has_label != 0 {
+        Some(read_str(buf, pos)?)
+    } else {
+        None
+    };
+    let edge_flags = read_u16(buf, pos)?;
+    Some(crate::fact::TypedRelationEdge {
+        kind,
+        subject,
+        object,
+        label,
+        edge_flags,
+    })
+}
+
+fn encode_upsert_wal_payload(u: &WalUpsertEntry) -> (u8, Vec<u8>) {
+    let has_edges = u.relation.is_some() || !u.extra_relations.is_empty() || !u.typed_edges.is_empty();
+    let use_v3 = has_edges;
+    let use_v2 = !use_v3 && u.trust_tier != TrustTier::L2Verified;
     let mut payload = Vec::new();
-    let use_v2 = u.trust_tier != TrustTier::L2Verified;
-    if use_v2 {
+    if use_v3 || use_v2 {
         payload.push(u.trust_tier.as_u8());
     }
     payload.extend_from_slice(&u.day.to_le_bytes());
@@ -5271,19 +5357,47 @@ fn build_upsert_wal_frame(u: &WalUpsertEntry) -> Vec<u8> {
         None => payload.push(0),
     }
     write_str(&mut payload, &u.text);
-    if !u.aliases.is_empty() {
+    if use_v3 {
+        payload.extend_from_slice(&(u.aliases.len() as u32).to_le_bytes());
+        for (s, a) in &u.aliases {
+            write_str(&mut payload, s);
+            write_str(&mut payload, a);
+        }
+        match &u.relation {
+            Some(re) => {
+                payload.push(1);
+                write_wal_relation_edge(&mut payload, re);
+            }
+            None => payload.push(0),
+        }
+        payload.extend_from_slice(&(u.extra_relations.len() as u32).to_le_bytes());
+        for re in &u.extra_relations {
+            write_wal_relation_edge(&mut payload, re);
+        }
+        payload.extend_from_slice(&(u.typed_edges.len() as u32).to_le_bytes());
+        for te in &u.typed_edges {
+            write_wal_typed_edge(&mut payload, te);
+        }
+    } else if !u.aliases.is_empty() {
         payload.extend_from_slice(&(u.aliases.len() as u32).to_le_bytes());
         for (s, a) in &u.aliases {
             write_str(&mut payload, s);
             write_str(&mut payload, a);
         }
     }
-    let mut frame = Vec::new();
-    let tag = if use_v2 {
+    let tag = if use_v3 {
+        WAL_TAG_UPSERT_V3
+    } else if use_v2 {
         WAL_TAG_UPSERT_V2
     } else {
         WAL_TAG_UPSERT
     };
+    (tag, payload)
+}
+
+fn build_upsert_wal_frame(u: &WalUpsertEntry) -> Vec<u8> {
+    let (tag, payload) = encode_upsert_wal_payload(u);
+    let mut frame = Vec::new();
     encode_wal_record_into(&mut frame, tag, &payload);
     frame
 }
@@ -5341,43 +5455,9 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn append_wal_upsert_with_tier(
-    path: &Path,
-    day: Day,
-    pack: &str,
-    title: Option<&str>,
-    text: &str,
-    aliases: &[(String, String)],
-    trust_tier: TrustTier,
-) -> io::Result<()> {
-    let mut buf = Vec::new();
-    let use_v2 = trust_tier != TrustTier::L2Verified;
-    if use_v2 {
-        buf.push(trust_tier.as_u8());
-    }
-    buf.extend_from_slice(&day.to_le_bytes());
-    write_str(&mut buf, pack);
-    match title {
-        Some(t) => {
-            buf.push(1);
-            write_str(&mut buf, t);
-        }
-        None => buf.push(0),
-    }
-    write_str(&mut buf, text);
-    if !aliases.is_empty() {
-        buf.extend_from_slice(&(aliases.len() as u32).to_le_bytes());
-        for (s, a) in aliases {
-            write_str(&mut buf, s);
-            write_str(&mut buf, a);
-        }
-    }
-    let tag = if use_v2 {
-        WAL_TAG_UPSERT_V2
-    } else {
-        WAL_TAG_UPSERT
-    };
-    append_wal_record(path, tag, &buf)
+fn append_wal_upsert_entry(path: &Path, entry: &WalUpsertEntry) -> io::Result<()> {
+    let (tag, payload) = encode_upsert_wal_payload(entry);
+    append_wal_record(path, tag, &payload)
 }
 
 fn append_wal_tombstone(path: &Path, fact_id: FactId) -> io::Result<()> {
@@ -5403,6 +5483,13 @@ fn read_u8(buf: &[u8], pos: &mut usize) -> Option<u8> {
     let v = *buf.get(*pos)?;
     *pos += 1;
     Some(v)
+}
+
+fn read_u16(buf: &[u8], pos: &mut usize) -> Option<u16> {
+    let end = pos.checked_add(2)?;
+    let sl = buf.get(*pos..end)?;
+    *pos = end;
+    Some(u16::from_le_bytes(sl.try_into().ok()?))
 }
 
 fn read_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {

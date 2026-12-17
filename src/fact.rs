@@ -532,9 +532,13 @@ pub enum EdgeDirectionFilter {
 /// `1.0 / (2.0 + deg as f32).log2()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EdgeFilterMask {
-    /// Bitmask over `rel_kind: u8` (`0..192`).
+    /// Union bitmask over `rel_kind: u8` (`0..192`) allowed in at least one direction.
     pub allowed_kinds: [u64; 3],
-    /// Allowed edge direction (`Forward`, `Reverse`, `Both`).
+    /// Per-kind bitmask over `rel_kind: u8` (`0..192`) allowed in forward direction (`direction == 0`).
+    pub forward_kinds: [u64; 3],
+    /// Per-kind bitmask over `rel_kind: u8` (`0..192`) allowed in reverse direction (`direction == 1`).
+    pub reverse_kinds: [u64; 3],
+    /// Default allowed edge direction (`Forward`, `Reverse`, `Both`) for builder methods.
     pub direction: EdgeDirectionFilter,
     /// Maximum hop depth for selective closure traversal.
     pub max_hops: u8,
@@ -558,6 +562,8 @@ impl EdgeFilterMask {
     pub const fn allow_all(max_hops: u8) -> Self {
         Self {
             allowed_kinds: [u64::MAX; 3],
+            forward_kinds: [u64::MAX; 3],
+            reverse_kinds: [u64::MAX; 3],
             direction: EdgeDirectionFilter::Both,
             max_hops,
             excluded_flags: 0,
@@ -571,6 +577,8 @@ impl EdgeFilterMask {
     pub const fn empty(direction: EdgeDirectionFilter, max_hops: u8) -> Self {
         Self {
             allowed_kinds: [0; 3],
+            forward_kinds: [0; 3],
+            reverse_kinds: [0; 3],
             direction,
             max_hops,
             excluded_flags: 0,
@@ -579,48 +587,124 @@ impl EdgeFilterMask {
         }
     }
 
-    /// Enable a raw `rel_kind: u8` (`0..192`) in the bitmask.
+    /// Enable a raw `rel_kind: u8` (`0..192`) in a specific traversal direction.
     #[inline]
-    pub const fn with_kind_code(mut self, rel_kind: u8) -> Self {
+    pub const fn with_kind_code_in_direction(
+        mut self,
+        rel_kind: u8,
+        dir: EdgeDirectionFilter,
+    ) -> Self {
         let idx = (rel_kind / 64) as usize;
         if idx < 3 {
-            self.allowed_kinds[idx] |= 1u64 << (rel_kind % 64);
+            let bit = 1u64 << (rel_kind % 64);
+            self.allowed_kinds[idx] |= bit;
+            match dir {
+                EdgeDirectionFilter::Forward => {
+                    self.forward_kinds[idx] |= bit;
+                }
+                EdgeDirectionFilter::Reverse => {
+                    self.reverse_kinds[idx] |= bit;
+                }
+                EdgeDirectionFilter::Both => {
+                    self.forward_kinds[idx] |= bit;
+                    self.reverse_kinds[idx] |= bit;
+                }
+            }
+            let has_fwd = (self.forward_kinds[0] | self.forward_kinds[1] | self.forward_kinds[2]) != 0;
+            let has_rev = (self.reverse_kinds[0] | self.reverse_kinds[1] | self.reverse_kinds[2]) != 0;
+            if has_fwd && has_rev {
+                self.direction = EdgeDirectionFilter::Both;
+            }
         }
         self
     }
 
-    /// Disable a raw `rel_kind: u8` (`0..192`) in the bitmask.
+    /// Enable a raw `rel_kind: u8` (`0..192`) in the mask's default direction.
+    #[inline]
+    pub const fn with_kind_code(self, rel_kind: u8) -> Self {
+        let dir = self.direction;
+        self.with_kind_code_in_direction(rel_kind, dir)
+    }
+
+    /// Disable a raw `rel_kind: u8` (`0..192`) in all directions.
     #[inline]
     pub const fn without_kind_code(mut self, rel_kind: u8) -> Self {
         let idx = (rel_kind / 64) as usize;
         if idx < 3 {
-            self.allowed_kinds[idx] &= !(1u64 << (rel_kind % 64));
+            let bit = 1u64 << (rel_kind % 64);
+            self.allowed_kinds[idx] &= !bit;
+            self.forward_kinds[idx] &= !bit;
+            self.reverse_kinds[idx] &= !bit;
         }
         self
     }
 
-    /// Enable a prose [`RelationKind`].
+    /// Enable a prose [`RelationKind`] in the mask's default direction.
     #[inline]
     pub const fn with_prose(self, kind: RelationKind) -> Self {
         self.with_kind_code(kind.as_u8())
     }
 
-    /// Enable a code [`CodeEdgeKind`].
+    /// Enable a prose [`RelationKind`] in an explicit traversal direction.
+    #[inline]
+    pub const fn with_prose_in_direction(
+        self,
+        kind: RelationKind,
+        dir: EdgeDirectionFilter,
+    ) -> Self {
+        self.with_kind_code_in_direction(kind.as_u8(), dir)
+    }
+
+    /// Enable a code [`CodeEdgeKind`] in the mask's default direction.
     #[inline]
     pub const fn with_code(self, kind: CodeEdgeKind) -> Self {
         self.with_kind_code(kind.as_u8())
     }
 
-    /// Enable an epistemic/proof [`EpistemicProofEdgeKind`].
+    /// Enable a code [`CodeEdgeKind`] in an explicit traversal direction.
+    #[inline]
+    pub const fn with_code_in_direction(
+        self,
+        kind: CodeEdgeKind,
+        dir: EdgeDirectionFilter,
+    ) -> Self {
+        self.with_kind_code_in_direction(kind.as_u8(), dir)
+    }
+
+    /// Enable an epistemic/proof [`EpistemicProofEdgeKind`] in the mask's default direction.
     #[inline]
     pub const fn with_epistemic(self, kind: EpistemicProofEdgeKind) -> Self {
         self.with_kind_code(kind.as_u8())
     }
 
-    /// Set the traversal direction filter.
+    /// Enable an epistemic/proof [`EpistemicProofEdgeKind`] in an explicit traversal direction.
+    #[inline]
+    pub const fn with_epistemic_in_direction(
+        self,
+        kind: EpistemicProofEdgeKind,
+        dir: EdgeDirectionFilter,
+    ) -> Self {
+        self.with_kind_code_in_direction(kind.as_u8(), dir)
+    }
+
+    /// Set the traversal direction filter uniformly for all currently enabled kinds.
     #[inline]
     pub const fn with_direction(mut self, direction: EdgeDirectionFilter) -> Self {
         self.direction = direction;
+        match direction {
+            EdgeDirectionFilter::Forward => {
+                self.forward_kinds = self.allowed_kinds;
+                self.reverse_kinds = [0; 3];
+            }
+            EdgeDirectionFilter::Reverse => {
+                self.forward_kinds = [0; 3];
+                self.reverse_kinds = self.allowed_kinds;
+            }
+            EdgeDirectionFilter::Both => {
+                self.forward_kinds = self.allowed_kinds;
+                self.reverse_kinds = self.allowed_kinds;
+            }
+        }
         self
     }
 
@@ -682,13 +766,20 @@ impl EdgeFilterMask {
             .with_hub_degree_decay(true)
     }
 
-    /// Preset for reverse epistemic taint propagation (`RequiresPremise | DependsOn | Taints`).
+    /// Preset for epistemic taint propagation: reverse `RequiresPremise | DependsOn`
+    /// combined with forward `Taints`.
     #[inline]
     pub const fn taint_closure() -> Self {
-        Self::empty(EdgeDirectionFilter::Reverse, 3)
-            .with_epistemic(EpistemicProofEdgeKind::RequiresPremise)
-            .with_epistemic(EpistemicProofEdgeKind::Taints)
-            .with_prose(RelationKind::DependsOn)
+        Self::empty(EdgeDirectionFilter::Both, 3)
+            .with_epistemic_in_direction(
+                EpistemicProofEdgeKind::RequiresPremise,
+                EdgeDirectionFilter::Reverse,
+            )
+            .with_prose_in_direction(RelationKind::DependsOn, EdgeDirectionFilter::Reverse)
+            .with_epistemic_in_direction(
+                EpistemicProofEdgeKind::Taints,
+                EdgeDirectionFilter::Forward,
+            )
             .with_hub_degree_decay(true)
     }
 
@@ -719,12 +810,26 @@ impl EdgeFilterMask {
             && (edge_flags & self.required_flags) == self.required_flags
     }
 
+    /// Returns `true` iff `rel_kind` is enabled for the given raw CSR `direction`
+    /// (`0` = forward, `1` = reverse).
+    #[inline]
+    pub const fn allows_kind_in_direction(&self, rel_kind: u8, direction: u8) -> bool {
+        let idx = (rel_kind / 64) as usize;
+        if idx >= 3 {
+            return false;
+        }
+        let bit = 1u64 << (rel_kind % 64);
+        match direction {
+            0 => (self.forward_kinds[idx] & bit) != 0,
+            1 => (self.reverse_kinds[idx] & bit) != 0,
+            _ => false,
+        }
+    }
+
     /// Combined zero-allocation predicate for raw CSR edge fields.
     #[inline]
     pub const fn matches_raw(&self, rel_kind: u8, direction: u8, edge_flags: u16) -> bool {
-        self.allows_kind(rel_kind)
-            && self.allows_direction(direction)
-            && self.allows_flags(edge_flags)
+        self.allows_kind_in_direction(rel_kind, direction) && self.allows_flags(edge_flags)
     }
 
     /// Hub degree decay multiplier `1.0 / (2.0 + deg as f32).log2()` in `(0.0, 1.0]`.

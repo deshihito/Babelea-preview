@@ -3144,20 +3144,75 @@ pub fn diff_typed_edges_sorted(
                 j += 1;
             }
             std::cmp::Ordering::Equal => {
-                if oe.edge_flags != ne.edge_flags {
-                    diff.flag_changed_edges.push(EdgeFlagChange {
-                        src_entity_hash: oe.src_entity_hash,
-                        dst_entity_hash: oe.dst_entity_hash,
-                        rel_kind: oe.rel_kind,
-                        direction: oe.direction,
-                        old_flags: oe.edge_flags,
-                        new_flags: ne.edge_flags,
-                        old_fact_dense_id: oe.fact_dense_id,
-                        new_fact_dense_id: ne.fact_dense_id,
-                    });
+                let mut i_end = i + 1;
+                while i_end < old_slice.len() && edge_canonical_key(&old_slice[i_end]) == ok {
+                    i_end += 1;
                 }
-                i += 1;
-                j += 1;
+                let mut j_end = j + 1;
+                while j_end < new_slice.len() && edge_canonical_key(&new_slice[j_end]) == nk {
+                    j_end += 1;
+                }
+                if i_end - i == 1 && j_end - j == 1 {
+                    if oe.edge_flags != ne.edge_flags {
+                        diff.flag_changed_edges.push(EdgeFlagChange {
+                            src_entity_hash: oe.src_entity_hash,
+                            dst_entity_hash: oe.dst_entity_hash,
+                            rel_kind: oe.rel_kind,
+                            direction: oe.direction,
+                            old_flags: oe.edge_flags,
+                            new_flags: ne.edge_flags,
+                            old_fact_dense_id: oe.fact_dense_id,
+                            new_fact_dense_id: ne.fact_dense_id,
+                        });
+                    }
+                } else {
+                    let mut old_grp = old_slice[i..i_end].to_vec();
+                    let mut new_grp = new_slice[j..j_end].to_vec();
+                    old_grp.sort_unstable_by_key(|e| (e.edge_flags, e.fact_dense_id));
+                    new_grp.sort_unstable_by_key(|e| (e.edge_flags, e.fact_dense_id));
+
+                    let mut unmatched_old = Vec::new();
+                    let mut unmatched_new = Vec::new();
+                    let (mut oi, mut ni) = (0usize, 0usize);
+                    while oi < old_grp.len() && ni < new_grp.len() {
+                        match old_grp[oi].edge_flags.cmp(&new_grp[ni].edge_flags) {
+                            std::cmp::Ordering::Equal => {
+                                oi += 1;
+                                ni += 1;
+                            }
+                            std::cmp::Ordering::Less => {
+                                unmatched_old.push(old_grp[oi]);
+                                oi += 1;
+                            }
+                            std::cmp::Ordering::Greater => {
+                                unmatched_new.push(new_grp[ni]);
+                                ni += 1;
+                            }
+                        }
+                    }
+                    unmatched_old.extend_from_slice(&old_grp[oi..]);
+                    unmatched_new.extend_from_slice(&new_grp[ni..]);
+
+                    let pair_count = unmatched_old.len().min(unmatched_new.len());
+                    for k in 0..pair_count {
+                        let uo = unmatched_old[k];
+                        let un = unmatched_new[k];
+                        diff.flag_changed_edges.push(EdgeFlagChange {
+                            src_entity_hash: uo.src_entity_hash,
+                            dst_entity_hash: uo.dst_entity_hash,
+                            rel_kind: uo.rel_kind,
+                            direction: uo.direction,
+                            old_flags: uo.edge_flags,
+                            new_flags: un.edge_flags,
+                            old_fact_dense_id: uo.fact_dense_id,
+                            new_fact_dense_id: un.fact_dense_id,
+                        });
+                    }
+                    diff.removed_edges.extend_from_slice(&unmatched_old[pair_count..]);
+                    diff.added_edges.extend_from_slice(&unmatched_new[pair_count..]);
+                }
+                i = i_end;
+                j = j_end;
             }
         }
     }

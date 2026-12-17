@@ -924,15 +924,36 @@ pub struct EpistemicTaintClosure {
 /// - `Taints` (`99`): if `B` taints `A` (forward `src=B, dst=A, direction=0`),
 ///   tainting `B` propagates to `A`.
 /// - `Contradicts` (`98`): recorded in `contradiction_fact_ids` whenever incident on a tainted node.
+pub(crate) struct EpistemicTaintClosureTrace {
+    pub closure: EpistemicTaintClosure,
+    pub hash_of: Vec<u64>,
+    pub depth_of: Vec<u32>,
+    pub parent_of: Vec<Option<(usize, u32)>>,
+    pub tainted_contra_witnesses: Vec<(usize, u32)>,
+}
+
 pub fn compute_epistemic_taint_closure(
     edges: &[crate::bpack::CompactRelationEdge],
     tainted_seeds: &[u64],
 ) -> EpistemicTaintClosure {
+    compute_epistemic_taint_closure_with_trace(edges, tainted_seeds).closure
+}
+
+pub(crate) fn compute_epistemic_taint_closure_with_trace(
+    edges: &[crate::bpack::CompactRelationEdge],
+    tainted_seeds: &[u64],
+) -> EpistemicTaintClosureTrace {
     use crate::fact::{EpistemicProofEdgeKind, RelationKind};
     use std::collections::HashMap;
 
     if tainted_seeds.is_empty() {
-        return EpistemicTaintClosure::default();
+        return EpistemicTaintClosureTrace {
+            closure: EpistemicTaintClosure::default(),
+            hash_of: Vec::new(),
+            depth_of: Vec::new(),
+            parent_of: Vec::new(),
+            tainted_contra_witnesses: Vec::new(),
+        };
     }
 
     let req_code = EpistemicProofEdgeKind::RequiresPremise.as_u8();
@@ -1027,6 +1048,8 @@ pub fn compute_epistemic_taint_closure(
     // Dense visited bitset: 1 bit per vertex => zero double-counting on diamond DAGs,
     // guaranteed termination on mutual recursion cycles.
     let mut visited = vec![0u64; num_nodes.div_ceil(64)];
+    let mut depth_of = vec![u32::MAX; num_nodes];
+    let mut parent_of: Vec<Option<(usize, u32)>> = vec![None; num_nodes];
     let mut queue: Vec<(usize, u32)> = Vec::with_capacity(num_nodes);
     let mut tainted_entities: Vec<u64> = Vec::with_capacity(num_nodes);
     let mut tainted_fact_ids: Vec<u32> = Vec::new();
@@ -1038,6 +1061,7 @@ pub fn compute_epistemic_taint_closure(
         let b = 1u64 << (u % 64);
         if (visited[w] & b) == 0 {
             visited[w] |= b;
+            depth_of[u] = 0;
             tainted_entities.push(s);
             queue.push((u, 0));
         }
@@ -1056,6 +1080,8 @@ pub fn compute_epistemic_taint_closure(
             let b = 1u64 << (v % 64);
             if (visited[w] & b) == 0 {
                 visited[w] |= b;
+                depth_of[v] = depth + 1;
+                parent_of[v] = Some((u, fid));
                 tainted_entities.push(hash_of[v]);
                 queue.push((v, depth + 1));
             } else {
@@ -1065,11 +1091,13 @@ pub fn compute_epistemic_taint_closure(
     }
 
     let mut contradiction_fact_ids: Vec<u32> = Vec::new();
+    let mut tainted_contra_witnesses: Vec<(usize, u32)> = Vec::new();
     for (u, fid) in contra_edges {
         let w = u / 64;
         let b = 1u64 << (u % 64);
         if (visited[w] & b) != 0 {
             contradiction_fact_ids.push(fid);
+            tainted_contra_witnesses.push((u, fid));
         }
     }
 
@@ -1078,13 +1106,19 @@ pub fn compute_epistemic_taint_closure(
     contradiction_fact_ids.sort_unstable();
     contradiction_fact_ids.dedup();
 
-    EpistemicTaintClosure {
-        seed_entities: dedup_seeds,
-        tainted_entities,
-        tainted_fact_ids,
-        contradiction_fact_ids,
-        max_depth,
-        cycles_pruned,
+    EpistemicTaintClosureTrace {
+        closure: EpistemicTaintClosure {
+            seed_entities: dedup_seeds,
+            tainted_entities,
+            tainted_fact_ids,
+            contradiction_fact_ids,
+            max_depth,
+            cycles_pruned,
+        },
+        hash_of,
+        depth_of,
+        parent_of,
+        tainted_contra_witnesses,
     }
 }
 
