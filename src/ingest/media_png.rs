@@ -265,7 +265,7 @@ struct Ihdr {
     color_type: PngColorType,
 }
 
-fn parse_ihdr(data: &[u8]) -> Result<Ihdr, PngDecodeError> {
+fn parse_ihdr(data: &[u8], max_pixels: u64) -> Result<Ihdr, PngDecodeError> {
     if data.len() != 13 {
         return Err(PngDecodeError::InvalidIhdrLength(data.len()));
     }
@@ -280,14 +280,16 @@ fn parse_ihdr(data: &[u8]) -> Result<Ihdr, PngDecodeError> {
     if width == 0 || height == 0 {
         return Err(PngDecodeError::ZeroDimensions);
     }
+    let effective_max_u64 = max_pixels.min(MAX_PNG_PIXELS as u64);
+    let effective_max = effective_max_u64 as usize;
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or(PngDecodeError::ArithmeticOverflow)?;
-    if pixels > MAX_PNG_PIXELS as u64 {
+    if pixels > effective_max_u64 {
         return Err(PngDecodeError::TooManyPixels {
             width,
             height,
-            max: MAX_PNG_PIXELS,
+            max: effective_max,
         });
     }
     if bit_depth != 8 {
@@ -318,6 +320,16 @@ fn parse_ihdr(data: &[u8]) -> Result<Ihdr, PngDecodeError> {
 
 /// Decode a non-interlaced 8-bit Grayscale, RGB, or RGBA PNG into a [`PngImage`].
 pub fn decode_png(bytes: &[u8]) -> Result<PngImage, PngDecodeError> {
+    decode_png_with_max_pixels(bytes, MAX_PNG_PIXELS as u64)
+}
+
+/// Decode a non-interlaced 8-bit Grayscale, RGB, or RGBA PNG into a [`PngImage`],
+/// enforcing `max_pixels` (clamped to [`MAX_PNG_PIXELS`]) on the `IHDR` header
+/// before concatenating or inflating `IDAT` payloads or allocating pixel buffers.
+pub fn decode_png_with_max_pixels(
+    bytes: &[u8],
+    max_pixels: u64,
+) -> Result<PngImage, PngDecodeError> {
     if bytes.len() < PNG_SIGNATURE.len() || bytes[..8] != PNG_SIGNATURE {
         return Err(PngDecodeError::InvalidSignature);
     }
@@ -393,7 +405,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<PngImage, PngDecodeError> {
                 if ihdr.is_some() {
                     return Err(PngDecodeError::DuplicateIhdr);
                 }
-                ihdr = Some(parse_ihdr(chunk_data)?);
+                ihdr = Some(parse_ihdr(chunk_data, max_pixels)?);
             }
             b"IDAT" => {
                 if ihdr.is_none() {
@@ -528,7 +540,16 @@ pub fn decode_png(bytes: &[u8]) -> Result<PngImage, PngDecodeError> {
 /// Decode PNG bytes and immediately encode the RGB24 image into Phase 16 `u24` visual
 /// patch tokens via [`encode_rgb_image_patches`].
 pub fn png_to_visual_tokens(bytes: &[u8]) -> Result<Vec<TokenId>, PngDecodeError> {
-    let img = decode_png(bytes)?;
+    png_to_visual_tokens_with_max_pixels(bytes, MAX_PNG_PIXELS as u64)
+}
+
+/// Decode PNG bytes with a pre-decode pixel cap `max_pixels` (clamped to [`MAX_PNG_PIXELS`])
+/// and encode the RGB24 image into Phase 16 `u24` visual patch tokens via [`encode_rgb_image_patches`].
+pub fn png_to_visual_tokens_with_max_pixels(
+    bytes: &[u8],
+    max_pixels: u64,
+) -> Result<Vec<TokenId>, PngDecodeError> {
+    let img = decode_png_with_max_pixels(bytes, max_pixels)?;
     Ok(encode_rgb_image_patches(
         &img.rgb24,
         img.width as usize,

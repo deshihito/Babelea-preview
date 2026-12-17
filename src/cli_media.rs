@@ -17,6 +17,7 @@ use crate::fact::{fact_id_for, Day, Fact, FactId, FactKind, SourceRef, TokenBloc
 use crate::index::Index;
 use crate::ingest::media_png::{png_to_visual_tokens, PNG_SIGNATURE};
 use crate::ingest::media_raster::raster_to_visual_tokens;
+use crate::ingest::media_wav::{decode_wav_with_options, WavDecodeOptions};
 use crate::ingest::vq_ndjson::parse_vq_ndjson_stream;
 use crate::serve::bproof::{
     hex_encode_32, verify_bproof_offline, BproofCertificate, BproofIssueParams, BproofSpanInput,
@@ -800,219 +801,18 @@ fn parse_vq_tokens_text(text: &str) -> Result<Vec<TokenId>, CliMediaError> {
     Ok(out)
 }
 
-/// RIFF/WAVE `WAVE_FORMAT_EXTENSIBLE` format tag (`0xFFFE`).
-const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-/// `KSDATAFORMAT_SUBTYPE_PCM` GUID (`00000001-0000-0010-8000-00aa00389b71`).
-const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
-];
-/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` GUID (`00000003-0000-0010-8000-00aa00389b71`).
-const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
-    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
-];
-
-/// Parsed RIFF/WAVE `fmt ` chunk metadata.
-#[derive(Clone, Copy, Debug)]
-struct WavFmt {
-    audio_format: u16,
-    num_channels: u16,
-    block_align: u16,
-    bits_per_sample: u16,
-}
-
-/// Parse a RIFF/WAVE container (validating `fmt ` and `data` chunks and declared byte lengths)
-/// and convert 8/16/24-bit PCM or 32-bit IEEE float frames to mono `i16` samples.
+/// Parse a RIFF/WAVE container via the unified `no_std` [`crate::ingest::media_wav`]
+/// decoder (8/16/24/32-bit PCM, 32-bit IEEE float, and `WAVE_FORMAT_EXTENSIBLE`),
+/// rejecting non-finite float samples and empty data chunks fail-closed.
 fn decode_wav_to_mono_i16(bytes: &[u8]) -> Result<Vec<i16>, CliMediaError> {
-    let mut fmt: Option<WavFmt> = None;
-    let mut data_slice: Option<&[u8]> = None;
-
-    let mut off = 12usize;
-    while off < bytes.len() {
-        if off + 8 > bytes.len() {
-            return Err(CliMediaError::InvalidInput(format!(
-                "truncated RIFF/WAVE chunk header at byte offset {off}"
-            )));
-        }
-        let chunk_id = &bytes[off..off + 4];
-        let chunk_len = u32::from_le_bytes([
-            bytes[off + 4],
-            bytes[off + 5],
-            bytes[off + 6],
-            bytes[off + 7],
-        ]) as usize;
-        let data_start = off + 8;
-        let data_end = data_start.checked_add(chunk_len).ok_or_else(|| {
-            CliMediaError::InvalidInput("RIFF/WAVE chunk length overflow".to_string())
-        })?;
-        if data_end > bytes.len() {
-            return Err(CliMediaError::InvalidInput(format!(
-                "truncated RIFF/WAVE chunk: declared {chunk_len} bytes, only {} bytes remaining",
-                bytes.len() - data_start
-            )));
-        }
-        let chunk_data = &bytes[data_start..data_end];
-        if chunk_id == b"fmt " {
-            if chunk_len < 16 {
-                return Err(CliMediaError::InvalidInput(format!(
-                    "RIFF/WAVE 'fmt ' chunk too short ({chunk_len} bytes, expected >= 16)"
-                )));
-            }
-            let audio_format = u16::from_le_bytes([chunk_data[0], chunk_data[1]]);
-            let num_channels = u16::from_le_bytes([chunk_data[2], chunk_data[3]]);
-            let sample_rate = u32::from_le_bytes([
-                chunk_data[4],
-                chunk_data[5],
-                chunk_data[6],
-                chunk_data[7],
-            ]);
-            let byte_rate = u32::from_le_bytes([
-                chunk_data[8],
-                chunk_data[9],
-                chunk_data[10],
-                chunk_data[11],
-            ]);
-            let block_align = u16::from_le_bytes([chunk_data[12], chunk_data[13]]);
-            let bits_per_sample = u16::from_le_bytes([chunk_data[14], chunk_data[15]]);
-
-            if num_channels == 0 {
-                return Err(CliMediaError::InvalidInput(
-                    "RIFF/WAVE 'fmt ' chunk has 0 channels".to_string(),
-                ));
-            }
-            if sample_rate == 0 {
-                return Err(CliMediaError::InvalidInput(
-                    "RIFF/WAVE 'fmt ' chunk has 0 sample rate".to_string(),
-                ));
-            }
-            let effective_format = if audio_format == WAVE_FORMAT_EXTENSIBLE {
-                if chunk_len < 40 {
-                    return Err(CliMediaError::InvalidInput(format!(
-                        "RIFF/WAVE WAVE_FORMAT_EXTENSIBLE 'fmt ' chunk too short ({chunk_len} bytes, expected >= 40)"
-                    )));
-                }
-                let cb_size = u16::from_le_bytes([chunk_data[16], chunk_data[17]]);
-                if cb_size < 22 {
-                    return Err(CliMediaError::InvalidInput(format!(
-                        "RIFF/WAVE WAVE_FORMAT_EXTENSIBLE cbSize too small ({cb_size}, expected >= 22)"
-                    )));
-                }
-                let valid_bits_per_sample = u16::from_le_bytes([chunk_data[18], chunk_data[19]]);
-                if valid_bits_per_sample == 0 || valid_bits_per_sample > bits_per_sample {
-                    return Err(CliMediaError::InvalidInput(format!(
-                        "RIFF/WAVE WAVE_FORMAT_EXTENSIBLE valid_bits_per_sample ({valid_bits_per_sample}) must be in 1..={bits_per_sample}"
-                    )));
-                }
-                let subformat = &chunk_data[24..40];
-                if subformat == KSDATAFORMAT_SUBTYPE_PCM {
-                    1u16
-                } else if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
-                    3u16
-                } else {
-                    return Err(CliMediaError::InvalidInput(
-                        "unsupported RIFF/WAVE WAVE_FORMAT_EXTENSIBLE SubFormat GUID (supported: PCM and IEEE float)".to_string(),
-                    ));
-                }
-            } else {
-                audio_format
-            };
-            let supported = (effective_format == 1 && matches!(bits_per_sample, 8 | 16 | 24 | 32))
-                || (effective_format == 3 && bits_per_sample == 32);
-            if !supported {
-                return Err(CliMediaError::InvalidInput(format!(
-                    "unsupported RIFF/WAVE format: audio_format={audio_format}, bits_per_sample={bits_per_sample} (supported: 8/16/24-bit PCM and 32-bit IEEE float)"
-                )));
-            }
-            let bytes_per_sample = (bits_per_sample / 8) as usize;
-            let expected_block_align = (num_channels as usize)
-                .checked_mul(bytes_per_sample)
-                .ok_or_else(|| {
-                    CliMediaError::InvalidInput("RIFF/WAVE block_align overflow".to_string())
-                })?;
-            if block_align as usize != expected_block_align {
-                return Err(CliMediaError::InvalidInput(format!(
-                    "RIFF/WAVE block_align ({block_align}) does not match channels*bytes_per_sample ({expected_block_align})"
-                )));
-            }
-            let expected_byte_rate = (sample_rate as u64) * (block_align as u64);
-            if byte_rate as u64 != expected_byte_rate {
-                return Err(CliMediaError::InvalidInput(format!(
-                    "RIFF/WAVE byte_rate ({byte_rate}) does not match sample_rate*block_align ({expected_byte_rate})"
-                )));
-            }
-            fmt = Some(WavFmt {
-                audio_format: effective_format,
-                num_channels,
-                block_align,
-                bits_per_sample,
-            });
-        } else if chunk_id == b"data" {
-            data_slice = Some(chunk_data);
-        }
-
-        let pad = chunk_len & 1;
-        off = data_end.saturating_add(pad);
-        if off > bytes.len() {
-            break;
-        }
-    }
-
-    let Some(fmt) = fmt else {
+    let decoded = decode_wav_with_options(bytes, WavDecodeOptions::strict())
+        .map_err(|e| CliMediaError::InvalidInput(format!("RIFF/WAVE decode failed: {e}")))?;
+    if decoded.samples.is_empty() {
         return Err(CliMediaError::InvalidInput(
-            "RIFF/WAVE file missing 'fmt ' chunk".to_string(),
+            "RIFF/WAVE 'data' chunk is empty".to_string(),
         ));
-    };
-    let Some(data) = data_slice else {
-        return Err(CliMediaError::InvalidInput(
-            "RIFF/WAVE file missing 'data' chunk".to_string(),
-        ));
-    };
-    let frame_bytes = fmt.block_align as usize;
-    if data.is_empty() || data.len() % frame_bytes != 0 {
-        return Err(CliMediaError::InvalidInput(format!(
-            "RIFF/WAVE 'data' chunk ({} bytes) must be a non-empty multiple of block_align ({frame_bytes})",
-            data.len()
-        )));
     }
-
-    let bps = (fmt.bits_per_sample / 8) as usize;
-    let channels = fmt.num_channels as usize;
-    let num_frames = data.len() / frame_bytes;
-    let mut samples = Vec::with_capacity(num_frames);
-
-    for frame in data.chunks_exact(frame_bytes) {
-        let mut acc: i64 = 0;
-        for ch in 0..channels {
-            let s_bytes = &frame[ch * bps..(ch + 1) * bps];
-            let s_i32: i32 = match (fmt.audio_format, fmt.bits_per_sample) {
-                (1, 8) => ((s_bytes[0] as i32) - 128) << 8,
-                (1, 16) => i16::from_le_bytes([s_bytes[0], s_bytes[1]]) as i32,
-                (1, 24) => i16::from_le_bytes([s_bytes[1], s_bytes[2]]) as i32,
-                (1, 32) => i16::from_le_bytes([s_bytes[2], s_bytes[3]]) as i32,
-                (3, 32) => {
-                    let f = f32::from_le_bytes([s_bytes[0], s_bytes[1], s_bytes[2], s_bytes[3]]);
-                    if !f.is_finite() {
-                        return Err(CliMediaError::InvalidInput(
-                            "RIFF/WAVE 32-bit IEEE float sample is non-finite".to_string(),
-                        ));
-                    }
-                    let clamped = f.clamp(-1.0, 1.0);
-                    if clamped <= -1.0 {
-                        i16::MIN as i32
-                    } else {
-                        (clamped * 32767.0).round() as i32
-                    }
-                }
-                _ => unreachable!("validated above"),
-            };
-            acc += s_i32 as i64;
-        }
-        let mono = (acc / (channels as i64)).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-        samples.push(mono);
-    }
-
-    Ok(samples)
+    Ok(decoded.samples)
 }
 
 /// Decode either a RIFF/WAVE container or raw headerless little-endian `s16le` PCM into mono `i16` samples.
@@ -1099,12 +899,13 @@ fn resolve_rgb_dimensions(
     }
 }
 
-fn is_valid_vq_ndjson(text: &str, tok: &dyn Tokenizer) -> bool {
+/// Candidate classifier for VQ NDJSON streams: valid UTF-8 whose first
+/// non-whitespace byte is `{` and contains `"encoder"` or `"codes"`.
+/// Once classified as VQ NDJSON, schema/parse errors propagate fail-closed
+/// instead of silently falling back to raw `s16le` PCM.
+fn looks_like_vq_ndjson(text: &str) -> bool {
     let trimmed = text.trim_start();
-    if !trimmed.starts_with('{') {
-        return false;
-    }
-    parse_vq_ndjson_stream(text, tok).is_ok_and(|records| !records.is_empty())
+    trimmed.starts_with('{') && (trimmed.contains("\"encoder\"") || trimmed.contains("\"codes\""))
 }
 
 fn detect_modality(
@@ -1112,7 +913,6 @@ fn detect_modality(
     path_hint: Option<&Path>,
     width: Option<usize>,
     height: Option<usize>,
-    tok: &dyn Tokenizer,
 ) -> Result<MediaModality, CliMediaError> {
     if width.is_some() || height.is_some() {
         return Ok(MediaModality::ImageRgb);
@@ -1140,7 +940,7 @@ fn detect_modality(
                 "pcm" | "s16le" | "s16" | "wav" => return Ok(MediaModality::AudioPcm),
                 "vq" | "vqt" | "tokens" | "txt" | "csv" | "json" => {
                     if let Ok(text) = std::str::from_utf8(raw_bytes) {
-                        if is_valid_vq_ndjson(text, tok) {
+                        if looks_like_vq_ndjson(text) {
                             return Ok(MediaModality::VqNdjson);
                         }
                     }
@@ -1151,7 +951,7 @@ fn detect_modality(
         }
     }
     if let Ok(text) = std::str::from_utf8(raw_bytes) {
-        if is_valid_vq_ndjson(text, tok) {
+        if looks_like_vq_ndjson(text) {
             return Ok(MediaModality::VqNdjson);
         }
         if parse_vq_tokens_text(text).is_ok() {
@@ -1184,7 +984,7 @@ fn encode_media_bytes_with_tokenizer(
         ));
     }
     let resolved = match modality {
-        MediaModality::Auto => detect_modality(raw_bytes, path_hint, width, height, tok)?,
+        MediaModality::Auto => detect_modality(raw_bytes, path_hint, width, height)?,
         explicit => explicit,
     };
 
@@ -1428,6 +1228,24 @@ pub fn run_ingest_media<T: Tokenizer>(
     tokens.extend_from_slice(&media_tokens);
     let mut media_token_count = media_tokens.len();
 
+    let bsrc_anchor = if args.store_raw_bsrc {
+        Some(encode_bsrc_media_anchor(0))
+    } else {
+        None
+    };
+    let bsrc_extra_tokens = match bsrc_anchor {
+        Some(Some(_)) => 2,
+        Some(None) => 1,
+        None => 0,
+    };
+    let total_assembled_tokens = tokens.len().saturating_add(bsrc_extra_tokens);
+    if total_assembled_tokens > u16::MAX as usize {
+        return Err(CliMediaError::InvalidInput(format!(
+            "assembled media record has {total_assembled_tokens} tokens, exceeding .bpack single-record limit of {} tokens",
+            u16::MAX
+        )));
+    }
+
     let (span, bsrc_path_opt, bsrc_bytes_opt) = if args.store_raw_bsrc {
         let bsrc_p = sidecar_bsrc_path(&args.pack_path);
         let written = BsrcStore::write_media(&bsrc_p, &raw_bytes).map_err(|e| {
@@ -1437,7 +1255,7 @@ pub fn run_ingest_media<T: Tokenizer>(
             ))
         })?;
         tokens.push(BSRC_MEDIA_REF);
-        if let Some(anchor) = encode_bsrc_media_anchor(0) {
+        if let Some(Some(anchor)) = bsrc_anchor {
             tokens.push(anchor);
             media_token_count += 2;
         } else {
@@ -1676,20 +1494,31 @@ fn verify_pack_bproof(
     ))
 }
 
-/// Execute `babelea query-media` and return a structured [`QueryMediaReport`].
+/// Execute `babelea query-media` using the default `O200kTokenizer` and return a structured [`QueryMediaReport`].
 pub fn run_query_media(args: &QueryMediaArgs) -> Result<QueryMediaReport, CliMediaError> {
+    let tok = O200kTokenizer::new();
+    run_query_media_with_tokenizer(args, &tok)
+}
+
+/// Execute `babelea query-media` with an explicit [`Tokenizer`] (ensuring custom `.bvocab`
+/// consistency with `ingest-media`) and return a structured [`QueryMediaReport`].
+pub fn run_query_media_with_tokenizer(
+    args: &QueryMediaArgs,
+    tokenizer: &dyn Tokenizer,
+) -> Result<QueryMediaReport, CliMediaError> {
     let raw_bytes = std::fs::read(&args.query_path).map_err(|e| {
         CliMediaError::Io(format!(
             "cannot read query media '{}': {e}",
             args.query_path.display()
         ))
     })?;
-    let (resolved_modality, query_tokens) = encode_media_bytes(
+    let (resolved_modality, query_tokens) = encode_media_bytes_with_tokenizer(
         &raw_bytes,
         Some(&args.query_path),
         args.modality,
         args.width,
         args.height,
+        tokenizer,
     )?;
 
     let pack = Bpack::open(&args.pack_path).map_err(|e| {
@@ -1888,10 +1717,19 @@ pub fn exec_ingest_media_cli<T: Tokenizer>(
     }
 }
 
-/// Top-level CLI entrypoint for `babelea query-media`.
+/// Top-level CLI entrypoint for `babelea query-media` using the default `O200kTokenizer`.
 pub fn exec_query_media_cli(args: &[String]) -> Result<String, CliMediaError> {
+    let tok = O200kTokenizer::new();
+    exec_query_media_cli_with_tokenizer(args, &tok)
+}
+
+/// Top-level CLI entrypoint for `babelea query-media` using an explicit [`Tokenizer`].
+pub fn exec_query_media_cli_with_tokenizer(
+    args: &[String],
+    tokenizer: &dyn Tokenizer,
+) -> Result<String, CliMediaError> {
     let parsed = parse_query_media_args(args)?;
-    let report = run_query_media(&parsed)?;
+    let report = run_query_media_with_tokenizer(&parsed, tokenizer)?;
     if parsed.as_json {
         Ok(report.to_json().to_json_string())
     } else {

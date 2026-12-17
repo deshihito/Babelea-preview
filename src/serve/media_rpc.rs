@@ -24,9 +24,9 @@ use crate::bpack::{
 };
 use crate::fact::{Fact, FactId, FactKind, SourceRef, TokenBlock, TokenId};
 use crate::index::Index;
-use crate::ingest::media_png::{png_to_visual_tokens, PNG_SIGNATURE};
-use crate::ingest::media_raster::raster_to_visual_tokens;
-use crate::ingest::media_wav::{decode_wav_with_options, wav_to_acoustic_tokens, WavDecodeOptions};
+use crate::ingest::media_png::{png_to_visual_tokens_with_max_pixels, PNG_SIGNATURE};
+use crate::ingest::media_raster::raster_to_visual_tokens_with_max_pixels;
+use crate::ingest::media_wav::{decode_wav_with_options, WavDecodeOptions};
 use crate::ingest::vq_ndjson::parse_vq_ndjson_stream;
 use crate::overlay::OverlayEngine;
 use crate::store::Store;
@@ -50,6 +50,15 @@ pub const MAX_MEDIA_VQ_TOKENS: usize = 16_384;
 
 /// Maximum image width or height accepted by `image_rgb` payloads.
 pub const MAX_MEDIA_IMAGE_DIM: usize = 1024;
+
+/// Maximum image pixel count (`1920 * 1080 = 2_073_600` pixels) accepted by MCP image decoders
+/// (`png`, `bmp`, `ppm`) before inflating or allocating pixel buffers.
+pub const MAX_RPC_IMAGE_PIXELS: u64 = 1920 * 1080;
+
+/// Maximum total query tokens allowed for image modalities (`png`, `bmp`, `ppm`, `image_rgb`,
+/// or `auto` detected as image) in `babelea_query_media`, matching Full-HD (~32,536 tokens)
+/// with caption headroom while remaining strictly within `.bpack`'s 65,535-token record cap.
+pub const MAX_RPC_IMAGE_TOKENS: usize = 40_960;
 
 /// Maximum `top_k` returned by `babelea_query_media`.
 pub const MAX_MEDIA_TOP_K: usize = 256;
@@ -795,6 +804,15 @@ fn parse_and_validate_audio_window(args: &JsonVal, label: &str) -> Result<(usize
     Ok((frame_len, hop_len))
 }
 
+/// Candidate classifier for VQ NDJSON streams: valid UTF-8 whose first
+/// non-whitespace byte is `{` and contains `"encoder"` or `"codes"`.
+/// Once classified as VQ NDJSON, parse/validation errors propagate fail-closed
+/// instead of silently falling back to raw `s16le` PCM.
+fn looks_like_vq_ndjson(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with('{') && (trimmed.contains("\"encoder\"") || trimmed.contains("\"codes\""))
+}
+
 fn encode_modality_payload<T: Tokenizer>(
     modality: &str,
     tokenizer: &T,
@@ -963,7 +981,7 @@ fn encode_modality_payload<T: Tokenizer>(
             let raw_bytes = decode_binary_payload(args)?.ok_or_else(|| {
                 "modality 'png' requires 'payload_hex', 'payload_base64', or 'payload'".to_string()
             })?;
-            let tokens = png_to_visual_tokens(&raw_bytes)
+            let tokens = png_to_visual_tokens_with_max_pixels(&raw_bytes, MAX_RPC_IMAGE_PIXELS)
                 .map_err(|e| format!("PNG decode failed: {e}"))?;
             Ok(EncodedModalityPayload {
                 tokens,
@@ -979,7 +997,7 @@ fn encode_modality_payload<T: Tokenizer>(
             if raw_bytes.len() < 2 || &raw_bytes[0..2] != b"BM" {
                 return Err("BMP payload must start with 'BM' magic bytes".to_string());
             }
-            let tokens = raster_to_visual_tokens(&raw_bytes)
+            let tokens = raster_to_visual_tokens_with_max_pixels(&raw_bytes, MAX_RPC_IMAGE_PIXELS)
                 .map_err(|e| format!("BMP decode failed: {e}"))?;
             Ok(EncodedModalityPayload {
                 tokens,
@@ -995,7 +1013,7 @@ fn encode_modality_payload<T: Tokenizer>(
             if raw_bytes.len() < 2 || (&raw_bytes[0..2] != b"P6" && &raw_bytes[0..2] != b"P5") {
                 return Err("PPM/PGM payload must start with 'P6' or 'P5' magic bytes".to_string());
             }
-            let tokens = raster_to_visual_tokens(&raw_bytes)
+            let tokens = raster_to_visual_tokens_with_max_pixels(&raw_bytes, MAX_RPC_IMAGE_PIXELS)
                 .map_err(|e| format!("PPM/PGM decode failed: {e}"))?;
             Ok(EncodedModalityPayload {
                 tokens,
@@ -1028,8 +1046,7 @@ fn encode_modality_payload<T: Tokenizer>(
                     "wav generated frame count {estimated_frames} exceeds maximum limit of {MAX_PCM_FRAMES}"
                 ));
             }
-            let tokens = wav_to_acoustic_tokens(&raw_bytes, frame_len, hop_len)
-                .map_err(|e| format!("WAV decode failed: {e}"))?;
+            let tokens = encode_pcm_stream(&decoded.samples, frame_len, hop_len);
             Ok(EncodedModalityPayload {
                 tokens,
                 raw_bytes,
@@ -1090,10 +1107,7 @@ fn encode_modality_payload<T: Tokenizer>(
                     return encode_modality_payload("ppm", tokenizer, args);
                 }
                 if let Ok(text) = std::str::from_utf8(&raw_bytes) {
-                    if text.trim_start().starts_with('{')
-                        && parse_vq_ndjson_stream(text, tokenizer)
-                            .is_ok_and(|recs| !recs.is_empty())
-                    {
+                    if looks_like_vq_ndjson(text) {
                         return encode_modality_payload("vq_ndjson", tokenizer, args);
                     }
                 }
@@ -1327,6 +1341,13 @@ fn handle_ingest_media<T: Tokenizer>(
         fact_tokens.extend_from_slice(&cap_toks);
     }
     fact_tokens.extend_from_slice(&encoded.tokens);
+    if fact_tokens.len() > u16::MAX as usize {
+        return Err(format!(
+            "assembled media record has {} tokens, exceeding .bpack single-record limit of {} tokens",
+            fact_tokens.len(),
+            u16::MAX
+        ));
+    }
 
     let (canonical_bsrc_path, explicit_bsrc_provided) =
         resolve_canonical_bsrc_path(allowed_root, &pack_path, args)?;
@@ -1380,6 +1401,24 @@ fn handle_ingest_media<T: Tokenizer>(
     };
     let existing_facts = existing_pack.as_ref().map_or(0, Bpack::num_facts);
 
+    let bsrc_anchor = if store_bsrc {
+        Some(encode_bsrc_media_anchor(existing_facts))
+    } else {
+        None
+    };
+    let bsrc_extra_tokens = match bsrc_anchor {
+        Some(Some(_)) => 2,
+        Some(None) => 1,
+        None => 0,
+    };
+    let total_assembled_tokens = fact_tokens.len().saturating_add(bsrc_extra_tokens);
+    if total_assembled_tokens > u16::MAX as usize {
+        return Err(format!(
+            "assembled media record has {total_assembled_tokens} tokens, exceeding .bpack single-record limit of {} tokens",
+            u16::MAX
+        ));
+    }
+
     let (source_span, bsrc_merkle_root_hex) = if store_bsrc {
         let bsrc_path = canonical_bsrc_path;
         let mut combined = if bsrc_path.is_file() {
@@ -1402,7 +1441,7 @@ fn handle_ingest_media<T: Tokenizer>(
             .map_err(|e| format!("failed to write BSRM .bsrc: {e}"))?;
 
         fact_tokens.push(BSRC_MEDIA_REF);
-        if let Some(anchor) = encode_bsrc_media_anchor(existing_facts) {
+        if let Some(Some(anchor)) = bsrc_anchor {
             fact_tokens.push(anchor);
         }
         let root_hex = hex_encode_32(&BsrcMerkleTree::build(&combined).root());
@@ -1554,6 +1593,7 @@ fn build_query_tokens<T: Tokenizer>(
 ) -> Result<(Vec<TokenId>, u8), String> {
     let mut query_tokens = Vec::new();
     let mut modality_code = 0u8;
+    let mut is_image_query = false;
 
     if let Some(cap_val) = args.get("caption").or_else(|| args.get("query_text")) {
         if !matches!(cap_val, JsonVal::Null) {
@@ -1579,6 +1619,10 @@ fn build_query_tokens<T: Tokenizer>(
                 .ok_or_else(|| "field 'modality' must be a string".to_string())?;
             let encoded = encode_modality_payload(modality, tokenizer, args)?;
             modality_code = encoded.modality_code;
+            is_image_query = matches!(
+                encoded.resolved_modality,
+                "png" | "bmp" | "ppm" | "image_rgb"
+            );
             query_tokens.extend_from_slice(&encoded.tokens);
         }
     } else if let Some(tok_val) = args.get("query_tokens").or_else(|| args.get("tokens")) {
@@ -1594,9 +1638,14 @@ fn build_query_tokens<T: Tokenizer>(
                 .to_string(),
         );
     }
-    if query_tokens.len() > MAX_MEDIA_VQ_TOKENS {
+    let max_query_tokens = if is_image_query {
+        MAX_RPC_IMAGE_TOKENS
+    } else {
+        MAX_MEDIA_VQ_TOKENS
+    };
+    if query_tokens.len() > max_query_tokens {
         return Err(format!(
-            "total query tokens {} exceeds limit of {MAX_MEDIA_VQ_TOKENS}",
+            "total query tokens {} exceeds limit of {max_query_tokens}",
             query_tokens.len()
         ));
     }
