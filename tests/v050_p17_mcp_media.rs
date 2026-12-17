@@ -12,8 +12,9 @@ use babelea::ingest::{ingest_raw_facts, RawFact};
 use babelea::overlay::OverlayEngine;
 use babelea::serve::bproof::{hex_encode, BproofCertificate, BproofIssueParams, BproofSpanInput, BsrcMerkleTree, TRUST_TIER_L2_VERIFIED};
 use babelea::serve::media_rpc::{
-    handle_media_rpc_method, media_tool_schemas, MAX_MEDIA_CAPTION_BYTES, MAX_MEDIA_IMAGE_DIM,
-    MAX_MEDIA_VQ_TOKENS,
+    handle_media_rpc_method, media_tool_schemas, MAX_AUDIO_FRAME_LEN, MAX_MEDIA_CAPTION_BYTES,
+    MAX_MEDIA_IMAGE_DIM, MAX_MEDIA_VQ_TOKENS, MAX_PCM_FRAMES, MIN_AUDIO_FRAME_LEN,
+    MIN_AUDIO_HOP_LEN,
 };
 use babelea::serve::sigma_rpc::handle_sigma_rpc_method;
 use babelea::serve::{handle_rpc_line, parse_json, JsonVal};
@@ -60,6 +61,16 @@ fn create_bound_engine(dir: &Path, name: &str) -> (OverlayEngine, PathBuf) {
     (engine, bpack_path)
 }
 
+fn create_empty_bound_engine(dir: &Path, name: &str) -> (OverlayEngine, PathBuf) {
+    let tok = O200kTokenizer::new();
+    let store = Store::new();
+    let index = Index::new();
+    let bpack_path = dir.join(name);
+    write_bpack(&bpack_path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    let engine = OverlayEngine::open(&bpack_path, None).unwrap();
+    (engine, bpack_path)
+}
+
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -87,7 +98,7 @@ fn encode_base64(input: &[u8]) -> String {
 fn p17_10_ingest_query_wand_bfmi_and_bproof_e2e_across_all_modalities() {
     let dir = temp_test_dir("e2e");
     let tok = O200kTokenizer::new();
-    let (mut engine, _seed_pack) = create_bound_engine(&dir, "seed.bpack");
+    let (mut engine, _media_pack) = create_empty_bound_engine(&dir, "media.bpack");
 
     // 1. Ingest image_rgb (8x8 bright red patch) via tools/call with hex payload & BSRM .bsrc storage.
     let mut red_rgb = Vec::with_capacity(8 * 8 * 3);
@@ -357,7 +368,7 @@ fn p17_10_get_media_meta_handles_oversized_16mib_tag_ext_span_len_safely() {
 fn p17_10_bproof_tamper_detection_in_query_media() {
     let dir = temp_test_dir("bproof_tamper");
     let tok = O200kTokenizer::new();
-    let (mut engine, _seed_pack) = create_bound_engine(&dir, "seed.bpack");
+    let (mut engine, _verified_pack) = create_empty_bound_engine(&dir, "verified.bpack");
 
     let mut blue_rgb = Vec::with_capacity(8 * 8 * 3);
     for _ in 0..64 {
@@ -499,13 +510,13 @@ fn p17_10_strict_path_confinement_symlink_and_input_size_bounds() {
     // 4. Input size & validation bounds.
     let huge_caption = "a".repeat(MAX_MEDIA_CAPTION_BYTES + 1);
     let huge_cap_args = parse_json(&format!(
-        r#"{{"pack_path":"m.bpack","modality":"vq_tokens","caption":"{huge_caption}","tokens":[1]}}"#
+        r#"{{"modality":"vq_tokens","caption":"{huge_caption}","tokens":[1]}}"#
     ))
     .unwrap();
     assert!(handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &huge_cap_args).is_err());
 
     let over_dim_args = parse_json(&format!(
-        r#"{{"pack_path":"m.bpack","modality":"image_rgb","width":{},"height":8,"payload_hex":"00"}}"#,
+        r#"{{"modality":"image_rgb","width":{},"height":8,"payload_hex":"00"}}"#,
         MAX_MEDIA_IMAGE_DIM + 1
     ))
     .unwrap();
@@ -513,7 +524,7 @@ fn p17_10_strict_path_confinement_symlink_and_input_size_bounds() {
 
     let too_many_toks: Vec<u32> = (0..=(MAX_MEDIA_VQ_TOKENS as u32)).collect();
     let over_vq_args = parse_json(&format!(
-        r#"{{"pack_path":"m.bpack","modality":"vq_tokens","tokens":{:?}}}"#,
+        r#"{{"modality":"vq_tokens","tokens":{:?}}}"#,
         too_many_toks
     ))
     .unwrap();
@@ -547,4 +558,434 @@ fn p17_10_strict_path_confinement_symlink_and_input_size_bounds() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+
+// ---------------------------------------------------------------------------
+// Regression tests for PR #137 Devin Review findings (#137.1 - #137.9)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn regression_137_1_wal_less_overlay_text_facts_preserved_across_media_ingest() {
+    let dir = temp_test_dir("reg_137_1");
+    let tok = O200kTokenizer::new();
+    let (mut engine, _pack) = create_bound_engine(&dir, "main.bpack");
+
+    // Upsert a WAL-less in-memory text fact directly into OverlayEngine.
+    let ids = engine
+        .upsert_fact(
+            &tok,
+            "Quantum hyperdrive telemetry calibration frequency is 4321 MHz.",
+            "delta",
+            None,
+            vec![],
+            None,
+        )
+        .expect("WAL-less text upsert");
+    assert!(!ids.is_empty());
+    assert_eq!(engine.stats().delta_facts, 1);
+
+    // Ingest multimodal media into the bound pack.
+    let ingest_args = parse_json(
+        r#"{"modality":"vq_tokens","caption":"calibration scope snapshot","tokens":[11,22,33],"store_bsrc":true}"#,
+    )
+    .unwrap();
+    let res = handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &ingest_args)
+        .expect("media ingest succeeds");
+    assert_eq!(res.get("num_facts").and_then(JsonVal::as_u64), Some(3));
+
+    // Text query on OverlayEngine must still find the WAL-less text fact!
+    let (hits, _stats) = engine.search(&tok, "Quantum hyperdrive telemetry 4321 MHz", &[], None, 5);
+    assert!(
+        hits.iter().any(|h| {
+            let txt = engine.hit_text(&tok, h);
+            txt.contains("4321 MHz")
+        }),
+        "WAL-less text fact must survive media ingest; hits: {:?}",
+        hits.iter().map(|h| engine.hit_text(&tok, h)).collect::<Vec<_>>()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_137_2_tombstone_bitmap_not_misaligned_on_media_ingest() {
+    let dir = temp_test_dir("reg_137_2");
+    let tok = O200kTokenizer::new();
+
+    // Create a pack with 2 distinct text facts and a tombstone sidecar.
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let f1 = "Obsolete alpha protocol retired in 2020.";
+    let f2 = "Active omega reactor coolant pressure nominal at 918 bar.";
+    let _ = ingest_raw_facts(
+        &mut store,
+        &mut index,
+        &tok,
+        &[
+            RawFact {
+                statement: f1.to_string(),
+                source_span: (0, f1.len()),
+                aliases: vec![],
+                title: Some("f1".to_string()),
+                ..Default::default()
+            },
+            RawFact {
+                statement: f2.to_string(),
+                source_span: (0, f2.len()),
+                aliases: vec![],
+                title: Some("f2".to_string()),
+                ..Default::default()
+            },
+        ],
+        "seed",
+        20_800,
+    );
+    let bpack_path = dir.join("tomb.bpack");
+    let btomb_path = dir.join("tomb.btomb");
+    write_bpack(&bpack_path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+
+    let mut engine = OverlayEngine::open(&bpack_path, Some(&btomb_path)).unwrap();
+    let (alpha_hits, _) = engine.search(&tok, "Obsolete alpha protocol retired", &[], None, 5);
+    assert_eq!(alpha_hits.len(), 1);
+    let dead_id = alpha_hits[0].fact_id;
+    assert!(engine.tombstone_fact(dead_id).unwrap());
+    engine.save_tombstone(&btomb_path).unwrap();
+    assert_eq!(engine.stats().base_dead, 1);
+
+    // Ingest media into the bound pack.
+    let ingest_args = parse_json(
+        r#"{"modality":"vq_tokens","caption":"reactor thermal image","tokens":[501,502,503],"store_bsrc":true}"#,
+    )
+    .unwrap();
+    let res = handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &ingest_args)
+        .expect("media ingest with tombstones succeeds");
+    // Dead fact purged -> 1 live text fact + 1 new media fact = 2 facts.
+    assert_eq!(res.get("num_facts").and_then(JsonVal::as_u64), Some(2));
+    assert_eq!(engine.stats().base_dead, 0);
+
+    // Dead fact must stay gone, surviving text fact must remain live & searchable!
+    let (dead_check, _) = engine.search(&tok, "Obsolete alpha protocol retired", &[], None, 5);
+    assert!(
+        dead_check.iter().all(|h| !engine.hit_text(&tok, h).contains("Obsolete alpha")),
+        "tombstoned fact must not resurrect"
+    );
+    let (live_check, _) = engine.search(&tok, "Active omega reactor coolant 918 bar", &[], None, 5);
+    assert!(
+        live_check
+            .iter()
+            .any(|h| engine.hit_text(&tok, h).contains("918 bar")),
+        "surviving fact must not be masked by misaligned tombstone"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_137_3_stale_bfmi_invalidated_on_rewrite_and_rejected_on_query() {
+    let dir = temp_test_dir("reg_137_3");
+    let tok = O200kTokenizer::new();
+    let (mut engine, _pack) = create_empty_bound_engine(&dir, "idx.bpack");
+
+    // 1. Ingest with build_bfmi=true.
+    let first = parse_json(
+        r#"{"modality":"vq_tokens","caption":"first clip","tokens":[10,20,30],"vq_slot":0,"build_bfmi":true}"#,
+    )
+    .unwrap();
+    handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &first).unwrap();
+    let bfmi_path = dir.join("idx.bfmi");
+    assert!(bfmi_path.is_file());
+    let stale_bfmi_bytes = std::fs::read(&bfmi_path).unwrap();
+
+    // 2. Ingest a second fact with build_bfmi=false -> stale sibling .bfmi must be invalidated!
+    let second = parse_json(
+        r#"{"modality":"vq_tokens","caption":"second clip","tokens":[40,50,60],"vq_slot":0,"build_bfmi":false}"#,
+    )
+    .unwrap();
+    handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &second).unwrap();
+    assert!(
+        !bfmi_path.exists(),
+        "stale sibling .bfmi must be removed when pack is rewritten without build_bfmi=true"
+    );
+
+    // 3. Query in bfmi mode without sidecar recompiles on the fly and finds the second clip.
+    let q_ok = parse_json(
+        r#"{"modality":"vq_tokens","tokens":[40,50,60],"vq_slot":0,"mode":"bfmi","top_k":5}"#,
+    )
+    .unwrap();
+    let q_res = handle_media_rpc_method(&mut engine, &tok, "babelea_query_media", &q_ok).unwrap();
+    assert_eq!(q_res.get("hit_count").and_then(JsonVal::as_u64), Some(1));
+
+    // 4. Write the stale .bfmi back to disk -> query_media(mode="bfmi") MUST reject it!
+    std::fs::write(&bfmi_path, &stale_bfmi_bytes).unwrap();
+    let err = handle_media_rpc_method(&mut engine, &tok, "babelea_query_media", &q_ok)
+        .expect_err("stale .bfmi sidecar must be rejected");
+    assert!(
+        err.contains("stale") || err.contains("mismatch"),
+        "expected stale/mismatch error, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_137_4_conflicting_bsrc_path_rejected_across_all_methods() {
+    let dir = temp_test_dir("reg_137_4");
+    let tok = O200kTokenizer::new();
+    let (mut engine, _pack) = create_empty_bound_engine(&dir, "canon.bpack");
+
+    // Conflicting bsrc_path on ingest must be rejected.
+    let bad_ingest = parse_json(
+        r#"{"modality":"vq_tokens","tokens":[1,2,3],"store_bsrc":true,"bsrc_path":"other.bsrc"}"#,
+    )
+    .unwrap();
+    assert!(
+        handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &bad_ingest).is_err()
+    );
+
+    // Canonical bsrc_path (canon.bsrc) succeeds.
+    let ok_ingest = parse_json(
+        r#"{"modality":"vq_tokens","tokens":[1,2,3],"store_bsrc":true,"bsrc_path":"canon.bsrc"}"#,
+    )
+    .unwrap();
+    handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &ok_ingest).unwrap();
+
+    // Conflicting bsrc_path on query and meta must also be rejected.
+    let bad_query = parse_json(
+        r#"{"modality":"vq_tokens","tokens":[1,2,3],"include_bproof":true,"bsrc_path":"other.bsrc"}"#,
+    )
+    .unwrap();
+    assert!(
+        handle_media_rpc_method(&mut engine, &tok, "babelea_query_media", &bad_query).is_err()
+    );
+
+    let bad_meta = parse_json(r#"{"fact_dense_id":0,"bsrc_path":"other.bsrc"}"#).unwrap();
+    assert!(
+        handle_media_rpc_method(&mut engine, &tok, "babelea_get_media_meta", &bad_meta).is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_137_5_relative_bound_pack_path_not_doubled() {
+    let tok = O200kTokenizer::new();
+    let rel_dir = PathBuf::from(format!("target/p17_rel_137_5_{}", std::process::id()));
+    let rel_sub = rel_dir.join("data");
+    let _ = std::fs::remove_dir_all(&rel_dir);
+    std::fs::create_dir_all(&rel_sub).unwrap();
+
+    // Cleanup guard so the relative test directory is always removed even on panic.
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Cleanup(rel_dir.clone());
+
+    let rel_pack = rel_sub.join("main.bpack");
+    write_bpack(
+        &rel_pack,
+        &Store::new(),
+        &Index::new(),
+        &tok,
+        &BuildOptions::default(),
+    )
+    .unwrap();
+
+    // Open OverlayEngine using the RELATIVE path (e.g. target/p17_rel_.../data/main.bpack).
+    let mut engine = OverlayEngine::open(&rel_pack, None).unwrap();
+
+    // Omitting pack_path must resolve to the bound pack without doubling parent dirs!
+    let ingest_args = parse_json(
+        r#"{"modality":"vq_tokens","caption":"relative path test","tokens":[77,88,99],"store_bsrc":true}"#,
+    )
+    .unwrap();
+    let res = handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &ingest_args)
+        .expect("relative bound pack ingest must succeed");
+    assert_eq!(res.get("num_facts").and_then(JsonVal::as_u64), Some(1));
+
+    let query_args = parse_json(
+        r#"{"modality":"vq_tokens","tokens":[77,88,99],"include_bproof":true}"#,
+    )
+    .unwrap();
+    let q = handle_media_rpc_method(&mut engine, &tok, "babelea_query_media", &query_args)
+        .expect("relative bound pack query must succeed");
+    assert_eq!(q.get("hit_count").and_then(JsonVal::as_u64), Some(1));
+
+    let meta_args = parse_json(r#"{"fact_dense_id":0}"#).unwrap();
+    let m = handle_media_rpc_method(&mut engine, &tok, "babelea_get_media_meta", &meta_args)
+        .expect("relative bound pack meta must succeed");
+    assert_eq!(m.get("is_binary_media").and_then(JsonVal::as_bool), Some(true));
+}
+
+#[test]
+fn regression_137_6_and_7_bproof_handles_oversized_spans_zero_hits_and_spanless_hits() {
+    let dir = temp_test_dir("reg_137_6_7");
+    let tok = O200kTokenizer::new();
+    let (mut engine, _pack) = create_empty_bound_engine(&dir, "proof_edge.bpack");
+
+    // 1. Ingest a spanless fact (store_bsrc=false) -> include_bproof: true must NOT fail!
+    let spanless_ingest = parse_json(
+        r#"{"modality":"vq_tokens","caption":"spanless item","tokens":[301,302,303],"store_bsrc":false}"#,
+    )
+    .unwrap();
+    handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &spanless_ingest).unwrap();
+
+    let q_spanless = parse_json(
+        r#"{"modality":"vq_tokens","tokens":[301,302,303],"include_bproof":true}"#,
+    )
+    .unwrap();
+    let res_spanless =
+        handle_media_rpc_method(&mut engine, &tok, "babelea_query_media", &q_spanless)
+            .expect("include_bproof on spanless hit must not fail");
+    assert_eq!(res_spanless.get("hit_count").and_then(JsonVal::as_u64), Some(1));
+    assert!(matches!(res_spanless.get("bproof"), Some(JsonVal::Null)));
+    assert!(res_spanless.get("bproof_note").and_then(JsonVal::as_str).is_some());
+
+    // 2. 0 hits with include_bproof: true must NOT fail!
+    let q_zero = parse_json(
+        r#"{"modality":"vq_tokens","tokens":[9991,9992,9993],"include_bproof":true}"#,
+    )
+    .unwrap();
+    let res_zero = handle_media_rpc_method(&mut engine, &tok, "babelea_query_media", &q_zero)
+        .expect("include_bproof on 0 hits must not fail");
+    assert_eq!(res_zero.get("hit_count").and_then(JsonVal::as_u64), Some(0));
+    assert!(matches!(res_zero.get("bproof"), Some(JsonVal::Null)));
+    assert!(res_zero.get("bproof_note").and_then(JsonVal::as_str).is_some());
+
+    // 3. Large RGB image > 65,535 bytes (160x160x3 = 76,800 bytes) with store_bsrc=true.
+    let big_rgb = vec![120u8; 160 * 160 * 3];
+    let big_b64 = encode_base64(&big_rgb);
+    let ingest_big = parse_json(&format!(
+        r#"{{"modality":"image_rgb","caption":"oversized rgb frame","width":160,"height":160,"payload_base64":"{big_b64}","store_bsrc":true}}"#
+    ))
+    .unwrap();
+    handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &ingest_big)
+        .expect("large RGB ingest succeeds");
+
+    // Querying the oversized RGB hit with include_bproof=true must NOT fail; it skips the >65535B span.
+    let q_big = parse_json(&format!(
+        r#"{{"modality":"image_rgb","width":160,"height":160,"payload_base64":"{big_b64}","plane_filter":"visual","include_bproof":true}}"#
+    ))
+    .unwrap();
+    let res_big = handle_media_rpc_method(&mut engine, &tok, "babelea_query_media", &q_big)
+        .expect("include_bproof on >65535B RGB span must not crash");
+    assert_eq!(res_big.get("hit_count").and_then(JsonVal::as_u64), Some(1));
+    assert!(matches!(res_big.get("bproof"), Some(JsonVal::Null)));
+    let skipped = res_big
+        .get("bproof_skipped_spans")
+        .and_then(JsonVal::as_arr)
+        .expect("bproof_skipped_spans array");
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(
+        skipped[0].get("reason").and_then(JsonVal::as_str),
+        Some("span_exceeds_bproof_u16_max")
+    );
+    assert!(res_big.get("bproof_note").and_then(JsonVal::as_str).is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_137_8_sec_refuses_overwriting_sibling_packs_in_bound_dir() {
+    let dir = temp_test_dir("reg_137_8");
+    let tok = O200kTokenizer::new();
+    let (mut engine, _bound_pack) = create_bound_engine(&dir, "writable.bpack");
+    let (_sibling_eng, sibling_pack) = create_bound_engine(&dir, "readonly_sibling.bpack");
+    let sibling_before = std::fs::read(&sibling_pack).unwrap();
+
+    // Attempting to ingest into a sibling .bpack in the same directory MUST be rejected.
+    let attack = parse_json(
+        r#"{"pack_path":"readonly_sibling.bpack","modality":"vq_tokens","tokens":[666,777]}"#,
+    )
+    .unwrap();
+    let err = handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &attack)
+        .expect_err("must refuse overwriting sibling .bpack");
+    assert!(
+        err.contains("bound writable"),
+        "expected bound writable error, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&sibling_pack).unwrap(),
+        sibling_before,
+        "sibling pack bytes must remain untouched"
+    );
+
+    // Attempting to create an arbitrary new sibling .bpack MUST also be rejected.
+    let attack_new = parse_json(
+        r#"{"pack_path":"rogue_new.bpack","modality":"vq_tokens","tokens":[1,2,3]}"#,
+    )
+    .unwrap();
+    assert!(
+        handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &attack_new).is_err()
+    );
+    assert!(!dir.join("rogue_new.bpack").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_137_9_sec_pcm_encode_dos_bounds_enforced() {
+    let dir = temp_test_dir("reg_137_9");
+    let tok = O200kTokenizer::new();
+    let (mut engine, _pack) = create_empty_bound_engine(&dir, "pcm.bpack");
+
+    // 1. Huge frame_samples > MAX_AUDIO_FRAME_LEN rejected.
+    let huge_frame = parse_json(&format!(
+        r#"{{"modality":"audio_pcm","pcm_samples":[100,200,300,400],"frame_samples":{},"hop_samples":512}}"#,
+        MAX_AUDIO_FRAME_LEN + 1
+    ))
+    .unwrap();
+    assert!(
+        handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &huge_frame).is_err()
+    );
+
+    // 2. Too-small frame_samples < MIN_AUDIO_FRAME_LEN rejected.
+    let tiny_frame = parse_json(&format!(
+        r#"{{"modality":"audio_pcm","pcm_samples":[100,200,300,400],"frame_samples":{},"hop_samples":16}}"#,
+        MIN_AUDIO_FRAME_LEN - 1
+    ))
+    .unwrap();
+    assert!(
+        handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &tiny_frame).is_err()
+    );
+
+    // 3. Tiny hop_samples < MIN_AUDIO_HOP_LEN rejected.
+    let tiny_hop = parse_json(&format!(
+        r#"{{"modality":"audio_pcm","pcm_samples":[100,200,300,400],"frame_len":256,"hop_len":{}}}"#,
+        MIN_AUDIO_HOP_LEN - 1
+    ))
+    .unwrap();
+    assert!(
+        handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &tiny_hop).is_err()
+    );
+
+    // 4. hop_samples < frame_samples / 8 rejected (e.g. frame=4096 -> min_hop=512, hop=64 rejected).
+    let extreme_overlap = parse_json(
+        r#"{"modality":"audio_pcm","pcm_samples":[100,200,300,400],"frame_samples":4096,"hop_samples":64}"#,
+    )
+    .unwrap();
+    assert!(
+        handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &extreme_overlap)
+            .is_err()
+    );
+
+    // 5. Generated frame count > MAX_PCM_FRAMES rejected before encode_pcm_stream runs.
+    // With frame_samples=16, hop_samples=16, (MAX_PCM_FRAMES + 1) * 16 samples -> MAX_PCM_FRAMES + 1 frames.
+    let too_many_samples = vec![0u8; (MAX_PCM_FRAMES + 2) * 16 * 2];
+    let too_many_b64 = encode_base64(&too_many_samples);
+    let dos_frames = parse_json(&format!(
+        r#"{{"modality":"audio_pcm","payload_base64":"{too_many_b64}","frame_samples":16,"hop_samples":16}}"#
+    ))
+    .unwrap();
+    let err = handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &dos_frames)
+        .expect_err("must reject excessive generated PCM frame count");
+    assert!(
+        err.contains("frame count"),
+        "expected frame count limit error, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
