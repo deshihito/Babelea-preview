@@ -95,7 +95,7 @@ pub enum DeflateError {
     InvalidHuffmanCode,
     /// Reserved literal/length (`286`/`287`) or distance (`30`/`31`) symbol encountered.
     InvalidSymbol(u16),
-    /// LZ77 back-reference distance was zero or exceeded the current output window.
+    /// LZ77 back-reference distance was zero, exceeded the active sliding window, or exceeded the current output length.
     InvalidDistance {
         /// Decoded back-reference distance.
         distance: usize,
@@ -391,8 +391,8 @@ fn decode_dynamic_tables(
     if hlit > 286 {
         return Err(DeflateError::InvalidHuffmanTree("HLIT exceeds 286"));
     }
-    if hdist > 30 {
-        return Err(DeflateError::InvalidHuffmanTree("HDIST exceeds 30"));
+    if hdist > 32 {
+        return Err(DeflateError::InvalidHuffmanTree("HDIST exceeds 32"));
     }
 
     let mut cl_lengths = [0u8; NUM_CL_SYMS];
@@ -461,6 +461,7 @@ fn decode_huffman_block(
     dist: &HuffmanTable,
     output: &mut Vec<u8>,
     max_output_bytes: usize,
+    max_window: usize,
 ) -> Result<(), DeflateError> {
     loop {
         let sym = litlen.decode(reader)?;
@@ -484,7 +485,7 @@ fn decode_huffman_block(
             let distance = usize::from(DIST_BASE[dist_idx])
                 + usize::from(reader.read_bits(DIST_EXTRA[dist_idx])?);
 
-            if distance == 0 || distance > output.len() {
+            if distance == 0 || distance > max_window || distance > output.len() {
                 return Err(DeflateError::InvalidDistance {
                     distance,
                     output_len: output.len(),
@@ -515,6 +516,7 @@ fn decode_huffman_block(
 fn inflate_raw_inner(
     input: &[u8],
     max_output_bytes: usize,
+    max_window: usize,
 ) -> Result<(Vec<u8>, usize), DeflateError> {
     let mut reader = BitReader::new(input);
     let initial_cap = input.len().min(max_output_bytes).min(65_536);
@@ -547,12 +549,26 @@ fn inflate_raw_inner(
             1 => {
                 // BTYPE 01: fixed Huffman codes.
                 let (litlen, dist) = fixed_huffman_tables()?;
-                decode_huffman_block(&mut reader, &litlen, &dist, &mut output, max_output_bytes)?;
+                decode_huffman_block(
+                    &mut reader,
+                    &litlen,
+                    &dist,
+                    &mut output,
+                    max_output_bytes,
+                    max_window,
+                )?;
             }
             2 => {
                 // BTYPE 10: dynamic Huffman codes.
                 let (litlen, dist) = decode_dynamic_tables(&mut reader)?;
-                decode_huffman_block(&mut reader, &litlen, &dist, &mut output, max_output_bytes)?;
+                decode_huffman_block(
+                    &mut reader,
+                    &litlen,
+                    &dist,
+                    &mut output,
+                    max_output_bytes,
+                    max_window,
+                )?;
             }
             other => return Err(DeflateError::InvalidBlockType(other)),
         }
@@ -571,7 +587,7 @@ fn inflate_raw_inner(
 /// Supports all three RFC 1951 block types (stored, fixed Huffman, dynamic Huffman)
 /// and rejects any stream whose decompressed size would exceed `max_output_bytes`.
 pub fn inflate_raw(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>, DeflateError> {
-    let (output, _) = inflate_raw_inner(input, max_output_bytes)?;
+    let (output, _) = inflate_raw_inner(input, max_output_bytes, 32_768)?;
     Ok(output)
 }
 
@@ -612,7 +628,8 @@ pub fn inflate_zlib(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>, De
         return Err(DeflateError::PresetDictionaryUnsupported);
     }
 
-    let (output, consumed) = inflate_raw_inner(&input[2..], max_output_bytes)?;
+    let max_window = 1usize << (usize::from(cinfo) + 8);
+    let (output, consumed) = inflate_raw_inner(&input[2..], max_output_bytes, max_window)?;
 
     let trailer_start = 2 + consumed;
     let trailer_end = trailer_start

@@ -329,3 +329,196 @@ fn test_invalid_deflate_blocks_and_lz77_distance() {
     );
     assert!(msg.contains("512"));
 }
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    buf: u64,
+    bits: u32,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    fn write_bits(&mut self, value: u32, count: u8) {
+        self.buf |= u64::from(value) << self.bits;
+        self.bits += u32::from(count);
+        while self.bits >= 8 {
+            self.bytes.push((self.buf & 0xFF) as u8);
+            self.buf >>= 8;
+            self.bits -= 8;
+        }
+    }
+
+    fn write_huffman_msb(&mut self, code: u32, len: u8) {
+        for shift in (0..len).rev() {
+            self.write_bits((code >> shift) & 1, 1);
+        }
+    }
+
+    fn align_byte(&mut self) {
+        let rem = self.bits % 8;
+        if rem != 0 {
+            self.write_bits(0, (8 - rem) as u8);
+        }
+    }
+
+    fn write_bytes_aligned(&mut self, data: &[u8]) {
+        self.align_byte();
+        self.bytes.extend_from_slice(data);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.bytes.push((self.buf & 0xFF) as u8);
+            self.buf = 0;
+            self.bits = 0;
+        }
+        self.bytes
+    }
+}
+
+/// Builds a valid RFC 1951 dynamic Huffman raw deflate stream emitting `b"HI"`
+/// with the requested `hdist` (1..=32) where distance codes 30/31 have code length 0.
+fn build_dynamic_hdist_block(hdist: usize) -> Vec<u8> {
+    assert!((1..=32).contains(&hdist));
+    let mut w = BitWriter::new();
+
+    // BFINAL=1, BTYPE=10 (dynamic Huffman)
+    w.write_bits(1, 1);
+    w.write_bits(2, 2);
+
+    // HLIT = 257 -> 0, HDIST = hdist -> hdist - 1, HCLEN = 18 -> 14
+    w.write_bits(0, 5);
+    w.write_bits((hdist - 1) as u32, 5);
+    w.write_bits(14, 4);
+
+    // CL_ORDER: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    // Assign code length 2 to symbols {0, 1, 2, 18}:
+    // Canonical 2-bit codes: sym 0 -> 00, sym 1 -> 01, sym 2 -> 10, sym 18 -> 11.
+    let cl_order: [usize; 18] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1];
+    for &sym in &cl_order {
+        let len = if matches!(sym, 0 | 1 | 2 | 18) { 2 } else { 0 };
+        w.write_bits(len, 3);
+    }
+
+    // Litlen lengths (257 total):
+    //   0..72   -> 0 (72 zeros)
+    //   72 ('H') -> 2
+    //   73 ('I') -> 2
+    //   74..256 -> 0 (182 zeros = 138 + 44)
+    //   256 (EOB) -> 1
+    // Canonical litlen codes: 256 -> 0 (1 bit), 72 -> 10 (2 bits), 73 -> 11 (2 bits).
+    w.write_huffman_msb(0b11, 2); // sym 18
+    w.write_bits(72 - 11, 7);
+    w.write_huffman_msb(0b10, 2); // sym 2 (for 'H')
+    w.write_huffman_msb(0b10, 2); // sym 2 (for 'I')
+    w.write_huffman_msb(0b11, 2); // sym 18
+    w.write_bits(138 - 11, 7);
+    w.write_huffman_msb(0b11, 2); // sym 18
+    w.write_bits(44 - 11, 7);
+    w.write_huffman_msb(0b01, 2); // sym 1 (for EOB 256)
+
+    // Dist lengths (hdist total): dist[0] = 1, dist[1..hdist] = 0 (so codes 30/31 have len 0).
+    w.write_huffman_msb(0b01, 2); // sym 1 (dist 0)
+    let rem_zeros = hdist - 1;
+    if rem_zeros >= 11 {
+        w.write_huffman_msb(0b11, 2); // sym 18
+        w.write_bits((rem_zeros - 11) as u32, 7);
+    } else {
+        for _ in 0..rem_zeros {
+            w.write_huffman_msb(0b00, 2); // sym 0
+        }
+    }
+
+    // Emit 'H' (10), 'I' (11), EOB (0)
+    w.write_huffman_msb(0b10, 2);
+    w.write_huffman_msb(0b11, 2);
+    w.write_huffman_msb(0b0, 1);
+
+    w.finish()
+}
+
+/// Builds a Zlib stream with `CINFO = 0` (256-byte sliding window) containing:
+/// - Block 1 (stored): 260 distinct bytes
+/// - Block 2 (fixed Huffman): one LZ77 back-reference of length 3 at `distance` (256 or 257)
+fn build_cinfo0_zlib_with_distance(distance: usize) -> (Vec<u8>, Vec<u8>) {
+    let prefix: Vec<u8> = (0..260usize).map(|i| (i % 251) as u8).collect();
+    let mut expected = prefix.clone();
+    for _ in 0..3 {
+        let b = expected[expected.len() - distance];
+        expected.push(b);
+    }
+
+    let mut w = BitWriter::new();
+    // Block 1: BFINAL=0, BTYPE=00 (stored), 260 bytes
+    w.write_bits(0, 1);
+    w.write_bits(0, 2);
+    let len = prefix.len() as u16;
+    w.write_bytes_aligned(&len.to_le_bytes());
+    w.write_bytes_aligned(&(!len).to_le_bytes());
+    w.write_bytes_aligned(&prefix);
+
+    // Block 2: BFINAL=1, BTYPE=01 (fixed Huffman)
+    w.write_bits(1, 1);
+    w.write_bits(1, 2);
+    // Symbol 257 (match length 3): fixed 7-bit code 0000001
+    w.write_huffman_msb(0b000_0001, 7);
+    match distance {
+        256 => {
+            // dist_sym 15: base 193, 6 extra bits -> 256 - 193 = 63
+            w.write_huffman_msb(15, 5);
+            w.write_bits(63, 6);
+        }
+        257 => {
+            // dist_sym 16: base 257, 7 extra bits -> 257 - 257 = 0
+            w.write_huffman_msb(16, 5);
+            w.write_bits(0, 7);
+        }
+        _ => panic!("unsupported test distance"),
+    }
+    // Symbol 256 (EOB): fixed 7-bit code 0000000
+    w.write_huffman_msb(0b000_0000, 7);
+
+    let deflate = w.finish();
+    let mut zlib = Vec::with_capacity(2 + deflate.len() + 4);
+    // CMF = 0x08 (CM=8, CINFO=0 -> 256-byte window), FLG = 0x1D (0x081D % 31 == 0, FDICT=0)
+    zlib.push(0x08);
+    zlib.push(0x1D);
+    zlib.extend_from_slice(&deflate);
+    zlib.extend_from_slice(&adler32(&expected).to_be_bytes());
+    (zlib, expected)
+}
+
+#[test]
+fn test_dynamic_huffman_allows_hdist_31_and_32_when_unused() {
+    for hdist in [31usize, 32usize] {
+        let raw = build_dynamic_hdist_block(hdist);
+        let decoded = inflate_raw(&raw, 64)
+            .unwrap_or_else(|e| panic!("HDIST={hdist} with unused codes 30/31 must decode: {e}"));
+        assert_eq!(decoded, b"HI");
+    }
+}
+
+#[test]
+fn test_zlib_cinfo_window_size_enforced_fail_closed() {
+    // CINFO=0 -> 256-byte sliding window: distance 256 succeeds.
+    let (zlib_256, expected_256) = build_cinfo0_zlib_with_distance(256);
+    let decoded = inflate_zlib(&zlib_256, 1024).expect("distance 256 within 256-byte window");
+    assert_eq!(decoded, expected_256);
+
+    // CINFO=0 -> 256-byte sliding window: distance 257 is rejected fail-closed even though output.len() == 260.
+    let (zlib_257, _) = build_cinfo0_zlib_with_distance(257);
+    assert_eq!(
+        inflate_zlib(&zlib_257, 1024).unwrap_err(),
+        DeflateError::InvalidDistance {
+            distance: 257,
+            output_len: 260,
+        }
+    );
+}
