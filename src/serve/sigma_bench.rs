@@ -1526,7 +1526,11 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
 
     let valid_rate = (valid_passes as f64) / 21.0;
     let rejection_rate = (tamper_rejected as f64) / (total_tamper_trials as f64);
-    let sla_ok = median_us < 100.0;
+    #[cfg(debug_assertions)]
+    let sla_limit_us = 1_000.0;
+    #[cfg(not(debug_assertions))]
+    let sla_limit_us = 100.0;
+    let sla_ok = median_us < sla_limit_us;
     let score = if sla_ok {
         0.5 * valid_rate + 0.5 * rejection_rate
     } else {

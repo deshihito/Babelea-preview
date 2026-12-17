@@ -67,6 +67,8 @@ const TAG_STRING_POOL: u32 = 11;
 const TAG_FACET_TABLE: u32 = 12;
 const TAG_PHONETIC_INDEX: u32 = 13;
 const TAG_SHARD_BLOOM: u32 = 14;
+const TAG_EXT_SPAN_LEN: u32 = 16;
+const EXT_SPAN_LEN_RECORD_BYTES: usize = 12;
 const SHARD_BLOOM_BYTES: usize = 8192; // 65,536-bit 2-hash shard Bloom filter
 const MAX_KIND_WEIGHT_F32: f32 = 1.25;
 
@@ -75,6 +77,40 @@ pub const FLAG_KIND_MASK: u16 = 0b11;
 pub const FLAG_DERIVED: u16 = 1 << 2;
 pub const FLAG_EXPLICIT_VALIDITY: u16 = 1 << 3;
 pub const FLAG_SUPERSEDED: u16 = 1 << 4;
+/// Set when a fact's `.bsrc` byte span exceeds 24 bits (`> 0xFF_FFFF` / `>= 16 MiB`);
+/// exact 64-bit byte length is stored in optional section `TAG_EXT_SPAN_LEN`.
+pub const FLAG_SPAN_LEN_OVERFLOW: u16 = 1 << 5;
+
+fn encode_ext_span_len_section(entries: &[(u32, u64)]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(entries.len() * EXT_SPAN_LEN_RECORD_BYTES);
+    for &(dense_id, len) in entries {
+        buf.extend_from_slice(&dense_id.to_le_bytes());
+        buf.extend_from_slice(&len.to_le_bytes());
+    }
+    buf
+}
+
+fn lookup_ext_span_len(sec: &[u8], target_dense_id: u32) -> Option<u64> {
+    let count = sec.len() / EXT_SPAN_LEN_RECORD_BYTES;
+    if count == 0 {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let base = mid * EXT_SPAN_LEN_RECORD_BYTES;
+        let id = read_u32_le(sec, base);
+        if id == target_dense_id {
+            return Some(read_u64_le(sec, base + 4));
+        } else if id < target_dense_id {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
 
 const DAY_NONE: i32 = i32::MIN;
 
@@ -1568,6 +1604,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
     let mut string_pool: Vec<u8> = Vec::new();
     let mut token_arena: Vec<u8> = Vec::new();
     let mut fact_metas: Vec<u8> = Vec::with_capacity(facts.len() * if is_v2 { 64 } else { 56 });
+    let mut ext_span_lens: Vec<(u32, u64)> = Vec::new();
     let mut fact_kind_weights: Vec<f32> = Vec::with_capacity(facts.len());
     let mut token_word_offset: u64 = 0;
 
@@ -1747,8 +1784,14 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
             };
 
             let span_start = f.source.span.0 as u64;
-            let raw_span_len = f.source.span.1.saturating_sub(f.source.span.0);
-            let span_len24 = (raw_span_len as u64).min(U24_MAX as u64);
+            let raw_span_len = f.source.span.1.saturating_sub(f.source.span.0) as u64;
+            let span_len24 = if raw_span_len > U24_MAX as u64 {
+                flags |= FLAG_SPAN_LEN_OVERFLOW;
+                ext_span_lens.push((dense_id, raw_span_len));
+                0u64
+            } else {
+                raw_span_len
+            };
             let content_bloom_and_span_len = (content_bloom40 << 24) | span_len24;
 
             let meta_v2 = FactMetaV2 {
@@ -1972,6 +2015,9 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         ));
         sections_data.push((TAG_SHARD_BLOOM, shard_bloom));
         sections_data.push((TAG_SPAN_SCOPE, encode_scope_section(&scope_records)));
+        if !ext_span_lens.is_empty() {
+            sections_data.push((TAG_EXT_SPAN_LEN, encode_ext_span_len_section(&ext_span_lens)));
+        }
     }
 
     let num_sections = sections_data.len() as u32;
@@ -2576,10 +2622,25 @@ impl Bpack {
         }
     }
 
+    /// Look up the exact 64-bit `.bsrc` byte span length for an oversized (`>= 16 MiB`)
+    /// fact from optional section `TAG_EXT_SPAN_LEN`.
+    #[inline]
+    fn ext_span_len(&self, dense_id: u32) -> Option<u64> {
+        lookup_ext_span_len(self.section_slice(TAG_EXT_SPAN_LEN), dense_id)
+    }
+
     /// Return the verbatim 64-bit byte span `(start, end)` stored in `FactMetaV2` / `FactMeta`.
+    ///
+    /// For spans exceeding 24 bits (`>= 16 MiB`), resolves the exact 64-bit length from
+    /// `TAG_EXT_SPAN_LEN` and fails closed (`None`) if the extended length record is absent
+    /// so oversized media spans are never silently truncated.
     pub fn fact_span(&self, dense_id: u32) -> Option<(usize, usize)> {
         let meta = self.fact_meta_v2(dense_id)?;
-        let len = meta.span_len() as u64;
+        let len = if (meta.kind_flags & FLAG_SPAN_LEN_OVERFLOW) != 0 {
+            self.ext_span_len(dense_id)?
+        } else {
+            meta.span_len() as u64
+        };
         if len == 0 {
             return None;
         }
@@ -4282,6 +4343,7 @@ fn merge_bpacks_core(
     let mut token_arena: Vec<u8> = Vec::new();
     let mut fact_metas: Vec<u8> = Vec::new();
     let mut span_scope_bytes: Vec<u8> = Vec::new();
+    let mut ext_span_lens: Vec<(u32, u64)> = Vec::new();
     let mut fact_kind_weights: Vec<f32> = Vec::new();
     let mut alias_offsets: Vec<u64> = Vec::new();
     let mut alias_payload: Vec<u8> = Vec::new();
@@ -4485,7 +4547,14 @@ fn merge_bpacks_core(
             (1u64 << 40) - 1
         };
 
-        let span_len24 = (wm.span_len() as u64).min(U24_MAX as u64);
+        let span_len24 = if (wm.kind_flags & FLAG_SPAN_LEN_OVERFLOW) != 0 {
+            if let Some(full_len) = src_pack.ext_span_len(winner.dense_id) {
+                ext_span_lens.push((new_dense_id, full_len));
+            }
+            0u64
+        } else {
+            (wm.span_len() as u64).min(U24_MAX as u64)
+        };
         let new_meta = FactMetaV2 {
             fact_id_hash: wm.fact_id_hash,
             facet_mask: new_facet_mask,
@@ -4677,6 +4746,9 @@ fn merge_bpacks_core(
     }
     sections_data.push((TAG_SHARD_BLOOM, shard_bloom));
     sections_data.push((TAG_SPAN_SCOPE, span_scope_bytes));
+    if !ext_span_lens.is_empty() {
+        sections_data.push((TAG_EXT_SPAN_LEN, encode_ext_span_len_section(&ext_span_lens)));
+    }
 
     let num_sections = sections_data.len() as u32;
     let dir_end = 64 + sections_data.len() * 24;
@@ -5490,6 +5562,9 @@ impl BsrcStore {
 
     /// Borrow the entire verbatim source text safely (returns `""` if binary or externally corrupted).
     pub fn as_str(&self) -> &str {
+        if self.is_binary_media() {
+            return "";
+        }
         std::str::from_utf8(self.raw_bytes()).unwrap_or("")
     }
 

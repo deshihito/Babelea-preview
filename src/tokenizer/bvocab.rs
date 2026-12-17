@@ -712,21 +712,60 @@ impl BvocabCodec {
         Ok(())
     }
 
-    /// Decode a slice of token IDs into raw bytes, rendering `delimiter` as `delimiter_text`
-    /// and dispatching upper `u24` multimodal tokens (`0x10_0000..=0xFF_FFFF`) in O(1) to
-    /// [`ModalityTokenCodec`] without expanding the dense decode table.
+    /// Returns `true` iff this vocabulary strictly occupies the dense Text BPE plane
+    /// (`< 0x10_0000`) and is safe for interleaved `u24` multimodal decoding without
+    /// legacy sparse-rank collisions (e.g., a sparse text rank at `5_000_000`).
+    #[inline]
+    pub fn is_u24_multimodal_compatible(&self) -> bool {
+        !self.dense_rank_to_sorted.is_empty() && self.delimiter < DENSE_RANK_CAP
+    }
+
+    /// Construct a multimodal-compatible [`BvocabCodec`] enforcing strict text-plane
+    /// `< 0x10_0000` invariants so no sparse text rank can shadow upper `u24` modality planes.
+    pub fn try_from_rank_entries_multimodal(
+        entries: &[(Vec<u8>, u32)],
+        delimiter: TokenId,
+    ) -> Result<Self, BvocabError> {
+        let codec = Self::try_from_rank_entries(entries, delimiter)?;
+        codec.validate_u24_text_plane_invariants()?;
+        Ok(codec)
+    }
+
+    /// Deserialize a `.bvocab` byte buffer in strict multimodal mode, rejecting any
+    /// vocabulary whose delimiter, ranks, or merges collide with `0x10_0000..=0xFF_FFFF`.
+    pub fn from_bvocab_bytes_multimodal(bytes: &[u8]) -> Result<Self, BvocabError> {
+        let codec = Self::from_bvocab_bytes(bytes)?;
+        codec.validate_u24_text_plane_invariants()?;
+        Ok(codec)
+    }
+
+    /// Decode a slice of token IDs into raw bytes, rendering `delimiter` as `delimiter_text`.
+    ///
+    /// When [`Self::is_u24_multimodal_compatible`] is `true` (all text ranks `< 0x10_0000`),
+    /// upper `u24` multimodal tokens (`0x10_0000..=0xFF_FFFF`) are dispatched in O(1) to
+    /// [`ModalityTokenCodec`] without expanding the dense decode table. Legacy sparse-rank
+    /// text vocabularies (`dense_rank_to_sorted.is_empty()`) decode text ranks only so
+    /// multimodal IDs are never silently conflated with sparse text ranks.
     pub fn decode_bytes(&self, tokens: &[TokenId]) -> Vec<u8> {
+        let multimodal = self.is_u24_multimodal_compatible();
         let mut raw = Vec::with_capacity(tokens.len() * 4);
         for &t in tokens {
             if t == self.delimiter {
                 raw.extend_from_slice(self.delimiter_text.as_bytes());
+            } else if multimodal && (DENSE_RANK_CAP..=U24_TOKEN_MAX).contains(&t) {
+                ModalityTokenCodec::write_inspection_tag(t, &mut raw);
             } else if let Some(b) = self.token_bytes(t) {
                 raw.extend_from_slice(b);
-            } else if (DENSE_RANK_CAP..=U24_TOKEN_MAX).contains(&t) {
-                ModalityTokenCodec::write_inspection_tag(t, &mut raw);
             }
         }
         raw
+    }
+
+    /// Decode a slice of token IDs in strict multimodal mode, rejecting legacy sparse-rank
+    /// vocabularies whose text ranks collide with upper `u24` modality planes.
+    pub fn decode_bytes_multimodal(&self, tokens: &[TokenId]) -> Result<Vec<u8>, BvocabError> {
+        self.validate_u24_text_plane_invariants()?;
+        Ok(self.decode_bytes(tokens))
     }
 
     /// Decode token IDs back into UTF-8 text (lossy fallback on incomplete UTF-8 byte sequences).
@@ -736,6 +775,16 @@ impl BvocabCodec {
             Ok(s) => s,
             Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
         }
+    }
+
+    /// Decode token IDs back into UTF-8 text in strict multimodal mode, rejecting legacy
+    /// sparse-rank vocabularies that collide with upper `u24` modality planes.
+    pub fn decode_tokens_multimodal(&self, tokens: &[TokenId]) -> Result<String, BvocabError> {
+        let raw = self.decode_bytes_multimodal(tokens)?;
+        Ok(match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        })
     }
 
     /// Fallibly serialize this vocabulary into `.bvocab` v1 bytes, checking format size limits.
@@ -1493,9 +1542,26 @@ impl<'a> BvocabView<'a> {
         Ok(())
     }
 
+    /// Returns `true` iff this zero-copy view strictly occupies the dense Text BPE plane
+    /// (`< 0x10_0000`) and is safe for interleaved `u24` multimodal decoding without
+    /// legacy sparse-rank collisions.
+    #[inline]
+    pub fn is_u24_multimodal_compatible(&self) -> bool {
+        self.dense_rank_limit > 0 && self.delimiter < DENSE_RANK_CAP
+    }
+
+    /// Parse a `.bvocab` byte slice in strict multimodal mode, rejecting any vocabulary
+    /// whose delimiter, ranks, or merges collide with `0x10_0000..=0xFF_FFFF`.
+    pub fn from_bytes_multimodal(bytes: &'a [u8]) -> Result<Self, BvocabError> {
+        let view = Self::from_bytes(bytes)?;
+        view.validate_u24_text_plane_invariants()?;
+        Ok(view)
+    }
+
     /// Zero-allocation O(1) sparse router for decoding a single token ID into either a
     /// borrowed `.bvocab` slice (text BPE / delimiter) or a stack-formatted inspection tag
-    /// via [`ModalityTokenCodec`] for upper `u24` multimodal IDs (`0x10_0000..=0xFF_FFFF`).
+    /// via [`ModalityTokenCodec`] for upper `u24` multimodal IDs (`0x10_0000..=0xFF_FFFF`)
+    /// when [`Self::is_u24_multimodal_compatible`] is `true`.
     #[inline]
     pub fn decode_token_zero_alloc<'b>(
         &'b self,
@@ -1504,30 +1570,40 @@ impl<'a> BvocabView<'a> {
     ) -> Option<&'b [u8]> {
         if token == self.delimiter {
             Some(self.delimiter_text.as_bytes())
-        } else if let Some(b) = self.token_bytes(token) {
-            Some(b)
-        } else if (DENSE_RANK_CAP..=U24_TOKEN_MAX).contains(&token) {
+        } else if self.is_u24_multimodal_compatible()
+            && (DENSE_RANK_CAP..=U24_TOKEN_MAX).contains(&token)
+        {
             ModalityTokenCodec::format_inspection_tag_stack(token, stack_buf).map(str::as_bytes)
         } else {
-            None
+            self.token_bytes(token)
         }
     }
 
-    /// Decode token IDs into raw bytes directly from the zero-copy `.bvocab` slice,
-    /// dispatching upper `u24` multimodal IDs (`0x10_0000..=0xFF_FFFF`) in O(1) via
-    /// [`ModalityTokenCodec`] with zero dense-table expansion.
+    /// Decode token IDs into raw bytes directly from the zero-copy `.bvocab` slice.
+    ///
+    /// When [`Self::is_u24_multimodal_compatible`] is `true`, upper `u24` multimodal IDs
+    /// (`0x10_0000..=0xFF_FFFF`) are dispatched in O(1) via [`ModalityTokenCodec`] with
+    /// zero dense-table expansion. Legacy sparse-rank vocabularies decode text ranks only.
     pub fn decode_bytes(&self, tokens: &[TokenId]) -> Vec<u8> {
+        let multimodal = self.is_u24_multimodal_compatible();
         let mut raw = Vec::with_capacity(tokens.len() * 4);
         for &t in tokens {
             if t == self.delimiter {
                 raw.extend_from_slice(self.delimiter_text.as_bytes());
+            } else if multimodal && (DENSE_RANK_CAP..=U24_TOKEN_MAX).contains(&t) {
+                ModalityTokenCodec::write_inspection_tag(t, &mut raw);
             } else if let Some(b) = self.token_bytes(t) {
                 raw.extend_from_slice(b);
-            } else if (DENSE_RANK_CAP..=U24_TOKEN_MAX).contains(&t) {
-                ModalityTokenCodec::write_inspection_tag(t, &mut raw);
             }
         }
         raw
+    }
+
+    /// Decode token IDs into raw bytes in strict multimodal mode, rejecting legacy
+    /// sparse-rank vocabularies that collide with upper `u24` modality planes.
+    pub fn decode_bytes_multimodal(&self, tokens: &[TokenId]) -> Result<Vec<u8>, BvocabError> {
+        self.validate_u24_text_plane_invariants()?;
+        Ok(self.decode_bytes(tokens))
     }
 
     /// Decode token IDs back into UTF-8 text (with lossy fallback on partial UTF-8 bytes).
@@ -1537,6 +1613,16 @@ impl<'a> BvocabView<'a> {
             Ok(s) => s,
             Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
         }
+    }
+
+    /// Decode token IDs back into UTF-8 text in strict multimodal mode, rejecting legacy
+    /// sparse-rank vocabularies that collide with upper `u24` modality planes.
+    pub fn decode_tokens_multimodal(&self, tokens: &[TokenId]) -> Result<String, BvocabError> {
+        let raw = self.decode_bytes_multimodal(tokens)?;
+        Ok(match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        })
     }
 }
 
@@ -2325,7 +2411,7 @@ pub(crate) fn next_o200k_piece_end(text: &str, pos: usize) -> usize {
 
 /// Advance one `cl100k_base` regex match from `pos` (`pos < text.len()`):
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-fn next_cl100k_piece_end(text: &str, pos: usize) -> usize {
+pub(crate) fn next_cl100k_piece_end(text: &str, pos: usize) -> usize {
     let bytes = text.as_bytes();
     // Branch 1: contraction
     let c_len = match_contraction_len(bytes, pos);

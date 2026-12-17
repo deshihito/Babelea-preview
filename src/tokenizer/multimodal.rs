@@ -412,7 +412,11 @@ pub fn encode_luma_patch_8x8(luma: &[u8; 64]) -> TokenId {
 pub fn encode_rgb_image_patches(rgb: &[u8], width: usize, height: usize) -> Vec<TokenId> {
     let mut out = Vec::new();
     out.push(IMG_START);
-    if width == 0 || height == 0 || rgb.len() < width.saturating_mul(height).saturating_mul(3) {
+    let Some(required_bytes) = width.checked_mul(height).and_then(|n| n.checked_mul(3)) else {
+        out.push(IMG_END);
+        return out;
+    };
+    if width == 0 || height == 0 || rgb.len() < required_bytes {
         out.push(IMG_END);
         return out;
     }
@@ -505,28 +509,31 @@ pub fn encode_timeseries_shapelet(window: &[i32]) -> TokenId {
     }
     let range = (max_v - min_v).max(1);
 
-    // Sample 6 evenly spaced anchor points along `window` (pure integer interpolation) and
-    // quantize the 5 normalized consecutive deltas into `-8..=+7`.
+    // Sample 6 evenly spaced anchor points along `window` (pure integer interpolation),
+    // keeping them scaled by denominator 5 (`a * 5 + (b - a) * rem`) until the final
+    // quantization `(delta * 7) / (range * 5)` so positive amplitude scaling (e.g. `[0, 1]`
+    // vs `[0, 10]`) is strictly invariant with zero premature integer truncation or overflow.
     let last = window.len() - 1;
-    let mut anchors = [0i64; 6];
-    for (k, slot) in anchors.iter_mut().enumerate() {
-        let num = k * last;
-        let idx = num / 5;
-        let rem = (num % 5) as i64;
+    let mut anchors_x5 = [0i128; 6];
+    for (k, slot) in anchors_x5.iter_mut().enumerate() {
+        let num = (k as u128) * (last as u128);
+        let idx = (num / 5) as usize;
+        let rem = (num % 5) as i128;
         if rem == 0 || idx >= last {
-            *slot = window[idx] as i64;
+            *slot = (window[idx] as i128) * 5;
         } else {
-            let a = window[idx] as i64;
-            let b = window[idx + 1] as i64;
-            *slot = a + ((b - a) * rem) / 5;
+            let a = window[idx] as i128;
+            let b = window[idx + 1] as i128;
+            *slot = a * 5 + (b - a) * rem;
         }
     }
 
+    let denom = (range as i128) * 5;
     let mut slopes = [0i8; 5];
     for k in 0..5 {
-        let delta = anchors[k + 1] - anchors[k];
+        let delta_x5 = anchors_x5[k + 1] - anchors_x5[k];
         // Scale delta / range into [-7, +7] (with -8 reserved for steepest drop).
-        let q = (delta * 7) / range;
+        let q = (delta_x5 * 7) / denom;
         slopes[k] = q.clamp(-8, 7) as i8;
     }
     pack_timeseries_shapelet(slopes)
@@ -544,12 +551,12 @@ pub fn encode_timeseries_windows(series: &[i32], window_len: usize, hop_len: usi
     }
     let mut offset = 0usize;
     while offset < series.len() {
-        let end = (offset + wlen).min(series.len());
+        let end = offset.saturating_add(wlen).min(series.len());
         out.push(encode_timeseries_shapelet(&series[offset..end]));
         if end == series.len() {
             break;
         }
-        offset += hop;
+        offset = offset.saturating_add(hop);
     }
     out.push(SERIES_END);
     out

@@ -179,14 +179,14 @@ pub fn encode_pcm_stream(samples: &[i16], frame_len: usize, hop_len: usize) -> V
     let mut prev_e: Option<u8> = None;
     let mut offset = 0usize;
     while offset < samples.len() {
-        let end = (offset + flen).min(samples.len());
+        let end = offset.saturating_add(flen).min(samples.len());
         let (tok, cur_e) = encode_pcm_frame(&samples[offset..end], prev_e);
         out.push(tok);
         prev_e = Some(cur_e);
         if end == samples.len() {
             break;
         }
-        offset += hop;
+        offset = offset.saturating_add(hop);
     }
 
     out.push(crate::tokenizer::multimodal::AUDIO_END);

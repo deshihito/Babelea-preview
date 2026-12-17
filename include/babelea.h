@@ -184,9 +184,13 @@ int32_t babelea_draft_propose_projected(
     size_t *out_written
 );
 
+#define BABELEA_TOKENIZER_O200K   ((uint32_t)0u)
+#define BABELEA_TOKENIZER_CL100K  ((uint32_t)1u)
+
 BabeleaDfaHandle *babelea_dfa_handle_new_bounded(
     const BabeleaSpanInput *spans,
     size_t spans_len,
+    uint32_t tokenizer_profile,
     size_t decoder_vocab_size
 );
 

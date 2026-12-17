@@ -642,10 +642,12 @@ impl CandidateCollector {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sort_and_emit(
         &mut self,
         arena_tokens: &[TokenId],
         cfg: &DraftTreeConfig,
+        projection: Option<&ModalityVocabProjection>,
         out: &mut ContinuationDraftTree,
         first_child: &mut [i16; MAX_TREE_NODES + 1],
         next_sibling: &mut [i16; MAX_TREE_NODES],
@@ -699,6 +701,7 @@ impl CandidateCollector {
                 insert_continuation_path(
                     arena_tokens,
                     cfg,
+                    projection,
                     sp,
                     out,
                     first_child,
@@ -711,10 +714,17 @@ impl CandidateCollector {
             // credit the remaining `total_freq - accounted_freq` occurrences to the root child node.
             let extra_root_support = grp.total_freq.saturating_sub(grp.accounted_freq);
             if extra_root_support > 0 {
+                let expected_root_tok = match projection {
+                    Some(proj) => match proj.to_decoder(grp.first_tok) {
+                        Some(dt) => dt,
+                        None => continue,
+                    },
+                    None => grp.first_tok,
+                };
                 let mut ci = first_child[root_slot];
                 while ci >= 0 {
                     let idx = ci as usize;
-                    if out.nodes[idx].token == grp.first_tok {
+                    if out.nodes[idx].token == expected_root_tok {
                         out.nodes[idx].support_count =
                             out.nodes[idx].support_count.saturating_add(extra_root_support);
                         break;
@@ -752,10 +762,12 @@ fn continuation_slices_equal(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn insert_continuation_path(
     arena_tokens: &[TokenId],
     cfg: &DraftTreeConfig,
+    projection: Option<&ModalityVocabProjection>,
     sp: SubPath,
     out: &mut ContinuationDraftTree,
     first_child: &mut [i16; MAX_TREE_NODES + 1],
@@ -767,10 +779,17 @@ fn insert_continuation_path(
     let start = sp.cont_pos as usize;
     let limit = (start + cfg.max_depth).min(arena_tokens.len());
 
-    for (step, &tok) in arena_tokens[start..limit].iter().enumerate() {
-        if tok == ARENA_SENTINEL {
+    for (step, &raw_tok) in arena_tokens[start..limit].iter().enumerate() {
+        if raw_tok == ARENA_SENTINEL {
             break;
         }
+        let tok = match projection {
+            Some(proj) => match proj.to_decoder(raw_tok) {
+                Some(dt) => dt,
+                None => break,
+            },
+            None => raw_tok,
+        };
         let p_slot = if cur_parent < 0 {
             root_slot
         } else {
@@ -880,6 +899,16 @@ pub fn build_continuation_draft_tree_into(
     raw_cfg: &DraftTreeConfig,
     out: &mut ContinuationDraftTree,
 ) {
+    build_continuation_draft_tree_core(arena, prefix_tokens, raw_cfg, None, out);
+}
+
+fn build_continuation_draft_tree_core(
+    arena: &DraftTreeArena,
+    prefix_tokens: &[TokenId],
+    raw_cfg: &DraftTreeConfig,
+    projection: Option<&ModalityVocabProjection>,
+    out: &mut ContinuationDraftTree,
+) {
     out.clear();
     let cfg = raw_cfg.sanitized();
     let plen = prefix_tokens.len();
@@ -929,6 +958,11 @@ pub fn build_continuation_draft_tree_into(
                 let first_tok = arena.tokens[cont_pos];
                 if first_tok == ARENA_SENTINEL {
                     continue;
+                }
+                if let Some(proj) = projection {
+                    if proj.to_decoder(first_tok).is_none() {
+                        continue;
+                    }
                 }
 
                 let mut m = 4usize;
@@ -991,6 +1025,11 @@ pub fn build_continuation_draft_tree_into(
                 if first_tok == ARENA_SENTINEL {
                     continue;
                 }
+                if let Some(proj) = projection {
+                    if proj.to_decoder(first_tok).is_none() {
+                        continue;
+                    }
+                }
 
                 let mut m = 3usize;
                 while m < max_window && pos >= m {
@@ -1045,6 +1084,11 @@ pub fn build_continuation_draft_tree_into(
             if first_tok == ARENA_SENTINEL {
                 continue;
             }
+            if let Some(proj) = projection {
+                if proj.to_decoder(first_tok).is_none() {
+                    continue;
+                }
+            }
 
             let mut m = 2usize;
             while m < max_window && pos >= m {
@@ -1092,6 +1136,7 @@ pub fn build_continuation_draft_tree_into(
     primary.sort_and_emit(
         &arena.tokens,
         &cfg,
+        projection,
         out,
         &mut first_child,
         &mut next_sibling,
@@ -1102,6 +1147,7 @@ pub fn build_continuation_draft_tree_into(
         fallback.sort_and_emit(
             &arena.tokens,
             &cfg,
+            projection,
             out,
             &mut first_child,
             &mut next_sibling,
@@ -1324,46 +1370,15 @@ pub fn build_projected_continuation_draft_tree_into(
         babelea_suffix[i] = babelea_rev[mapped_count - 1 - i];
     }
 
-    build_continuation_draft_tree_into(arena, &babelea_suffix[..mapped_count], &cfg, out);
-    if out.is_empty() {
-        return;
-    }
-
-    // Project emitted nodes in-place from Babelea u24 -> native decoder IDs, pruning unmapped subtrees.
-    let old_len = out.len as usize;
-    let mut remap = [-2i16; MAX_TREE_NODES];
-    let mut write_idx = 0usize;
-    let mut max_depth = 0u8;
-
-    for i in 0..old_len {
-        let mut node = out.nodes[i];
-        let new_parent = if node.parent < 0 {
-            -1
-        } else {
-            let rp = remap[node.parent as usize];
-            if rp == -2 {
-                continue;
-            }
-            rp
-        };
-        let Some(decoder_tok) = projection.to_decoder(node.token) else {
-            continue;
-        };
-        node.token = decoder_tok;
-        node.parent = new_parent;
-        out.nodes[write_idx] = node;
-        remap[i] = write_idx as i16;
-        if node.depth > max_depth {
-            max_depth = node.depth;
-        }
-        write_idx += 1;
-    }
-
-    out.len = write_idx as u16;
-    out.max_depth_reached = max_depth;
-    if write_idx == 0 {
-        out.matched_suffix_len = 0;
-    }
+    // Filter and project candidate tokens via `projection.to_decoder(tok)` BEFORE applying
+    // `max_branch` / `max_nodes` caps so unprojectable branches never crowd out projectable ones.
+    build_continuation_draft_tree_core(
+        arena,
+        &babelea_suffix[..mapped_count],
+        &cfg,
+        Some(projection),
+        out,
+    );
 }
 
 /// Convenience wrapper returning an owned projected [`ContinuationDraftTree`].

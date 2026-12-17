@@ -1588,26 +1588,25 @@ impl GroundedDecodingDfa {
                         .is_some_and(|&t| self.quote_open_mask.is_allowed(t))
                 {
                     out_mask.copy_from(&self.evidence_vocab_mask);
-                    return;
-                }
-
-                out_mask.clear();
-                if let Some(open_idx) = recent_tokens
-                    .iter()
-                    .rposition(|&t| self.quote_open_mask.is_allowed(t))
-                {
-                    let quote_slice = &recent_tokens[open_idx + 1..];
-                    if quote_slice.is_empty() {
-                        out_mask.copy_from(&self.evidence_vocab_mask);
-                        return;
-                    }
-                    self.allow_contiguous_quote_continuations(quote_slice, out_mask);
-                } else if !self.allow_contiguous_quote_continuations(recent_tokens, out_mask) {
-                    let max_try = recent_tokens.len().min(32);
-                    for k in (1..max_try).rev() {
-                        let tail_slice = &recent_tokens[recent_tokens.len() - k..];
-                        if self.allow_contiguous_quote_continuations(tail_slice, out_mask) {
-                            break;
+                } else {
+                    out_mask.clear();
+                    if let Some(open_idx) = recent_tokens
+                        .iter()
+                        .rposition(|&t| self.quote_open_mask.is_allowed(t))
+                    {
+                        let quote_slice = &recent_tokens[open_idx + 1..];
+                        if quote_slice.is_empty() {
+                            out_mask.copy_from(&self.evidence_vocab_mask);
+                        } else {
+                            self.allow_contiguous_quote_continuations(quote_slice, out_mask);
+                        }
+                    } else if !self.allow_contiguous_quote_continuations(recent_tokens, out_mask) {
+                        let max_try = recent_tokens.len().min(32);
+                        for k in (1..max_try).rev() {
+                            let tail_slice = &recent_tokens[recent_tokens.len() - k..];
+                            if self.allow_contiguous_quote_continuations(tail_slice, out_mask) {
+                                break;
+                            }
                         }
                     }
                 }

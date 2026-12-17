@@ -21,7 +21,10 @@ use crate::serialize::draft_tree::{
     ContinuationDraftTree, DraftTreeArena, DraftTreeConfig, ModalityProjectionRule,
     ModalityVocabProjection, MAX_PROJECTION_RULES, MAX_TREE_NODES,
 };
-use crate::tokenizer::O200kTokenizer;
+use crate::fact::{TokenBlock, TokenId};
+use crate::tokenizer::{
+    O200kTokenizer, PluggableBpeTokenizer, Tokenizer, CL100K_DELIMITER, O200K_DELIMITER,
+};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 use std::sync::OnceLock;
@@ -65,6 +68,13 @@ pub const BABELEA_DFA_SPAN_TAG_CITATION: u32 = 1;
 pub const BABELEA_DFA_VERBATIM_QUOTE: u32 = 2;
 /// DFA state: grounded numeric, unit, date, or technical identifier slot.
 pub const BABELEA_DFA_GROUNDED_NUMERIC_OR_IDENTIFIER: u32 = 3;
+
+/// Tokenizer profile for [`babelea_dfa_handle_new_bounded`]: OpenAI `o200k_base`
+/// (delimiter `199_999`; requires `decoder_vocab_size >= 200_000`).
+pub const BABELEA_TOKENIZER_O200K: u32 = 0;
+/// Tokenizer profile for [`babelea_dfa_handle_new_bounded`]: OpenAI `cl100k_base`
+/// (delimiter `100_257`; requires `100_258 <= decoder_vocab_size <= 199_999`).
+pub const BABELEA_TOKENIZER_CL100K: u32 = 1;
 
 /// C-ABI configuration for [`babelea_draft_propose`].
 #[repr(C)]
@@ -179,6 +189,103 @@ impl BabeleaDfaHandle {
 fn shared_o200k_tokenizer() -> Option<&'static O200kTokenizer> {
     static TOK: OnceLock<Option<O200kTokenizer>> = OnceLock::new();
     TOK.get_or_init(O200kTokenizer::try_new).as_ref()
+}
+
+enum FfiCl100kTokenizer {
+    Pluggable(Box<PluggableBpeTokenizer>),
+    #[cfg(not(feature = "tiktoken"))]
+    Fallback,
+}
+
+impl Tokenizer for FfiCl100kTokenizer {
+    fn id(&self) -> &str {
+        match self {
+            Self::Pluggable(t) => t.id(),
+            #[cfg(not(feature = "tiktoken"))]
+            Self::Fallback => "cl100k_base:bvocab-fallback",
+        }
+    }
+
+    fn encode_fact(&self, text: &str) -> TokenBlock {
+        TokenBlock {
+            tokens: self.encode_text(text),
+        }
+    }
+
+    fn encode_text(&self, text: &str) -> Vec<TokenId> {
+        match self {
+            Self::Pluggable(t) => t.encode_text(text),
+            #[cfg(not(feature = "tiktoken"))]
+            Self::Fallback => crate::tokenizer::zero_dep_bijective::encode_cl100k(text),
+        }
+    }
+
+    fn decode(&self, tokens: &[TokenId]) -> String {
+        match self {
+            Self::Pluggable(t) => t.decode(tokens),
+            #[cfg(not(feature = "tiktoken"))]
+            Self::Fallback => crate::tokenizer::zero_dep_bijective::decode_cl100k(tokens),
+        }
+    }
+
+    fn delimiter(&self) -> TokenId {
+        match self {
+            Self::Pluggable(t) => t.delimiter(),
+            #[cfg(not(feature = "tiktoken"))]
+            Self::Fallback => CL100K_DELIMITER,
+        }
+    }
+}
+
+fn shared_cl100k_tokenizer() -> Option<&'static FfiCl100kTokenizer> {
+    static TOK: OnceLock<Option<FfiCl100kTokenizer>> = OnceLock::new();
+    TOK.get_or_init(|| {
+        if let Ok(t) = PluggableBpeTokenizer::cl100k_base() {
+            return Some(FfiCl100kTokenizer::Pluggable(Box::new(t)));
+        }
+        #[cfg(not(feature = "tiktoken"))]
+        {
+            Some(FfiCl100kTokenizer::Fallback)
+        }
+        #[cfg(feature = "tiktoken")]
+        {
+            None
+        }
+    })
+    .as_ref()
+}
+
+unsafe fn parse_ffi_spans(
+    spans: *const BabeleaSpanInput,
+    spans_len: usize,
+) -> Option<Vec<GroundedSpanInput>> {
+    if spans.is_null() || spans_len == 0 || exceeds_max_slice_len::<BabeleaSpanInput>(spans_len) {
+        return None;
+    }
+    let raw_spans = unsafe { slice::from_raw_parts(spans, spans_len) };
+    let mut rust_spans = Vec::with_capacity(spans_len);
+    for s in raw_spans {
+        if s.span_id_ptr.is_null()
+            || s.tokens_ptr.is_null()
+            || s.verbatim_ptr.is_null()
+            || s.span_id_len == 0
+            || s.tokens_len == 0
+            || s.verbatim_len == 0
+            || exceeds_max_slice_len::<u8>(s.span_id_len)
+            || exceeds_max_slice_len::<u32>(s.tokens_len)
+            || exceeds_max_slice_len::<u8>(s.verbatim_len)
+        {
+            return None;
+        }
+        let sid_bytes = unsafe { slice::from_raw_parts(s.span_id_ptr, s.span_id_len) };
+        let tok_slice = unsafe { slice::from_raw_parts(s.tokens_ptr, s.tokens_len) };
+        let text_bytes = unsafe { slice::from_raw_parts(s.verbatim_ptr, s.verbatim_len) };
+
+        let sid_str = std::str::from_utf8(sid_bytes).ok()?;
+        let text_str = std::str::from_utf8(text_bytes).ok()?;
+        rust_spans.push(GroundedSpanInput::new(sid_str, tok_slice.to_vec(), text_str));
+    }
+    Some(rust_spans)
 }
 
 #[inline]
@@ -742,9 +849,14 @@ pub unsafe extern "C" fn babelea_draft_propose_projected(
     .unwrap_or(BABELEA_ERR_INTERNAL_PANIC)
 }
 
-/// Build a [`BabeleaDfaHandle`] with an explicit `decoder_vocab_size` ceiling (e.g., `200_019`
-/// for `o200k_base` or `100_277` for `cl100k_base`), enforcing fail-closed suppression for any
-/// token ID `>= decoder_vocab_size` (including upper `u24` multimodal tokens).
+/// Build a [`BabeleaDfaHandle`] with an explicit `tokenizer_profile`
+/// ([`BABELEA_TOKENIZER_O200K`] or [`BABELEA_TOKENIZER_CL100K`]) and matching
+/// `decoder_vocab_size` ceiling (e.g., `200_019` for `o200k_base` or `100_277` for
+/// `cl100k_base`), enforcing fail-closed suppression for any token ID `>= decoder_vocab_size`
+/// (including upper `u24` multimodal tokens) and matching delimiter suppression.
+///
+/// Fails closed and returns null if `tokenizer_profile` is unknown or `decoder_vocab_size`
+/// does not match the selected tokenizer profile.
 ///
 /// # Safety
 /// Same safety contract as [`babelea_dfa_handle_new`].
@@ -752,16 +864,40 @@ pub unsafe extern "C" fn babelea_draft_propose_projected(
 pub unsafe extern "C" fn babelea_dfa_handle_new_bounded(
     spans: *const BabeleaSpanInput,
     spans_len: usize,
+    tokenizer_profile: u32,
     decoder_vocab_size: usize,
 ) -> *mut BabeleaDfaHandle {
-    let raw = unsafe { babelea_dfa_handle_new(spans, spans_len) };
-    if raw.is_null() {
-        return std::ptr::null_mut();
-    }
     catch_unwind(AssertUnwindSafe(|| {
-        let mut boxed = unsafe { Box::from_raw(raw) };
-        boxed.dfa = boxed.dfa.with_decoder_vocab_size(decoder_vocab_size);
-        Box::into_raw(boxed)
+        let rust_spans = match unsafe { parse_ffi_spans(spans, spans_len) } {
+            Some(v) => v,
+            None => return std::ptr::null_mut(),
+        };
+        let dfa = match tokenizer_profile {
+            BABELEA_TOKENIZER_O200K => {
+                if decoder_vocab_size <= (O200K_DELIMITER as usize) {
+                    return std::ptr::null_mut();
+                }
+                let Some(tok) = shared_o200k_tokenizer() else {
+                    return std::ptr::null_mut();
+                };
+                GroundedDecodingDfa::build(tok, &rust_spans)
+                    .with_decoder_vocab_size(decoder_vocab_size)
+            }
+            BABELEA_TOKENIZER_CL100K => {
+                if decoder_vocab_size <= (CL100K_DELIMITER as usize)
+                    || decoder_vocab_size > (O200K_DELIMITER as usize)
+                {
+                    return std::ptr::null_mut();
+                }
+                let Some(tok) = shared_cl100k_tokenizer() else {
+                    return std::ptr::null_mut();
+                };
+                GroundedDecodingDfa::build(tok, &rust_spans)
+                    .with_decoder_vocab_size(decoder_vocab_size)
+            }
+            _ => return std::ptr::null_mut(),
+        };
+        Box::into_raw(Box::new(BabeleaDfaHandle { dfa }))
     }))
     .unwrap_or(std::ptr::null_mut())
 }

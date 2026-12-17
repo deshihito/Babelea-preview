@@ -156,8 +156,27 @@ pub const fn encode_bbox_norm_q16(x_q16: u16, y_q16: u16, w_q16: u16, h_q16: u16
     )
 }
 
+/// Convert an integer pixel coordinate `v` relative to `dim` into a Q16 normalized
+/// coordinate (`0..=65535`) so pixel and Q16 BBox encoders share identical 5-bit bucket
+/// boundaries (`quantize_q16(..., 5)`).
+#[inline]
+const fn pixel_to_q16(v: u32, dim: u64) -> u16 {
+    let v64 = v as u64;
+    if v64 >= dim {
+        return u16::MAX;
+    }
+    let scaled = ((v64 as u128) * 65_536u128 + ((dim as u128) / 2)) / (dim as u128);
+    if scaled > u16::MAX as u128 {
+        u16::MAX
+    } else {
+        scaled as u16
+    }
+}
+
 /// Encode an integer pixel bounding box `(x, y, w, h)` relative to `(canvas_w, canvas_h)`
 /// using pure integer arithmetic into a `u24` token in `0x20_0000..=0x2F_FFFF`.
+///
+/// Shares the exact same 5-bit quantization bucket boundaries as [`encode_bbox_norm_q16`].
 #[inline]
 pub const fn encode_bbox_pixels(
     x: u32,
@@ -169,15 +188,12 @@ pub const fn encode_bbox_pixels(
 ) -> TokenId {
     let cw = if canvas_w == 0 { 1 } else { canvas_w } as u64;
     let ch = if canvas_h == 0 { 1 } else { canvas_h } as u64;
-    const fn q(v: u32, dim: u64) -> u8 {
-        let scaled = ((v as u64).saturating_mul(31) + (dim / 2)) / dim;
-        if scaled > 31 {
-            31
-        } else {
-            scaled as u8
-        }
-    }
-    encode_bbox_grid5(q(x, cw), q(y, ch), q(w, cw), q(h, ch))
+    encode_bbox_norm_q16(
+        pixel_to_q16(x, cw),
+        pixel_to_q16(y, ch),
+        pixel_to_q16(w, cw),
+        pixel_to_q16(h, ch),
+    )
 }
 
 /// Decode a 2D Morton Z-order bounding box token (`0x20_0000..=0x2F_FFFF`) back into [`QuantizedBBox`].

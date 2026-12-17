@@ -387,7 +387,7 @@ impl Tokenizer for DefaultTokenizer {
 }
 
 #[cfg(not(feature = "tiktoken"))]
-mod zero_dep_bijective {
+pub(crate) mod zero_dep_bijective {
     use super::{bvocab, O200K_DELIMITER};
     use crate::fact::TokenId;
 
@@ -476,13 +476,21 @@ mod zero_dep_bijective {
     }
 
     pub(super) fn encode(text: &str) -> Vec<TokenId> {
+        encode_with_pretok(text, bvocab::next_o200k_piece_end)
+    }
+
+    pub(crate) fn encode_cl100k(text: &str) -> Vec<TokenId> {
+        encode_with_pretok(text, bvocab::next_cl100k_piece_end)
+    }
+
+    fn encode_with_pretok(text: &str, next_end: fn(&str, usize) -> usize) -> Vec<TokenId> {
         if text.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(text.len() / 2 + 1);
         let mut pos = 0usize;
         while pos < text.len() {
-            let end = bvocab::next_o200k_piece_end(text, pos);
+            let end = next_end(text, pos);
             let piece = &text[pos..end];
             if piece.is_ascii() {
                 encode_ascii_chunk(piece.as_bytes(), &mut out);
@@ -520,9 +528,17 @@ mod zero_dep_bijective {
     }
 
     pub(super) fn decode(tokens: &[TokenId]) -> String {
+        decode_with_delimiter(tokens, O200K_DELIMITER)
+    }
+
+    pub(crate) fn decode_cl100k(tokens: &[TokenId]) -> String {
+        decode_with_delimiter(tokens, super::CL100K_DELIMITER)
+    }
+
+    fn decode_with_delimiter(tokens: &[TokenId], delimiter: TokenId) -> String {
         let mut raw = Vec::with_capacity(tokens.len() * 3);
         for &t in tokens {
-            if t == O200K_DELIMITER {
+            if t == delimiter {
                 raw.extend_from_slice(b"<|endoftext|>");
             } else if (bvocab::DENSE_RANK_CAP..=super::multimodal::U24_TOKEN_MAX).contains(&t) {
                 super::multimodal::ModalityTokenCodec::write_inspection_tag(t, &mut raw);
