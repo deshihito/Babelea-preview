@@ -515,12 +515,12 @@ pub fn extract_segment_pts_ms(tokens: &[TokenId]) -> Vec<u64> {
 
     for &t in tokens {
         if let Some(decoded) = decode_pts_token(t) {
-            let duplicate_tier = match decoded.granularity {
-                PtsGranularity::Coarse10s => c10s.is_some(),
-                PtsGranularity::Coarse1s => c1s.is_some(),
+            let starts_new_group = match decoded.granularity {
+                PtsGranularity::Coarse10s => c10s.is_some() || c1s.is_some() || fine.is_some(),
+                PtsGranularity::Coarse1s => c1s.is_some() || fine.is_some(),
                 PtsGranularity::Fine100ms => fine.is_some(),
             };
-            if duplicate_tier {
+            if starts_new_group {
                 flush(&mut out, &mut c10s, &mut c1s, &mut fine);
             }
             match decoded.granularity {
