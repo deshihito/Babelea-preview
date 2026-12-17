@@ -18,6 +18,29 @@ fn is_terminator(c: char) -> bool {
     matches!(c, '。' | '．' | '.' | '!' | '?' | '！' | '？')
 }
 
+/// Byte length of the dots at the start of `rest` that open a name, path or decimal (`.env`,
+/// `../lib`, `.5`) instead of ending a sentence. `prev` is the character before them.
+fn leading_dots(prev: Option<char>, rest: &str) -> Option<usize> {
+    let dots = rest.len() - rest.trim_start_matches('.').len();
+    let next = rest[dots..].chars().next()?;
+    let opens_token = match prev {
+        None => true,
+        Some(p) if p.is_ascii() => !p.is_ascii_alphanumeric() && !matches!(p, '_' | ')' | ']' | '}'),
+        Some(p) if !p.is_alphanumeric() => true,
+        // Japanese text puts no space before the name. After a particle the dot opens it
+        // (`設定は.envに書く`, `係数は.5`); after a sentence-ending kana it is a full stop
+        // (`です.npmを使う`).
+        Some(p) if "はがをにのとへでもや".contains(p) => true,
+        Some(p) => next.is_ascii_lowercase() && !"すたるいだうんねよか".contains(p),
+    };
+    let continues = match dots {
+        1 => next.is_ascii_alphanumeric() || matches!(next, '_' | '/' | '\\'),
+        2 => matches!(next, '/' | '\\'),
+        _ => false,
+    };
+    (opens_token && continues).then_some(dots)
+}
+
 impl SentenceAtomizer {
     fn push_fact(out: &mut Vec<RawFact>, source: &str, start: usize, end: usize) {
         let slice = &source[start..end];
@@ -53,6 +76,15 @@ impl Atomizer for SentenceAtomizer {
                 && chars
                     .peek()
                     .is_some_and(|&(_, nc)| nc.is_ascii_alphanumeric() || nc == '_');
+            if c == '.' && !is_decimal_or_version_dot {
+                if let Some(dots) = leading_dots(prev_char, &source[b..]) {
+                    for _ in 1..dots {
+                        chars.next();
+                    }
+                    prev_char = Some(c);
+                    continue;
+                }
+            }
             if c == '\n' {
                 if let Some(s) = sentence_start.take() {
                     Self::push_fact(&mut out, source, s, b);
@@ -120,6 +152,43 @@ mod tests {
         let facts = SentenceAtomizer.atomize(src);
         let stmts: Vec<&str> = facts.iter().map(|f| f.statement.as_str()).collect();
         assert_eq!(stmts, ["First!!", "Second。"]);
+    }
+
+    #[test]
+    fn leading_dot_of_a_name_path_or_decimal_does_not_split() {
+        for (src, want) in [
+            (
+                ".gitignore is tracked. Open .env, (.bpack) and \".bmem\".",
+                vec![".gitignore is tracked.", "Open .env, (.bpack) and \".bmem\"."],
+            ),
+            (
+                "Copy ~/.ssh/config to ./keys or ../../keys. Done.",
+                vec!["Copy ~/.ssh/config to ./keys or ../../keys.", "Done."],
+            ),
+            (
+                "Set alpha=.5 and offset -.25 ms. Next.",
+                vec!["Set alpha=.5 and offset -.25 ms.", "Next."],
+            ),
+            (
+                "設定は.envに書く。拡張子「.mdx」も可。",
+                vec!["設定は.envに書く。", "拡張子「.mdx」も可。"],
+            ),
+            ("Wait ... what? No.", vec!["Wait ...", "what?", "No."]),
+            ("終わりです.次は京都。", vec!["終わりです.", "次は京都。"]),
+            ("終わりです.2026年に改定。", vec!["終わりです.", "2026年に改定。"]),
+            ("先月実施.2026年に改定。", vec!["先月実施.", "2026年に改定。"]),
+            ("準備します.npmを使う。", vec!["準備します.", "npmを使う。"]),
+            ("係数は.5とする。", vec!["係数は.5とする。"]),
+            ("設定は.NETに従う。", vec!["設定は.NETに従う。"]),
+            ("環境変数.envを読む。", vec!["環境変数.envを読む。"]),
+        ] {
+            let facts = SentenceAtomizer.atomize(src);
+            let got: Vec<&str> = facts.iter().map(|f| f.statement.as_str()).collect();
+            assert_eq!(got, want);
+            for f in &facts {
+                assert_eq!(&src[f.source_span.0..f.source_span.1], f.statement);
+            }
+        }
     }
 
     #[test]
