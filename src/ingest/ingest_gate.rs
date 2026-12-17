@@ -5,6 +5,7 @@
 use crate::bpack::{Bpack, Tombstone};
 use crate::entities::extract_entities_with_spans;
 use crate::fact::{fnv1a, Day, Entity, EntityKind};
+use crate::ingest::corroborate::collapse_ascii_whitespace;
 use crate::reasoning::compute_fact_content_bloom40;
 use crate::resolve::find_dates;
 use crate::text_norm::{content_stems, DedupSignature, DEFAULT_DEDUP_THRESHOLD};
@@ -595,7 +596,7 @@ pub fn quarantine_untrusted_statement(raw: &str) -> QuarantineVerdict {
             reason: "empty_after_html_strip",
         };
     }
-    let lowered = trimmed.to_ascii_lowercase();
+    let lowered = collapse_ascii_whitespace(&trimmed.to_ascii_lowercase());
     for &(pat, reason) in PROMPT_INJECTION_PATTERNS {
         if lowered.contains(pat) || trimmed.contains(pat) {
             return QuarantineVerdict::QuarantinedDirective { reason };
