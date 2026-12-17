@@ -1,20 +1,22 @@
 //! Zero-dependency, `no_std + alloc`-compatible deterministic 8x8 block SAD
 //! motion-vector & scene-cut video tokenizer for Babelea's `u24` visual-motion
-//! subrange (`0x38_0000..=0x3F_FFFF`).
+//! subrange (`0xF0_F000..=0xF0_FFFF`).
 //!
 //! Pure integer arithmetic only — zero floating-point operations, guaranteeing
 //! bit-exact determinism across `x86_64`, `aarch64`, and `wasm32-unknown-unknown`.
 //!
 //! ## Token Plane Allocation
-//! - `0x38_0000..=0x3F_FFFF` (524,288 IDs inside [`crate::tokenizer::ModalityPlane::VisualSpatial`]):
-//!   disjoint from 8x8 visual patch tokens (`0x10_0000..=0x1F_FFFF`) and 2D Morton
-//!   BBox tokens (`0x20_0000..=0x2F_FFFF`).
+//! - `0xF0_F000..=0xF0_FFFF` (4,096 IDs inside [`crate::tokenizer::ModalityPlane::FramingMediaAnchor`]):
+//!   strictly disjoint from all Phase 16 planes (including `VISUAL_PATCH` `0x10_0000..=0x1F_FFFF`,
+//!   `BBOX_MORTON` `0x20_0000..=0x2F_FFFF`, `POINT2D_MORTON` `0x30_0000..=0x3F_FFFF`, and
+//!   `.bsrc` media anchors `0xF1_0000..=0xFF_FFFE`) as well as video framing & PTS tokens
+//!   (`0xF0_0100..=0xF0_EFFF`).
 //!
 //! ## Bit Layout (`u24`, relative to [`VIDEO_MOTION_BASE`])
 //! - Bits `0..2`: quantized SAD residual energy level (`0..=3`, 2 bits)
 //! - Bits `2..4`: quantized motion magnitude level (`0..=3`, 2 bits)
 //! - Bits `4..8`: quantized motion direction (`0..=8`, 4 bits: `0` = static, `1..=8` = 8 compass directions)
-//! - Bits `8..19`: reserved (`0` in canonical tokens)
+//! - Bits `8..12`: reserved (`0` in canonical tokens)
 
 extern crate alloc;
 
@@ -24,11 +26,21 @@ use core::fmt;
 
 use crate::fact::TokenId;
 
-/// Base `TokenId` for deterministic 8x8 block SAD visual-motion tokens (`0x38_0000..=0x3F_FFFF`).
-pub const VIDEO_MOTION_BASE: TokenId = 0x0038_0000;
+/// Base `TokenId` for deterministic 8x8 block SAD visual-motion tokens (`0xF0_F000..=0xF0_FFFF`).
+pub const VIDEO_MOTION_BASE: TokenId = 0x00F0_F000;
 
-/// Inclusive upper bound for deterministic 8x8 block SAD visual-motion tokens (`0x3F_FFFF`).
-pub const VIDEO_MOTION_END: TokenId = 0x003F_FFFF;
+/// Inclusive upper bound for deterministic 8x8 block SAD visual-motion tokens (`0xF0_FFFF`).
+pub const VIDEO_MOTION_END: TokenId = 0x00F0_FFFF;
+
+// Compile-time invariants guaranteeing zero collision with `POINT2D_MORTON` (`0x30_0000..=0x3F_FFFF`),
+// video framing & PTS (`0xF0_0100..=0xF0_EFFF`), and `.bsrc` media anchors (`0xF1_0000..=0xFF_FFFE`).
+const _: () = {
+    assert!(VIDEO_MOTION_BASE == 0x00F0_F000);
+    assert!(VIDEO_MOTION_END == 0x00F0_FFFF);
+    assert!(VIDEO_MOTION_BASE > crate::tokenizer::spatial_morton::POINT2D_MORTON_END);
+    assert!(VIDEO_MOTION_BASE > 0x00F0_EFFF);
+    assert!(VIDEO_MOTION_END < crate::tokenizer::multimodal::BSRC_MEDIA_ANCHOR_BASE);
+};
 
 /// Side length in pixels of each luma motion-estimation block (`8x8`).
 pub const MOTION_BLOCK_SIZE: usize = 8;
@@ -127,7 +139,7 @@ impl MotionDirection {
     }
 }
 
-/// Quantized 8x8 motion block payload packed into `0x38_0000..=0x3F_FFFF`.
+/// Quantized 8x8 motion block payload packed into `0xF0_F000..=0xF0_FFFF`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QuantizedMotionBlock {
     /// Discrete 9-way motion direction (`0` = static, `1..=8` = 8 compass directions).
@@ -176,7 +188,7 @@ pub struct FrameDiffOutput {
     pub is_static: bool,
     /// Mean co-located 8x8 luma block SAD across the frame (`0..=16_320`).
     pub mean_sad: u32,
-    /// Row-major `u24` motion tokens in `0x38_0000..=0x3F_FFFF` (empty when `is_static == true`).
+    /// Row-major `u24` motion tokens in `0xF0_F000..=0xF0_FFFF` (empty when `is_static == true`).
     pub motion_tokens: Vec<TokenId>,
 }
 
@@ -234,7 +246,7 @@ pub const fn rgb_to_luma_bt601(r: u8, g: u8, b: u8) -> u8 {
 }
 
 /// Pack a [`QuantizedMotionBlock`] deterministically into a `u24` token in
-/// `0x38_0000..=0x3F_FFFF`.
+/// `0xF0_F000..=0xF0_FFFF`.
 #[inline]
 pub const fn pack_motion_token(block: QuantizedMotionBlock) -> TokenId {
     let dir = (block.direction as u32) & 0x0F;
@@ -251,7 +263,7 @@ pub const fn pack_motion_token(block: QuantizedMotionBlock) -> TokenId {
     VIDEO_MOTION_BASE | (dir << 4) | (mag << 2) | res
 }
 
-/// Decode a `u24` visual-motion token (`0x38_0000..=0x3F_FFFF`) back into
+/// Decode a `u24` visual-motion token (`0xF0_F000..=0xF0_FFFF`) back into
 /// [`QuantizedMotionBlock`], returning `None` if out of range or malformed.
 #[inline]
 pub const fn decode_motion_token(token: TokenId) -> Option<QuantizedMotionBlock> {
@@ -275,7 +287,7 @@ pub const fn decode_motion_token(token: TokenId) -> Option<QuantizedMotionBlock>
     })
 }
 
-/// True iff `token` is a canonical visual-motion token in `0x38_0000..=0x3F_FFFF`.
+/// True iff `token` is a canonical visual-motion token in `0xF0_F000..=0xF0_FFFF`.
 #[inline]
 pub const fn is_motion_token(token: TokenId) -> bool {
     decode_motion_token(token).is_some()

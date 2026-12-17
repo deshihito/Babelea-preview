@@ -7,9 +7,13 @@ use babelea::fact::{Fact, FactId, FactKind, SourceRef, TokenBlock, TokenId};
 use babelea::index::Index;
 use babelea::store::Store;
 use babelea::tokenizer::multimodal::{
-    ModalityPlane, IMG_END, IMG_START, VISUAL_PATCH_BASE, VISUAL_PATCH_END,
+    decode_bsrc_media_anchor, ModalityPlane, BSRC_MEDIA_ANCHOR_BASE, IMG_END, IMG_START,
+    VISUAL_PATCH_BASE, VISUAL_PATCH_END,
 };
-use babelea::tokenizer::spatial_morton::{BBOX_MORTON_BASE, BBOX_MORTON_END};
+use babelea::tokenizer::spatial_morton::{
+    decode_point2d_morton10, BBOX_MORTON_BASE, BBOX_MORTON_END, POINT2D_MORTON_BASE,
+    POINT2D_MORTON_END,
+};
 use babelea::tokenizer::video_motion::{
     decode_motion_token, encode_video_frame_diff, encode_video_sequence_diffs, is_motion_token,
     pack_motion_token, rgb_to_luma_bt601, MotionConfig, MotionDirection, MotionError,
@@ -115,6 +119,10 @@ fn token_range_non_collision_and_roundtrip() {
                 };
                 let tok = pack_motion_token(block);
                 assert!(
+                    (0x00F0_F000..=0x00F0_FFFF).contains(&tok),
+                    "token {tok:#X} outside reserved 0xF0_F000..=0xF0_FFFF visual-motion range"
+                );
+                assert!(
                     (VIDEO_MOTION_BASE..=VIDEO_MOTION_END).contains(&tok),
                     "token {tok:#X} outside reserved visual-motion range"
                 );
@@ -126,13 +134,29 @@ fn token_range_non_collision_and_roundtrip() {
                     !(BBOX_MORTON_BASE..=BBOX_MORTON_END).contains(&tok),
                     "token {tok:#X} collided with BBox Morton range"
                 );
+                assert!(
+                    !(POINT2D_MORTON_BASE..=POINT2D_MORTON_END).contains(&tok),
+                    "token {tok:#X} collided with Point2D Morton range"
+                );
+                assert!(
+                    decode_point2d_morton10(tok).is_none(),
+                    "token {tok:#X} falsely decoded as Point2D Morton"
+                );
+                assert!(
+                    decode_bsrc_media_anchor(tok).is_none(),
+                    "token {tok:#X} falsely decoded as .bsrc media anchor"
+                );
+                assert!(
+                    !(0x00F0_0100..=0x00F0_EFFF).contains(&tok),
+                    "token {tok:#X} collided with video framing/PTS range"
+                );
                 assert_eq!(
                     ModalityPlane::classify(tok),
-                    Some(ModalityPlane::VisualSpatial)
+                    Some(ModalityPlane::FramingMediaAnchor)
                 );
                 assert_eq!(
                     ModalityPlane::from_u24_branchless(tok),
-                    ModalityPlane::VisualSpatial
+                    ModalityPlane::FramingMediaAnchor
                 );
                 assert!(is_motion_token(tok));
                 assert_eq!(decode_motion_token(tok), Some(block));
@@ -145,8 +169,25 @@ fn token_range_non_collision_and_roundtrip() {
     assert_eq!(decode_motion_token(VIDEO_MOTION_END + 1), None);
     assert_eq!(decode_motion_token(VIDEO_MOTION_BASE | (9 << 4)), None);
     assert_eq!(decode_motion_token(VIDEO_MOTION_BASE | (1 << 8)), None);
+    assert_eq!(VIDEO_MOTION_BASE, 0x00F0_F000);
+    assert_eq!(VIDEO_MOTION_END, 0x00F0_FFFF);
     assert!(!is_motion_token(VISUAL_PATCH_BASE));
     assert!(!is_motion_token(BBOX_MORTON_BASE));
+    assert!(!is_motion_token(POINT2D_MORTON_BASE));
+    assert!(!is_motion_token(BSRC_MEDIA_ANCHOR_BASE));
+}
+
+#[test]
+fn motion_subrange_exhaustive_zero_collision_regression() {
+    // Exhaustively verify all 4,096 IDs in 0xF0_F000..=0xF0_FFFF never collide with
+    // Point2D Morton (0x30_0000..=0x3F_FFFF), video framing/PTS (0xF0_0100..=0xF0_EFFF),
+    // or .bsrc media anchors (0xF1_0000..=0xFF_FFFE).
+    for tok in VIDEO_MOTION_BASE..=VIDEO_MOTION_END {
+        assert!((0x00F0_F000..=0x00F0_FFFF).contains(&tok));
+        assert!(decode_point2d_morton10(tok).is_none());
+        assert!(decode_bsrc_media_anchor(tok).is_none());
+        assert!(!(0x00F0_0100..=0x00F0_EFFF).contains(&tok));
+    }
 }
 
 #[test]
