@@ -711,6 +711,9 @@ impl<'a> PeerShardRegistry<'a> {
 // Clause-Bound Zero-Drift Claim Verifier (Numeric + Scoped Negation + 100% Grounding)
 // ============================================================================
 
+/// Prefix of the word that stands for a numeric value during clause analysis.
+const VALUE_WORD: &str = "numericvalue";
+
 #[derive(Clone, Debug)]
 struct ClauseAnalysis {
     clause_neg_parity: bool,
@@ -719,18 +722,32 @@ struct ClauseAnalysis {
     content_set: HashSet<String>,
 }
 
-fn mask_verified_numeric_mentions(text: &str, mentions: &[NumericMention]) -> String {
+/// Replace each numeric mention with a content word, so that clause analysis keeps the value with
+/// the words around it. `source` and the claim list equal values in the same order, so the first
+/// equal mention in `source` names the value in both texts.
+fn mask_verified_numeric_mentions(
+    text: &str,
+    mentions: &[NumericMention],
+    source: &[NumericMention],
+) -> String {
     if mentions.is_empty() {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
-    for m in mentions {
+    for (idx, m) in mentions.iter().enumerate() {
         if !m.raw.is_empty() {
             if let Some(rel) = text[cursor..].find(&m.raw) {
                 let abs = cursor + rel;
+                let value_id = source
+                    .iter()
+                    .position(|s| numeric_mentions_exact_eq(
+                        std::slice::from_ref(s),
+                        std::slice::from_ref(&source[idx]),
+                    ))
+                    .unwrap_or(idx);
                 out.push_str(&text[cursor..abs]);
-                out.push(' ');
+                out.push_str(&format!(" {VALUE_WORD}{value_id} "));
                 cursor = abs + m.raw.len();
             }
         }
@@ -859,11 +876,23 @@ fn is_cjk_content_char(ch: char) -> bool {
 }
 
 fn split_into_atomic_clauses(masked_text: &str) -> Vec<String> {
-    let mut primary_chunks: Vec<&str> = Vec::new();
+    // A value cut off from its label (`Timeout: 5 s`, `code != 0`) stays with it.
+    let is_bare_value = |chunk: &str| {
+        chunk.contains(VALUE_WORD)
+            && chunk
+                .split(|c: char| !c.is_alphanumeric())
+                .all(|w| w.is_empty() || w.starts_with(VALUE_WORD) || matches!(w, "and" | "or"))
+    };
+    let mut primary_chunks: Vec<String> = Vec::new();
     for part in masked_text.split([';', ',', '.', '!', '?', ':', '\n', '。', '、', '；']) {
         let t = part.trim();
-        if !t.is_empty() {
-            primary_chunks.push(t);
+        match primary_chunks.last_mut() {
+            Some(label) if is_bare_value(t) => {
+                label.push(' ');
+                label.push_str(t);
+            }
+            _ if !t.is_empty() => primary_chunks.push(t.to_string()),
+            _ => {}
         }
     }
 
@@ -871,7 +900,7 @@ fn split_into_atomic_clauses(masked_text: &str) -> Vec<String> {
     // `whereas`, and verb-bearing `and` / `or` clauses such as `"Enable A and do not disable B"`).
     let mut out: Vec<String> = Vec::new();
     for chunk in primary_chunks {
-        split_conjunction_clauses(chunk, &mut out);
+        split_conjunction_clauses(&chunk, &mut out);
     }
     out
 }
@@ -899,7 +928,15 @@ fn split_conjunction_clauses(chunk: &str, out: &mut Vec<String>) {
             let right_has_verb = right
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
                 .any(|w| is_clause_verb_hint(&w.to_ascii_lowercase()));
-            if left_has_verb && right_has_verb {
+            // `Pump A 10 MPa and Pump B 20 MPa` is two clauses, `10 and 20 MPa` is one.
+            let has_subject_and_value = |side: &str| {
+                let mut words = side.split_whitespace();
+                let value = words.clone().any(|w| w.starts_with(VALUE_WORD));
+                value && words.any(|w| !w.starts_with(VALUE_WORD))
+            };
+            if (left_has_verb && right_has_verb)
+                || (has_subject_and_value(left) && has_subject_and_value(right))
+            {
                 split_conjunction_clauses(left, out);
                 split_conjunction_clauses(right, out);
                 return;
@@ -1080,8 +1117,8 @@ fn verify_claim_zero_drift(source_slice: &str, claim: &str) -> Result<(), Handof
 
     // 3. Mask verified numeric mentions so equivalent notations (`0.001 A` for `1e-3 A` or `12345 kg`
     //    for `12,345 kg`) neither split clauses on `.`/`,` nor trigger false lexical ungrounded errors.
-    let src_masked = mask_verified_numeric_mentions(source_slice, &src_nums);
-    let clm_masked = mask_verified_numeric_mentions(trimmed, &clm_nums);
+    let src_masked = mask_verified_numeric_mentions(source_slice, &src_nums, &src_nums);
+    let clm_masked = mask_verified_numeric_mentions(trimmed, &clm_nums, &src_nums);
 
     let src_clauses = analyze_clauses(&src_masked);
     let clm_clauses = analyze_clauses(&clm_masked);
@@ -1244,6 +1281,44 @@ pub fn audit_serial_chain_drift(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_must_stay_with_their_subject() {
+        for (source, claim) in [
+            (
+                "Pump A pressure is 10 MPa, and Pump B pressure is 20 MPa.",
+                "Pump B pressure is 10 MPa, and Pump A pressure is 20 MPa.",
+            ),
+            (
+                "Pump A pressure is 10 MPa and Pump B pressure is 20 MPa.",
+                "Pump B pressure is 10 MPa and Pump A pressure is 20 MPa.",
+            ),
+            ("Pump A 10 MPa and Pump B 20 MPa.", "Pump B 10 MPa and Pump A 20 MPa."),
+            ("Pump A: 10 MPa, Pump B: 20 MPa.", "Pump B: 10 MPa, Pump A: 20 MPa."),
+            ("東京の基地局は10 ms、大阪の基地局は20 ms。", "大阪の基地局は10 ms、東京の基地局は20 ms。"),
+        ] {
+            assert!(
+                matches!(
+                    verify_claim_zero_drift(source, claim),
+                    Err(HandoffRejectReason::UngroundedParaphraseDetected { .. })
+                ),
+                "{source} / {claim}"
+            );
+        }
+        for (source, claim) in [
+            (
+                "Pump A pressure is 10 MPa, and Pump B pressure is 20 MPa.",
+                "Pump A pressure is 10.0 MPa; Pump B pressure is 20 MPa.",
+            ),
+            ("Both pumps stay between 10 and 20 MPa.", "Pumps stay between 10 to 20 MPa."),
+            ("Pump A and Pump B run at 10 MPa.", "Pump B and Pump A run at 10 MPa."),
+            ("Timeout: 5 s, retries: 3.", "Timeout is 5 s; retries 3."),
+            ("Ports: 80, 443 and 8080.", "Ports 80, 443, 8080."),
+            ("Exit code != 0.", "Exit code ≠ 0."),
+        ] {
+            assert_eq!(verify_claim_zero_drift(source, claim), Ok(()), "{source} / {claim}");
+        }
+    }
 
     #[test]
     fn span_coordinate_ref_is_exact_16_bytes_and_roundtrips_wire_le() {
