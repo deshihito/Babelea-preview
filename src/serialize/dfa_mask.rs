@@ -133,6 +133,25 @@ impl VocabBitmask200k {
             *dst &= src;
         }
     }
+
+    /// Fail-closed clamp: clear every bit at index `>= decoder_vocab_size` in O(1)
+    /// so a text-only decoder never sees allowed bits beyond its vocabulary ceiling.
+    #[inline]
+    pub fn clear_above(&mut self, decoder_vocab_size: usize) {
+        if decoder_vocab_size >= VOCAB_200K_SIZE {
+            return;
+        }
+        let word_idx = decoder_vocab_size >> 6;
+        let bit_idx = decoder_vocab_size & 63;
+        if bit_idx == 0 {
+            self.words[word_idx] = 0;
+        } else {
+            self.words[word_idx] &= (1u64 << bit_idx) - 1;
+        }
+        for w in &mut self.words[(word_idx + 1)..] {
+            *w = 0;
+        }
+    }
 }
 
 /// Constrained decoding DFA slot states (`arXiv:2509.25252v3`).
@@ -852,6 +871,7 @@ fn extract_signed_bare_number(raw_surf: &str, norm_key: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct GroundedDecodingDfa {
     delimiter_token: TokenId,
+    decoder_vocab_size: usize,
     span_ids: Vec<String>,
     span_id_set: HashSet<String>,
     span_trie: FlatTokenTrie,
@@ -1223,6 +1243,7 @@ impl GroundedDecodingDfa {
 
         Self {
             delimiter_token,
+            decoder_vocab_size: VOCAB_200K_SIZE,
             span_ids,
             span_id_set,
             span_trie,
@@ -1292,6 +1313,29 @@ impl GroundedDecodingDfa {
             }
         }
         Self::build(tokenizer, &inputs)
+    }
+
+    /// Configure an explicit decoder vocabulary upper bound (e.g. `200_019` for `o200k_base`
+    /// or `100_277` for `cl100k_base`). Any token `>= decoder_vocab_size` (including all upper
+    /// `u24` multimodal IDs `0x10_0000..=0xFF_FFFF`) is fail-closed suppressed.
+    #[inline]
+    pub fn with_decoder_vocab_size(mut self, decoder_vocab_size: usize) -> Self {
+        self.decoder_vocab_size = decoder_vocab_size;
+        self
+    }
+
+    /// Active decoder vocabulary ceiling enforced by this DFA.
+    #[inline]
+    pub fn decoder_vocab_size(&self) -> usize {
+        self.decoder_vocab_size
+    }
+
+    /// True iff `token` lies strictly within both `self.decoder_vocab_size` and the
+    /// 25,000-byte [`VocabBitmask200k`] capacity (`< 200,000`).
+    #[inline]
+    pub fn is_token_within_decoder_vocab(&self, token: TokenId) -> bool {
+        let idx = token as usize;
+        idx < self.decoder_vocab_size && idx < VOCAB_200K_SIZE
     }
 
     #[inline]
@@ -1374,7 +1418,7 @@ impl GroundedDecodingDfa {
 
     #[inline]
     fn allow_quote_next_token(&self, nxt: TokenId, out_mask: &mut VocabBitmask200k) {
-        if nxt != ARENA_SENTINEL && (nxt as usize) < VOCAB_200K_SIZE {
+        if nxt != ARENA_SENTINEL && self.is_token_within_decoder_vocab(nxt) {
             out_mask.allow(nxt);
             if self.merged_punct_trigger_mask.is_allowed(nxt) {
                 if let Ok(pos) = self.merged_punct_close_by_tok.binary_search_by_key(&nxt, |(k, _)| *k) {
@@ -1481,12 +1525,23 @@ impl GroundedDecodingDfa {
     }
 
     /// Compute the 25,000-byte allowed BPE vocabulary bitmask for `(state, recent_tokens)` in `< 15µs`.
+    ///
+    /// Enforces fail-closed decoder-vocabulary bounding: when `recent_tokens` transitions over
+    /// an upper `u24` multimodal token or any ID `>= self.decoder_vocab_size`, constrained slots
+    /// fail closed (zero allowed bits) and all emitted masks clear every bit `>= decoder_vocab_size`.
     pub fn compute_allowed_vocab_bitmask(
         &self,
         state: DfaState,
         recent_tokens: &[TokenId],
         out_mask: &mut VocabBitmask200k,
     ) {
+        let trailing_oob = recent_tokens.last().is_some_and(|&t| {
+            (t as usize) >= self.decoder_vocab_size || t >= crate::tokenizer::DENSE_RANK_CAP
+        });
+        if trailing_oob && !matches!(state, DfaState::FreeProse) {
+            out_mask.clear();
+            return;
+        }
         match state {
             DfaState::FreeProse => {
                 out_mask.allow_all();
@@ -1590,6 +1645,7 @@ impl GroundedDecodingDfa {
                 }
             }
         }
+        out_mask.clear_above(self.decoder_vocab_size);
     }
 }
 

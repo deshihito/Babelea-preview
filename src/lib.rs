@@ -47,7 +47,7 @@ pub use overlay::OverlayEngine;
 pub use pack::{Pack, PackConfig};
 pub use reader::Reader;
 pub use store::Store;
-pub use tokenizer::{NaiveTokenizer, O200kTokenizer, Tokenizer};
+pub use tokenizer::{ModalityPlane, ModalityTokenCodec, NaiveTokenizer, O200kTokenizer, Tokenizer};
 
 /// Curated v0.4.0 Babelea Σ high-level facade.
 ///

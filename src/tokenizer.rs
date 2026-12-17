@@ -524,6 +524,8 @@ mod zero_dep_bijective {
         for &t in tokens {
             if t == O200K_DELIMITER {
                 raw.extend_from_slice(b"<|endoftext|>");
+            } else if (bvocab::DENSE_RANK_CAP..=super::multimodal::U24_TOKEN_MAX).contains(&t) {
+                super::multimodal::ModalityTokenCodec::write_inspection_tag(t, &mut raw);
             } else if t < NUM3_BASE {
                 raw.push(t as u8);
             } else if t < NUM2_BASE {
@@ -1290,6 +1292,12 @@ mod tests {
     }
 }
 
+pub mod acoustic_rvq;
 pub mod bvocab;
-pub mod simd_kernels;
+pub mod multimodal;
 pub mod paged_backing;
+pub mod simd_kernels;
+pub mod spatial_morton;
+
+pub use bvocab::DENSE_RANK_CAP;
+pub use multimodal::{ModalityPlane, ModalityTokenCodec};

@@ -5330,12 +5330,33 @@ pub fn decode_bsrc_payload_bytes(raw_bytes: Vec<u8>) -> io::Result<Vec<u8>> {
 }
 const BSRC_HEADER_LEN: usize = 24;
 
-/// Zero-copy `mmap`-backed verbatim source text store (`.bsrc` sidecar).
+/// 8-byte magic identifying a raw binary/multimodal `.bsrc` media sidecar
+/// (image/SVG fragments, audio frames, spatial metadata).
+pub const BSRC_MEDIA_MAGIC: [u8; 8] = *b"BSRM\x00\x01\x00\x00";
+
+/// Zero-copy `.bsrc` raw media span anchor pairing a modality framing/anchor token
+/// (`0xF0_0010` or `0xF1_0000..=0xFF_FFFE`) with the fact's 64-bit `.bsrc` byte span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BsrcMediaAnchor {
+    /// Fact dense ID inside the `.bpack` shard.
+    pub dense_id: u32,
+    /// Position of the anchor token inside the fact's `TokenBlock`.
+    pub token_offset: usize,
+    /// Anchor `u24` token (`BSRC_MEDIA_REF` or `0xF1_0000..=0xFF_FFFE`).
+    pub anchor_token: TokenId,
+    /// Decoded media span index when `anchor_token` is in `0xF1_0000..=0xFF_FFFE`.
+    pub media_index: Option<u32>,
+    /// Fact's 64-bit `.bsrc` byte span `(start, end)` from `FactMetaV2`, if present.
+    pub bsrc_span: Option<(usize, usize)>,
+}
+
+/// Zero-copy `mmap`-backed verbatim source text and raw media store (`.bsrc` sidecar).
 /// Pairs with `.bpack` `FactMeta` byte spans `(span_start, span_end)` so
-/// high-confidence facts can be promoted to exact verbatim excerpts on demand.
+/// high-confidence facts can be promoted to exact verbatim excerpts or raw media bytes on demand.
 pub struct BsrcStore {
     backing: Backing,
     text_len: usize,
+    is_binary_media: bool,
 }
 
 impl BsrcStore {
@@ -5352,7 +5373,26 @@ impl BsrcStore {
         Ok(buf.len())
     }
 
-    /// Open a `.bsrc` file via zero-copy `mmap` (on Unix) and verify magic + checksum.
+    /// Serialize raw binary/multimodal media bytes into a `.bsrc` media sidecar (`BSRM\x00\x01\x00\x00`)
+    /// with FNV-1a checksum.
+    pub fn to_media_bytes(raw_bytes: &[u8]) -> Vec<u8> {
+        let checksum = fnv1a(raw_bytes);
+        let mut buf = Vec::with_capacity(BSRC_HEADER_LEN + raw_bytes.len());
+        buf.extend_from_slice(&BSRC_MEDIA_MAGIC);
+        buf.extend_from_slice(&(raw_bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&checksum.to_le_bytes());
+        buf.extend_from_slice(raw_bytes);
+        buf
+    }
+
+    /// Atomically write raw binary/multimodal media bytes to a `.bsrc` sidecar file.
+    pub fn write_media(path: &Path, raw_bytes: &[u8]) -> io::Result<usize> {
+        let buf = Self::to_media_bytes(raw_bytes);
+        write_atomic_bytes(path, &buf)?;
+        Ok(buf.len())
+    }
+
+    /// Open a `.bsrc` file (UTF-8 text or binary media) via zero-copy `mmap` and verify magic + checksum.
     pub fn open(path: &Path) -> io::Result<Self> {
         let backing = mmap_readonly(path)?;
         Self::from_backing(backing)
@@ -5364,12 +5404,22 @@ impl BsrcStore {
 
     fn from_backing(backing: Backing) -> io::Result<Self> {
         let slice = backing.as_slice();
-        if slice.len() < BSRC_HEADER_LEN || slice[..8] != BSRC_MAGIC {
+        if slice.len() < BSRC_HEADER_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid .bsrc magic or truncated header",
             ));
         }
+        let is_binary_media = if slice[..8] == BSRC_MAGIC {
+            false
+        } else if slice[..8] == BSRC_MEDIA_MAGIC {
+            true
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid .bsrc magic or truncated header",
+            ));
+        };
         let raw_text_len = u64::from_le_bytes(slice[8..16].try_into().unwrap());
         let expected_crc = u64::from_le_bytes(slice[16..24].try_into().unwrap());
         let Some(text_len) = usize::try_from(raw_text_len).ok() else {
@@ -5397,25 +5447,50 @@ impl BsrcStore {
                 ".bsrc checksum mismatch",
             ));
         }
-        if std::str::from_utf8(payload).is_err() {
+        if !is_binary_media && std::str::from_utf8(payload).is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 ".bsrc payload is not valid UTF-8",
             ));
         }
-        Ok(Self { backing, text_len })
+        Ok(Self {
+            backing,
+            text_len,
+            is_binary_media,
+        })
     }
 
-    /// Borrow the entire verbatim source text safely (returns `""` if externally corrupted).
-    pub fn as_str(&self) -> &str {
+    /// True if this `.bsrc` sidecar stores raw binary/multimodal media (`BSRM\x00\x01\x00\x00`).
+    #[inline]
+    pub fn is_binary_media(&self) -> bool {
+        self.is_binary_media
+    }
+
+    /// Zero-copy borrow of the full `.bsrc` payload byte slice.
+    #[inline]
+    pub fn raw_bytes(&self) -> &[u8] {
         let slice = self.backing.as_slice();
         let Some(end) = BSRC_HEADER_LEN.checked_add(self.text_len) else {
-            return "";
+            return &[];
         };
-        let Some(payload) = slice.get(BSRC_HEADER_LEN..end) else {
-            return "";
-        };
-        std::str::from_utf8(payload).unwrap_or("")
+        slice.get(BSRC_HEADER_LEN..end).unwrap_or(&[])
+    }
+
+    /// Zero-copy borrow of a bounds-checked raw media byte span `(start, end)`.
+    #[inline]
+    pub fn raw_span(&self, span: (usize, usize)) -> Option<&[u8]> {
+        let (s, e) = span;
+        let full = self.raw_bytes();
+        if s < e && e <= full.len() {
+            Some(&full[s..e])
+        } else {
+            None
+        }
+    }
+
+    /// Borrow the entire verbatim source text safely (returns `""` if binary or externally corrupted).
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(self.raw_bytes()).unwrap_or("")
     }
 
     /// Slice a bounds- and char-boundary-checked verbatim excerpt.
@@ -5431,6 +5506,80 @@ impl BsrcStore {
 }
 
 impl Bpack {
+    /// Scan a fact's `TokenBlock` for `.bsrc` raw media anchor tokens (`BSRC_MEDIA_REF` or
+    /// `0xF1_0000..=0xFF_FFFE`) and pair them with the fact's 64-bit `.bsrc` byte span.
+    pub fn fact_media_anchors(&self, dense_id: u32) -> Vec<BsrcMediaAnchor> {
+        use crate::tokenizer::multimodal::{
+            decode_bsrc_media_anchor, BSRC_MEDIA_ANCHOR_BASE, BSRC_MEDIA_ANCHOR_END, BSRC_MEDIA_REF,
+        };
+        let toks = self.fact_tokens(dense_id);
+        let bsrc_span = self.fact_span(dense_id);
+        let mut out = Vec::new();
+        for (idx, &t) in toks.iter().enumerate() {
+            if t == BSRC_MEDIA_REF || (BSRC_MEDIA_ANCHOR_BASE..=BSRC_MEDIA_ANCHOR_END).contains(&t) {
+                out.push(BsrcMediaAnchor {
+                    dense_id,
+                    token_offset: idx,
+                    anchor_token: t,
+                    media_index: decode_bsrc_media_anchor(t),
+                    bsrc_span,
+                });
+            }
+        }
+        out
+    }
+
+    /// Zero-copy resolution of a fact's raw media byte span from `bsrc` using `FactMetaV2`'s
+    /// 64-bit `.bsrc` offset.
+    pub fn resolve_media_span<'a>(&self, dense_id: u32, bsrc: &'a BsrcStore) -> Option<&'a [u8]> {
+        let span = self.fact_span(dense_id)?;
+        bsrc.raw_span(span)
+    }
+
+    /// Cross-modal Block-Max WAND & Query-by-Example search over interleaved text + upper `u24`
+    /// multimodal tokens (visual patches, Morton BBox, acoustic fingerprints, RVQ, voxels,
+    /// shapelets, and external VQ codes).
+    ///
+    /// - When `plane_filter` is `Some(plane)`, only query tokens belonging to `plane` are used.
+    /// - When `plane_filter` is `None`, framing/sentinel tokens (`0xF0_0000..=0xFF_FFFF`) are
+    ///   automatically stripped unless the query consists exclusively of framing tokens.
+    pub fn search_cross_modal_wand(
+        &self,
+        query_tokens: &[TokenId],
+        plane_filter: Option<crate::tokenizer::ModalityPlane>,
+        facet_filter: Option<u64>,
+        tombstone: Option<&Tombstone>,
+        top_k: usize,
+    ) -> (Vec<BpackHit>, SearchStats) {
+        use crate::tokenizer::ModalityPlane;
+        if query_tokens.is_empty() || top_k == 0 {
+            return (Vec::new(), SearchStats::default());
+        }
+        let filtered: Vec<TokenId> = match plane_filter {
+            Some(plane) => query_tokens
+                .iter()
+                .copied()
+                .filter(|&t| ModalityPlane::classify(t) == Some(plane))
+                .collect(),
+            None => {
+                let non_framing: Vec<TokenId> = query_tokens
+                    .iter()
+                    .copied()
+                    .filter(|&t| !ModalityPlane::is_framing_or_anchor(t) && !ModalityPlane::is_sentinel(t))
+                    .collect();
+                if non_framing.is_empty() {
+                    query_tokens.to_vec()
+                } else {
+                    non_framing
+                }
+            }
+        };
+        if filtered.is_empty() {
+            return (Vec::new(), SearchStats::default());
+        }
+        self.search_block_max_wand(&filtered, facet_filter, tombstone, top_k)
+    }
+
     /// Pack top hits within `budget_tokens`, promoting the highest-confidence hit(s)
     /// to their exact verbatim source excerpt from `bsrc` whenever the verbatim span
     /// fits within the remaining token budget (U3).

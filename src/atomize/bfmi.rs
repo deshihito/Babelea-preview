@@ -690,9 +690,76 @@ impl BfmiIndex {
         sa_sample_rate: u16,
         isa_sample_rate: u16,
     ) -> Vec<u8> {
+        Self::compile_bytes_inner(
+            source_text.as_bytes(),
+            Some(source_text),
+            fact_spans,
+            sa_sample_rate,
+            isa_sample_rate,
+        )
+    }
+
+    /// Compile an interleaved `u24` multimodal token stream (one slice per fact `dense_id`) into
+    /// `.bfmi` bytes using canonical 3-byte little-endian `u24` encoding separated by `[0xFF; 3]`
+    /// sentinels so [`Self::locate_u24_subsequence`] performs exact BWT backward search across
+    /// text and upper `u24` multimodal tokens.
+    pub fn compile_u24_token_blocks(fact_blocks: &[&[crate::fact::TokenId]]) -> Vec<u8> {
+        let total_tokens: usize = fact_blocks.iter().map(|b| b.len() + 1).sum();
+        let mut raw = Vec::with_capacity(total_tokens * 3);
+        let mut spans = Vec::with_capacity(fact_blocks.len());
+        for (idx, block) in fact_blocks.iter().enumerate() {
+            if idx > 0 {
+                raw.extend_from_slice(&[0xFF, 0xFF, 0xFF]);
+            }
+            let start = raw.len();
+            for &tok in *block {
+                let clamped = tok & 0x00FF_FFFF;
+                raw.push((clamped & 0xFF) as u8);
+                raw.push(((clamped >> 8) & 0xFF) as u8);
+                raw.push(((clamped >> 16) & 0xFF) as u8);
+            }
+            let end = raw.len();
+            spans.push((start, end));
+        }
+        Self::compile_bytes_with_rates(
+            &raw,
+            &spans,
+            DEFAULT_SA_SAMPLE_RATE,
+            DEFAULT_ISA_SAMPLE_RATE,
+        )
+    }
+
+    /// Compile a `.bfmi` BWT/FM-Index directly from a `.bpack`'s `u24` `TokenArena` so
+    /// [`Self::locate_u24_subsequence`] can execute exact multimodal subsequence search.
+    pub fn compile_from_bpack_u24_arena(bpack: &crate::bpack::Bpack) -> Vec<u8> {
+        let n = bpack.num_facts() as usize;
+        let mut owned: Vec<Vec<crate::fact::TokenId>> = Vec::with_capacity(n);
+        for d in 0..n {
+            owned.push(bpack.fact_tokens(d as u32));
+        }
+        let refs: Vec<&[crate::fact::TokenId]> = owned.iter().map(Vec::as_slice).collect();
+        Self::compile_u24_token_blocks(&refs)
+    }
+
+    /// Compile arbitrary raw bytes and `fact_spans` into `.bfmi` bytes with explicit SA/ISA sample rates.
+    pub fn compile_bytes_with_rates(
+        text_bytes: &[u8],
+        fact_spans: &[(usize, usize)],
+        sa_sample_rate: u16,
+        isa_sample_rate: u16,
+    ) -> Vec<u8> {
+        Self::compile_bytes_inner(text_bytes, None, fact_spans, sa_sample_rate, isa_sample_rate)
+    }
+
+    fn compile_bytes_inner(
+        text_bytes: &[u8],
+        utf8_source: Option<&str>,
+        fact_spans: &[(usize, usize)],
+        sa_sample_rate: u16,
+        isa_sample_rate: u16,
+    ) -> Vec<u8> {
         let sa_rate = sa_sample_rate.max(1) as usize;
         let isa_rate = isa_sample_rate.max(1) as usize;
-        let text_bytes = source_text.as_bytes();
         let n = text_bytes.len();
         let bwt_len = n + 1;
         let text_fnv1a = fnv1a(text_bytes);
@@ -775,11 +842,11 @@ impl BfmiIndex {
         // 4. Build monotone span boundary table sorted by (span_start, span_end, dense_id).
         let mut valid_spans: Vec<(u64, u64, u32)> = Vec::with_capacity(fact_spans.len());
         for (idx, &(s, e)) in fact_spans.iter().enumerate() {
-            if s < e
-                && e <= n
-                && source_text.is_char_boundary(s)
-                && source_text.is_char_boundary(e)
-            {
+            let boundaries_ok = match utf8_source {
+                Some(txt) => txt.is_char_boundary(s) && txt.is_char_boundary(e),
+                None => true,
+            };
+            if s < e && e <= n && boundaries_ok {
                 if let Ok(dense_id) = u32::try_from(idx) {
                     valid_spans.push((s as u64, e as u64, dense_id));
                 }
@@ -1477,6 +1544,48 @@ impl BfmiIndex {
         let mut seen = (cap > 32).then(|| HashSet::with_capacity(cap));
         for row in sp..ep {
             let pos = self.sa_at_row(row);
+            self.resolve_pos_to_dense_ids(pos, pat_bytes.len(), &mut dense_ids, seen.as_mut());
+            if dense_ids.len() >= max_hits {
+                dense_ids.truncate(max_hits);
+                break;
+            }
+        }
+        dense_ids
+    }
+
+    /// Locate up to `max_hits` distinct fact `dense_id`s containing the exact `u24` token
+    /// subsequence `pattern` (text BPE, visual patches, Morton BBox, acoustic/RVQ, or mixed)
+    /// via BWT backward search with strict 3-byte token-boundary alignment.
+    pub fn locate_u24_subsequence(
+        &self,
+        pattern: &[crate::fact::TokenId],
+        max_hits: usize,
+    ) -> Vec<u32> {
+        if pattern.is_empty() || max_hits == 0 || self.header.num_spans == 0 {
+            return Vec::new();
+        }
+        let mut pat_bytes = Vec::with_capacity(pattern.len() * 3);
+        for &tok in pattern {
+            if tok > 0x00FF_FFFF {
+                return Vec::new();
+            }
+            pat_bytes.push((tok & 0xFF) as u8);
+            pat_bytes.push(((tok >> 8) & 0xFF) as u8);
+            pat_bytes.push(((tok >> 16) & 0xFF) as u8);
+        }
+        let (sp, ep) = self.search_interval(&pat_bytes);
+        if sp >= ep {
+            return Vec::new();
+        }
+        let cap = max_hits.min(self.header.num_spans as usize);
+        let mut dense_ids = Vec::with_capacity(cap.min(ep - sp));
+        let mut seen = (cap > 32).then(|| HashSet::with_capacity(cap));
+        for row in sp..ep {
+            let pos = self.sa_at_row(row);
+            // Strict 3-byte alignment prevents false cross-token-boundary matches.
+            if pos % 3 != 0 {
+                continue;
+            }
             self.resolve_pos_to_dense_ids(pos, pat_bytes.len(), &mut dense_ids, seen.as_mut());
             if dense_ids.len() >= max_hits {
                 dense_ids.truncate(max_hits);

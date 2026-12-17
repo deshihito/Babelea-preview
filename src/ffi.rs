@@ -17,8 +17,9 @@ use crate::serialize::dfa_mask::{
     VOCAB_200K_SIZE, VOCAB_200K_WORDS,
 };
 use crate::serialize::draft_tree::{
-    build_continuation_draft_tree_into, ContinuationDraftTree, DraftTreeArena, DraftTreeConfig,
-    MAX_TREE_NODES,
+    build_continuation_draft_tree_into, build_projected_continuation_draft_tree_into,
+    ContinuationDraftTree, DraftTreeArena, DraftTreeConfig, ModalityProjectionRule,
+    ModalityVocabProjection, MAX_PROJECTION_RULES, MAX_TREE_NODES,
 };
 use crate::tokenizer::O200kTokenizer;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -41,6 +42,11 @@ pub const BABELEA_ERR_INVALID_UTF8: i32 = -5;
 pub const BABELEA_ERR_CAPACITY_EXCEEDED: i32 = -6;
 /// An unexpected panic was caught at the FFI boundary.
 pub const BABELEA_ERR_INTERNAL_PANIC: i32 = -7;
+/// A token ID was unmapped by the active [`BabeleaProjectionHandle`] (fail-closed).
+pub const BABELEA_ERR_UNMAPPED_TOKEN: i32 = -8;
+
+/// Maximum number of contiguous modality projection rules per [`BabeleaProjectionHandle`].
+pub const BABELEA_MAX_PROJECTION_RULES: usize = MAX_PROJECTION_RULES;
 
 /// Number of `u64` words in a 200k vocabulary bitmask (`3125`).
 pub const BABELEA_VOCAB_200K_WORDS: usize = VOCAB_200K_WORDS;
@@ -510,4 +516,252 @@ pub unsafe extern "C" fn babelea_dfa_vocab_mask(
         BABELEA_OK
     }))
     .unwrap_or(BABELEA_ERR_INTERNAL_PANIC)
+}
+
+
+/// C-ABI contiguous range mapping rule between Babelea `u24` modality IDs and native
+/// multimodal decoder VQ token IDs.
+pub type BabeleaProjectionRule = ModalityProjectionRule;
+
+/// Opaque FFI handle owning a [`ModalityVocabProjection`] for `< 10µs` multimodal
+/// speculative continuation draft tree projection.
+pub struct BabeleaProjectionHandle {
+    projection: ModalityVocabProjection,
+}
+
+impl BabeleaProjectionHandle {
+    /// Borrow the inner [`ModalityVocabProjection`].
+    pub fn projection(&self) -> &ModalityVocabProjection {
+        &self.projection
+    }
+}
+
+/// Allocate a [`BabeleaProjectionHandle`] with identity text passthrough `< text_passthrough_limit`
+/// and `rules_len` (`0..=16`) validated non-overlapping [`BabeleaProjectionRule`] entries.
+///
+/// Fails closed and returns null if `rules_len > BABELEA_MAX_PROJECTION_RULES`, `rules` is null
+/// when `rules_len > 0`, or any rule is invalid or overlapping.
+///
+/// # Safety
+/// - When `rules_len > 0`, `rules` must be non-null and point to `rules_len` initialized
+///   [`BabeleaProjectionRule`] structs.
+#[no_mangle]
+pub unsafe extern "C" fn babelea_projection_handle_new(
+    text_passthrough_limit: u32,
+    rules: *const BabeleaProjectionRule,
+    rules_len: usize,
+) -> *mut BabeleaProjectionHandle {
+    if rules_len > MAX_PROJECTION_RULES {
+        return std::ptr::null_mut();
+    }
+    if rules_len > 0 && rules.is_null() {
+        return std::ptr::null_mut();
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut proj = ModalityVocabProjection::new(text_passthrough_limit);
+        if rules_len > 0 {
+            // SAFETY: Non-null pointer and bounded `rules_len <= MAX_PROJECTION_RULES` verified above.
+            let slice = unsafe { slice::from_raw_parts(rules, rules_len) };
+            for &r in slice {
+                if !proj.add_rule(r) {
+                    return std::ptr::null_mut();
+                }
+            }
+        }
+        Box::into_raw(Box::new(BabeleaProjectionHandle { projection: proj }))
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Free a [`BabeleaProjectionHandle`] previously returned by [`babelea_projection_handle_new`].
+///
+/// # Safety
+/// `handle` must be null or a valid, non-freed pointer returned by
+/// [`babelea_projection_handle_new`].
+#[no_mangle]
+pub unsafe extern "C" fn babelea_projection_handle_free(handle: *mut BabeleaProjectionHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees `handle` came from `Box::into_raw` and is uniquely owned.
+        drop(unsafe { Box::from_raw(handle) });
+    }));
+}
+
+/// Project one Babelea `u24` token ID to a native multimodal decoder token ID in O(1).
+///
+/// Returns [`BABELEA_OK`] on success or [`BABELEA_ERR_UNMAPPED_TOKEN`] if unmapped.
+///
+/// # Safety
+/// - `handle` must be null or a valid pointer to a [`BabeleaProjectionHandle`].
+/// - `out_decoder_token` must be null or a valid writable pointer to `u32`.
+#[no_mangle]
+pub unsafe extern "C" fn babelea_projection_to_decoder(
+    handle: *const BabeleaProjectionHandle,
+    babelea_token: u32,
+    out_decoder_token: *mut u32,
+) -> i32 {
+    if handle.is_null() || out_decoder_token.is_null() {
+        return BABELEA_ERR_NULL_PTR;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = unsafe { &*handle };
+        match h.projection.to_decoder(babelea_token) {
+            Some(tok) => {
+                unsafe {
+                    *out_decoder_token = tok;
+                }
+                BABELEA_OK
+            }
+            None => BABELEA_ERR_UNMAPPED_TOKEN,
+        }
+    }))
+    .unwrap_or(BABELEA_ERR_INTERNAL_PANIC)
+}
+
+/// Inverse-project one native multimodal decoder token ID to a Babelea `u24` token ID in O(1).
+///
+/// Returns [`BABELEA_OK`] on success or [`BABELEA_ERR_UNMAPPED_TOKEN`] if unmapped.
+///
+/// # Safety
+/// - `handle` must be null or a valid pointer to a [`BabeleaProjectionHandle`].
+/// - `out_babelea_token` must be null or a valid writable pointer to `u32`.
+#[no_mangle]
+pub unsafe extern "C" fn babelea_projection_from_decoder(
+    handle: *const BabeleaProjectionHandle,
+    decoder_token: u32,
+    out_babelea_token: *mut u32,
+) -> i32 {
+    if handle.is_null() || out_babelea_token.is_null() {
+        return BABELEA_ERR_NULL_PTR;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = unsafe { &*handle };
+        match h.projection.from_decoder(decoder_token) {
+            Some(tok) => {
+                unsafe {
+                    *out_babelea_token = tok;
+                }
+                BABELEA_OK
+            }
+            None => BABELEA_ERR_UNMAPPED_TOKEN,
+        }
+    }))
+    .unwrap_or(BABELEA_ERR_INTERNAL_PANIC)
+}
+
+/// Propose a projected multimodal speculative continuation draft tree directly into a
+/// caller-owned fixed buffer with zero heap allocations (`< 10µs`).
+///
+/// Incoming `decoder_prefix_tokens` are inverse-projected via `projection`, matched against
+/// `handle`'s `u24` arena, and projected back to native decoder token IDs (pruning unmapped
+/// subtrees fail-closed).
+///
+/// # Safety
+/// - `handle` must be null or a valid [`BabeleaDraftHandle`].
+/// - `projection` must be null or a valid [`BabeleaProjectionHandle`].
+/// - `decoder_prefix_tokens` must be null or point to `prefix_len` initialized `u32` values.
+/// - `cfg` must be null or point to a valid [`BabeleaDraftConfig`].
+/// - `out_nodes` must be null or point to writable storage for `out_capacity` [`BabeleaDraftNode`]s.
+/// - `out_written` must be null or point to a valid writable `usize`.
+#[no_mangle]
+pub unsafe extern "C" fn babelea_draft_propose_projected(
+    handle: *const BabeleaDraftHandle,
+    projection: *const BabeleaProjectionHandle,
+    decoder_prefix_tokens: *const u32,
+    prefix_len: usize,
+    cfg: *const BabeleaDraftConfig,
+    out_nodes: *mut BabeleaDraftNode,
+    out_capacity: usize,
+    out_written: *mut usize,
+) -> i32 {
+    if out_written.is_null() {
+        return BABELEA_ERR_NULL_PTR;
+    }
+    unsafe {
+        *out_written = 0;
+    }
+    if handle.is_null()
+        || projection.is_null()
+        || decoder_prefix_tokens.is_null()
+        || out_nodes.is_null()
+    {
+        return BABELEA_ERR_NULL_PTR;
+    }
+    if prefix_len == 0
+        || out_capacity == 0
+        || exceeds_max_slice_len::<u32>(prefix_len)
+        || exceeds_max_slice_len::<BabeleaDraftNode>(out_capacity)
+    {
+        return BABELEA_ERR_INVALID_LEN;
+    }
+
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = unsafe { &*handle };
+        let p = unsafe { &*projection };
+        let prefix = unsafe { slice::from_raw_parts(decoder_prefix_tokens, prefix_len) };
+        let rust_cfg = if cfg.is_null() {
+            DraftTreeConfig::default()
+        } else {
+            DraftTreeConfig::from(unsafe { *cfg })
+        };
+
+        let mut tree = ContinuationDraftTree::empty();
+        build_projected_continuation_draft_tree_into(
+            &h.arena,
+            prefix,
+            &p.projection,
+            &rust_cfg,
+            &mut tree,
+        );
+
+        let count = tree.len();
+        if count > out_capacity {
+            return BABELEA_ERR_BUFFER_TOO_SMALL;
+        }
+
+        for (i, src) in tree.nodes().iter().enumerate() {
+            let node = BabeleaDraftNode {
+                token: src.token,
+                parent: src.parent,
+                depth: src.depth,
+                reserved: 0,
+                support_count: src.support_count,
+                source_fact_ord: src.source_fact_ord,
+            };
+            unsafe {
+                out_nodes.add(i).write_unaligned(node);
+            }
+        }
+        unsafe {
+            *out_written = count;
+        }
+        BABELEA_OK
+    }))
+    .unwrap_or(BABELEA_ERR_INTERNAL_PANIC)
+}
+
+/// Build a [`BabeleaDfaHandle`] with an explicit `decoder_vocab_size` ceiling (e.g., `200_019`
+/// for `o200k_base` or `100_277` for `cl100k_base`), enforcing fail-closed suppression for any
+/// token ID `>= decoder_vocab_size` (including upper `u24` multimodal tokens).
+///
+/// # Safety
+/// Same safety contract as [`babelea_dfa_handle_new`].
+#[no_mangle]
+pub unsafe extern "C" fn babelea_dfa_handle_new_bounded(
+    spans: *const BabeleaSpanInput,
+    spans_len: usize,
+    decoder_vocab_size: usize,
+) -> *mut BabeleaDfaHandle {
+    let raw = unsafe { babelea_dfa_handle_new(spans, spans_len) };
+    if raw.is_null() {
+        return std::ptr::null_mut();
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut boxed = unsafe { Box::from_raw(raw) };
+        boxed.dfa = boxed.dfa.with_decoder_vocab_size(decoder_vocab_size);
+        Box::into_raw(boxed)
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
