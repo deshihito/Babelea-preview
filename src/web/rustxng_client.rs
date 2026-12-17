@@ -284,6 +284,11 @@ fn parse_and_validate_endpoint(
         return Err(RustXngError::NonLoopbackForbidden { host });
     }
 
+    if has_parent_segment(raw_path) {
+        return Err(RustXngError::InvalidBaseUrl(
+            "base URL path must not contain '..'".to_string(),
+        ));
+    }
     let base_path = raw_path.trim_end_matches('/').to_string();
 
     Ok(ParsedEndpoint {
@@ -292,6 +297,42 @@ fn parse_and_validate_endpoint(
         is_ipv6_literal,
         base_path,
     })
+}
+
+/// Whether `path` has a `..` segment, with the dots and separators plain or percent-encoded.
+fn has_parent_segment(path: &str) -> bool {
+    path.to_ascii_lowercase()
+        .replace("%2e", ".")
+        .replace("%2f", "/")
+        .replace("%5c", "/")
+        .split(['/', '\\'])
+        .any(|segment| segment == "..")
+}
+
+#[cfg(test)]
+mod base_path_tests {
+    use super::parse_and_validate_endpoint;
+
+    #[test]
+    fn parent_segments_are_rejected_in_every_spelling() {
+        for path in [
+            "/api/../admin",
+            "/..",
+            "/api/%2e%2E/admin",
+            "/api/.%2e",
+            "/api%2f..%2Fadmin",
+            "/api\\..\\admin",
+            "/api%5c%2e%2e%5cadmin",
+        ] {
+            let url = format!("http://127.0.0.1:8080{path}");
+            assert!(parse_and_validate_endpoint(&url, false).is_err(), "{url}");
+        }
+        for path in ["", "/api", "/v1..2/search", "/a%20b/"] {
+            let url = format!("http://127.0.0.1:8080{path}");
+            let endpoint = parse_and_validate_endpoint(&url, false).unwrap();
+            assert_eq!(endpoint.base_path, path.trim_end_matches('/'));
+        }
+    }
 }
 
 fn is_allowed_loopback_host(host: &str) -> bool {
