@@ -377,7 +377,9 @@ fn skip_raw_text_element(bytes: &[u8], mut pos: usize, tag_lower: &[u8]) -> usiz
             && bytes[pos + 2..pos + 2 + tlen].eq_ignore_ascii_case(tag_lower)
         {
             let after = pos + 2 + tlen;
-            if after < len && (bytes[after] == b'>' || bytes[after].is_ascii_whitespace()) {
+            if after < len
+                && (matches!(bytes[after], b'>' | b'/') || bytes[after].is_ascii_whitespace())
+            {
                 return scan_tag_end(bytes, after);
             }
         }
@@ -1383,6 +1385,19 @@ fn extract_role_profile_and_entity_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_end_tag_with_slash_does_not_swallow_the_body() {
+        for close in ["</script/>", "</script/ >", "</SCRIPT/x>"] {
+            assert_eq!(
+                extract_clean_body_from_html(&format!(
+                    "<p>Before the script.</p><script>var a;{close}<p>After the script.</p>"
+                )),
+                "Before the script.\nAfter the script.",
+                "{close}"
+            );
+        }
+    }
 
     #[test]
     fn html_extractor_strips_scripts_nav_comments_entities_and_boilerplate() {
