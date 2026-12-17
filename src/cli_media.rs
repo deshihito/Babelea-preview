@@ -6,13 +6,13 @@
 //! pure-integer `u24` multimodal tokenizers (`encode_rgb_image_patches`,
 //! `encode_pcm_stream`, and `pack_external_vq`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::atomize::bfmi::BfmiIndex;
-use crate::bpack::{write_bpack, Bpack, BsrcStore, BuildOptions};
+use crate::bpack::{write_atomic_bytes, write_bpack, Bpack, BsrcStore, BuildOptions};
 use crate::fact::{fact_id_for, Day, Fact, FactId, FactKind, SourceRef, TokenBlock, TokenId};
 use crate::index::Index;
 use crate::serve::bproof::{
@@ -21,7 +21,9 @@ use crate::serve::bproof::{
 };
 use crate::serve::JsonVal;
 use crate::store::Store;
-use crate::tokenizer::acoustic_rvq::encode_pcm_stream;
+use crate::tokenizer::acoustic_rvq::{
+    decode_acoustic_fingerprint, encode_pcm_stream, pack_acoustic_fingerprint, AcousticFingerprint,
+};
 use crate::tokenizer::multimodal::{
     encode_bsrc_media_anchor, encode_rgb_image_patches, pack_external_vq, ModalityPlane,
     BSRC_MEDIA_REF, EXTERNAL_VQ_END, EXT_VQ_END, EXT_VQ_START, MULTIMODAL_PLANE_START,
@@ -554,8 +556,18 @@ pub fn parse_ingest_media_args(args: &[String]) -> Result<IngestMediaArgs, CliMe
                         "missing value for flag '--caption'".to_string(),
                     ));
                 };
+                if val.starts_with('-') {
+                    return Err(CliMediaError::Usage(format!(
+                        "invalid value '{val}' for flag '--caption' (use --caption={val} for captions starting with '-')"
+                    )));
+                }
                 caption = Some(val.clone());
                 i += 2;
+            }
+            arg if arg.starts_with("--caption=") => {
+                let val = &arg["--caption=".len()..];
+                caption = Some(val.to_string());
+                i += 1;
             }
             "--modality" => {
                 let v = require_flag_val(args, i, "--modality")?;
@@ -765,30 +777,192 @@ fn parse_vq_tokens_text(text: &str) -> Result<Vec<TokenId>, CliMediaError> {
     Ok(out)
 }
 
-/// Extract raw s16le PCM payload, stripping a standard RIFF/WAVE header if present.
-fn extract_pcm_payload(bytes: &[u8]) -> Result<&[u8], CliMediaError> {
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        let mut off = 12usize;
-        while off + 8 <= bytes.len() {
-            let chunk_id = &bytes[off..off + 4];
-            let chunk_len = u32::from_le_bytes([
-                bytes[off + 4],
-                bytes[off + 5],
-                bytes[off + 6],
-                bytes[off + 7],
-            ]) as usize;
-            let data_start = off + 8;
-            let data_end = data_start.saturating_add(chunk_len).min(bytes.len());
-            if chunk_id == b"data" {
-                return Ok(&bytes[data_start..data_end]);
-            }
-            off = data_start.saturating_add(chunk_len + (chunk_len & 1));
+/// Parsed RIFF/WAVE `fmt ` chunk metadata.
+#[derive(Clone, Copy, Debug)]
+struct WavFmt {
+    audio_format: u16,
+    num_channels: u16,
+    block_align: u16,
+    bits_per_sample: u16,
+}
+
+/// Parse a RIFF/WAVE container (validating `fmt ` and `data` chunks and declared byte lengths)
+/// and convert 8/16/24-bit PCM or 32-bit IEEE float frames to mono `i16` samples.
+fn decode_wav_to_mono_i16(bytes: &[u8]) -> Result<Vec<i16>, CliMediaError> {
+    let mut fmt: Option<WavFmt> = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    let mut off = 12usize;
+    while off < bytes.len() {
+        if off + 8 > bytes.len() {
+            return Err(CliMediaError::InvalidInput(format!(
+                "truncated RIFF/WAVE chunk header at byte offset {off}"
+            )));
         }
+        let chunk_id = &bytes[off..off + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]) as usize;
+        let data_start = off + 8;
+        let data_end = data_start.checked_add(chunk_len).ok_or_else(|| {
+            CliMediaError::InvalidInput("RIFF/WAVE chunk length overflow".to_string())
+        })?;
+        if data_end > bytes.len() {
+            return Err(CliMediaError::InvalidInput(format!(
+                "truncated RIFF/WAVE chunk: declared {chunk_len} bytes, only {} bytes remaining",
+                bytes.len() - data_start
+            )));
+        }
+        let chunk_data = &bytes[data_start..data_end];
+        if chunk_id == b"fmt " {
+            if chunk_len < 16 {
+                return Err(CliMediaError::InvalidInput(format!(
+                    "RIFF/WAVE 'fmt ' chunk too short ({chunk_len} bytes, expected >= 16)"
+                )));
+            }
+            let audio_format = u16::from_le_bytes([chunk_data[0], chunk_data[1]]);
+            let num_channels = u16::from_le_bytes([chunk_data[2], chunk_data[3]]);
+            let sample_rate = u32::from_le_bytes([
+                chunk_data[4],
+                chunk_data[5],
+                chunk_data[6],
+                chunk_data[7],
+            ]);
+            let byte_rate = u32::from_le_bytes([
+                chunk_data[8],
+                chunk_data[9],
+                chunk_data[10],
+                chunk_data[11],
+            ]);
+            let block_align = u16::from_le_bytes([chunk_data[12], chunk_data[13]]);
+            let bits_per_sample = u16::from_le_bytes([chunk_data[14], chunk_data[15]]);
+
+            if num_channels == 0 {
+                return Err(CliMediaError::InvalidInput(
+                    "RIFF/WAVE 'fmt ' chunk has 0 channels".to_string(),
+                ));
+            }
+            if sample_rate == 0 {
+                return Err(CliMediaError::InvalidInput(
+                    "RIFF/WAVE 'fmt ' chunk has 0 sample rate".to_string(),
+                ));
+            }
+            let supported = (audio_format == 1 && matches!(bits_per_sample, 8 | 16 | 24))
+                || (audio_format == 3 && bits_per_sample == 32);
+            if !supported {
+                return Err(CliMediaError::InvalidInput(format!(
+                    "unsupported RIFF/WAVE format: audio_format={audio_format}, bits_per_sample={bits_per_sample} (supported: 8/16/24-bit PCM and 32-bit IEEE float)"
+                )));
+            }
+            let bytes_per_sample = (bits_per_sample / 8) as usize;
+            let expected_block_align = (num_channels as usize)
+                .checked_mul(bytes_per_sample)
+                .ok_or_else(|| {
+                    CliMediaError::InvalidInput("RIFF/WAVE block_align overflow".to_string())
+                })?;
+            if block_align as usize != expected_block_align {
+                return Err(CliMediaError::InvalidInput(format!(
+                    "RIFF/WAVE block_align ({block_align}) does not match channels*bytes_per_sample ({expected_block_align})"
+                )));
+            }
+            let expected_byte_rate = (sample_rate as u64) * (block_align as u64);
+            if byte_rate as u64 != expected_byte_rate {
+                return Err(CliMediaError::InvalidInput(format!(
+                    "RIFF/WAVE byte_rate ({byte_rate}) does not match sample_rate*block_align ({expected_byte_rate})"
+                )));
+            }
+            fmt = Some(WavFmt {
+                audio_format,
+                num_channels,
+                block_align,
+                bits_per_sample,
+            });
+        } else if chunk_id == b"data" {
+            data_slice = Some(chunk_data);
+        }
+
+        let pad = chunk_len & 1;
+        off = data_end.saturating_add(pad);
+        if off > bytes.len() {
+            break;
+        }
+    }
+
+    let Some(fmt) = fmt else {
+        return Err(CliMediaError::InvalidInput(
+            "RIFF/WAVE file missing 'fmt ' chunk".to_string(),
+        ));
+    };
+    let Some(data) = data_slice else {
         return Err(CliMediaError::InvalidInput(
             "RIFF/WAVE file missing 'data' chunk".to_string(),
         ));
+    };
+    let frame_bytes = fmt.block_align as usize;
+    if data.is_empty() || data.len() % frame_bytes != 0 {
+        return Err(CliMediaError::InvalidInput(format!(
+            "RIFF/WAVE 'data' chunk ({} bytes) must be a non-empty multiple of block_align ({frame_bytes})",
+            data.len()
+        )));
     }
-    Ok(bytes)
+
+    let bps = (fmt.bits_per_sample / 8) as usize;
+    let channels = fmt.num_channels as usize;
+    let num_frames = data.len() / frame_bytes;
+    let mut samples = Vec::with_capacity(num_frames);
+
+    for frame in data.chunks_exact(frame_bytes) {
+        let mut acc: i64 = 0;
+        for ch in 0..channels {
+            let s_bytes = &frame[ch * bps..(ch + 1) * bps];
+            let s_i32: i32 = match (fmt.audio_format, fmt.bits_per_sample) {
+                (1, 8) => ((s_bytes[0] as i32) - 128) << 8,
+                (1, 16) => i16::from_le_bytes([s_bytes[0], s_bytes[1]]) as i32,
+                (1, 24) => i16::from_le_bytes([s_bytes[1], s_bytes[2]]) as i32,
+                (3, 32) => {
+                    let f = f32::from_le_bytes([s_bytes[0], s_bytes[1], s_bytes[2], s_bytes[3]]);
+                    if !f.is_finite() {
+                        return Err(CliMediaError::InvalidInput(
+                            "RIFF/WAVE 32-bit IEEE float sample is non-finite".to_string(),
+                        ));
+                    }
+                    let clamped = f.clamp(-1.0, 1.0);
+                    if clamped <= -1.0 {
+                        i16::MIN as i32
+                    } else {
+                        (clamped * 32767.0).round() as i32
+                    }
+                }
+                _ => unreachable!("validated above"),
+            };
+            acc += s_i32 as i64;
+        }
+        let mono = (acc / (channels as i64)).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+        samples.push(mono);
+    }
+
+    Ok(samples)
+}
+
+/// Decode either a RIFF/WAVE container or raw headerless little-endian `s16le` PCM into mono `i16` samples.
+fn decode_pcm_samples(bytes: &[u8]) -> Result<Vec<i16>, CliMediaError> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return decode_wav_to_mono_i16(bytes);
+    }
+    if bytes.len() < 2 || bytes.len() % 2 != 0 {
+        return Err(CliMediaError::InvalidInput(format!(
+            "raw s16le PCM payload must be a non-empty even byte count, got {} bytes",
+            bytes.len()
+        )));
+    }
+    let mut samples = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    Ok(samples)
 }
 
 fn resolve_rgb_dimensions(
@@ -809,9 +983,9 @@ fn resolve_rgb_dimensions(
                 .ok_or_else(|| {
                     CliMediaError::InvalidInput("RGB24 dimensions overflow usize".to_string())
                 })?;
-            if byte_len < required {
+            if byte_len != required {
                 return Err(CliMediaError::InvalidInput(format!(
-                    "raw RGB24 payload ({byte_len} bytes) is smaller than {w}x{h}x3 ({required} bytes)"
+                    "raw RGB24 payload ({byte_len} bytes) does not match {w}x{h}x3 ({required} bytes)"
                 )));
             }
             Ok((w, h))
@@ -922,17 +1096,7 @@ pub fn encode_media_bytes(
             encode_rgb_image_patches(raw_bytes, w, h)
         }
         MediaModality::AudioPcm => {
-            let payload = extract_pcm_payload(raw_bytes)?;
-            if payload.len() < 2 || payload.len() % 2 != 0 {
-                return Err(CliMediaError::InvalidInput(format!(
-                    "raw s16le PCM payload must be a non-empty even byte count, got {} bytes",
-                    payload.len()
-                )));
-            }
-            let mut samples = Vec::with_capacity(payload.len() / 2);
-            for chunk in payload.chunks_exact(2) {
-                samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-            }
+            let samples = decode_pcm_samples(raw_bytes)?;
             encode_pcm_stream(&samples, DEFAULT_PCM_FRAME_LEN, DEFAULT_PCM_HOP_LEN)
         }
         MediaModality::VqTokens => {
@@ -977,6 +1141,87 @@ fn locate_sidecar(pack_path: &Path, ext: &str) -> Option<PathBuf> {
     None
 }
 
+/// Resolve a path for collision detection, canonicalizing existing targets (following symlinks)
+/// or canonicalizing the nearest existing ancestor directory when the output file does not exist yet.
+fn resolve_path_for_collision_check(path: &Path) -> Result<PathBuf, CliMediaError> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    // Handle a dangling symlink by resolving its link target relative to its parent directory.
+    if let Ok(link_target) = std::fs::read_link(path) {
+        let resolved_target = if link_target.is_absolute() {
+            link_target
+        } else if let Some(parent) = path.parent() {
+            parent.join(link_target)
+        } else {
+            link_target
+        };
+        if let Ok(canon) = std::fs::canonicalize(&resolved_target) {
+            return Ok(canon);
+        }
+        return resolve_nonexistent_path(&resolved_target);
+    }
+    resolve_nonexistent_path(path)
+}
+
+fn resolve_nonexistent_path(path: &Path) -> Result<PathBuf, CliMediaError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| CliMediaError::Io(format!("cannot determine current directory: {e}")))?
+            .join(path)
+    };
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor: &Path = abs.as_path();
+    loop {
+        if let Ok(canon_base) = std::fs::canonicalize(cursor) {
+            let mut resolved = canon_base;
+            for comp in suffix.into_iter().rev() {
+                resolved.push(comp);
+            }
+            return Ok(resolved);
+        }
+        match (cursor.file_name(), cursor.parent()) {
+            (Some(name), Some(parent)) => {
+                suffix.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => return Ok(abs),
+        }
+    }
+}
+
+/// Ensure no planned output path (`.bpack`, `.bsrc`, `.bproof`, `.bfmi`) collides with the input
+/// media file or with another planned output path.
+fn validate_ingest_output_paths(
+    input_path: &Path,
+    outputs: &[(&str, PathBuf)],
+) -> Result<(), CliMediaError> {
+    let resolved_input = resolve_path_for_collision_check(input_path)?;
+    let mut seen: Vec<(&str, PathBuf)> = Vec::with_capacity(outputs.len());
+    for (label, out_path) in outputs {
+        let resolved_out = resolve_path_for_collision_check(out_path)?;
+        if resolved_out == resolved_input {
+            return Err(CliMediaError::InvalidInput(format!(
+                "refusing to overwrite input media '{}': {label} output path '{}' resolves to the same file",
+                input_path.display(),
+                out_path.display()
+            )));
+        }
+        for (prev_label, prev_resolved) in &seen {
+            if &resolved_out == prev_resolved {
+                return Err(CliMediaError::InvalidInput(format!(
+                    "output path collision between {prev_label} and {label} ('{}')",
+                    out_path.display()
+                )));
+            }
+        }
+        seen.push((label, resolved_out));
+    }
+    Ok(())
+}
+
 /// Execute `babelea ingest-media` and return a structured [`IngestMediaReport`].
 pub fn run_ingest_media<T: Tokenizer>(
     tok: &T,
@@ -988,6 +1233,17 @@ pub fn run_ingest_media<T: Tokenizer>(
             args.input_path.display()
         ))
     })?;
+
+    let will_emit_bproof =
+        args.store_raw_bsrc && !raw_bytes.is_empty() && raw_bytes.len() <= u16::MAX as usize;
+    let mut planned_outputs: Vec<(&str, PathBuf)> = vec![(".bpack", args.pack_path.clone())];
+    if args.store_raw_bsrc {
+        planned_outputs.push((".bsrc", sidecar_bsrc_path(&args.pack_path)));
+    }
+    if will_emit_bproof {
+        planned_outputs.push((".bproof", sidecar_bproof_path(&args.pack_path)));
+    }
+    validate_ingest_output_paths(&args.input_path, &planned_outputs)?;
 
     let (resolved_modality, media_tokens) = encode_media_bytes(
         &raw_bytes,
@@ -1122,7 +1378,7 @@ pub fn run_ingest_media<T: Tokenizer>(
                 CliMediaError::ProofFailed(format!("failed to issue .bproof certificate: {e:?}"))
             })?;
             let bp_path = sidecar_bproof_path(&args.pack_path);
-            std::fs::write(&bp_path, cert.to_bytes()).map_err(|e| {
+            write_atomic_bytes(&bp_path, &cert.to_bytes()).map_err(|e| {
                 CliMediaError::Io(format!(
                     "cannot write .bproof sidecar '{}': {e}",
                     bp_path.display()
@@ -1153,7 +1409,10 @@ pub fn run_ingest_media<T: Tokenizer>(
     })
 }
 
-fn verify_pack_bproof(pack_path: &Path, pack: &Bpack) -> Result<QueryMediaProofSummary, CliMediaError> {
+fn verify_pack_bproof(
+    pack_path: &Path,
+    pack: &Bpack,
+) -> Result<(QueryMediaProofSummary, BTreeSet<FactId>), CliMediaError> {
     let Some(proof_path) = locate_sidecar(pack_path, "bproof") else {
         return Err(CliMediaError::ProofFailed(format!(
             "cannot verify proof: no .bproof sidecar found alongside '{}'",
@@ -1180,6 +1439,12 @@ fn verify_pack_bproof(pack_path: &Path, pack: &Bpack) -> Result<QueryMediaProofS
         ))
     })?;
 
+    if cert.spans.is_empty() {
+        return Err(CliMediaError::ProofFailed(
+            "bproof certificate contains no provenance spans".to_string(),
+        ));
+    }
+
     let bsrc = BsrcStore::open(&bsrc_path).map_err(|e| {
         CliMediaError::ProofFailed(format!(
             "corrupt or unreadable .bsrc '{}': {e}",
@@ -1189,6 +1454,7 @@ fn verify_pack_bproof(pack_path: &Path, pack: &Bpack) -> Result<QueryMediaProofS
 
     let mut revoked_fact_ids = Vec::new();
     let mut expected_fact_spans = Vec::new();
+    let mut attested_fact_ids = BTreeSet::new();
     for sp in &cert.spans {
         let Some(dense_id) = pack.find_dense_id(sp.fact_id) else {
             revoked_fact_ids.push(sp.fact_id);
@@ -1201,14 +1467,27 @@ fn verify_pack_bproof(pack_path: &Path, pack: &Bpack) -> Result<QueryMediaProofS
             revoked_fact_ids.push(sp.fact_id);
             continue;
         }
-        if let Some((start, end)) = pack.fact_span(dense_id) {
-            let len = end.saturating_sub(start);
-            expected_fact_spans.push((
-                sp.fact_id,
-                u32::try_from(start).unwrap_or(u32::MAX),
-                u16::try_from(len).unwrap_or(u16::MAX),
-            ));
-        }
+        let Some((start, end)) = pack.fact_span(dense_id) else {
+            return Err(CliMediaError::ProofFailed(format!(
+                "bproof span verification failed: fact {} lacks a source provenance span in .bpack",
+                sp.fact_id
+            )));
+        };
+        let len = end.saturating_sub(start);
+        let start_u32 = u32::try_from(start).map_err(|_| {
+            CliMediaError::ProofFailed(format!(
+                "bproof span start {start} for fact {} exceeds u32 range",
+                sp.fact_id
+            ))
+        })?;
+        let len_u16 = u16::try_from(len).map_err(|_| {
+            CliMediaError::ProofFailed(format!(
+                "bproof span length {len} for fact {} exceeds u16 range",
+                sp.fact_id
+            ))
+        })?;
+        expected_fact_spans.push((sp.fact_id, start_u32, len_u16));
+        attested_fact_ids.insert(sp.fact_id);
     }
     if !revoked_fact_ids.is_empty() {
         expected_fact_spans.clear();
@@ -1228,12 +1507,15 @@ fn verify_pack_bproof(pack_path: &Path, pack: &Bpack) -> Result<QueryMediaProofS
         )));
     }
 
-    Ok(QueryMediaProofSummary {
-        valid: true,
-        verified_spans: report.verified_spans,
-        merkle_root: hex_encode_32(&cert.header.bsrc_merkle_root),
-        elapsed_us: report.elapsed_us(),
-    })
+    Ok((
+        QueryMediaProofSummary {
+            valid: true,
+            verified_spans: report.verified_spans,
+            merkle_root: hex_encode_32(&cert.header.bsrc_merkle_root),
+            elapsed_us: report.elapsed_us(),
+        },
+        attested_fact_ids,
+    ))
 }
 
 /// Execute `babelea query-media` and return a structured [`QueryMediaReport`].
@@ -1259,10 +1541,11 @@ pub fn run_query_media(args: &QueryMediaArgs) -> Result<QueryMediaReport, CliMed
         ))
     })?;
 
-    let proof = if args.verify_proof {
-        Some(verify_pack_bproof(&args.pack_path, &pack)?)
+    let (proof, attested_fact_ids) = if args.verify_proof {
+        let (summary, attested) = verify_pack_bproof(&args.pack_path, &pack)?;
+        (Some(summary), Some(attested))
     } else {
-        None
+        (None, None)
     };
 
     let hits: Vec<QueryMediaHit> = match args.mode {
@@ -1327,7 +1610,38 @@ pub fn run_query_media(args: &QueryMediaArgs) -> Result<QueryMediaReport, CliMed
             } else {
                 slice
             };
-            let dense_ids = bfmi.locate_u24_subsequence(pattern, args.top_k);
+            let mut dense_ids = bfmi.locate_u24_subsequence(pattern, args.top_k);
+            // For sliced PCM audio clips, `encode_pcm_stream` computes frame 0's 5-bit `onset_q`
+            // without a preceding frame (`prev_log_energy_q = None`), whereas the same frame inside
+            // a longer ingested stream used the previous frame's energy. When an exact full-sequence
+            // lookup finds no hits, probe the remaining 31 boundary `onset_q` values for frame 0
+            // while keeping exact subsequence verification across the entire clip.
+            if dense_ids.is_empty()
+                && resolved_modality == MediaModality::AudioPcm
+                && !pattern.is_empty()
+            {
+                if let Some(fp0) = decode_acoustic_fingerprint(pattern[0]) {
+                    let mut cand = pattern.to_vec();
+                    let mut seen = BTreeSet::new();
+                    for onset_q in 0u8..=31 {
+                        if onset_q == fp0.onset_q {
+                            continue;
+                        }
+                        cand[0] = pack_acoustic_fingerprint(AcousticFingerprint { onset_q, ..fp0 });
+                        for did in bfmi.locate_u24_subsequence(&cand, args.top_k) {
+                            if seen.insert(did) {
+                                dense_ids.push(did);
+                                if dense_ids.len() >= args.top_k {
+                                    break;
+                                }
+                            }
+                        }
+                        if dense_ids.len() >= args.top_k {
+                            break;
+                        }
+                    }
+                }
+            }
             dense_ids
                 .into_iter()
                 .map(|dense_id| {
@@ -1354,6 +1668,23 @@ pub fn run_query_media(args: &QueryMediaArgs) -> Result<QueryMediaReport, CliMed
                 .collect()
         }
     };
+
+    if let Some(attested) = &attested_fact_ids {
+        for hit in &hits {
+            if hit.bsrc_span.is_none() {
+                return Err(CliMediaError::ProofFailed(format!(
+                    "bproof verification failed: matched fact {} lacks a source provenance span in .bpack",
+                    hit.fact_id
+                )));
+            }
+            if !attested.contains(&hit.fact_id) {
+                return Err(CliMediaError::ProofFailed(format!(
+                    "bproof verification failed: matched fact {} is not attested by .bproof certificate",
+                    hit.fact_id
+                )));
+            }
+        }
+    }
 
     Ok(QueryMediaReport {
         query_path: args.query_path.display().to_string(),

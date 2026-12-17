@@ -475,3 +475,417 @@ fn arg_parsers_fail_closed_on_malformed_flags() {
         Err(CliMediaError::Usage(_))
     ));
 }
+
+/// Build a valid RIFF/WAVE container with configurable format, channels, sample rate, and bit depth.
+fn build_wav(
+    audio_format: u16,
+    num_channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    data: &[u8],
+) -> Vec<u8> {
+    let block_align = num_channels * (bits_per_sample / 8);
+    let byte_rate = sample_rate * (block_align as u32);
+    let riff_size = 4u32 + (8 + 16) + (8 + data.len() as u32);
+    let mut buf = Vec::with_capacity(12 + 24 + 8 + data.len());
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    // fmt  chunk
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&audio_format.to_le_bytes());
+    buf.extend_from_slice(&num_channels.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+    // data chunk
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    buf.extend_from_slice(data);
+    buf
+}
+
+#[test]
+fn regression_140_1_rejects_input_overwrite_and_output_collisions() {
+    let dir = temp_test_dir("reg_140_1");
+    let tok = O200kTokenizer::new();
+    let rgb = make_rgb24_image(8, 8, 11);
+
+    // 1. Direct input == pack_path collision.
+    let img_path = dir.join("input.rgb");
+    std::fs::write(&img_path, &rgb).unwrap();
+    let args_same = IngestMediaArgs {
+        input_path: img_path.clone(),
+        pack_path: img_path.clone(),
+        caption: None,
+        modality: MediaModality::ImageRgb,
+        width: Some(8),
+        height: Some(8),
+        store_raw_bsrc: false,
+        as_json: false,
+    };
+    let err = run_ingest_media(&tok, &args_same).expect_err("must reject overwriting input");
+    assert!(matches!(err, CliMediaError::InvalidInput(_)));
+    assert_eq!(std::fs::read(&img_path).unwrap(), rgb, "input bytes must remain intact");
+
+    // 2. Sidecar .bsrc collides with input file (input is `clip.bsrc`, pack is `clip.bpack`).
+    let bsrc_named_input = dir.join("clip.bsrc");
+    std::fs::write(&bsrc_named_input, &rgb).unwrap();
+    let args_bsrc_collide = IngestMediaArgs {
+        input_path: bsrc_named_input.clone(),
+        pack_path: dir.join("clip.bpack"),
+        caption: None,
+        modality: MediaModality::ImageRgb,
+        width: Some(8),
+        height: Some(8),
+        store_raw_bsrc: true,
+        as_json: false,
+    };
+    let err = run_ingest_media(&tok, &args_bsrc_collide)
+        .expect_err("must reject .bsrc sidecar overwriting input");
+    assert!(matches!(err, CliMediaError::InvalidInput(_)));
+    assert_eq!(std::fs::read(&bsrc_named_input).unwrap(), rgb);
+
+    // 3. Output-to-output collision: --pack ends in `.bsrc` with --store-raw-bsrc.
+    let args_out_collide = IngestMediaArgs {
+        input_path: img_path.clone(),
+        pack_path: dir.join("out.bsrc"),
+        caption: None,
+        modality: MediaModality::ImageRgb,
+        width: Some(8),
+        height: Some(8),
+        store_raw_bsrc: true,
+        as_json: false,
+    };
+    let err = run_ingest_media(&tok, &args_out_collide)
+        .expect_err("must reject .bpack colliding with .bsrc sidecar");
+    assert!(matches!(err, CliMediaError::InvalidInput(_)));
+
+    // 4. Symlink to input file must also be caught.
+    #[cfg(unix)]
+    {
+        let link_path = dir.join("link_to_input.bpack");
+        std::os::unix::fs::symlink(&img_path, &link_path).unwrap();
+        let args_symlink = IngestMediaArgs {
+            input_path: img_path.clone(),
+            pack_path: link_path,
+            caption: None,
+            modality: MediaModality::ImageRgb,
+            width: Some(8),
+            height: Some(8),
+            store_raw_bsrc: false,
+            as_json: false,
+        };
+        let err = run_ingest_media(&tok, &args_symlink)
+            .expect_err("must reject overwriting input via symlink");
+        assert!(matches!(err, CliMediaError::InvalidInput(_)));
+        assert_eq!(std::fs::read(&img_path).unwrap(), rgb);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_140_2_wav_fmt_24bit_8bit_f32_and_strict_validation() {
+    // Reference mono i16 waveform (512 samples).
+    let raw_s16 = make_pcm_s16le(512, 16, 16_384);
+    let (_, ref_tokens) =
+        encode_media_bytes(&raw_s16, None, MediaModality::AudioPcm, None, None)
+            .expect("encode raw s16le");
+
+    // 1. 24-bit mono WAV encoding the exact same i16 samples shifted left by 8.
+    let mut data_24 = Vec::with_capacity(512 * 3);
+    for ch in raw_s16.chunks_exact(2) {
+        data_24.push(0u8); // LSB
+        data_24.push(ch[0]);
+        data_24.push(ch[1]);
+    }
+    let wav_24 = build_wav(1, 1, 16_000, 24, &data_24);
+    let (m24, toks_24) = encode_media_bytes(&wav_24, None, MediaModality::Auto, None, None)
+        .expect("decode 24-bit WAV");
+    assert_eq!(m24, MediaModality::AudioPcm);
+    assert_eq!(toks_24, ref_tokens, "24-bit WAV must decode identically to s16le");
+
+    // 2. 8-bit unsigned PCM WAV (samples 192 -> +16384, 64 -> -16384).
+    let mut data_8 = Vec::with_capacity(512);
+    for ch in raw_s16.chunks_exact(2) {
+        let s = i16::from_le_bytes([ch[0], ch[1]]);
+        let u = ((s >> 8) + 128) as u8;
+        data_8.push(u);
+    }
+    let wav_8 = build_wav(1, 1, 16_000, 8, &data_8);
+    let (_, toks_8) = encode_media_bytes(&wav_8, None, MediaModality::AudioPcm, None, None)
+        .expect("decode 8-bit WAV");
+    assert_eq!(toks_8, ref_tokens, "8-bit WAV must decode identically to s16le");
+
+    // 3. 32-bit IEEE float stereo WAV (identical L/R channels -> same mono downmix).
+    let mut data_f32_stereo = Vec::with_capacity(512 * 8);
+    for ch in raw_s16.chunks_exact(2) {
+        let s = i16::from_le_bytes([ch[0], ch[1]]);
+        let f = (s as f32) / 32767.0;
+        data_f32_stereo.extend_from_slice(&f.to_le_bytes());
+        data_f32_stereo.extend_from_slice(&f.to_le_bytes());
+    }
+    let wav_f32 = build_wav(3, 2, 16_000, 32, &data_f32_stereo);
+    let (_, toks_f32) = encode_media_bytes(&wav_f32, None, MediaModality::AudioPcm, None, None)
+        .expect("decode 32-bit float stereo WAV");
+    assert_eq!(toks_f32, ref_tokens, "32-bit float stereo WAV must downmix to identical tokens");
+
+    // 4. Truncated WAV (declared data chunk length exceeds remaining bytes) must fail.
+    let mut trunc_wav = wav_24.clone();
+    trunc_wav.truncate(trunc_wav.len() - 9);
+    let err = encode_media_bytes(&trunc_wav, None, MediaModality::AudioPcm, None, None)
+        .expect_err("truncated WAV data chunk must be rejected");
+    assert!(matches!(err, CliMediaError::InvalidInput(_)));
+
+    // 5. Unsupported WAV format (audio_format = 6 ALAW) must fail.
+    let bad_fmt_wav = build_wav(6, 1, 8_000, 8, &[0x55; 64]);
+    let err = encode_media_bytes(&bad_fmt_wav, None, MediaModality::AudioPcm, None, None)
+        .expect_err("unsupported WAV format must be rejected");
+    assert!(matches!(err, CliMediaError::InvalidInput(_)));
+}
+
+#[test]
+fn regression_140_3_bfmi_sliced_audio_clip_matches() {
+    let dir = temp_test_dir("reg_140_3");
+    let tok = O200kTokenizer::new();
+
+    // Ingest 256 silence samples + 256 constant-amplitude samples (512 total).
+    let mut full_pcm = Vec::with_capacity(512 * 2);
+    for _ in 0..256 {
+        full_pcm.extend_from_slice(&0i16.to_le_bytes());
+    }
+    let mut clip_pcm = Vec::with_capacity(256 * 2);
+    for _ in 0..256 {
+        let s = 16_000i16.to_le_bytes();
+        full_pcm.extend_from_slice(&s);
+        clip_pcm.extend_from_slice(&s);
+    }
+
+    let full_path = dir.join("full.pcm");
+    let clip_path = dir.join("clip.pcm");
+    let pack_path = dir.join("audio.bpack");
+    std::fs::write(&full_path, &full_pcm).unwrap();
+    std::fs::write(&clip_path, &clip_pcm).unwrap();
+
+    let ingest_report = run_ingest_media(
+        &tok,
+        &IngestMediaArgs {
+            input_path: full_path,
+            pack_path: pack_path.clone(),
+            caption: None,
+            modality: MediaModality::AudioPcm,
+            width: None,
+            height: None,
+            store_raw_bsrc: true,
+            as_json: false,
+        },
+    )
+    .expect("ingest silence+constant PCM");
+
+    // Query the second 256 samples with `--mode bfmi` and assert it finds the hit.
+    let q_report = run_query_media(&QueryMediaArgs {
+        query_path: clip_path,
+        pack_path: pack_path.clone(),
+        modality: MediaModality::AudioPcm,
+        width: None,
+        height: None,
+        top_k: 5,
+        mode: QueryMediaMode::Bfmi,
+        verify_proof: true,
+        as_json: false,
+    })
+    .expect("query sliced 256-sample clip in bfmi mode");
+
+    assert_eq!(q_report.hits.len(), 1, "sliced audio clip must match in BFMI mode");
+    assert_eq!(q_report.hits[0].fact_id, ingest_report.fact_id);
+
+    // Unrelated high-ZCR waveform must NOT falsely match.
+    let unrelated_path = dir.join("unrelated.pcm");
+    std::fs::write(&unrelated_path, make_pcm_s16le(256, 2, 16_000)).unwrap();
+    let unrelated_res = run_query_media(&QueryMediaArgs {
+        query_path: unrelated_path,
+        pack_path,
+        modality: MediaModality::AudioPcm,
+        width: None,
+        height: None,
+        top_k: 5,
+        mode: QueryMediaMode::Bfmi,
+        verify_proof: false,
+        as_json: false,
+    })
+    .expect("query unrelated clip");
+    assert!(unrelated_res.hits.is_empty(), "unrelated audio clip must not falsely match");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_140_4_atomic_bproof_write_leaves_no_temp_files() {
+    let dir = temp_test_dir("reg_140_4");
+    let tok = O200kTokenizer::new();
+    let img_path = dir.join("a.rgb");
+    let pack_path = dir.join("a.bpack");
+    std::fs::write(&img_path, make_rgb24_image(8, 8, 5)).unwrap();
+
+    let report = run_ingest_media(
+        &tok,
+        &IngestMediaArgs {
+            input_path: img_path,
+            pack_path: pack_path.clone(),
+            caption: None,
+            modality: MediaModality::ImageRgb,
+            width: Some(8),
+            height: Some(8),
+            store_raw_bsrc: true,
+            as_json: false,
+        },
+    )
+    .expect("ingest with atomic .bproof write");
+    assert!(report.bproof_path.is_some());
+    assert!(sidecar_bproof_path(&pack_path).is_file());
+
+    // Ensure no `.tmp` staging artifacts remain in the directory.
+    let entries: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.iter().all(|name| !name.contains(".tmp")),
+        "atomic write must not leave temp files behind: {entries:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_140_5_rgb24_rejects_oversized_payload_when_dims_given() {
+    let mut oversized = make_rgb24_image(8, 8, 2);
+    oversized.extend_from_slice(&[1, 2, 3]); // 1 extra pixel (3 bytes)
+    let err = encode_media_bytes(
+        &oversized,
+        None,
+        MediaModality::ImageRgb,
+        Some(8),
+        Some(8),
+    )
+    .expect_err("oversized RGB24 payload must be rejected instead of silently truncated");
+    assert!(matches!(err, CliMediaError::InvalidInput(_)));
+}
+
+#[test]
+fn regression_140_6_caption_flag_value_rejection_and_equals_syntax() {
+    // `--caption --store-raw-bsrc` must fail with Usage (exit code 2), not consume the flag.
+    let err = parse_ingest_media_args(&[
+        "in.rgb".to_string(),
+        "--pack".to_string(),
+        "out.bpack".to_string(),
+        "--caption".to_string(),
+        "--store-raw-bsrc".to_string(),
+    ])
+    .expect_err("flag-like value after --caption must be rejected");
+    assert!(matches!(err, CliMediaError::Usage(_)));
+    assert_eq!(err.exit_code(), 2);
+
+    // `--caption=...` must accept arbitrary strings including ones starting with `-`.
+    let parsed = parse_ingest_media_args(&[
+        "in.rgb".to_string(),
+        "--pack".to_string(),
+        "out.bpack".to_string(),
+        "--caption=--store-raw-bsrc".to_string(),
+        "--store-raw-bsrc".to_string(),
+    ])
+    .expect("--caption=... must accept dash-prefixed caption");
+    assert_eq!(parsed.caption.as_deref(), Some("--store-raw-bsrc"));
+    assert!(parsed.store_raw_bsrc);
+
+    // Verify CLI binary exits with code 2 on `--caption --store-raw-bsrc`.
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let out = Command::new(bin)
+        .args([
+            "ingest-media",
+            "in.rgb",
+            "--pack",
+            "out.bpack",
+            "--caption",
+            "--store-raw-bsrc",
+        ])
+        .output()
+        .expect("run babelea ingest-media");
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn regression_140_7_sec_verify_proof_fails_closed_when_fact_lacks_span() {
+    use babelea::serve::bproof::{
+        BproofCertificate, BproofIssueParams, BproofSpanInput, BsrcMerkleTree,
+        TRUST_TIER_L2_VERIFIED,
+    };
+
+    let dir = temp_test_dir("reg_140_7_sec");
+    let tok = O200kTokenizer::new();
+    let img_path = dir.join("nospan.rgb");
+    let pack_path = dir.join("nospan.bpack");
+    let rgb = make_rgb24_image(8, 8, 9);
+    std::fs::write(&img_path, &rgb).unwrap();
+
+    // 1. Ingest WITHOUT `--store-raw-bsrc` -> fact in `.bpack` has no provenance span (`fact_span == None`).
+    let ingest_report = run_ingest_media(
+        &tok,
+        &IngestMediaArgs {
+            input_path: img_path.clone(),
+            pack_path: pack_path.clone(),
+            caption: None,
+            modality: MediaModality::ImageRgb,
+            width: Some(8),
+            height: Some(8),
+            store_raw_bsrc: false,
+            as_json: false,
+        },
+    )
+    .expect("ingest without bsrc");
+
+    // 2. Plant a cryptographically self-consistent `.bsrc` + `.bproof` for the same `fact_id`
+    //    with arbitrary forged bytes alongside the span-less `.bpack`.
+    let forged_bytes = b"FORGED_UNBOUND_MEDIA_BYTES_PAYLOAD";
+    let bsrc_path = sidecar_bsrc_path(&pack_path);
+    BsrcStore::write_media(&bsrc_path, forged_bytes).expect("write forged .bsrc");
+    let tree = BsrcMerkleTree::build(forged_bytes);
+    let cert = BproofCertificate::issue(
+        &tree,
+        BproofIssueParams {
+            manifest_gen: 0,
+            as_of_day: 0,
+            modality: 1,
+            min_trust_tier: TRUST_TIER_L2_VERIFIED,
+            ..BproofIssueParams::default()
+        },
+        &[BproofSpanInput {
+            fact_id: ingest_report.fact_id,
+            byte_start: 0,
+            byte_len: forged_bytes.len(),
+            trust_tier: TRUST_TIER_L2_VERIFIED,
+        }],
+    )
+    .expect("issue forged .bproof");
+    std::fs::write(sidecar_bproof_path(&pack_path), cert.to_bytes()).unwrap();
+
+    // 3. `query-media --verify-proof` MUST fail closed with ProofFailed instead of skipping span binding!
+    let err = run_query_media(&QueryMediaArgs {
+        query_path: img_path,
+        pack_path,
+        modality: MediaModality::ImageRgb,
+        width: Some(8),
+        height: Some(8),
+        top_k: 5,
+        mode: QueryMediaMode::Wand,
+        verify_proof: true,
+        as_json: false,
+    })
+    .expect_err("verify-proof must fail closed when fact lacks provenance span in .bpack");
+    assert!(matches!(err, CliMediaError::ProofFailed(_)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
