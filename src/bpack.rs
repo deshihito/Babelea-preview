@@ -74,6 +74,16 @@ const TAG_SHARD_BLOOM: u32 = 14;
 // TAG_CONCEPT_CSR (17), and TAG_CONSTRAINT_ATOMS (18).
 const TAG_EXT_SPAN_LEN: u32 = 19;
 const EXT_SPAN_LEN_RECORD_BYTES: usize = 12;
+
+// Phase 21 (#162): Optional Infinite Context `.bpack` v2 extension sections (`Tag 21..=24`).
+pub use crate::bpack_infinite_wire::{
+    attach_framed_infinite_sections_to_bpack, attach_infinite_sections_to_bpack,
+    encode_infinite_section, BitemporalEpochSectionView, BitemporalEpochWindow,
+    InfiniteSectionBuilder, InfiniteSectionHeader, InfiniteSectionTag, InfiniteSectionView,
+    PolarQjlSectionView, SuffixAutomatonSectionView, SummaryDagSectionView,
+    ALL_INFINITE_SECTION_TAGS, INFINITE_SECTION_HEADER_BYTES, TAG_BITEMPORAL_EPOCH,
+    TAG_POLAR_QJL_INDEX, TAG_SUFFIX_AUTOMATON, TAG_SUMMARY_DAG,
+};
 const SHARD_BLOOM_BYTES: usize = 8192; // 65,536-bit 2-hash shard Bloom filter
 const MAX_KIND_WEIGHT_F32: f32 = 1.25;
 
@@ -668,6 +678,13 @@ impl Backing {
         }
     }
 
+    pub(crate) fn into_owned_vec(mut self) -> Vec<u8> {
+        match &mut self {
+            #[cfg(unix)]
+            Backing::Mmap { .. } => self.as_slice().to_vec(),
+            Backing::Owned(v) => std::mem::take(v),
+        }
+    }
 }
 
 impl Drop for Backing {
@@ -883,6 +900,165 @@ pub struct BuildOptions {
     /// Any pack not listed here receives an automatic bit index in sorted
     /// pack-name order (modulo 64).
     pub pack_facets: HashMap<String, u8>,
+}
+
+impl BuildOptions {
+    /// Lift these base `.bpack` options into [`InfiniteBuildOptions`] so optional Phase 21
+    /// extension sections (`Tag 21..=24`) can be compiled and validated in one pass.
+    #[inline]
+    #[must_use]
+    pub fn with_infinite_sections(self) -> InfiniteBuildOptions {
+        InfiniteBuildOptions::from_base(self)
+    }
+
+    /// Stage an optional `TAG_SUMMARY_DAG` (`21`) payload or pre-framed `BINF` section.
+    #[inline]
+    #[must_use]
+    pub fn with_summary_dag(self, section_or_payload: Vec<u8>) -> InfiniteBuildOptions {
+        InfiniteBuildOptions::from_base(self).with_summary_dag(section_or_payload)
+    }
+
+    /// Stage an optional `TAG_BITEMPORAL_EPOCH` (`22`) payload or pre-framed `BINF` section.
+    #[inline]
+    #[must_use]
+    pub fn with_bitemporal_epoch(self, section_or_payload: Vec<u8>) -> InfiniteBuildOptions {
+        InfiniteBuildOptions::from_base(self).with_bitemporal_epoch(section_or_payload)
+    }
+
+    /// Stage an optional `TAG_POLAR_QJL_INDEX` (`23`) payload or pre-framed `BINF` section.
+    #[inline]
+    #[must_use]
+    pub fn with_polar_qjl_index(self, section_or_payload: Vec<u8>) -> InfiniteBuildOptions {
+        InfiniteBuildOptions::from_base(self).with_polar_qjl_index(section_or_payload)
+    }
+
+    /// Stage an optional `TAG_SUFFIX_AUTOMATON` (`24`) payload or pre-framed `BINF` section.
+    #[inline]
+    #[must_use]
+    pub fn with_suffix_automaton(self, section_or_payload: Vec<u8>) -> InfiniteBuildOptions {
+        InfiniteBuildOptions::from_base(self).with_suffix_automaton(section_or_payload)
+    }
+
+    /// Compile `store` + `index` into `.bpack` v2 bytes and atomically attach validated
+    /// Infinite Context sections (`Tag 21..=24`).
+    pub fn compile_with_infinite_sections<T: Tokenizer>(
+        &self,
+        store: &Store,
+        index: &Index,
+        tokenizer: &T,
+        sections: &[(u32, &[u8])],
+    ) -> io::Result<Vec<u8>> {
+        let base = compile_to_bytes(store, index, tokenizer, self);
+        if sections.is_empty() {
+            return Ok(base);
+        }
+        attach_infinite_sections_to_bpack(&base, sections)
+    }
+}
+
+/// Extended `.bpack` v2 compilation options pairing [`BuildOptions`] with optional
+/// Phase 21 Infinite Context extension payloads (`Tag 21..=24`).
+///
+/// Keeps [`BuildOptions`] single-field struct-literal initialization 100% source-compatible
+/// across existing callers while allowing atomic compile-time emission of `Tag 21..=24`.
+#[derive(Clone, Debug, Default)]
+pub struct InfiniteBuildOptions {
+    /// Base `.bpack` compilation options (`pack_facets`).
+    pub base: BuildOptions,
+    /// Optional `TAG_SUMMARY_DAG` (`21`) payload or pre-framed `BINF` section bytes.
+    pub summary_dag: Option<Vec<u8>>,
+    /// Optional `TAG_BITEMPORAL_EPOCH` (`22`) payload or pre-framed `BINF` section bytes.
+    pub bitemporal_epoch: Option<Vec<u8>>,
+    /// Optional `TAG_POLAR_QJL_INDEX` (`23`) payload or pre-framed `BINF` section bytes.
+    pub polar_qjl_index: Option<Vec<u8>>,
+    /// Optional `TAG_SUFFIX_AUTOMATON` (`24`) payload or pre-framed `BINF` section bytes.
+    pub suffix_automaton: Option<Vec<u8>>,
+}
+
+impl InfiniteBuildOptions {
+    /// Create empty [`InfiniteBuildOptions`] with default base options and no extension sections.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Construct [`InfiniteBuildOptions`] wrapping an existing [`BuildOptions`].
+    #[inline]
+    #[must_use]
+    pub fn from_base(base: BuildOptions) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+
+    /// Override explicit `pack_facets` bit assignments on `self.base`.
+    #[inline]
+    #[must_use]
+    pub fn with_pack_facets(mut self, pack_facets: HashMap<String, u8>) -> Self {
+        self.base.pack_facets = pack_facets;
+        self
+    }
+
+    /// Attach an optional `TAG_SUMMARY_DAG` (`21`) payload or pre-framed `BINF` section.
+    #[inline]
+    #[must_use]
+    pub fn with_summary_dag(mut self, bytes: Vec<u8>) -> Self {
+        self.summary_dag = Some(bytes);
+        self
+    }
+
+    /// Attach an optional `TAG_BITEMPORAL_EPOCH` (`22`) payload or pre-framed `BINF` section.
+    #[inline]
+    #[must_use]
+    pub fn with_bitemporal_epoch(mut self, bytes: Vec<u8>) -> Self {
+        self.bitemporal_epoch = Some(bytes);
+        self
+    }
+
+    /// Attach an optional `TAG_POLAR_QJL_INDEX` (`23`) payload or pre-framed `BINF` section.
+    #[inline]
+    #[must_use]
+    pub fn with_polar_qjl_index(mut self, bytes: Vec<u8>) -> Self {
+        self.polar_qjl_index = Some(bytes);
+        self
+    }
+
+    /// Attach an optional `TAG_SUFFIX_AUTOMATON` (`24`) payload or pre-framed `BINF` section.
+    #[inline]
+    #[must_use]
+    pub fn with_suffix_automaton(mut self, bytes: Vec<u8>) -> Self {
+        self.suffix_automaton = Some(bytes);
+        self
+    }
+
+    /// Returns `true` if at least one `Tag 21..=24` section is configured.
+    #[inline]
+    #[must_use]
+    pub fn has_any_infinite_sections(&self) -> bool {
+        self.summary_dag.is_some()
+            || self.bitemporal_epoch.is_some()
+            || self.polar_qjl_index.is_some()
+            || self.suffix_automaton.is_some()
+    }
+
+    fn collect_sections(&self) -> Vec<(u32, &[u8])> {
+        let mut out = Vec::with_capacity(4);
+        if let Some(ref b) = self.summary_dag {
+            out.push((TAG_SUMMARY_DAG, b.as_slice()));
+        }
+        if let Some(ref b) = self.bitemporal_epoch {
+            out.push((TAG_BITEMPORAL_EPOCH, b.as_slice()));
+        }
+        if let Some(ref b) = self.polar_qjl_index {
+            out.push((TAG_POLAR_QJL_INDEX, b.as_slice()));
+        }
+        if let Some(ref b) = self.suffix_automaton {
+            out.push((TAG_SUFFIX_AUTOMATON, b.as_slice()));
+        }
+        out
+    }
 }
 
 /// Immutable, zero-copy `mmap`-backed knowledge pack (`.bpack` v1 and v2).
@@ -2203,6 +2379,147 @@ pub fn write_bpack_v1<T: Tokenizer>(
     Ok(bytes.len())
 }
 
+/// Compile `store` + `index` into `.bpack` v2 bytes with optional Phase 21 Infinite Context
+/// extension sections (`Tag 21..=24`) configured in [`InfiniteBuildOptions`].
+pub fn compile_to_bytes_with_infinite<T: Tokenizer>(
+    store: &Store,
+    index: &Index,
+    tokenizer: &T,
+    opts: &InfiniteBuildOptions,
+) -> io::Result<Vec<u8>> {
+    let base = compile_to_bytes(store, index, tokenizer, &opts.base);
+    if !opts.has_any_infinite_sections() {
+        return Ok(base);
+    }
+    let sections = opts.collect_sections();
+    attach_infinite_sections_to_bpack(&base, &sections)
+}
+
+/// Compile `store` + `index` paired with verbatim `source_text` into `.bpack` v2 bytes,
+/// emitting both `TAG_SPAN_SCOPE` (`15`) and any configured `Tag 21..=24` sections.
+pub fn compile_to_bytes_with_source_and_infinite<T: Tokenizer>(
+    store: &Store,
+    index: &Index,
+    tokenizer: &T,
+    opts: &InfiniteBuildOptions,
+    source_text: &str,
+) -> io::Result<Vec<u8>> {
+    let base = compile_to_bytes_with_source(store, index, tokenizer, &opts.base, source_text);
+    if !opts.has_any_infinite_sections() {
+        return Ok(base);
+    }
+    let sections = opts.collect_sections();
+    attach_infinite_sections_to_bpack(&base, &sections)
+}
+
+/// Compile and atomically persist a `.bpack` v2 file with optional `Tag 21..=24` sections.
+pub fn write_bpack_with_infinite<T: Tokenizer>(
+    path: &Path,
+    store: &Store,
+    index: &Index,
+    tokenizer: &T,
+    opts: &InfiniteBuildOptions,
+) -> io::Result<usize> {
+    let bytes = compile_to_bytes_with_infinite(store, index, tokenizer, opts)?;
+    write_atomic_bytes(path, &bytes)?;
+    Ok(bytes.len())
+}
+
+/// Compile and atomically persist a `.bpack` v2 file with verbatim `source_text` and optional `Tag 21..=24` sections.
+pub fn write_bpack_with_source_and_infinite<T: Tokenizer>(
+    path: &Path,
+    store: &Store,
+    index: &Index,
+    tokenizer: &T,
+    opts: &InfiniteBuildOptions,
+    source_text: &str,
+) -> io::Result<usize> {
+    let bytes = compile_to_bytes_with_source_and_infinite(store, index, tokenizer, opts, source_text)?;
+    write_atomic_bytes(path, &bytes)?;
+    Ok(bytes.len())
+}
+
+pub(crate) fn rebuild_bpack_v2_with_sections(
+    base_header: &BpackHeader,
+    sections_data: &[(u32, &[u8])],
+) -> io::Result<Vec<u8>> {
+    let num_sections = u32::try_from(sections_data.len()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "too many .bpack sections")
+    })?;
+    let dir_bytes_len = sections_data
+        .len()
+        .checked_mul(24)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "section directory overflow"))?;
+    let dir_end = 64usize
+        .checked_add(dir_bytes_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "section directory overflow"))?;
+
+    let mut total_out_len = dir_end;
+    if total_out_len % SECTION_ALIGN != 0 {
+        total_out_len = total_out_len
+            .checked_add(SECTION_ALIGN - (total_out_len % SECTION_ALIGN))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, ".bpack size overflow"))?;
+    }
+    for &(_tag, data) in sections_data {
+        if total_out_len % SECTION_ALIGN != 0 {
+            total_out_len = total_out_len
+                .checked_add(SECTION_ALIGN - (total_out_len % SECTION_ALIGN))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, ".bpack size overflow"))?;
+        }
+        total_out_len = total_out_len
+            .checked_add(data.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, ".bpack size overflow"))?;
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_out_len).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, ".bpack output allocation failed")
+    })?;
+    out.resize(dir_end, 0);
+    pad_to_align(&mut out, SECTION_ALIGN);
+
+    let mut dir_entries: Vec<SectionEntry> = Vec::with_capacity(sections_data.len());
+    for &(tag, data) in sections_data {
+        pad_to_align(&mut out, SECTION_ALIGN);
+        let offset = out.len() as u64;
+        let length = data.len() as u64;
+        out.extend_from_slice(data);
+        dir_entries.push(SectionEntry {
+            tag,
+            reserved: 0,
+            offset,
+            length,
+        });
+    }
+
+    for (i, entry) in dir_entries.iter().enumerate() {
+        let base = 64 + i * 24;
+        out[base..base + 4].copy_from_slice(&entry.tag.to_le_bytes());
+        out[base + 4..base + 8].copy_from_slice(&entry.reserved.to_le_bytes());
+        out[base + 8..base + 16].copy_from_slice(&entry.offset.to_le_bytes());
+        out[base + 16..base + 24].copy_from_slice(&entry.length.to_le_bytes());
+    }
+
+    let mut header = BpackHeader {
+        magic: BPACK_MAGIC,
+        version: BPACK_VERSION,
+        flags: base_header.flags,
+        tokenizer_hash: base_header.tokenizer_hash,
+        num_facts: base_header.num_facts,
+        num_entities: base_header.num_entities,
+        num_sections,
+        reserved: base_header.reserved,
+        doc_count: base_header.doc_count,
+        checksum: 0,
+        pad: 0,
+    };
+    write_header(&header, &mut out[0..64]);
+    header.checksum = compute_v2_header_checksum(&out, dir_end);
+    header.pad = compute_v2_payload_checksum(&out, dir_end);
+    write_header(&header, &mut out[0..64]);
+    Ok(out)
+}
+
 impl Bpack {
     /// Open a `.bpack` file (v1 or v2) via read-only `mmap`.
     ///
@@ -2322,6 +2639,23 @@ impl Bpack {
             }
         }
 
+        // Phase 21 (#162): Fail-closed validation of optional Infinite Context sections (Tag 21..=24).
+        // Legacy v1/v2 shards without Tags 21..=24 skip this loop with zero page touches.
+        for tag in ALL_INFINITE_SECTION_TAGS {
+            if let Some(&(off, len)) = sections.get(&tag) {
+                if header.version < BPACK_VERSION {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("infinite extension section tag {tag} is not valid in .bpack v1"),
+                    ));
+                }
+                crate::bpack_infinite_wire::validate_infinite_section_envelope(
+                    tag,
+                    &buf[off..off + len],
+                )?;
+            }
+        }
+
         // Parse facet table for human-readable inspection and facet_mask lookup.
         let mut facet_names = Vec::new();
         if let Some(&(off, len)) = sections.get(&TAG_FACET_TABLE) {
@@ -2383,7 +2717,34 @@ impl Bpack {
                 "corrupted .bpack v2 payload checksum",
             ));
         }
+        for tag in ALL_INFINITE_SECTION_TAGS {
+            if let Some(&(off, len)) = self.sections.get(&tag) {
+                crate::bpack_infinite_wire::validate_infinite_section_envelope(
+                    tag,
+                    &buf[off..off + len],
+                )?;
+            }
+        }
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn into_owned_bytes(self) -> Vec<u8> {
+        self.backing.into_owned_vec()
+    }
+
+    pub(crate) fn raw_directory_sections(&self) -> Vec<(u32, &[u8])> {
+        let buf = self.backing.as_slice();
+        let n = self.header.num_sections as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = 64 + i * 24;
+            let tag = read_u32_le(buf, base);
+            if let Some(&(off, len)) = self.sections.get(&tag) {
+                out.push((tag, &buf[off..off + len]));
+            }
+        }
+        out
     }
 
     pub fn header(&self) -> &BpackHeader {
@@ -2463,6 +2824,168 @@ impl Bpack {
         let s = (dense_id as usize).checked_mul(SPAN_SCOPE_RECORD_BYTES)?;
         let e = s.checked_add(SPAN_SCOPE_RECORD_BYTES)?;
         sec.get(s..e)
+    }
+
+    /// Returns `true` if this pack carries the Infinite Context extension section `tag` (`21..=24`).
+    #[inline]
+    pub fn has_infinite_section(&self, tag: u32) -> bool {
+        crate::bpack_infinite_wire::is_infinite_section_tag(tag) && self.sections.contains_key(&tag)
+    }
+
+    /// Returns `true` if this pack carries `TAG_SUMMARY_DAG` (`tag = 21`).
+    #[inline]
+    pub fn has_summary_dag(&self) -> bool {
+        self.sections.contains_key(&TAG_SUMMARY_DAG)
+    }
+
+    /// Returns `true` if this pack carries `TAG_BITEMPORAL_EPOCH` (`tag = 22`).
+    #[inline]
+    pub fn has_bitemporal_epoch(&self) -> bool {
+        self.sections.contains_key(&TAG_BITEMPORAL_EPOCH)
+    }
+
+    /// Returns `true` if this pack carries `TAG_POLAR_QJL_INDEX` (`tag = 23`).
+    #[inline]
+    pub fn has_polar_qjl_index(&self) -> bool {
+        self.sections.contains_key(&TAG_POLAR_QJL_INDEX)
+    }
+
+    /// Alias for [`Bpack::has_polar_qjl_index`] (`tag = 23`).
+    #[inline]
+    pub fn has_polar_qjl(&self) -> bool {
+        self.has_polar_qjl_index()
+    }
+
+    /// Returns `true` if this pack carries `TAG_SUFFIX_AUTOMATON` (`tag = 24`).
+    #[inline]
+    pub fn has_suffix_automaton(&self) -> bool {
+        self.sections.contains_key(&TAG_SUFFIX_AUTOMATON)
+    }
+
+    /// Zero-copy raw section slice for `TAG_SUMMARY_DAG` (`tag = 21`), including its 16-byte
+    /// [`InfiniteSectionHeader`] (`&[]` on legacy v1/v2 shards without tag 21).
+    #[inline]
+    pub fn summary_dag_section(&self) -> &[u8] {
+        self.section_slice(TAG_SUMMARY_DAG)
+    }
+
+    /// Zero-copy raw section slice for `TAG_BITEMPORAL_EPOCH` (`tag = 22`), including its 16-byte
+    /// [`InfiniteSectionHeader`] (`&[]` on legacy v1/v2 shards without tag 22).
+    #[inline]
+    pub fn bitemporal_epoch_section(&self) -> &[u8] {
+        self.section_slice(TAG_BITEMPORAL_EPOCH)
+    }
+
+    /// Zero-copy raw section slice for `TAG_POLAR_QJL_INDEX` (`tag = 23`), including its 16-byte
+    /// [`InfiniteSectionHeader`] (`&[]` on legacy v1/v2 shards without tag 23).
+    #[inline]
+    pub fn polar_qjl_section(&self) -> &[u8] {
+        self.section_slice(TAG_POLAR_QJL_INDEX)
+    }
+
+    /// Alias for [`Bpack::polar_qjl_section`] (`tag = 23`).
+    #[inline]
+    pub fn polar_qjl_index_section(&self) -> &[u8] {
+        self.section_slice(TAG_POLAR_QJL_INDEX)
+    }
+
+    /// Zero-copy raw section slice for `TAG_SUFFIX_AUTOMATON` (`tag = 24`), including its 16-byte
+    /// [`InfiniteSectionHeader`] (`&[]` on legacy v1/v2 shards without tag 24).
+    #[inline]
+    pub fn suffix_automaton_section(&self) -> &[u8] {
+        self.section_slice(TAG_SUFFIX_AUTOMATON)
+    }
+
+    /// Zero-copy inner payload slice (`&section[16..]`) for `TAG_SUMMARY_DAG` (`tag = 21`),
+    /// returning `&[]` on legacy v1/v2 shards without tag 21.
+    #[inline]
+    pub fn summary_dag_payload(&self) -> &[u8] {
+        self.section_slice(TAG_SUMMARY_DAG)
+            .get(INFINITE_SECTION_HEADER_BYTES..)
+            .unwrap_or(&[])
+    }
+
+    /// Zero-copy inner payload slice (`&section[16..]`) for `TAG_BITEMPORAL_EPOCH` (`tag = 22`),
+    /// returning `&[]` on legacy v1/v2 shards without tag 22.
+    #[inline]
+    pub fn bitemporal_epoch_payload(&self) -> &[u8] {
+        self.section_slice(TAG_BITEMPORAL_EPOCH)
+            .get(INFINITE_SECTION_HEADER_BYTES..)
+            .unwrap_or(&[])
+    }
+
+    /// Zero-copy inner payload slice (`&section[16..]`) for `TAG_POLAR_QJL_INDEX` (`tag = 23`),
+    /// returning `&[]` on legacy v1/v2 shards without tag 23.
+    #[inline]
+    pub fn polar_qjl_payload(&self) -> &[u8] {
+        self.section_slice(TAG_POLAR_QJL_INDEX)
+            .get(INFINITE_SECTION_HEADER_BYTES..)
+            .unwrap_or(&[])
+    }
+
+    /// Zero-copy inner payload slice (`&section[16..]`) for `TAG_SUFFIX_AUTOMATON` (`tag = 24`),
+    /// returning `&[]` on legacy v1/v2 shards without tag 24.
+    #[inline]
+    pub fn suffix_automaton_payload(&self) -> &[u8] {
+        self.section_slice(TAG_SUFFIX_AUTOMATON)
+            .get(INFINITE_SECTION_HEADER_BYTES..)
+            .unwrap_or(&[])
+    }
+
+    /// Zero-copy validated [`InfiniteSectionView`] for `tag` (`21..=24`), or `None` if absent.
+    #[inline]
+    pub fn infinite_section_view(&self, tag: u32) -> Option<InfiniteSectionView<'_>> {
+        if !crate::bpack_infinite_wire::is_infinite_section_tag(tag) {
+            return None;
+        }
+        let sec = self.section_slice(tag);
+        if sec.is_empty() {
+            return None;
+        }
+        InfiniteSectionView::from_prevalidated(tag, sec)
+    }
+
+    /// Zero-copy typed view over `TAG_SUMMARY_DAG` (`21`), or `None` on legacy packs.
+    #[inline]
+    pub fn summary_dag_view(&self) -> Option<SummaryDagSectionView<'_>> {
+        SummaryDagSectionView::from_bpack(self)
+    }
+
+    /// Zero-copy typed view over `TAG_BITEMPORAL_EPOCH` (`22`), or `None` on legacy packs.
+    #[inline]
+    pub fn bitemporal_epoch_view(&self) -> Option<BitemporalEpochSectionView<'_>> {
+        BitemporalEpochSectionView::from_bpack(self)
+    }
+
+    /// Zero-copy typed view over `TAG_POLAR_QJL_INDEX` (`23`), or `None` on legacy packs.
+    #[inline]
+    pub fn polar_qjl_view(&self) -> Option<PolarQjlSectionView<'_>> {
+        PolarQjlSectionView::from_bpack(self)
+    }
+
+    /// Zero-copy typed view over `TAG_SUFFIX_AUTOMATON` (`24`), or `None` on legacy packs.
+    #[inline]
+    pub fn suffix_automaton_view(&self) -> Option<SuffixAutomatonSectionView<'_>> {
+        SuffixAutomatonSectionView::from_bpack(self)
+    }
+
+    /// $O(1)$ lookup of a fact's bi-temporal validity window `[valid_from, invalid_at)`,
+    /// returning [`BitemporalEpochWindow::default`] (`[0, u32::MAX)`) transparently for
+    /// legacy `.bpack` v1/v2 shards without `TAG_BITEMPORAL_EPOCH` (`22`).
+    #[inline]
+    pub fn fact_bitemporal_window_or_default(
+        &self,
+        dense_id: u32,
+    ) -> Option<BitemporalEpochWindow> {
+        if dense_id >= self.header.num_facts {
+            return None;
+        }
+        if let Some(view) = self.bitemporal_epoch_view() {
+            if let Some(win) = view.dense_window_8b(dense_id) {
+                return Some(win);
+            }
+        }
+        Some(BitemporalEpochWindow::default())
     }
 
     /// $O(1)$ zero-false-negative check whether `token` may exist in this shard's `TokenDict`.
@@ -6035,6 +6558,17 @@ impl<F: crate::tokenizer::paged_backing::PageFetcher> PagedBpackEdgeView<F> {
                     io::ErrorKind::InvalidData,
                     format!("duplicate section tag {tag}"),
                 ));
+            }
+        }
+
+        for tag in ALL_INFINITE_SECTION_TAGS {
+            if let Some(&(_off, len)) = sections.get(&tag) {
+                if header.version < BPACK_VERSION || len < INFINITE_SECTION_HEADER_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid or truncated infinite section {tag} in paged .bpack"),
+                    ));
+                }
             }
         }
 

@@ -27,6 +27,10 @@
 //! with fail-closed per-section CRC-32 and full-file CRC-32 / FNV-1a verification.
 
 use crate::bpack::{Bpack, BPACK_MAGIC, BPACK_MAGIC_V1};
+use crate::bpack_infinite_wire::{
+    is_infinite_section_tag, TAG_BITEMPORAL_EPOCH, TAG_POLAR_QJL_INDEX, TAG_SUFFIX_AUTOMATON,
+    TAG_SUMMARY_DAG,
+};
 use crate::fact::fnv1a;
 use crate::ingest::media_deflate::{crc32, inflate_raw, DeflateError};
 use std::collections::BTreeMap;
@@ -243,6 +247,22 @@ impl BpackCompressionReport {
     pub fn space_savings_pct(&self) -> f64 {
         (1.0 - self.overall_ratio()) * 100.0
     }
+
+    /// Returns `true` if `tag` is present in this `BPACKZ` report's section table.
+    #[must_use]
+    pub fn has_section_tag(&self, tag: u32) -> bool {
+        self.sections.iter().any(|s| s.tag == tag)
+    }
+
+    /// Returns per-section statistics for all Phase 21 Infinite Context extension tags (`21..=24`)
+    /// present in this `BPACKZ` container, ordered by ascending tag.
+    #[must_use]
+    pub fn infinite_section_stats(&self) -> Vec<&SectionCompressionStat> {
+        self.sections
+            .iter()
+            .filter(|s| is_infinite_section_tag(s.tag))
+            .collect()
+    }
 }
 
 /// Human-readable label for a `.bpack` section tag.
@@ -270,6 +290,10 @@ pub fn section_tag_name(tag: u32) -> &'static str {
         18 => "CONSTRAINT_ATOMS",
         19 => "EXT_SPAN_LEN",
         TAG_COMPRESSED_SECTION_TABLE => "COMPRESSED_SECTION_TABLE",
+        TAG_SUMMARY_DAG => "SUMMARY_DAG",
+        TAG_BITEMPORAL_EPOCH => "BITEMPORAL_EPOCH",
+        TAG_POLAR_QJL_INDEX => "POLAR_QJL_INDEX",
+        TAG_SUFFIX_AUTOMATON => "SUFFIX_AUTOMATON",
         TAG_GAP_RAW => "NONZERO_GAP",
         _ => "UNKNOWN_SECTION",
     }
@@ -351,6 +375,13 @@ pub fn compress_bpack_bytes(raw_bpack: &[u8]) -> Result<Vec<u8>, BpackCompressEr
     validate_raw_bpack_size(raw_bpack.len())?;
     let (bytes, _report) = compress_bpack_bytes_with_report(raw_bpack)?;
     Ok(bytes)
+}
+
+/// Alias for [`compress_bpack_bytes`]: deterministically compresses `.bpack` v1/v2 bytes
+/// (including Phase 21 Infinite Context extension sections `Tag 21..=24`) into `BPACKZ`.
+#[inline]
+pub fn compress_bpack(raw_bpack: &[u8]) -> Result<Vec<u8>, BpackCompressError> {
+    compress_bpack_bytes(raw_bpack)
 }
 
 /// Compresses raw `.bpack` v1/v2 bytes and returns both the `BPACKZ` wire bytes and a
@@ -806,12 +837,22 @@ pub fn inspect_bpackz_report(input: &[u8]) -> Result<BpackCompressionReport, Bpa
     })
 }
 
-/// Decompresses a `BPACKZ\x00\x01\x00` container back into exact original `.bpack` bytes,
-/// or validates and returns a pass-through copy for legacy `BPACK\0\x01\0` / `BPACK\0\x02\0`.
-///
-/// Fails closed on any header, table, codec, length, per-section CRC-32, or full-file
-/// checksum mismatch.
-pub fn decompress_bpack_bytes(input: &[u8]) -> Result<Vec<u8>, BpackCompressError> {
+/// Inspects a `BPACKZ` wire container without inflating payloads and returns the sorted unique
+/// Phase 21 Infinite Context extension tags (`21..=24`) present in its section table.
+pub fn inspect_bpackz_infinite_tags(input: &[u8]) -> Result<Vec<u32>, BpackCompressError> {
+    let parsed = parse_bpackz_header_and_table(input)?;
+    let mut tags: Vec<u32> = parsed
+        .entries
+        .iter()
+        .map(|e| e.tag)
+        .filter(|&t| is_infinite_section_tag(t))
+        .collect();
+    tags.sort_unstable();
+    tags.dedup();
+    Ok(tags)
+}
+
+fn decompress_bpack_to_validated_pack(input: &[u8]) -> Result<Bpack, BpackCompressError> {
     if input.len() >= 8 && (input[0..8] == BPACK_MAGIC || input[0..8] == BPACK_MAGIC_V1) {
         validate_raw_bpack_size(input.len())?;
         // Backward-compatible validated pass-through for uncompressed .bpack v1/v2.
@@ -823,9 +864,8 @@ pub fn decompress_bpack_bytes(input: &[u8]) -> Result<Vec<u8>, BpackCompressErro
             }
         })?;
         copy.extend_from_slice(input);
-        Bpack::from_bytes(copy.clone())
-            .map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))?;
-        return Ok(copy);
+        return Bpack::from_bytes(copy)
+            .map_err(|e| BpackCompressError::InvalidBpack(e.to_string()));
     }
 
     if !is_compressed_bpack(input) {
@@ -910,7 +950,25 @@ pub fn decompress_bpack_bytes(input: &[u8]) -> Result<Vec<u8>, BpackCompressErro
         });
     }
 
-    Ok(out)
+    // Fail-closed validation of the reassembled `.bpack` directory, checksums, and any
+    // Phase 21 `Tag 21..=24` `InfiniteSectionHeader` envelopes.
+    Bpack::from_bytes(out).map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))
+}
+
+/// Decompresses a `BPACKZ\x00\x01\x00` container back into exact original `.bpack` bytes,
+/// or validates and returns a pass-through copy for legacy `BPACK\0\x01\0` / `BPACK\0\x02\0`.
+///
+/// Fails closed on any header, table, codec, length, per-section CRC-32, full-file checksum,
+/// or `Tag 21..=24` section envelope mismatch.
+pub fn decompress_bpack_bytes(input: &[u8]) -> Result<Vec<u8>, BpackCompressError> {
+    Ok(decompress_bpack_to_validated_pack(input)?.into_owned_bytes())
+}
+
+/// Alias for [`decompress_bpack_bytes`]: decompresses and validates a `BPACKZ` container
+/// (or validates an uncompressed `.bpack` v1/v2 pass-through) bit-for-bit.
+#[inline]
+pub fn decompress_bpack(input: &[u8]) -> Result<Vec<u8>, BpackCompressError> {
+    decompress_bpack_bytes(input)
 }
 
 /// Transparently opens either an uncompressed `.bpack` (v1/v2) or a compressed `BPACKZ`
@@ -987,16 +1045,14 @@ pub fn open_bpack_auto(path: &Path) -> Result<Bpack, BpackCompressError> {
         });
     }
 
-    let raw = decompress_bpack_bytes(&bytes)?;
-    Bpack::from_bytes(raw).map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))
+    decompress_bpack_to_validated_pack(&bytes)
 }
 
 /// Transparently loads either uncompressed `.bpack` (v1/v2) or compressed `BPACKZ`
 /// from owned in-memory bytes into a [`Bpack`].
 pub fn open_bpack_auto_bytes(bytes: Vec<u8>) -> Result<Bpack, BpackCompressError> {
     if is_compressed_bpack(&bytes) {
-        let raw = decompress_bpack_bytes(&bytes)?;
-        return Bpack::from_bytes(raw).map_err(|e| BpackCompressError::InvalidBpack(e.to_string()));
+        return decompress_bpack_to_validated_pack(&bytes);
     }
     if bytes.len() >= 8 && (bytes[0..8] == BPACK_MAGIC || bytes[0..8] == BPACK_MAGIC_V1) {
         return Bpack::from_bytes(bytes)
