@@ -683,3 +683,52 @@ fn pts_and_video_framing_never_collide_with_bsrc_media_anchors_in_bpack_v2() {
     assert_eq!(hits_tiered.len(), 1);
     assert_eq!(hits_tiered[0].dense_id, video_dense);
 }
+
+#[test]
+fn pts_beyond_fine_range_extract_and_frame_index_regression() {
+    // 2 hours = 7,200,000 ms (beyond ~68.26 min fine 100ms saturation, within 2.27h coarse 1s range).
+    let two_hours_ms: u64 = 7_200_000;
+
+    // 1) encode_pts_hierarchy_ms + extract_segment_pts_ms returns 7,200,000 ms (not saturated 4,095,900 ms).
+    let hier_2h = encode_pts_hierarchy_ms(two_hours_ms);
+    assert!(decode_pts_token(hier_2h[2]).unwrap().is_saturated());
+    assert!(!decode_pts_token(hier_2h[1]).unwrap().is_saturated());
+    assert_eq!(extract_segment_pts_ms(&hier_2h), vec![two_hours_ms]);
+
+    // Full built video segment at 2 hours also extracts 7,200,000 ms accurately.
+    let seg_2h = build_video_segment_tokens(&[1, 2, 3], two_hours_ms, false, &[], &[]);
+    assert_eq!(extract_segment_pts_ms(&seg_2h), vec![two_hours_ms]);
+
+    // Non-10s-aligned timestamp beyond 68 min (2h + 5.3s) preserves 1s resolution over 10s.
+    let hier_2h_5s = encode_pts_hierarchy_ms(7_205_300);
+    assert_eq!(extract_segment_pts_ms(&hier_2h_5s), vec![7_205_000]);
+
+    // 2) encode_frame_index at 2 hours (216,000 frames @ 30 fps) matches encode_pts_ms(7_200_000)
+    //    and preserves the accurate 1s coarse bucket instead of clamping to PTS_MAX_MS.
+    let frame_2h = encode_frame_index(216_000, 30, 1);
+    assert_eq!(frame_2h, encode_pts_ms(two_hours_ms));
+    let dec_c1s = decode_pts_token(frame_2h[0]).unwrap();
+    assert_eq!(dec_c1s.granularity, PtsGranularity::Coarse1s);
+    assert_eq!(dec_c1s.start_ms, two_hours_ms);
+    assert_eq!(extract_segment_pts_ms(&frame_2h), vec![two_hours_ms]);
+
+    // 3) Beyond 2.27h (coarse 1s saturated) -> falls back to super-coarse 10s tier (up to 22.75h).
+    let hier_10m = encode_pts_hierarchy_ms(10_000_000);
+    assert!(decode_pts_token(hier_10m[1]).unwrap().is_saturated());
+    assert!(decode_pts_token(hier_10m[2]).unwrap().is_saturated());
+    assert_eq!(extract_segment_pts_ms(&hier_10m), vec![10_000_000]);
+
+    let hier_20h = encode_pts_hierarchy_ms(72_000_000);
+    assert_eq!(extract_segment_pts_ms(&hier_20h), vec![72_000_000]);
+
+    // 4) Exact saturation boundaries where the coarser bucket starts earlier than the saturated
+    //    finer bucket must keep the finer bucket's higher start timestamp.
+    let hier_fine_max = encode_pts_hierarchy_ms(PTS_MAX_MS); // 4,095,999 ms -> fine=4,095,900, 1s=4,095,000
+    assert_eq!(extract_segment_pts_ms(&hier_fine_max), vec![4_095_900]);
+
+    let hier_1s_max = encode_pts_hierarchy_ms(8_191_500); // 1s=8,191,000, 10s=8,190,000
+    assert_eq!(extract_segment_pts_ms(&hier_1s_max), vec![8_191_000]);
+
+    // 5) Extreme frame index saturates cleanly without overflow.
+    assert_eq!(encode_frame_index(u64::MAX, 1, 1), encode_pts_ms(u64::MAX));
+}

@@ -158,6 +158,16 @@ impl DecodedPtsToken {
     pub const fn contains_ms(self, pts_ms: u64) -> bool {
         pts_ms >= self.start_ms && pts_ms < self.end_ms_exclusive
     }
+
+    /// Returns `true` iff this token is at the maximum (saturated) bucket index of its tier.
+    #[inline]
+    pub const fn is_saturated(self) -> bool {
+        match self.granularity {
+            PtsGranularity::Fine100ms => self.bucket_index == PTS_FINE_100MS_COUNT - 1,
+            PtsGranularity::Coarse1s => self.bucket_index == PTS_COARSE_1S_COUNT - 1,
+            PtsGranularity::Coarse10s => self.bucket_index == PTS_COARSE_10S_COUNT - 1,
+        }
+    }
 }
 
 /// Returns `true` iff `tok` falls in the allocated video framing control range (`0xF0_0100..=0xF0_01FF`).
@@ -265,8 +275,8 @@ pub const fn encode_frame_index(frame_idx: u64, fps_num: u32, fps_den: u32) -> [
     }
     let num = (frame_idx as u128) * 1_000u128 * (fps_den as u128);
     let pts_ms = num / (fps_num as u128);
-    let clamped = if pts_ms > PTS_MAX_MS as u128 {
-        PTS_MAX_MS
+    let clamped = if pts_ms > u64::MAX as u128 {
+        u64::MAX
     } else {
         pts_ms as u64
     };
@@ -423,25 +433,105 @@ pub fn pts_range_query_tokens_tiered(start_ms: u64, end_ms: u64) -> Vec<TokenId>
     out
 }
 
-/// Extract all fine 100 ms PTS start timestamps embedded in a token sequence.
+/// Resolve a grouped set of PTS tier tokens into a single timestamp in milliseconds.
 ///
-/// If no `Fine100ms` tokens are present, falls back to any `Coarse1s` or `Coarse10s` PTS tokens.
-pub fn extract_segment_pts_ms(tokens: &[TokenId]) -> Vec<u64> {
-    let mut fine = Vec::new();
-    let mut coarse = Vec::new();
-    for &t in tokens {
-        if let Some(decoded) = decode_pts_token(t) {
-            match decoded.granularity {
-                PtsGranularity::Fine100ms => fine.push(decoded.start_ms),
-                PtsGranularity::Coarse1s | PtsGranularity::Coarse10s => {
-                    coarse.push(decoded.start_ms);
+/// Prefers the finest non-saturated tier. When `fine` is at its saturated maximum bucket
+/// and a coarser tier (`c1s` or `c10s`) decodes to a strictly larger timestamp, falls back
+/// to the higher-range coarse tier (and similarly falls back from a saturated `c1s` to a
+/// strictly larger `c10s`).
+#[inline]
+const fn resolve_pts_group(
+    c10s: Option<DecodedPtsToken>,
+    c1s: Option<DecodedPtsToken>,
+    fine: Option<DecodedPtsToken>,
+) -> Option<u64> {
+    if let Some(f) = fine {
+        if !f.is_saturated() {
+            return Some(f.start_ms);
+        }
+        if let Some(s) = c1s {
+            if s.start_ms > f.start_ms {
+                if s.is_saturated() {
+                    if let Some(t) = c10s {
+                        if t.start_ms > s.start_ms {
+                            return Some(t.start_ms);
+                        }
+                    }
+                }
+                return Some(s.start_ms);
+            }
+        }
+        if let Some(t) = c10s {
+            if t.start_ms > f.start_ms {
+                return Some(t.start_ms);
+            }
+        }
+        return Some(f.start_ms);
+    }
+
+    if let Some(s) = c1s {
+        if s.is_saturated() {
+            if let Some(t) = c10s {
+                if t.start_ms > s.start_ms {
+                    return Some(t.start_ms);
                 }
             }
         }
+        return Some(s.start_ms);
     }
-    if !fine.is_empty() {
-        fine
-    } else {
-        coarse
+
+    if let Some(t) = c10s {
+        return Some(t.start_ms);
     }
+
+    None
+}
+
+/// Extract PTS start timestamps embedded in a token sequence.
+///
+/// Adjacent PTS tier tokens (such as `[coarse_10s, coarse_1s, fine_100ms]` from
+/// [`encode_pts_hierarchy_ms`] or `[coarse_1s, fine_100ms]` from [`encode_pts_ms`]) are
+/// resolved together as a single timestamp. When a finer tier is at its saturated maximum
+/// bucket and a coarser tier decodes to a strictly larger timestamp, the higher-range
+/// coarse timestamp is returned instead of saturating at ~68.26 minutes (100 ms tier) or
+/// ~2.27 hours (1-second tier).
+pub fn extract_segment_pts_ms(tokens: &[TokenId]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut c10s: Option<DecodedPtsToken> = None;
+    let mut c1s: Option<DecodedPtsToken> = None;
+    let mut fine: Option<DecodedPtsToken> = None;
+
+    let flush = |out: &mut Vec<u64>,
+                 c10s: &mut Option<DecodedPtsToken>,
+                 c1s: &mut Option<DecodedPtsToken>,
+                 fine: &mut Option<DecodedPtsToken>| {
+        if let Some(ts) = resolve_pts_group(*c10s, *c1s, *fine) {
+            out.push(ts);
+        }
+        *c10s = None;
+        *c1s = None;
+        *fine = None;
+    };
+
+    for &t in tokens {
+        if let Some(decoded) = decode_pts_token(t) {
+            let duplicate_tier = match decoded.granularity {
+                PtsGranularity::Coarse10s => c10s.is_some(),
+                PtsGranularity::Coarse1s => c1s.is_some(),
+                PtsGranularity::Fine100ms => fine.is_some(),
+            };
+            if duplicate_tier {
+                flush(&mut out, &mut c10s, &mut c1s, &mut fine);
+            }
+            match decoded.granularity {
+                PtsGranularity::Coarse10s => c10s = Some(decoded),
+                PtsGranularity::Coarse1s => c1s = Some(decoded),
+                PtsGranularity::Fine100ms => fine = Some(decoded),
+            }
+        } else {
+            flush(&mut out, &mut c10s, &mut c1s, &mut fine);
+        }
+    }
+    flush(&mut out, &mut c10s, &mut c1s, &mut fine);
+    out
 }
