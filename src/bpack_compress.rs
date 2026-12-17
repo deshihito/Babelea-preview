@@ -60,6 +60,17 @@ pub const CODEC_RAW: u32 = 0;
 /// Codec ID for deterministic LZ77 + RFC 1951 Fixed-Huffman raw Deflate.
 pub const CODEC_DEFLATE_FIXED: u32 = 1;
 
+/// Codec ID for stride-aware SoA byte-plane transposition + deterministic raw Deflate.
+/// Payload layout: `[stride: u8 (2..=64)][raw_deflate_bytes...]`.
+pub const CODEC_SOA_TRANSPOSE_DEFLATE: u32 = 2;
+
+/// Codec ID for stride-aware SoA byte-plane transposition + per-column wrapping delta + Deflate.
+/// Payload layout: `[stride: u8 (2..=64)][raw_deflate_bytes...]`.
+pub const CODEC_SOA_DELTA_DEFLATE: u32 = 3;
+
+const MIN_SOA_STRIDE: usize = 2;
+const MAX_SOA_STRIDE: usize = 64;
+
 /// Default maximum uncompressed chunk size (64 KiB) per section entry.
 pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -432,12 +443,7 @@ pub fn compress_bpack_bytes_with_report(
             let chunk = &raw_bpack[raw_offset..raw_offset + chunk_len];
             let chunk_crc = crc32(chunk);
 
-            let deflated = deflate_fixed_deterministic(chunk);
-            let (codec, payload) = if deflated.len() < chunk.len() {
-                (CODEC_DEFLATE_FIXED, deflated)
-            } else {
-                (CODEC_RAW, chunk.to_vec())
-            };
+            let (codec, payload) = compress_chunk_best(tag, chunk);
 
             let comp_len = u32::try_from(payload.len()).map_err(|_| {
                 BpackCompressError::InvalidSectionTable("compressed chunk exceeds u32")
@@ -455,10 +461,10 @@ pub fn compress_bpack_bytes_with_report(
             stat.raw_bytes += chunk_len;
             stat.compressed_bytes += payload.len();
             stat.chunk_count += 1;
-            if codec == CODEC_DEFLATE_FIXED {
-                stat.deflate_chunks += 1;
-            } else {
+            if codec == CODEC_RAW {
                 stat.raw_chunks += 1;
+            } else {
+                stat.deflate_chunks += 1;
             }
 
             entries.push(CompressedEntry {
@@ -688,7 +694,13 @@ fn parse_bpackz_header_and_table(
             comp_len: read_u32_le(input, base + 32),
             raw_crc32: read_u32_le(input, base + 36),
         };
-        if entry.codec != CODEC_RAW && entry.codec != CODEC_DEFLATE_FIXED {
+        if !matches!(
+            entry.codec,
+            CODEC_RAW
+                | CODEC_DEFLATE_FIXED
+                | CODEC_SOA_TRANSPOSE_DEFLATE
+                | CODEC_SOA_DELTA_DEFLATE
+        ) {
             return Err(BpackCompressError::UnsupportedCodec(entry.codec));
         }
         if entry.raw_len == 0 {
@@ -792,10 +804,10 @@ pub fn inspect_bpackz_report(input: &[u8]) -> Result<BpackCompressionReport, Bpa
         stat.raw_bytes += e.raw_len as usize;
         stat.compressed_bytes += e.comp_len as usize;
         stat.chunk_count += 1;
-        if e.codec == CODEC_DEFLATE_FIXED {
-            stat.deflate_chunks += 1;
-        } else if e.codec == CODEC_RAW {
+        if e.codec == CODEC_RAW {
             stat.raw_chunks += 1;
+        } else {
+            stat.deflate_chunks += 1;
         }
     }
     Ok(BpackCompressionReport {
@@ -894,6 +906,41 @@ pub fn decompress_bpack_bytes(input: &[u8]) -> Result<Vec<u8>, BpackCompressErro
                     });
                 }
                 out[raw_start..raw_start + raw_len].copy_from_slice(&decoded);
+            }
+            CODEC_SOA_TRANSPOSE_DEFLATE | CODEC_SOA_DELTA_DEFLATE => {
+                if comp_slice.is_empty() {
+                    return Err(BpackCompressError::InvalidSectionTable(
+                        "empty SoA compressed section payload",
+                    ));
+                }
+                let stride = usize::from(comp_slice[0]);
+                if !(MIN_SOA_STRIDE..=MAX_SOA_STRIDE).contains(&stride) {
+                    return Err(BpackCompressError::InvalidSectionTable(
+                        "invalid SoA transpose stride (must be 2..=64)",
+                    ));
+                }
+                let transposed = inflate_raw(&comp_slice[1..], raw_len)?;
+                if transposed.len() != raw_len {
+                    return Err(BpackCompressError::LengthMismatch {
+                        tag: entry.tag,
+                        expected: raw_len,
+                        actual: transposed.len(),
+                    });
+                }
+                let restored = if entry.codec == CODEC_SOA_TRANSPOSE_DEFLATE {
+                    soa_untranspose(&transposed, stride)?
+                } else {
+                    soa_untranspose_delta(&transposed, stride)?
+                };
+                let actual_crc = crc32(&restored);
+                if actual_crc != entry.raw_crc32 {
+                    return Err(BpackCompressError::CrcMismatch {
+                        tag: entry.tag,
+                        expected: entry.raw_crc32,
+                        actual: actual_crc,
+                    });
+                }
+                out[raw_start..raw_start + raw_len].copy_from_slice(&restored);
             }
             other => return Err(BpackCompressError::UnsupportedCodec(other)),
         }
@@ -1220,6 +1267,156 @@ fn find_best_match(
 ///
 /// The output is guaranteed to be 100% deterministic (byte-for-byte identical across runs
 /// and platforms) and decodable by [`crate::ingest::media_deflate::inflate_raw`].
+fn candidate_strides_for_tag(tag: u32) -> &'static [usize] {
+    match tag {
+        1 => &[64, 8],     // TAG_FACT_META (64B FactMetaV2)
+        2 => &[3, 4],      // TAG_TOKEN_ARENA (u24 packed / u32)
+        3 | 5 | 7 => &[16, 8, 4], // *_DICT
+        4 | 6 | 8 => &[4, 8],     // *_POSTINGS
+        9 | 10 => &[24, 8, 4],    // ALIAS_CSR / RELATION_CSR
+        13 => &[4, 8],            // PHONETIC_INDEX
+        15 => &[24, 16],          // SPAN_SCOPE
+        19 => &[12, 4],           // EXT_SPAN_LEN
+        _ => &[4, 8],
+    }
+}
+
+/// Lossless byte-plane transposition (AoS -> SoA) for fixed-stride records.
+/// Any trailing `src.len() % stride` bytes are appended verbatim.
+pub fn soa_transpose(src: &[u8], stride: usize) -> Vec<u8> {
+    let rows = src.len() / stride;
+    let full = rows * stride;
+    let mut out = vec![0u8; src.len()];
+    for col in 0..stride {
+        let base = col * rows;
+        for row in 0..rows {
+            out[base + row] = src[row * stride + col];
+        }
+    }
+    if full < src.len() {
+        out[full..].copy_from_slice(&src[full..]);
+    }
+    out
+}
+
+/// Exact inverse of [`soa_transpose`].
+pub fn soa_untranspose(src: &[u8], stride: usize) -> Result<Vec<u8>, BpackCompressError> {
+    if !(MIN_SOA_STRIDE..=MAX_SOA_STRIDE).contains(&stride) {
+        return Err(BpackCompressError::InvalidSectionTable(
+            "invalid SoA transpose stride",
+        ));
+    }
+    let rows = src.len() / stride;
+    let full = rows * stride;
+    let mut out = Vec::new();
+    out.try_reserve_exact(src.len()).map_err(|_| {
+        BpackCompressError::OutputLimitExceeded {
+            requested: src.len(),
+            max: MAX_DECOMPRESSED_BPACK_BYTES,
+        }
+    })?;
+    out.resize(src.len(), 0u8);
+    for col in 0..stride {
+        let base = col * rows;
+        for row in 0..rows {
+            out[row * stride + col] = src[base + row];
+        }
+    }
+    if full < src.len() {
+        out[full..].copy_from_slice(&src[full..]);
+    }
+    Ok(out)
+}
+
+/// Lossless byte-plane transposition followed by per-column wrapping byte delta.
+pub fn soa_transpose_delta(src: &[u8], stride: usize) -> Vec<u8> {
+    let rows = src.len() / stride;
+    let full = rows * stride;
+    let mut out = vec![0u8; src.len()];
+    for col in 0..stride {
+        let base = col * rows;
+        let mut prev = 0u8;
+        for row in 0..rows {
+            let v = src[row * stride + col];
+            out[base + row] = v.wrapping_sub(prev);
+            prev = v;
+        }
+    }
+    if full < src.len() {
+        out[full..].copy_from_slice(&src[full..]);
+    }
+    out
+}
+
+/// Exact inverse of [`soa_transpose_delta`].
+pub fn soa_untranspose_delta(src: &[u8], stride: usize) -> Result<Vec<u8>, BpackCompressError> {
+    if !(MIN_SOA_STRIDE..=MAX_SOA_STRIDE).contains(&stride) {
+        return Err(BpackCompressError::InvalidSectionTable(
+            "invalid SoA transpose stride",
+        ));
+    }
+    let rows = src.len() / stride;
+    let full = rows * stride;
+    let mut out = Vec::new();
+    out.try_reserve_exact(src.len()).map_err(|_| {
+        BpackCompressError::OutputLimitExceeded {
+            requested: src.len(),
+            max: MAX_DECOMPRESSED_BPACK_BYTES,
+        }
+    })?;
+    out.resize(src.len(), 0u8);
+    for col in 0..stride {
+        let base = col * rows;
+        let mut acc = 0u8;
+        for row in 0..rows {
+            acc = acc.wrapping_add(src[base + row]);
+            out[row * stride + col] = acc;
+        }
+    }
+    if full < src.len() {
+        out[full..].copy_from_slice(&src[full..]);
+    }
+    Ok(out)
+}
+
+fn compress_chunk_best(tag: u32, chunk: &[u8]) -> (u32, Vec<u8>) {
+    let mut best_codec = CODEC_RAW;
+    let mut best_payload = chunk.to_vec();
+
+    let plain = crate::ingest::media_deflate_enc::deflate_raw(chunk);
+    if plain.len() < best_payload.len() {
+        best_codec = CODEC_DEFLATE_FIXED;
+        best_payload = plain;
+    }
+
+    for &stride in candidate_strides_for_tag(tag) {
+        if chunk.len() < stride * 2 {
+            continue;
+        }
+        let transposed = soa_transpose(chunk, stride);
+        let t_def = crate::ingest::media_deflate_enc::deflate_raw(&transposed);
+        if 1 + t_def.len() < best_payload.len() {
+            let mut framed = Vec::with_capacity(1 + t_def.len());
+            framed.push(stride as u8);
+            framed.extend_from_slice(&t_def);
+            best_codec = CODEC_SOA_TRANSPOSE_DEFLATE;
+            best_payload = framed;
+        }
+
+        let delta = soa_transpose_delta(chunk, stride);
+        let d_def = crate::ingest::media_deflate_enc::deflate_raw(&delta);
+        if 1 + d_def.len() < best_payload.len() {
+            let mut framed = Vec::with_capacity(1 + d_def.len());
+            framed.push(stride as u8);
+            framed.extend_from_slice(&d_def);
+            best_codec = CODEC_SOA_DELTA_DEFLATE;
+            best_payload = framed;
+        }
+    }
+
+    (best_codec, best_payload)
+}
+
 #[must_use]
 pub fn deflate_fixed_deterministic(input: &[u8]) -> Vec<u8> {
     let mut bw = BitWriter::with_capacity(input.len() / 2 + 16);
