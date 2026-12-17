@@ -20,13 +20,15 @@
 use babelea::fact::TokenId;
 use babelea::serialize::draft_tree::{
     build_continuation_draft_tree, DraftNode, DraftTreeArena, DraftTreeConfig,
+    ModalityProjectionRule, ModalityVocabProjection,
 };
 use babelea::serialize::mtp_graft::{
-    classify_modality_plane, compute_causal_attention_masks, is_legal_modality_transition,
-    ArenaSuffixSource, DraftNodeOrigin, GraftMaskError, GraftRoutingMode, GraftedDraftTree,
-    ModalityGuardPolicy, MtpGraftConfig, MtpGraftScratch, MtpGraftSynthesizer, MtpLookaheadBranch,
-    SuffixProposalBuf, SuffixQueryLimits, MAX_MTP_BRANCHES, MAX_TOTAL_GRAFT_DEPTH, MAX_TREE_NODES,
-    Q16_ONE,
+    classify_modality_plane, classify_projected_modality_plane, compute_causal_attention_masks,
+    is_legal_modality_transition, is_legal_projected_modality_transition, ArenaSuffixSource,
+    DraftNodeOrigin, GraftMaskError, GraftRoutingMode, GraftedDraftTree, ModalityGuardPolicy,
+    MtpGraftConfig, MtpGraftScratch, MtpGraftSynthesizer, MtpLookaheadBranch,
+    ProjectedSuffixSource, SuffixContinuationSource, SuffixProposalBuf, SuffixQueryLimits,
+    MAX_MTP_BRANCHES, MAX_TOTAL_GRAFT_DEPTH, MAX_TREE_NODES, Q16_ONE,
 };
 use babelea::tokenizer::acoustic_rvq::AUDIO_RVQ_BASE;
 use babelea::tokenizer::multimodal::{
@@ -194,8 +196,8 @@ fn below_tau_noisy_suffix_match_routes_cleanly_to_mtp_fallback() {
 }
 
 #[test]
-fn lookahead_tree_grafting_self_dot_grafts_validate_bproof_header_signature_with_higher_expected_length()
- {
+fn lookahead_tree_grafting_self_dot_grafts_validate_bproof_header_signature_with_higher_expected_length(
+) {
     // Symbolic token IDs corresponding directly to the specification example:
     // MTP predicts `["self", "."]` on a novel context prefix, and Babelea's `DraftTreeArena`
     // holds `["self", ".", "validate_bproof_header", "(", "&self", ")"]`.
@@ -252,7 +254,10 @@ fn lookahead_tree_grafting_self_dot_grafts_validate_bproof_header_signature_with
     assert!(suffix_alone_raw.is_empty());
     let synth_default = MtpGraftSynthesizer::default();
     let suffix_only_tree = synth_default.synthesize(novel_prefix, &[], &arena);
-    assert_eq!(suffix_only_tree.verify_greedy_continuation(oracle_target), 0);
+    assert_eq!(
+        suffix_only_tree.verify_greedy_continuation(oracle_target),
+        0
+    );
     assert_eq!(suffix_only_tree.expected_accepted_tokens_q16(), 0);
 
     // 2) Baseline B: Neural MTP alone (grafting disabled) -> capped at short 2-token MTP horizon.
@@ -337,7 +342,8 @@ fn lookahead_tree_grafting_self_dot_grafts_validate_bproof_header_signature_with
 fn real_o200k_bpe_grafting_and_k1_lookahead_integration() {
     let tok = O200kTokenizer::new();
     let fact_a = tok.encode_text("let status = self.validate_bproof_header(&self);");
-    let fact_b = tok.encode_text("pub fn synthesize_with_scratch(&self, prefix_tokens: &[TokenId])");
+    let fact_b =
+        tok.encode_text("pub fn synthesize_with_scratch(&self, prefix_tokens: &[TokenId])");
     let arena = DraftTreeArena::from_token_slices(&[fact_a.as_slice(), fact_b.as_slice()]);
     let arena_src = ArenaSuffixSource::new(&arena);
 
@@ -569,8 +575,7 @@ fn modality_plane_guard_blocks_unframed_cross_plane_grafting_and_allows_framed_o
     let opt_in_synth = MtpGraftSynthesizer::new(
         MtpGraftConfig::default().with_allow_unframed_cross_modality(true),
     );
-    let opt_in_tree =
-        opt_in_synth.synthesize(text_prefix, &mtp_text, &unframed_cross_modal_source);
+    let opt_in_tree = opt_in_synth.synthesize(text_prefix, &mtp_text, &unframed_cross_modal_source);
     assert_full_tree_invariants(&opt_in_tree, MAX_TREE_NODES);
     assert_eq!(
         opt_in_tree.verify_greedy_continuation(&[100, 101, raw_visual_patch, raw_visual_patch + 1]),
@@ -761,4 +766,446 @@ fn long_context_prefix_scratch_window_and_multi_k_grafting() {
         5
     );
     assert_eq!(tree.verify_greedy_continuation(&[300, 801, 802]), 3);
+}
+
+#[test]
+fn projected_vocab_modality_guard_blocks_unframed_visual_patches_and_allows_framed_sequences() {
+    // Exact projection table from `tests/v050_phase16.rs`:
+    //   Text BPE:     0..200_000 -> identity
+    //   Visual patch: 0x10_0000..0x10_1000 -> 200_000..204_096 (`200_001` == patch 1)
+    //   Framing:      0xF0_0000..0xF0_0020 -> 204_096..204_128 (`204_096` == IMG_START,
+    //                                          `204_097` == IMG_END, `204_098` == IMG_ROW)
+    let vis_rule = ModalityProjectionRule::new(0x0010_0000, 200_000, 4096);
+    let frame_rule = ModalityProjectionRule::new(0x00F0_0000, 204_096, 32);
+    let proj = ModalityVocabProjection::new(200_000)
+        .with_rule(vis_rule)
+        .unwrap()
+        .with_rule(frame_rule)
+        .unwrap();
+
+    let dec_patch_1 = proj.to_decoder(VISUAL_PATCH_BASE + 1).unwrap();
+    let dec_patch_2 = proj.to_decoder(VISUAL_PATCH_BASE + 2).unwrap();
+    let dec_img_start = proj.to_decoder(IMG_START).unwrap();
+    let dec_img_end = proj.to_decoder(IMG_END).unwrap();
+    let dec_img_row = proj.to_decoder(IMG_ROW).unwrap();
+    assert_eq!(dec_patch_1, 200_001);
+    assert_eq!(dec_img_start, 204_096);
+    assert_eq!(dec_img_end, 204_097);
+    assert_eq!(dec_img_row, 204_098);
+
+    // Without projection, `200_001` (< 0x10_0000) looks like TextBpe; WITH projection it MUST
+    // classify as `VisualSpatial` and `204_096` as `FramingMediaAnchor`!
+    assert_eq!(
+        classify_projected_modality_plane(dec_patch_1, Some(&proj)),
+        Some(ModalityPlane::VisualSpatial)
+    );
+    assert_eq!(
+        classify_projected_modality_plane(dec_img_start, Some(&proj)),
+        Some(ModalityPlane::FramingMediaAnchor)
+    );
+    assert!(!is_legal_projected_modality_transition(
+        200,
+        dec_patch_1,
+        ModalityGuardPolicy::FramedOnly,
+        Some(&proj)
+    ));
+    assert!(is_legal_projected_modality_transition(
+        200,
+        dec_img_start,
+        ModalityGuardPolicy::FramedOnly,
+        Some(&proj)
+    ));
+    assert!(is_legal_projected_modality_transition(
+        dec_img_start,
+        dec_patch_1,
+        ModalityGuardPolicy::FramedOnly,
+        Some(&proj)
+    ));
+
+    // 1) Unframed projected visual patches in `DraftTreeArena` AND in `MtpLookaheadBranch`
+    //    after text prefix `[100, 200]` MUST be blocked under `FramedOnly`!
+    let unframed_arena = DraftTreeArena::from_token_slices(&[
+        &[100u32, 200, VISUAL_PATCH_BASE + 1, VISUAL_PATCH_BASE + 2][..],
+        &[101u32, 102, VISUAL_PATCH_BASE + 1, VISUAL_PATCH_BASE + 2][..],
+    ]);
+    let unframed_proj_src = ArenaSuffixSource::new(&unframed_arena).with_projection(&proj);
+
+    let mtp_with_unframed_and_text = [
+        MtpLookaheadBranch::new(&[dec_patch_1, dec_patch_2], 62_000), // illegal unframed visual MTP
+        MtpLookaheadBranch::new(&[101, 102], 58_000), // valid text MTP whose lookahead graft hits unframed patch
+    ];
+    let synth = MtpGraftSynthesizer::default();
+    let blocked_tree =
+        synth.synthesize(&[100, 200], &mtp_with_unframed_and_text, &unframed_proj_src);
+    assert_full_tree_invariants(&blocked_tree, MAX_TREE_NODES);
+    assert_eq!(
+        blocked_tree.verify_greedy_continuation(&[dec_patch_1]),
+        0,
+        "unframed projected visual patch at root MUST be blocked"
+    );
+    assert_eq!(
+        blocked_tree.verify_greedy_continuation(&[101, 102, dec_patch_1]),
+        2,
+        "unframed projected visual patch in lookahead graft MUST be blocked at token 3"
+    );
+    assert_eq!(blocked_tree.len(), 2);
+    assert!(blocked_tree.stats().modality_blocked_edges >= 3);
+
+    // Empty prefix `&[]` under `FramedOnly` must also reject unframed projected visual patch `200_001`
+    // while permitting framed `IMG_START` (`204_096`) -> `200_001`!
+    let empty_prefix_tree = synth.synthesize(
+        &[],
+        &[
+            MtpLookaheadBranch::new(&[dec_patch_1], 60_000),
+            MtpLookaheadBranch::new(&[dec_img_start, dec_patch_1], 55_000),
+        ],
+        &unframed_proj_src,
+    );
+    assert_full_tree_invariants(&empty_prefix_tree, MAX_TREE_NODES);
+    assert_eq!(
+        empty_prefix_tree.verify_greedy_continuation(&[dec_patch_1]),
+        0
+    );
+    assert_eq!(
+        empty_prefix_tree.verify_greedy_continuation(&[dec_img_start, dec_patch_1]),
+        2
+    );
+
+    // 2) Properly framed projected multimodal sequence (`Text -> IMG_START -> patch1 -> IMG_ROW -> patch2 -> IMG_END -> Text`)
+    //    MUST succeed in both Direct Suffix Dominance AND Lookahead Tree Grafting!
+    let framed_arena = DraftTreeArena::from_token_slices(&[&[
+        100u32,
+        200,
+        IMG_START,
+        VISUAL_PATCH_BASE + 1,
+        IMG_ROW,
+        VISUAL_PATCH_BASE + 2,
+        IMG_END,
+        300,
+    ][..]]);
+    let framed_proj_src = ArenaSuffixSource::new(&framed_arena).with_projection(&proj);
+
+    // 2A) Direct suffix dominance when prefix ends with `IMG_START` (`[100, 200, 204_096]`):
+    let direct_framed_tree = synth.synthesize(&[100, 200, dec_img_start], &[], &framed_proj_src);
+    assert_full_tree_invariants(&direct_framed_tree, MAX_TREE_NODES);
+    assert_eq!(
+        direct_framed_tree.verify_greedy_continuation(&[
+            dec_patch_1,
+            dec_img_row,
+            dec_patch_2,
+            dec_img_end,
+            300,
+        ]),
+        5
+    );
+
+    // 2B) Lookahead grafting on novel text prefix `[50, 60]` when MTP predicts `[204_096, 200_001]`
+    //     (`IMG_START -> patch_1`) and synthesizer has `.with_projection(&proj)` directly over `&framed_arena`:
+    let synth_proj = MtpGraftSynthesizer::default().with_projection(&proj);
+    let mtp_framed = [MtpLookaheadBranch::new(
+        &[dec_img_start, dec_patch_1],
+        60_000,
+    )];
+    let grafted_framed_tree = synth_proj.synthesize(&[50, 60], &mtp_framed, &framed_arena);
+    assert_full_tree_invariants(&grafted_framed_tree, MAX_TREE_NODES);
+    assert_eq!(
+        grafted_framed_tree.routing_mode(),
+        GraftRoutingMode::MtpWithLookaheadGraft
+    );
+    assert_eq!(
+        grafted_framed_tree.verify_greedy_continuation(&[
+            dec_img_start,
+            dec_patch_1,
+            dec_img_row,
+            dec_patch_2,
+            dec_img_end,
+            300,
+        ]),
+        6
+    );
+
+    // 3) Unmapped non-text decoder tokens (`250_000 >= text_passthrough_limit` with no rule) MUST
+    //    fail closed even via `ProjectedSuffixSource` and even under `AllowUnframedCrossModality`!
+    let custom_decoder_closure =
+        |_q: &[TokenId], _lim: SuffixQueryLimits, out: &mut SuffixProposalBuf| {
+            out.clear();
+            out.push_chain(-1, &[250_000], 3, 0);
+            out.push_chain(-1, &[dec_patch_1], 2, 1);
+            out.set_match_meta(2, 55_000);
+        };
+    let wrapped_custom = ProjectedSuffixSource::new(&custom_decoder_closure, &proj);
+    let permissive_synth = MtpGraftSynthesizer::new(
+        MtpGraftConfig::default().with_allow_unframed_cross_modality(true),
+    );
+    let unmapped_tree = permissive_synth.synthesize(
+        &[100, 200],
+        &[MtpLookaheadBranch::new(&[260_000], 60_000)],
+        &wrapped_custom,
+    );
+    assert_full_tree_invariants(&unmapped_tree, MAX_TREE_NODES);
+    assert_eq!(
+        unmapped_tree.verify_greedy_continuation(&[250_000]),
+        0,
+        "unmapped non-text decoder suffix token must fail closed"
+    );
+    assert_eq!(
+        unmapped_tree.verify_greedy_continuation(&[260_000]),
+        0,
+        "unmapped non-text decoder MTP token must fail closed"
+    );
+    assert_eq!(
+        unmapped_tree.verify_greedy_continuation(&[dec_patch_1]),
+        1,
+        "mapped projected visual token is allowed under explicit AllowUnframedCrossModality"
+    );
+}
+
+#[test]
+fn shared_prefix_all_8_mtp_branches_survive_in_fallback_and_respect_explicit_strict_cap() {
+    let empty_arena = DraftTreeArena::new();
+    let shared_mtp: [MtpLookaheadBranch; MAX_MTP_BRANCHES] = [
+        MtpLookaheadBranch::new(&[10, 20], 64_000),
+        MtpLookaheadBranch::new(&[10, 21], 62_000),
+        MtpLookaheadBranch::new(&[10, 22], 60_000),
+        MtpLookaheadBranch::new(&[10, 23], 58_000),
+        MtpLookaheadBranch::new(&[10, 24], 56_000),
+        MtpLookaheadBranch::new(&[10, 25], 54_000),
+        MtpLookaheadBranch::new(&[10, 26], 52_000),
+        MtpLookaheadBranch::new(&[10, 27], 50_000),
+    ];
+
+    // Default config MUST preserve all 8 shared-prefix MTP branches (1 shared root + 8 children = 9 nodes).
+    let synth = MtpGraftSynthesizer::default();
+    let tree = synth.synthesize(&[1, 2, 3], &shared_mtp, &empty_arena);
+    assert_full_tree_invariants(&tree, MAX_TREE_NODES);
+    assert_eq!(tree.routing_mode(), GraftRoutingMode::MtpFallbackOnly);
+    assert_eq!(
+        tree.len(),
+        9,
+        "1 shared root `10` + 8 children `20..=27` = 9 nodes"
+    );
+    assert_eq!(tree.stats().deduplicated_edges, 7);
+    for tok in 20..=27u32 {
+        assert_eq!(
+            tree.verify_greedy_continuation(&[10, tok]),
+            2,
+            "shared-prefix MTP branch [10, {tok}] must survive in fallback mode"
+        );
+    }
+
+    // Explicit strict `with_max_internal_branch(3)` MUST still be respected, keeping top-3 branches.
+    let strict_synth =
+        MtpGraftSynthesizer::new(MtpGraftConfig::default().with_max_internal_branch(3));
+    let strict_tree = strict_synth.synthesize(&[1, 2, 3], &shared_mtp, &empty_arena);
+    assert_full_tree_invariants(&strict_tree, MAX_TREE_NODES);
+    assert_eq!(strict_tree.len(), 4);
+    assert_eq!(strict_tree.verify_greedy_continuation(&[10, 20]), 2);
+    assert_eq!(strict_tree.verify_greedy_continuation(&[10, 21]), 2);
+    assert_eq!(strict_tree.verify_greedy_continuation(&[10, 22]), 2);
+    assert_eq!(strict_tree.verify_greedy_continuation(&[10, 23]), 1);
+}
+
+#[test]
+fn reserved_mtp_roots_preserve_distinct_root_branch_slots_and_deduplicate_overlaps() {
+    // Arena holds dominant continuations `[30, 31]` (freq 3) and `[40, 41]` (freq 2) after `[1, 2]`.
+    let arena_two = DraftTreeArena::from_token_slices(&[
+        &[1u32, 2, 30, 31][..],
+        &[1u32, 2, 30, 31][..],
+        &[1u32, 2, 30, 31][..],
+        &[1u32, 2, 40, 41][..],
+        &[1u32, 2, 40, 41][..],
+    ]);
+
+    let cfg = MtpGraftConfig::default()
+        .with_max_root_branch(2)
+        .with_dominant_mtp_keep_branches(1)
+        .with_lookahead_grafting(false);
+    let synth = MtpGraftSynthesizer::new(cfg);
+
+    // 1) Distinct MTP root `[50, 51]` MUST receive a reserved root branch slot alongside `[30, 31]`.
+    let tree_distinct = synth.synthesize(
+        &[1, 2],
+        &[MtpLookaheadBranch::new(&[50, 51], 58_000)],
+        &arena_two,
+    );
+    assert_full_tree_invariants(&tree_distinct, MAX_TREE_NODES);
+    assert_eq!(tree_distinct.children_of(-1).count(), 2);
+    assert_eq!(tree_distinct.verify_greedy_continuation(&[30, 31]), 2);
+    assert_eq!(tree_distinct.verify_greedy_continuation(&[50, 51]), 2);
+    assert_eq!(tree_distinct.verify_greedy_continuation(&[40, 41]), 0);
+
+    // 2) Overlapping MTP root `[30, 99]` shares root `30` with suffix's top branch, so ZERO extra
+    //    root slot is wasted: BOTH `[30, 31]` AND `[40, 41]` are emitted plus `[30, 99]`!
+    let tree_overlap_first = synth.synthesize(
+        &[1, 2],
+        &[MtpLookaheadBranch::new(&[30, 99], 58_000)],
+        &arena_two,
+    );
+    assert_full_tree_invariants(&tree_overlap_first, MAX_TREE_NODES);
+    assert_eq!(tree_overlap_first.children_of(-1).count(), 2);
+    assert_eq!(tree_overlap_first.verify_greedy_continuation(&[30, 31]), 2);
+    assert_eq!(tree_overlap_first.verify_greedy_continuation(&[40, 41]), 2);
+    assert_eq!(tree_overlap_first.verify_greedy_continuation(&[30, 99]), 2);
+
+    // 3) Overlapping MTP root `[50, 99]` matching suffix's 3rd root (`[30, 31]`, `[40, 41]`, `[50, 51]`):
+    //    suffix skips `40` so `50` gets the 2nd root slot, preserving `[30, 31]`, `[50, 51]`, AND `[50, 99]`!
+    let arena_three = DraftTreeArena::from_token_slices(&[
+        &[1u32, 2, 30, 31][..],
+        &[1u32, 2, 30, 31][..],
+        &[1u32, 2, 30, 31][..],
+        &[1u32, 2, 40, 41][..],
+        &[1u32, 2, 40, 41][..],
+        &[1u32, 2, 50, 51][..],
+    ]);
+    let tree_overlap_third = synth.synthesize(
+        &[1, 2],
+        &[MtpLookaheadBranch::new(&[50, 99], 58_000)],
+        &arena_three,
+    );
+    assert_full_tree_invariants(&tree_overlap_third, MAX_TREE_NODES);
+    assert_eq!(tree_overlap_third.children_of(-1).count(), 2);
+    assert_eq!(tree_overlap_third.verify_greedy_continuation(&[30, 31]), 2);
+    assert_eq!(tree_overlap_third.verify_greedy_continuation(&[50, 51]), 2);
+    assert_eq!(tree_overlap_third.verify_greedy_continuation(&[50, 99]), 2);
+    assert_eq!(tree_overlap_third.verify_greedy_continuation(&[40, 41]), 0);
+}
+
+#[test]
+fn lookahead_grafting_does_not_truncate_continuations_behind_deduplicated_mtp_nodes() {
+    // Exact Devin Finding 4 scenario:
+    // `max_nodes = 4`, novel prefix `[1, 2, 3]`, MTP `[10, 20, 30]` (3 nodes, 1 free node left),
+    // and Arena holds `[10, 20, 30, 40]`.
+    // Grafting at `[10, 20]` deduplicates `30` (0 new nodes) and MUST allocate `40` in the 4th slot!
+    let arena = DraftTreeArena::from_token_slices(&[&[10u32, 20, 30, 40][..]]);
+    let mtp = [MtpLookaheadBranch::new(&[10, 20, 30], 60_000)];
+    let cfg = MtpGraftConfig::default().with_max_nodes(4);
+    let synth = MtpGraftSynthesizer::new(cfg);
+
+    let tree = synth.synthesize(&[1, 2, 3], &mtp, &arena);
+    assert_full_tree_invariants(&tree, 4);
+    assert_eq!(tree.len(), 4);
+    assert_eq!(tree.routing_mode(), GraftRoutingMode::MtpWithLookaheadGraft);
+    assert_eq!(tree.stats().deduplicated_edges, 1);
+    assert_eq!(tree.stats().grafted_nodes_emitted, 1);
+    assert_eq!(tree.stats().grafted_branch_count, 1);
+    assert_eq!(tree.verify_greedy_continuation(&[10, 20, 30, 40]), 4);
+
+    // Also test deduplication behind `max_internal_branch = 1` when Arena's 2nd branch matches
+    // the existing MTP child `[10, 20, 99]` -> `[99, 40]`:
+    let arena_fork = DraftTreeArena::from_token_slices(&[
+        &[10u32, 20, 30, 40][..],
+        &[10u32, 20, 30, 40][..],
+        &[10u32, 20, 99, 45][..],
+    ]);
+    let cfg_strict_branch = MtpGraftConfig::default()
+        .with_max_nodes(4)
+        .with_max_internal_branch(1);
+    let tree_strict = MtpGraftSynthesizer::new(cfg_strict_branch).synthesize(
+        &[1, 2, 3],
+        &[MtpLookaheadBranch::new(&[10, 20, 99], 60_000)],
+        &arena_fork,
+    );
+    assert_full_tree_invariants(&tree_strict, 4);
+    assert_eq!(tree_strict.len(), 4);
+    assert_eq!(tree_strict.verify_greedy_continuation(&[10, 20, 99, 45]), 4);
+}
+
+#[test]
+fn arena_suffix_source_clamps_caller_limits_to_configured_base_cfg_bounds() {
+    let arena = DraftTreeArena::from_token_slices(&[
+        &[1u32, 2, 10, 11, 12, 13, 14, 15][..],
+        &[1u32, 2, 20, 21, 22, 23, 24, 25][..],
+        &[1u32, 2, 30, 31, 32, 33, 34, 35][..],
+        &[1u32, 2, 40, 41, 42, 43, 44, 45][..],
+    ]);
+
+    let strict_base = DraftTreeConfig::default()
+        .with_max_depth(3)
+        .with_max_branch(2)
+        .with_max_nodes(5);
+    let src = ArenaSuffixSource::new(&arena).with_draft_config(strict_base);
+
+    // 1) Direct `propose_into` with wide caller `limits` MUST never exceed `strict_base`.
+    let mut buf = SuffixProposalBuf::empty();
+    src.propose_into(
+        &[1, 2],
+        SuffixQueryLimits {
+            max_depth: 16,
+            max_branch: 8,
+            max_nodes: 128,
+        },
+        &mut buf,
+    );
+    assert!(
+        buf.len() <= 5,
+        "proposal len {} exceeded base max_nodes=5",
+        buf.len()
+    );
+    let root_children = buf.nodes().iter().filter(|n| n.parent == -1).count();
+    assert!(
+        root_children <= 2,
+        "root children {root_children} exceeded base max_branch=2"
+    );
+    for n in buf.nodes() {
+        assert!(
+            n.depth <= 3,
+            "node depth {} exceeded base max_depth=3",
+            n.depth
+        );
+    }
+
+    // 2) Full `MtpGraftSynthesizer` with large `MtpGraftConfig` caps also respects `src`'s `base_cfg`.
+    let tree = MtpGraftSynthesizer::default().synthesize(&[1, 2], &[], &src);
+    assert_full_tree_invariants(&tree, MAX_TREE_NODES);
+    assert!(tree.len() <= 5);
+    assert!(tree.max_depth_reached() <= 3);
+    assert!(tree.children_of(-1).count() <= 2);
+}
+
+#[test]
+fn asymmetric_root_and_internal_branch_caps_preserve_deeper_suffix_forks() {
+    // Prefix `[1, 2]` has root `10` (with internal fork `20` and `30`, higher total freq = 4)
+    // and secondary root `40` (with child `50`, freq = 1).
+    let arena = DraftTreeArena::from_token_slices(&[
+        &[1u32, 2, 10, 20][..],
+        &[1u32, 2, 10, 20][..],
+        &[1u32, 2, 10, 30][..],
+        &[1u32, 2, 10, 30][..],
+        &[1u32, 2, 40, 50][..],
+    ]);
+
+    // 1) `max_root_branch = 1, max_internal_branch = 2`:
+    //    Root is capped to 1 child (`10`), while internal node `10` MUST retain BOTH `20` and `30`!
+    let cfg_narrow_root = MtpGraftConfig::default()
+        .with_max_root_branch(1)
+        .with_max_internal_branch(2);
+    let tree_narrow_root =
+        MtpGraftSynthesizer::new(cfg_narrow_root).synthesize(&[1, 2], &[], &arena);
+    assert_full_tree_invariants(&tree_narrow_root, MAX_TREE_NODES);
+    assert_eq!(tree_narrow_root.children_of(-1).count(), 1);
+    assert_eq!(tree_narrow_root.verify_greedy_continuation(&[10, 20]), 2);
+    assert_eq!(tree_narrow_root.verify_greedy_continuation(&[10, 30]), 2);
+    assert_eq!(tree_narrow_root.verify_greedy_continuation(&[40, 50]), 0);
+
+    // 2) Reversed caps `max_root_branch = 2, max_internal_branch = 1`:
+    //    Root retains BOTH `10` and `40`, while internal node `10` is capped to 1 child!
+    let cfg_narrow_internal = MtpGraftConfig::default()
+        .with_max_root_branch(2)
+        .with_max_internal_branch(1);
+    let tree_narrow_internal =
+        MtpGraftSynthesizer::new(cfg_narrow_internal).synthesize(&[1, 2], &[], &arena);
+    assert_full_tree_invariants(&tree_narrow_internal, MAX_TREE_NODES);
+    assert_eq!(tree_narrow_internal.children_of(-1).count(), 2);
+    assert_eq!(
+        tree_narrow_internal.verify_greedy_continuation(&[10, 20]),
+        2
+    );
+    assert_eq!(
+        tree_narrow_internal.verify_greedy_continuation(&[10, 30]),
+        1
+    );
+    assert_eq!(
+        tree_narrow_internal.verify_greedy_continuation(&[40, 50]),
+        2
+    );
 }
