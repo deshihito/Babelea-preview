@@ -894,7 +894,7 @@ fn decode_wav_to_mono_i16(bytes: &[u8]) -> Result<Vec<i16>, CliMediaError> {
             } else {
                 audio_format
             };
-            let supported = (effective_format == 1 && matches!(bits_per_sample, 8 | 16 | 24))
+            let supported = (effective_format == 1 && matches!(bits_per_sample, 8 | 16 | 24 | 32))
                 || (effective_format == 3 && bits_per_sample == 32);
             if !supported {
                 return Err(CliMediaError::InvalidInput(format!(
@@ -966,6 +966,7 @@ fn decode_wav_to_mono_i16(bytes: &[u8]) -> Result<Vec<i16>, CliMediaError> {
                 (1, 8) => ((s_bytes[0] as i32) - 128) << 8,
                 (1, 16) => i16::from_le_bytes([s_bytes[0], s_bytes[1]]) as i32,
                 (1, 24) => i16::from_le_bytes([s_bytes[1], s_bytes[2]]) as i32,
+                (1, 32) => i16::from_le_bytes([s_bytes[2], s_bytes[3]]) as i32,
                 (3, 32) => {
                     let f = f32::from_le_bytes([s_bytes[0], s_bytes[1], s_bytes[2], s_bytes[3]]);
                     if !f.is_finite() {
