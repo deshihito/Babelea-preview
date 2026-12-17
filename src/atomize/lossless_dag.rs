@@ -1,15 +1,20 @@
 //! `TAG_SUMMARY_DAG = 21` — Zero-LLM Lossless Hierarchical Summary DAG,
 //! 3-level deterministic `tau_soft` / `tau_hard` convergence loop, `.bsrc`
-//! FIPS 180-4 SHA-256 8-byte reversible span commitments, and isolated sub-task
-//! drill-down expansion (Phase 20, Issue #155).
+//! FIPS 180-4 SHA-256 8-byte reversible span & Merkle commitments, and isolated
+//! sub-task drill-down expansion (Phase 20, Issue #155).
 //!
 //! ## Architecture
 //! - **Zero-LLM Skeletal Summary Nodes**: Extracts heading / AST scope prefixes,
-//!   entities and code identifiers, numeric / relational expressions, and
-//!   multilingual negation / conditional / temporal / override clauses directly
-//!   from raw UTF-8 `.bsrc` spans and [`SpanScopeRecord`] metadata without any
-//!   generative LLM call.
-//! - **3-Stage Deterministic Convergence (`tau_soft` / `tau_hard`)**:
+//!   bounded entities and code identifiers (`<= 128` bytes, stripping giant inline
+//!   Base64 data blobs from summaries while keeping `.bsrc` 100% verbatim),
+//!   numeric-group-preserving (`5,000`) relational expressions, and coupled
+//!   multilingual negation / conditional-action / temporal / override clauses
+//!   directly from raw UTF-8 `.bsrc` spans and [`SpanScopeRecord`] metadata without
+//!   any generative LLM call.
+//! - **Balanced Binomial Spine & 3-Stage Deterministic Convergence (`tau_soft` / `tau_hard`)**:
+//!   Maintains a balanced base-`rollup_fanout` structural spine ($O(\log N)$ height)
+//!   decoupled from ephemeral top-level view escalation so DAG depth never exceeds
+//!   $O(\log N)$ even across thousands of tight-budget turns:
 //!   1. [`EscalationLevel::FullSkeleton`]: Hierarchical multi-resolution roll-up
 //!      preserving heading/AST scopes, identifiers, and constraint/numeric clauses.
 //!   2. [`EscalationLevel::CompactSignature`]: High-density epistemic guard/override
@@ -17,28 +22,34 @@
 //!   3. [`EscalationLevel::DeterministicSlice`]: UTF-8 char-boundary binary-searched
 //!      head-tail / prefix token truncation guaranteeing active root view tokens
 //!      mathematically always terminate `<= tau_hard`.
-//! - **Reversible Commitments & Isolated Sub-Task Expansion**:
+//! - **$O(1)$ Merkle Parent Commitments & Single-Pass Isolated Expansion**:
+//!   Leaf nodes commit directly to their verbatim `.bsrc` slice via 8-byte SHA-256
+//!   prefixes (hashing each leaf byte once), while internal summary nodes commit in
+//!   $O(\text{children})$ via a domain-separated Merkle digest over child
+//!   [`DagSpanCommitment`]s and any uncovered inter-child `.bsrc` gap slices.
 //!   Main active context rendering ([`LosslessSummaryDag::render_active_context`])
-//!   emits only compact summary lines prefixed by opaque handles (`` `[DAG#N]` ``)
-//!   to prevent main-loop context flooding. Full lossless source restoration is
-//!   performed exclusively via [`expand_dag_node_isolated`], which checks bounds,
-//!   enforces `max_expand_bytes`, and verifies every covered node's 8-byte SHA-256
-//!   prefix commitment (failing closed on 1-bit tampering).
+//!   emits only compact summary lines prefixed by opaque handles (`` `[DAG#N]` ``).
+//!   Full lossless source restoration runs exclusively via [`expand_dag_node_isolated`],
+//!   verifying every covered leaf slice and Merkle parent invariant in a single linear
+//!   pass over `.bsrc` (failing closed on any 1-bit tamper).
 //! - **Deterministic Wire Codec (`TAG_SUMMARY_DAG = 21`)**:
 //!   Little-endian `SDAG` v1 binary section format protected by IEEE 802.3 CRC-32,
 //!   strict topological DAG ordering (`child_id < parent_id`), duplicate-edge
-//!   rejection, and pre-allocation overflow guards.
+//!   rejection, and symmetric encoder/decoder wire bounds ([`MAX_DAG_NODES`],
+//!   [`MAX_CHILDREN_PER_NODE`], [`MAX_NODE_SUMMARY_BYTES`]).
 
 use crate::atomize::span_scope::{
     build_scope_record_from_decoded_fact, extract_span_scopes_batch, parse_heading_line_rel,
-    scan_guard_triggers, split_statement_clauses, SpanScopeRecord, SCOPE_CONDITIONAL,
-    SCOPE_DEPRECATED, SCOPE_NEGATED, SCOPE_TEMPORAL_BOUND,
+    scan_guard_triggers, SpanScopeRecord, SCOPE_CONDITIONAL, SCOPE_DEPRECATED, SCOPE_NEGATED,
+    SCOPE_TEMPORAL_BOUND,
 };
 use crate::bpack::BsrcStore;
 use crate::serve::bproof::hash256;
 use crate::soa_compress::crc32_ieee;
 use crate::tokenizer::Tokenizer;
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// `.bpack` section directory tag for the Zero-LLM Lossless Hierarchical Summary DAG.
@@ -53,14 +64,30 @@ pub const SUMMARY_DAG_VERSION: u8 = 1;
 /// Default multi-resolution k-ary roll-up fanout (`4` adjacent sibling nodes per parent).
 pub const DEFAULT_ROLLUP_FANOUT: usize = 4;
 
-/// Hard safety cap on decoded wire node count to prevent untrusted allocation bombs.
-pub const MAX_WIRE_NODES: usize = 1_000_000;
+/// Symmetric hard safety cap on total DAG node count enforced by both encoder and decoder.
+pub const MAX_DAG_NODES: usize = 1_000_000;
 
-/// Hard safety cap on children per summary node in wire decoding.
-pub const MAX_WIRE_CHILDREN_PER_NODE: usize = 65_536;
+/// Symmetric hard safety cap on children per summary node enforced by both encoder and decoder.
+pub const MAX_CHILDREN_PER_NODE: usize = 65_536;
 
-/// Hard safety cap on a single node's summary UTF-8 string byte length in wire decoding.
-pub const MAX_WIRE_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
+/// Symmetric hard safety cap (`16 KiB`) on a single node's summary UTF-8 string byte length
+/// enforced by skeletal extraction, wire encoding, and wire decoding.
+pub const MAX_NODE_SUMMARY_BYTES: usize = 16 * 1024;
+
+/// Maximum UTF-8 byte length of a single identifier extracted into a zero-LLM skeletal summary.
+pub const MAX_IDENTIFIER_BYTES: usize = 128;
+
+/// Backward-compatible alias for [`MAX_DAG_NODES`].
+pub const MAX_WIRE_NODES: usize = MAX_DAG_NODES;
+
+/// Backward-compatible alias for [`MAX_CHILDREN_PER_NODE`].
+pub const MAX_WIRE_CHILDREN_PER_NODE: usize = MAX_CHILDREN_PER_NODE;
+
+/// Backward-compatible alias for [`MAX_NODE_SUMMARY_BYTES`].
+pub const MAX_WIRE_SUMMARY_BYTES: usize = MAX_NODE_SUMMARY_BYTES;
+
+const MAX_NUMERIC_TOKEN_BYTES: usize = 64;
+const MAX_FALLBACK_WORD_BYTES: usize = 64;
 
 const WIRE_HEADER_BYTES: usize = 40;
 const WIRE_CRC_BYTES: usize = 4;
@@ -69,6 +96,7 @@ const SCOPE_WIRE_BYTES: usize = 16;
 const MIN_NODE_WIRE_BYTES: usize =
     4 + 1 + 1 + 2 + 4 + COMMITMENT_WIRE_BYTES + SCOPE_WIRE_BYTES + 4 + 4;
 
+const MERKLE_COMMITMENT_DOMAIN: &[u8] = b"SDAG_MERKLE_V1\0";
 const DISCONTIGUOUS_SLICE_JOINER: &str = " … ";
 
 const ASCII_OVERRIDE_WORDS: &[&str] = &[
@@ -110,9 +138,26 @@ const ASCII_STOPWORDS: &[&str] = &[
     "please", "note", "here", "today", "session", "turn",
 ];
 
+thread_local! {
+    static THREAD_SHA256_BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Reset the current thread's cumulative [`sha256_prefix8`] hashed-byte counter to `0`.
+#[inline]
+pub fn reset_sha256_byte_counter() {
+    THREAD_SHA256_BYTES.with(|c| c.set(0));
+}
+
+/// Return total input bytes hashed by [`sha256_prefix8`] on the current thread since reset.
+#[inline]
+pub fn sha256_bytes_hashed() -> u64 {
+    THREAD_SHA256_BYTES.with(Cell::get)
+}
+
 /// Compute the leading 8-byte (64-bit) FIPS 180-4 SHA-256 digest prefix of `bytes`.
 #[inline]
 pub fn sha256_prefix8(bytes: &[u8]) -> [u8; 8] {
+    THREAD_SHA256_BYTES.with(|c| c.set(c.get().saturating_add(bytes.len() as u64)));
     let full = hash256(bytes);
     let mut out = [0u8; 8];
     out.copy_from_slice(&full[..8]);
@@ -144,7 +189,7 @@ pub enum DagError {
         requested_bytes: usize,
         max_expand_bytes: usize,
     },
-    /// Recomputed 8-byte SHA-256 prefix does not match recorded `.bsrc` span commitment.
+    /// Recomputed 8-byte SHA-256 leaf or Merkle prefix does not match recorded commitment.
     CommitmentMismatch {
         node_id: u32,
         expected: [u8; 8],
@@ -259,6 +304,12 @@ impl fmt::Display for DagError {
 impl std::error::Error for DagError {}
 
 /// Reversible `.bsrc` byte-span, token-span, and 8-byte SHA-256 commitment recorded on every DAG node.
+///
+/// - On leaf nodes (`depth == 0`), `sha256_prefix` commits directly to
+///   `SHA-256(raw_bsrc[bsrc_offset .. bsrc_offset + byte_len])[0..8]`.
+/// - On summary nodes (`depth >= 1`), `sha256_prefix` commits via a deterministic
+///   domain-separated Merkle digest over direct child [`DagSpanCommitment`]s and any
+///   uncovered inter-child `.bsrc` gap intervals inside `[bsrc_offset .. bsrc_offset + byte_len]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DagSpanCommitment {
     /// Absolute byte offset in the immutable `.bsrc` source buffer.
@@ -269,7 +320,7 @@ pub struct DagSpanCommitment {
     pub token_start: u32,
     /// Raw ingested token count covered by this span.
     pub token_len: u32,
-    /// Leading 8 bytes of FIPS 180-4 `SHA-256(raw_bsrc[bsrc_offset .. bsrc_offset + byte_len])`.
+    /// Leading 8 bytes of FIPS 180-4 SHA-256 slice digest (leaves) or Merkle digest (summaries).
     pub sha256_prefix: [u8; 8],
 }
 
@@ -277,7 +328,7 @@ pub struct DagSpanCommitment {
 pub type LosslessSpanPtr = DagSpanCommitment;
 
 impl DagSpanCommitment {
-    /// Construct and commit to `raw_bsrc_bytes[bsrc_offset .. bsrc_offset + byte_len]`.
+    /// Construct and commit directly to `raw_bsrc_bytes[bsrc_offset .. bsrc_offset + byte_len]`.
     pub fn from_bsrc_slice(
         node_id: u32,
         raw_bsrc_bytes: &[u8],
@@ -289,6 +340,24 @@ impl DagSpanCommitment {
         let _ = token_start
             .checked_add(token_len)
             .ok_or(DagError::OverflowGuard("token_start + token_len overflow"))?;
+        let slice = Self::slice_bounds(node_id, raw_bsrc_bytes, bsrc_offset, byte_len)?;
+        let sha256_prefix = sha256_prefix8(slice);
+        Ok(Self {
+            bsrc_offset,
+            byte_len,
+            token_start,
+            token_len,
+            sha256_prefix,
+        })
+    }
+
+    #[inline]
+    fn slice_bounds(
+        node_id: u32,
+        raw_bsrc_bytes: &[u8],
+        bsrc_offset: u64,
+        byte_len: u32,
+    ) -> Result<&[u8], DagError> {
         let start = usize::try_from(bsrc_offset).map_err(|_| DagError::SpanOutOfBounds {
             node_id,
             bsrc_offset,
@@ -315,14 +384,7 @@ impl DagSpanCommitment {
                 source_len: raw_bsrc_bytes.len(),
             });
         }
-        let sha256_prefix = sha256_prefix8(&raw_bsrc_bytes[start..end]);
-        Ok(Self {
-            bsrc_offset,
-            byte_len,
-            token_start,
-            token_len,
-            sha256_prefix,
-        })
+        Ok(&raw_bsrc_bytes[start..end])
     }
 
     /// Checked exclusive `.bsrc` end byte offset (`bsrc_offset + byte_len`).
@@ -337,36 +399,10 @@ impl DagSpanCommitment {
         self.token_start.checked_add(self.token_len)
     }
 
-    /// Verify bounds against `raw_bsrc_bytes` and recompute the 8-byte SHA-256 prefix,
+    /// Verify direct slice bounds against `raw_bsrc_bytes` and recompute the 8-byte SHA-256 prefix,
     /// failing closed on out-of-bounds offsets or 1-bit `.bsrc` tampering.
     pub fn verify<'a>(&self, node_id: u32, raw_bsrc_bytes: &'a [u8]) -> Result<&'a [u8], DagError> {
-        let start = usize::try_from(self.bsrc_offset).map_err(|_| DagError::SpanOutOfBounds {
-            node_id,
-            bsrc_offset: self.bsrc_offset,
-            byte_len: self.byte_len,
-            source_len: raw_bsrc_bytes.len(),
-        })?;
-        let len = usize::try_from(self.byte_len).map_err(|_| DagError::SpanOutOfBounds {
-            node_id,
-            bsrc_offset: self.bsrc_offset,
-            byte_len: self.byte_len,
-            source_len: raw_bsrc_bytes.len(),
-        })?;
-        let end = start.checked_add(len).ok_or(DagError::SpanOutOfBounds {
-            node_id,
-            bsrc_offset: self.bsrc_offset,
-            byte_len: self.byte_len,
-            source_len: raw_bsrc_bytes.len(),
-        })?;
-        if end > raw_bsrc_bytes.len() {
-            return Err(DagError::SpanOutOfBounds {
-                node_id,
-                bsrc_offset: self.bsrc_offset,
-                byte_len: self.byte_len,
-                source_len: raw_bsrc_bytes.len(),
-            });
-        }
-        let slice = &raw_bsrc_bytes[start..end];
+        let slice = Self::slice_bounds(node_id, raw_bsrc_bytes, self.bsrc_offset, self.byte_len)?;
         let actual = sha256_prefix8(slice);
         if actual != self.sha256_prefix {
             return Err(DagError::CommitmentMismatch {
@@ -411,6 +447,87 @@ impl DagSpanCommitment {
             sha256_prefix,
         })
     }
+}
+
+/// Compute uncovered `.bsrc` gap spans `(gap_offset, gap_len)` inside `[min_start .. max_end]`
+/// between direct child intervals.
+fn collect_uncovered_child_gaps(
+    nodes: &[DagNode],
+    child_ids: &[u32],
+    min_start: u64,
+    max_end: u64,
+) -> Result<Vec<(u64, u32)>, DagError> {
+    let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(child_ids.len());
+    for &cid in child_ids {
+        let c = &nodes[cid as usize].commitment;
+        let c_end = c
+            .byte_end()
+            .ok_or(DagError::OverflowGuard("child bsrc byte_end overflow"))?;
+        intervals.push((c.bsrc_offset, c_end));
+    }
+    intervals.sort_unstable();
+
+    let mut gaps = Vec::new();
+    let mut cursor = min_start;
+    for (s, e) in intervals {
+        if s > cursor {
+            let gap_len = u32::try_from(s - cursor).map_err(|_| {
+                DagError::OverflowGuard("inter-child gap byte_len exceeds u32::MAX")
+            })?;
+            gaps.push((cursor, gap_len));
+        }
+        if e > cursor {
+            cursor = e;
+        }
+    }
+    if max_end > cursor {
+        let gap_len = u32::try_from(max_end - cursor)
+            .map_err(|_| DagError::OverflowGuard("trailing gap byte_len exceeds u32::MAX"))?;
+        gaps.push((cursor, gap_len));
+    }
+    Ok(gaps)
+}
+
+fn compute_merkle_summary_prefix(
+    parent_id: u32,
+    nodes: &[DagNode],
+    child_ids: &[u32],
+    min_bsrc_start: u64,
+    max_bsrc_end: u64,
+    raw_bsrc_bytes: &[u8],
+    mut gap_cache: Option<&mut GapHashCache>,
+) -> Result<[u8; 8], DagError> {
+    let gaps = collect_uncovered_child_gaps(nodes, child_ids, min_bsrc_start, max_bsrc_end)?;
+    let child_count = u32::try_from(child_ids.len())
+        .map_err(|_| DagError::OverflowGuard("child_count exceeds u32::MAX"))?;
+    let gap_count = u32::try_from(gaps.len())
+        .map_err(|_| DagError::OverflowGuard("gap_count exceeds u32::MAX"))?;
+
+    let preimage_cap = MERKLE_COMMITMENT_DOMAIN.len()
+        + 4
+        + child_ids.len() * COMMITMENT_WIRE_BYTES
+        + 4
+        + gaps.len() * 20;
+    let mut preimage = Vec::with_capacity(preimage_cap);
+    preimage.extend_from_slice(MERKLE_COMMITMENT_DOMAIN);
+    preimage.extend_from_slice(&child_count.to_le_bytes());
+    for &cid in child_ids {
+        preimage.extend_from_slice(&nodes[cid as usize].commitment.to_le_bytes());
+    }
+    preimage.extend_from_slice(&gap_count.to_le_bytes());
+    for (gap_off, gap_len) in gaps {
+        let gap_slice =
+            DagSpanCommitment::slice_bounds(parent_id, raw_bsrc_bytes, gap_off, gap_len)?;
+        let gap_hash = if let Some(cache) = gap_cache.as_deref_mut() {
+            cache.hash_gap(raw_bsrc_bytes, gap_off, gap_len, gap_slice)
+        } else {
+            sha256_prefix8(gap_slice)
+        };
+        preimage.extend_from_slice(&gap_off.to_le_bytes());
+        preimage.extend_from_slice(&gap_len.to_le_bytes());
+        preimage.extend_from_slice(&gap_hash);
+    }
+    Ok(sha256_prefix8(&preimage))
 }
 
 /// 3-stage deterministic zero-LLM summary compression level.
@@ -509,7 +626,7 @@ pub struct DagNode {
     pub escalation: Option<EscalationLevel>,
     /// Child node IDs (`empty` for leaves; strictly `< node_id` for summary nodes).
     pub children: Vec<u32>,
-    /// Reversible `.bsrc` byte-span, token-span, and 8-byte SHA-256 commitment.
+    /// Reversible `.bsrc` byte-span, token-span, and 8-byte SHA-256 slice/Merkle commitment.
     pub commitment: DagSpanCommitment,
     /// 16-byte zero-LLM scope & guard descriptor (`TAG_SPAN_SCOPE` compatible).
     pub scope: SpanScopeRecord,
@@ -617,9 +734,10 @@ impl<'a> IsolatedExpansion<'a> {
         if self.slices.is_empty() {
             return Ok(String::new());
         }
-        let cap = self
-            .total_slice_bytes
-            .saturating_add(sep.len().saturating_mul(self.slices.len().saturating_sub(1)));
+        let cap = self.total_slice_bytes.saturating_add(
+            sep.len()
+                .saturating_mul(self.slices.len().saturating_sub(1)),
+        );
         let mut out = String::with_capacity(cap);
         for (idx, slice) in self.slices.iter().enumerate() {
             if idx > 0 {
@@ -640,36 +758,87 @@ impl<'a> IsolatedExpansion<'a> {
     }
 }
 
+/// Cache of inter-child `.bsrc` gap SHA-256 prefixes ensuring every uncovered gap byte
+/// in `.bsrc` is hashed at most once across ephemeral view rebuilds.
+#[derive(Clone, Debug, Default)]
+struct GapHashCache {
+    anchor_bytes: Vec<u8>,
+    hashes: BTreeMap<(u64, u32), [u8; 8]>,
+}
+
+impl GapHashCache {
+    fn hash_gap(
+        &mut self,
+        raw_bsrc_bytes: &[u8],
+        gap_off: u64,
+        gap_len: u32,
+        gap_slice: &[u8],
+    ) -> [u8; 8] {
+        let probe_len = raw_bsrc_bytes.len().min(64);
+        if !self.anchor_bytes.is_empty()
+            && (raw_bsrc_bytes.len() < self.anchor_bytes.len()
+                || raw_bsrc_bytes[..self.anchor_bytes.len()] != self.anchor_bytes[..])
+        {
+            self.hashes.clear();
+            self.anchor_bytes.clear();
+        }
+        if self.anchor_bytes.is_empty() && probe_len > 0 {
+            self.anchor_bytes
+                .extend_from_slice(&raw_bsrc_bytes[..probe_len]);
+        }
+        if let Some(&cached) = self.hashes.get(&(gap_off, gap_len)) {
+            return cached;
+        }
+        let h = sha256_prefix8(gap_slice);
+        self.hashes.insert((gap_off, gap_len), h);
+        h
+    }
+}
+
+/// Cached partial/current line state for full-line heading boundary resolution during
+/// mid-line streaming ingestion.
+#[derive(Clone, Copy, Debug)]
+struct CachedCurrentLine {
+    line_start: usize,
+    line_end: usize,
+    terminated_by_nl: bool,
+    heading: Option<(usize, usize)>,
+}
+
 /// Incremental $O(1)$-amortized heading scanner avoiding quadratic `0..e` re-scans
-/// when streaming thousands of turns via [`LosslessSummaryDag::append_turn`] or
-/// [`LosslessSummaryDag::ingest_span`].
+/// while resolving mid-line spans against full newline-terminated lines identically
+/// to batch [`extract_span_scopes_batch`].
 #[derive(Clone, Debug, Default)]
 struct HeadingScanCache {
     scanned_line_end: usize,
-    anchor_len: usize,
-    anchor_hash: [u8; 8],
+    anchor_bytes: Vec<u8>,
     headings: Vec<(usize, usize)>,
+    current_line: Option<CachedCurrentLine>,
 }
 
 impl HeadingScanCache {
     fn reset(&mut self) {
         self.scanned_line_end = 0;
-        self.anchor_len = 0;
-        self.anchor_hash = [0u8; 8];
+        self.anchor_bytes.clear();
         self.headings.clear();
+        self.current_line = None;
     }
 
-    fn sync_up_to(&mut self, raw_bsrc_bytes: &[u8], limit_end: usize) -> Result<(), DagError> {
-        let safe_limit = limit_end.min(raw_bsrc_bytes.len());
+    fn ensure_compatible(&mut self, raw_bsrc_bytes: &[u8], safe_limit: usize) {
         if self.scanned_line_end > 0 {
             let compatible = safe_limit >= self.scanned_line_end
                 && raw_bsrc_bytes.get(self.scanned_line_end - 1) == Some(&b'\n')
-                && raw_bsrc_bytes.len() >= self.anchor_len
-                && sha256_prefix8(&raw_bsrc_bytes[..self.anchor_len]) == self.anchor_hash;
+                && raw_bsrc_bytes.len() >= self.anchor_bytes.len()
+                && raw_bsrc_bytes[..self.anchor_bytes.len()] == self.anchor_bytes[..];
             if !compatible {
                 self.reset();
             }
         }
+    }
+
+    fn sync_up_to(&mut self, raw_bsrc_bytes: &[u8], limit_end: usize) -> Result<(), DagError> {
+        let safe_limit = limit_end.min(raw_bsrc_bytes.len());
+        self.ensure_compatible(raw_bsrc_bytes, safe_limit);
 
         let base_start = self.scanned_line_end;
         let mut line_start = base_start;
@@ -683,7 +852,8 @@ impl HeadingScanCache {
                 let line_str = std::str::from_utf8(&raw_bsrc_bytes[line_start..abs_nl])
                     .map_err(|_| DagError::InvalidUtf8)?;
                 if let Some((rel_hs, rel_he)) = parse_heading_line_rel(line_str) {
-                    self.headings.push((line_start + rel_hs, line_start + rel_he));
+                    self.headings
+                        .push((line_start + rel_hs, line_start + rel_he));
                 }
                 line_start = abs_nl + 1;
             }
@@ -691,22 +861,131 @@ impl HeadingScanCache {
 
         if line_start > self.scanned_line_end {
             self.scanned_line_end = line_start;
-            if self.anchor_len == 0 {
-                self.anchor_len = self.scanned_line_end.min(64);
-                self.anchor_hash = sha256_prefix8(&raw_bsrc_bytes[..self.anchor_len]);
+            self.current_line = None;
+            if self.anchor_bytes.is_empty() {
+                let alen = self.scanned_line_end.min(64);
+                self.anchor_bytes.extend_from_slice(&raw_bsrc_bytes[..alen]);
             }
         }
         Ok(())
     }
+
+    /// Resolve any preceding heading on the line containing `s` against the FULL line
+    /// `[scanned_line_end .. next_newline_or_eof]` so mid-line sentences (e.g.
+    /// `"## Limits. Quota is 10.\n"`) match batch heading extraction identically.
+    fn resolve_current_line_heading_before(
+        &mut self,
+        raw_bsrc_bytes: &[u8],
+        s: usize,
+    ) -> Result<Option<(usize, usize)>, DagError> {
+        let line_start = self.scanned_line_end;
+        if line_start >= s || line_start >= raw_bsrc_bytes.len() {
+            return Ok(None);
+        }
+
+        let reuse = match self.current_line {
+            Some(c) if c.line_start == line_start => {
+                if c.terminated_by_nl {
+                    c.line_end < raw_bsrc_bytes.len() && raw_bsrc_bytes[c.line_end] == b'\n'
+                } else {
+                    c.line_end == raw_bsrc_bytes.len()
+                }
+            }
+            _ => false,
+        };
+
+        let cached = if reuse {
+            self.current_line.unwrap()
+        } else {
+            let search_from = match self.current_line {
+                Some(c)
+                    if c.line_start == line_start
+                        && !c.terminated_by_nl
+                        && c.line_end <= raw_bsrc_bytes.len() =>
+                {
+                    c.line_end.max(s)
+                }
+                _ => s,
+            };
+            let (line_end, terminated_by_nl) = match raw_bsrc_bytes[search_from..]
+                .iter()
+                .position(|&b| b == b'\n')
+            {
+                Some(rel) => (search_from + rel, true),
+                None => (raw_bsrc_bytes.len(), false),
+            };
+            let line_str = std::str::from_utf8(&raw_bsrc_bytes[line_start..line_end])
+                .map_err(|_| DagError::InvalidUtf8)?;
+            let heading = parse_heading_line_rel(line_str)
+                .map(|(rhs, rhe)| (line_start + rhs, line_start + rhe));
+            let entry = CachedCurrentLine {
+                line_start,
+                line_end,
+                terminated_by_nl,
+                heading,
+            };
+            self.current_line = Some(entry);
+            entry
+        };
+
+        Ok(cached.heading.filter(|&(_, he)| he <= s))
+    }
 }
 
-/// Zero-LLM Lossless Hierarchical Summary DAG with 3-level deterministic `tau_soft` / `tau_hard`
-/// convergence, `.bsrc` SHA-256 commitments, and isolated sub-task expansion.
+/// Reconstruct the unique base-`fanout` structural binomial spine from decoded `nodes` and
+/// `active_roots` in $O(\text{nodes})$ non-recursive time.
+fn reconstruct_spine_roots(nodes: &[DagNode], active_roots: &[u32], fanout: usize) -> Vec<u32> {
+    if active_roots.is_empty() || nodes.is_empty() {
+        return Vec::new();
+    }
+    let mut binomial_rank: Vec<Option<u16>> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if node.is_leaf() {
+            binomial_rank.push(Some(0));
+        } else if node.escalation == Some(EscalationLevel::FullSkeleton)
+            && node.children.len() == fanout
+        {
+            let first_rank = binomial_rank
+                .get(node.children[0] as usize)
+                .copied()
+                .flatten();
+            let uniform = first_rank.is_some_and(|r| {
+                r.checked_add(1) == Some(node.depth)
+                    && node.children[1..]
+                        .iter()
+                        .all(|&cid| binomial_rank.get(cid as usize).copied().flatten() == Some(r))
+            });
+            binomial_rank.push(if uniform { Some(node.depth) } else { None });
+        } else {
+            binomial_rank.push(None);
+        }
+    }
+
+    let mut spine = Vec::with_capacity(active_roots.len());
+    let mut stack: Vec<u32> = active_roots.iter().copied().rev().collect();
+    while let Some(id) = stack.pop() {
+        if binomial_rank.get(id as usize).copied().flatten().is_some() {
+            spine.push(id);
+        } else if let Some(node) = nodes.get(id as usize) {
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+    }
+    spine
+}
+
+/// Zero-LLM Lossless Hierarchical Summary DAG with balanced $O(\log N)$ binomial spine,
+/// 3-level deterministic `tau_soft` / `tau_hard` convergence, `.bsrc` SHA-256 slice & Merkle
+/// commitments, and isolated sub-task expansion.
 #[derive(Clone, Debug)]
 pub struct LosslessSummaryDag {
     config: DagConfig,
     nodes: Vec<DagNode>,
     active_roots: Vec<u32>,
+    spine_roots: Vec<u32>,
+    rollup_cache: BTreeMap<(Vec<u32>, EscalationLevel), u32>,
+    gap_cache: GapHashCache,
     total_ingested_tokens: u32,
     stats: CompactionStats,
     heading_cache: HeadingScanCache,
@@ -737,6 +1016,9 @@ impl LosslessSummaryDag {
             config,
             nodes: Vec::new(),
             active_roots: Vec::new(),
+            spine_roots: Vec::new(),
+            rollup_cache: BTreeMap::new(),
+            gap_cache: GapHashCache::default(),
             total_ingested_tokens: 0,
             stats: CompactionStats::default(),
             heading_cache: HeadingScanCache::default(),
@@ -790,11 +1072,15 @@ impl LosslessSummaryDag {
     /// Emits **only** active root summary/skeleton lines prefixed with opaque handles
     /// (`` `[DAG#N]` ``), preventing raw `.bsrc` history from flooding the main dialogue loop.
     pub fn render_active_context(&self) -> String {
-        if self.active_roots.is_empty() {
+        self.render_roots_context(&self.active_roots)
+    }
+
+    fn render_roots_context(&self, roots: &[u32]) -> String {
+        if roots.is_empty() {
             return String::new();
         }
-        let mut lines = Vec::with_capacity(self.active_roots.len());
-        for &root_id in &self.active_roots {
+        let mut lines = Vec::with_capacity(roots.len());
+        for &root_id in roots {
             if let Some(node) = self.nodes.get(root_id as usize) {
                 lines.push(node.render_active_line());
             }
@@ -804,7 +1090,11 @@ impl LosslessSummaryDag {
 
     /// Exact token count of [`Self::render_active_context`] under `tokenizer`.
     pub fn active_view_tokens<T: Tokenizer>(&self, tokenizer: &T) -> usize {
-        let rendered = self.render_active_context();
+        self.roots_view_tokens(&self.active_roots, tokenizer)
+    }
+
+    fn roots_view_tokens<T: Tokenizer>(&self, roots: &[u32], tokenizer: &T) -> usize {
+        let rendered = self.render_roots_context(roots);
         if rendered.is_empty() {
             0
         } else {
@@ -829,9 +1119,9 @@ impl LosslessSummaryDag {
         self.ingest_span(bsrc_sink, (start, end), tokenizer)
     }
 
-    /// Ingest a single UTF-8 span `(start, end)` from `raw_bsrc_bytes` in amortized $O(|span|)$
-    /// time, record its SHA-256 commitment, and run the 3-level convergence loop if active tokens
-    /// exceed `tau_soft` or `tau_hard`.
+    /// Ingest a single UTF-8 span `(start, end)` from `raw_bsrc_bytes` in amortized
+    /// $O(|\text{span}| + \log N)$ time, record its SHA-256 commitment, and run the
+    /// balanced 3-level convergence loop if active tokens exceed `tau_soft` or `tau_hard`.
     pub fn ingest_span<T: Tokenizer>(
         &mut self,
         raw_bsrc_bytes: &[u8],
@@ -851,20 +1141,17 @@ impl LosslessSummaryDag {
         }
         let span_str =
             std::str::from_utf8(&raw_bsrc_bytes[s..e]).map_err(|_| DagError::InvalidUtf8)?;
+        if s > 0 && (raw_bsrc_bytes[s] & 0xC0) == 0x80 {
+            return Err(DagError::InvalidUtf8);
+        }
         if e < raw_bsrc_bytes.len() && (raw_bsrc_bytes[e] & 0xC0) == 0x80 {
             return Err(DagError::InvalidUtf8);
         }
 
         self.heading_cache.sync_up_to(raw_bsrc_bytes, s)?;
-        let unterm_start = self.heading_cache.scanned_line_end;
-        let mut temp_heading: Option<(usize, usize)> = None;
-        if unterm_start < s {
-            let unterm_str = std::str::from_utf8(&raw_bsrc_bytes[unterm_start..s])
-                .map_err(|_| DagError::InvalidUtf8)?;
-            if let Some((rhs, rhe)) = parse_heading_line_rel(unterm_str) {
-                temp_heading = Some((unterm_start + rhs, unterm_start + rhe));
-            }
-        }
+        let temp_heading = self
+            .heading_cache
+            .resolve_current_line_heading_before(raw_bsrc_bytes, s)?;
 
         let scope = if s < e {
             if let Some(th) = temp_heading {
@@ -954,6 +1241,9 @@ impl LosslessSummaryDag {
         scope: SpanScopeRecord,
         tokenizer: &T,
     ) -> Result<u32, DagError> {
+        if self.nodes.len() >= MAX_DAG_NODES {
+            return Err(DagError::OverflowGuard("node_count exceeds MAX_DAG_NODES"));
+        }
         let (s, e) = span;
         let node_id = u32::try_from(self.nodes.len())
             .map_err(|_| DagError::OverflowGuard("DAG node count exceeds u32::MAX"))?;
@@ -967,7 +1257,9 @@ impl LosslessSummaryDag {
         let token_start = self.total_ingested_tokens;
         let new_total = token_start
             .checked_add(raw_tokens_len)
-            .ok_or(DagError::OverflowGuard("total_ingested_tokens exceeds u32::MAX"))?;
+            .ok_or(DagError::OverflowGuard(
+                "total_ingested_tokens exceeds u32::MAX",
+            ))?;
 
         let commitment = DagSpanCommitment::from_bsrc_slice(
             node_id,
@@ -997,14 +1289,15 @@ impl LosslessSummaryDag {
             summary_text,
             rendered_tokens,
         });
+        self.spine_roots.push(node_id);
         self.active_roots.push(node_id);
         self.total_ingested_tokens = new_total;
         Ok(node_id)
     }
 
-    fn active_trigger_tokens(&self) -> usize {
+    fn roots_trigger_tokens(&self, roots: &[u32]) -> usize {
         let mut sum = 0usize;
-        for &id in &self.active_roots {
+        for &id in roots {
             let node = &self.nodes[id as usize];
             let w = if node.is_leaf() {
                 (node.commitment.token_len as usize).max(node.rendered_tokens as usize)
@@ -1013,15 +1306,15 @@ impl LosslessSummaryDag {
             };
             sum = sum.saturating_add(w);
         }
-        sum.saturating_add(self.active_roots.len().saturating_sub(1))
+        sum.saturating_add(roots.len().saturating_sub(1))
     }
 
-    fn estimated_rendered_tokens(&self) -> usize {
+    fn roots_estimated_rendered_tokens(&self, roots: &[u32]) -> usize {
         let mut sum = 0usize;
-        for &id in &self.active_roots {
+        for &id in roots {
             sum = sum.saturating_add(self.nodes[id as usize].rendered_tokens as usize);
         }
-        sum.saturating_add(self.active_roots.len().saturating_sub(1))
+        sum.saturating_add(roots.len().saturating_sub(1))
     }
 
     fn compact_to_convergence<T: Tokenizer>(
@@ -1029,34 +1322,64 @@ impl LosslessSummaryDag {
         raw_bsrc_bytes: &[u8],
         tokenizer: &T,
     ) -> Result<(), DagError> {
-        if self.active_roots.is_empty() {
+        if self.spine_roots.is_empty() {
             return Ok(());
         }
 
-        let trigger_exceeded = self.active_trigger_tokens() > self.config.tau_soft;
-        let est_rendered = self.estimated_rendered_tokens();
-        if !trigger_exceeded && est_rendered <= self.config.tau_hard {
+        let spine_trigger_exceeded =
+            self.roots_trigger_tokens(&self.spine_roots) > self.config.tau_soft;
+        let spine_est_rendered = self.roots_estimated_rendered_tokens(&self.spine_roots);
+        if !spine_trigger_exceeded && spine_est_rendered <= self.config.tau_hard {
+            self.active_roots.clone_from(&self.spine_roots);
             return Ok(());
         }
-        if !trigger_exceeded && self.active_view_tokens(tokenizer) <= self.config.tau_hard {
+        if !spine_trigger_exceeded
+            && self.roots_view_tokens(&self.spine_roots, tokenizer) <= self.config.tau_hard
+        {
+            self.active_roots.clone_from(&self.spine_roots);
             return Ok(());
         }
 
         self.stats.compactions_triggered += 1;
 
-        // Stage 1: Multi-Resolution Hierarchical Roll-Up (EscalationLevel::FullSkeleton)
+        // Phase A: Balanced base-`rollup_fanout` binomial carry compaction on `self.spine_roots`.
+        // Only merges complete `fanout`-tuples of identical depth `d` -> `d + 1`, guaranteeing
+        // every structural spine node of depth `d` covers strictly `fanout^d` leaves (`d <= log_k N`).
+        while self.roots_trigger_tokens(&self.spine_roots) > self.config.tau_soft
+            || (self.roots_estimated_rendered_tokens(&self.spine_roots) > self.config.tau_hard
+                && self.roots_view_tokens(&self.spine_roots, tokenizer) > self.config.tau_hard)
+        {
+            let Some(start) = self.find_full_equal_depth_spine_run() else {
+                break;
+            };
+            let fanout = self.config.rollup_fanout;
+            let child_ids: Vec<u32> = self.spine_roots[start..start + fanout].to_vec();
+            let new_id = self.get_or_build_summary_parent(
+                raw_bsrc_bytes,
+                &child_ids,
+                EscalationLevel::FullSkeleton,
+                tokenizer,
+            )?;
+            self.spine_roots
+                .splice(start..start + fanout, std::iter::once(new_id));
+        }
+
+        // Phase B: Ephemeral view convergence over a scratch copy of `spine_roots`.
+        // Summarizes trailing depth-0 leaves first, then reduces left-to-right in balanced
+        // `rollup_fanout`-ary layers so unchanged historical prefixes hit `rollup_cache` in O(1)
+        // and DAG depth stays strictly O(log N).
+        let mut frontier = self.spine_roots.clone();
+        let mut layer_cursor = 0usize;
+
         loop {
-            let trig = self.active_trigger_tokens();
-            let has_leaf = self
-                .active_roots
-                .iter()
-                .any(|&id| self.nodes[id as usize].is_leaf());
+            let trig = self.roots_trigger_tokens(&frontier);
+            let has_leaf = frontier.iter().any(|&id| self.nodes[id as usize].is_leaf());
 
             let need_rollup = if trig > self.config.tau_soft {
-                has_leaf || self.active_roots.len() > 1
-            } else if self.active_roots.len() > 1 {
-                self.estimated_rendered_tokens() > self.config.tau_soft
-                    && self.active_view_tokens(tokenizer) > self.config.tau_soft
+                has_leaf || frontier.len() > 1
+            } else if frontier.len() > 1 {
+                self.roots_estimated_rendered_tokens(&frontier) > self.config.tau_soft
+                    && self.roots_view_tokens(&frontier, tokenizer) > self.config.tau_soft
             } else {
                 false
             };
@@ -1065,65 +1388,86 @@ impl LosslessSummaryDag {
                 break;
             }
 
-            let (batch_start, batch_len) = self.select_rollup_batch();
-            let child_ids: Vec<u32> =
-                self.active_roots[batch_start..batch_start + batch_len].to_vec();
-            let new_id = self.build_summary_parent(
+            let (batch_start, batch_len, next_cursor) =
+                self.select_frontier_layer_batch(&frontier, layer_cursor);
+            let child_ids: Vec<u32> = frontier[batch_start..batch_start + batch_len].to_vec();
+            let new_id = self.get_or_build_summary_parent(
                 raw_bsrc_bytes,
                 &child_ids,
                 EscalationLevel::FullSkeleton,
                 tokenizer,
             )?;
-            self.active_roots
-                .splice(batch_start..batch_start + batch_len, std::iter::once(new_id));
-            self.stats.level1_nodes_created += 1;
+            frontier.splice(
+                batch_start..batch_start + batch_len,
+                std::iter::once(new_id),
+            );
+            layer_cursor = next_cursor;
         }
 
-        if self.active_roots.len() > 1 && self.active_view_tokens(tokenizer) > self.config.tau_hard
+        while frontier.len() > 1
+            && self.roots_view_tokens(&frontier, tokenizer) > self.config.tau_hard
         {
-            let all_children = self.active_roots.clone();
-            let merged_id = self.build_summary_parent(
+            let (batch_start, batch_len, next_cursor) =
+                self.select_frontier_layer_batch(&frontier, layer_cursor);
+            let child_ids: Vec<u32> = frontier[batch_start..batch_start + batch_len].to_vec();
+            let new_id = self.get_or_build_summary_parent(
                 raw_bsrc_bytes,
-                &all_children,
+                &child_ids,
                 EscalationLevel::FullSkeleton,
                 tokenizer,
             )?;
-            self.active_roots.clear();
-            self.active_roots.push(merged_id);
-            self.stats.level1_nodes_created += 1;
+            frontier.splice(
+                batch_start..batch_start + batch_len,
+                std::iter::once(new_id),
+            );
+            layer_cursor = next_cursor;
         }
 
         // Stage 2: Escalate to Level 2 (EscalationLevel::CompactSignature, <= tau_soft / 2 target)
-        let view_after_l1 = self.active_view_tokens(tokenizer);
-        if view_after_l1 > self.config.tau_hard
-            || (self.active_roots.len() == 1 && view_after_l1 > self.config.tau_soft)
+        let mut cur_view_tokens = self.roots_view_tokens(&frontier, tokenizer);
+        if cur_view_tokens > self.config.tau_hard
+            || (frontier.len() == 1 && cur_view_tokens > self.config.tau_soft)
         {
-            let child_ids = self.active_roots.clone();
-            let l2_id = self.build_summary_parent(
+            while frontier.len() > 1 {
+                let (batch_start, batch_len, next_cursor) =
+                    self.select_frontier_layer_batch(&frontier, layer_cursor);
+                let child_ids: Vec<u32> = frontier[batch_start..batch_start + batch_len].to_vec();
+                let new_id = self.get_or_build_summary_parent(
+                    raw_bsrc_bytes,
+                    &child_ids,
+                    EscalationLevel::FullSkeleton,
+                    tokenizer,
+                )?;
+                frontier.splice(
+                    batch_start..batch_start + batch_len,
+                    std::iter::once(new_id),
+                );
+                layer_cursor = next_cursor;
+            }
+            let l2_id = self.get_or_build_summary_parent(
                 raw_bsrc_bytes,
-                &child_ids,
+                &frontier,
                 EscalationLevel::CompactSignature,
                 tokenizer,
             )?;
-            self.active_roots.clear();
-            self.active_roots.push(l2_id);
-            self.stats.level2_escalations += 1;
+            frontier.clear();
+            frontier.push(l2_id);
+            cur_view_tokens = self.roots_view_tokens(&frontier, tokenizer);
         }
 
         // Stage 3: Escalate to Level 3 (EscalationLevel::DeterministicSlice, <= tau_hard guaranteed)
-        let view_after_l2 = self.active_view_tokens(tokenizer);
-        if view_after_l2 > self.config.tau_hard {
-            let child_ids = self.active_roots.clone();
-            let l3_id = self.build_summary_parent(
+        if cur_view_tokens > self.config.tau_hard {
+            let l3_id = self.get_or_build_summary_parent(
                 raw_bsrc_bytes,
-                &child_ids,
+                &frontier,
                 EscalationLevel::DeterministicSlice,
                 tokenizer,
             )?;
-            self.active_roots.clear();
-            self.active_roots.push(l3_id);
-            self.stats.level3_escalations += 1;
+            frontier.clear();
+            frontier.push(l3_id);
         }
+
+        self.active_roots = frontier;
 
         debug_assert!(
             self.active_view_tokens(tokenizer) <= self.config.tau_hard,
@@ -1132,64 +1476,85 @@ impl LosslessSummaryDag {
         Ok(())
     }
 
-    fn select_rollup_batch(&self) -> (usize, usize) {
+    /// Find the leftmost run of `rollup_fanout` identical-depth roots in `self.spine_roots`
+    /// having the smallest depth `d`.
+    fn find_full_equal_depth_spine_run(&self) -> Option<usize> {
         let fanout = self.config.rollup_fanout;
-        let n = self.active_roots.len();
-        debug_assert!(n >= 1);
-
-        let mut best_full: Option<(u16, usize)> = None;
-        if n >= fanout {
-            let mut i = 0usize;
-            while i < n {
-                let d = self.nodes[self.active_roots[i] as usize].depth;
-                let mut run_end = i + 1;
-                while run_end < n && self.nodes[self.active_roots[run_end] as usize].depth == d {
-                    run_end += 1;
-                }
-                if run_end - i >= fanout && best_full.is_none_or(|(bd, _)| d < bd) {
-                    best_full = Some((d, i));
-                }
-                i = run_end;
-            }
+        let n = self.spine_roots.len();
+        if n < fanout {
+            return None;
         }
-        if let Some((_, start)) = best_full {
-            return (start, fanout);
-        }
-
-        if let Some(first_leaf_pos) = self
-            .active_roots
-            .iter()
-            .position(|&id| self.nodes[id as usize].is_leaf())
-        {
-            let mut run_end = first_leaf_pos + 1;
-            while run_end < n
-                && (run_end - first_leaf_pos) < fanout
-                && self.nodes[self.active_roots[run_end] as usize].is_leaf()
-            {
-                run_end += 1;
-            }
-            return (first_leaf_pos, run_end - first_leaf_pos);
-        }
-
-        let mut best_partial: Option<(u16, usize, usize)> = None;
+        let mut best: Option<(u16, usize)> = None;
         let mut i = 0usize;
         while i < n {
-            let d = self.nodes[self.active_roots[i] as usize].depth;
+            let d = self.nodes[self.spine_roots[i] as usize].depth;
             let mut run_end = i + 1;
-            while run_end < n && self.nodes[self.active_roots[run_end] as usize].depth == d {
+            while run_end < n && self.nodes[self.spine_roots[run_end] as usize].depth == d {
                 run_end += 1;
             }
-            let len = (run_end - i).min(fanout);
-            if len >= 2 && best_partial.is_none_or(|(bd, _, _)| d < bd) {
-                best_partial = Some((d, i, len));
+            if run_end - i >= fanout && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, i));
             }
             i = run_end;
         }
-        if let Some((_, start, len)) = best_partial {
-            return (start, len);
+        best.map(|(_, start)| start)
+    }
+
+    /// Balanced left-to-right `rollup_fanout`-ary layer batch selector over `frontier`.
+    ///
+    /// Summarizes any raw depth-0 leaves first (up to `fanout` adjacent leaves), then sweeps
+    /// left-to-right in balanced layers of `2..=fanout` siblings so historical left subtrees hit
+    /// `rollup_cache` in $O(1)$ and total view height over `spine_roots` is $O(\log \log N)$.
+    fn select_frontier_layer_batch(
+        &self,
+        frontier: &[u32],
+        layer_cursor: usize,
+    ) -> (usize, usize, usize) {
+        let fanout = self.config.rollup_fanout;
+        let m = frontier.len();
+        debug_assert!(m >= 1);
+        if m == 1 {
+            return (0, 1, 0);
         }
 
-        (0, n.min(fanout))
+        if let Some(first_leaf) = frontier
+            .iter()
+            .position(|&id| self.nodes[id as usize].is_leaf())
+        {
+            let mut end = first_leaf + 1;
+            while end < m
+                && (end - first_leaf) < fanout
+                && self.nodes[frontier[end] as usize].is_leaf()
+            {
+                end += 1;
+            }
+            return (first_leaf, end - first_leaf, layer_cursor);
+        }
+
+        let start = if layer_cursor + 1 < m {
+            layer_cursor
+        } else {
+            0
+        };
+        let len = (m - start).min(fanout);
+        let next_cursor = if start + len < m { start + 1 } else { 0 };
+        (start, len, next_cursor)
+    }
+
+    fn get_or_build_summary_parent<T: Tokenizer>(
+        &mut self,
+        raw_bsrc_bytes: &[u8],
+        child_ids: &[u32],
+        level: EscalationLevel,
+        tokenizer: &T,
+    ) -> Result<u32, DagError> {
+        let key = (child_ids.to_vec(), level);
+        if let Some(&existing_id) = self.rollup_cache.get(&key) {
+            return Ok(existing_id);
+        }
+        let created_id = self.build_summary_parent(raw_bsrc_bytes, child_ids, level, tokenizer)?;
+        self.rollup_cache.insert(key, created_id);
+        Ok(created_id)
     }
 
     fn build_summary_parent<T: Tokenizer>(
@@ -1203,6 +1568,14 @@ impl LosslessSummaryDag {
             return Err(DagError::StructuralViolation(
                 "summary node must reference at least one child",
             ));
+        }
+        if child_ids.len() > MAX_CHILDREN_PER_NODE {
+            return Err(DagError::OverflowGuard(
+                "child_count exceeds MAX_CHILDREN_PER_NODE",
+            ));
+        }
+        if self.nodes.len() >= MAX_DAG_NODES {
+            return Err(DagError::OverflowGuard("node_count exceeds MAX_DAG_NODES"));
         }
         let next_id = u32::try_from(self.nodes.len())
             .map_err(|_| DagError::OverflowGuard("DAG node count exceeds u32::MAX"))?;
@@ -1255,15 +1628,28 @@ impl LosslessSummaryDag {
         let env_byte_len = u32::try_from(max_bsrc_end - min_bsrc_start)
             .map_err(|_| DagError::OverflowGuard("summary envelope byte_len exceeds u32::MAX"))?;
         let env_tok_len = max_tok_end.saturating_sub(min_tok_start);
+        let _ = min_tok_start
+            .checked_add(env_tok_len)
+            .ok_or(DagError::OverflowGuard("token_start + token_len overflow"))?;
+        let _ =
+            DagSpanCommitment::slice_bounds(next_id, raw_bsrc_bytes, min_bsrc_start, env_byte_len)?;
 
-        let commitment = DagSpanCommitment::from_bsrc_slice(
+        let sha256_prefix = compute_merkle_summary_prefix(
             next_id,
-            raw_bsrc_bytes,
+            &self.nodes,
+            child_ids,
             min_bsrc_start,
-            env_byte_len,
-            min_tok_start,
-            env_tok_len,
+            max_bsrc_end,
+            raw_bsrc_bytes,
+            Some(&mut self.gap_cache),
         )?;
+        let commitment = DagSpanCommitment {
+            bsrc_offset: min_bsrc_start,
+            byte_len: env_byte_len,
+            token_start: min_tok_start,
+            token_len: env_tok_len,
+            sha256_prefix,
+        };
 
         let scope = SpanScopeRecord {
             heading_rel_back_off: 0,
@@ -1319,6 +1705,11 @@ impl LosslessSummaryDag {
             summary_text,
             rendered_tokens,
         });
+        match level {
+            EscalationLevel::FullSkeleton => self.stats.level1_nodes_created += 1,
+            EscalationLevel::CompactSignature => self.stats.level2_escalations += 1,
+            EscalationLevel::DeterministicSlice => self.stats.level3_escalations += 1,
+        }
         if depth > self.stats.max_dag_depth {
             self.stats.max_dag_depth = depth;
         }
@@ -1351,7 +1742,7 @@ fn strip_leading_scope_banner(line: &str) -> (Vec<String>, &str) {
                 .split('|')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
+                .map(|s| truncate_utf8_chars(s, 48))
                 .collect();
             let remainder = rest_after_open[close_pos + 1..].trim();
             return (scopes, remainder);
@@ -1368,7 +1759,7 @@ fn strip_leading_id_banner(text: &str) -> (Vec<String>, &str) {
             let ids: Vec<String> = id_csv
                 .split(',')
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && s.len() <= MAX_IDENTIFIER_BYTES)
                 .map(ToOwned::to_owned)
                 .collect();
             return (ids, after_id[pipe_pos + 3..].trim());
@@ -1376,7 +1767,7 @@ fn strip_leading_id_banner(text: &str) -> (Vec<String>, &str) {
             let ids: Vec<String> = after_id
                 .split(',')
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && s.len() <= MAX_IDENTIFIER_BYTES)
                 .map(ToOwned::to_owned)
                 .collect();
             return (ids, "");
@@ -1442,6 +1833,7 @@ fn detect_ast_or_heading_scope(line: &str) -> Option<String> {
             let name: String = after_kw
                 .chars()
                 .take_while(|&c| c.is_alphanumeric() || c == '_' || c == ':')
+                .take(40)
                 .collect();
             if !name.is_empty() {
                 let clean_kw = kw.trim();
@@ -1470,7 +1862,7 @@ fn contains_override_marker(text: &str) -> bool {
 }
 
 fn is_numeric_or_relational_token(tok: &str) -> bool {
-    if !tok.bytes().any(|b| b.is_ascii_digit()) {
+    if tok.len() > MAX_NUMERIC_TOKEN_BYTES || !tok.bytes().any(|b| b.is_ascii_digit()) {
         return false;
     }
     let first = tok.chars().next().unwrap_or(' ');
@@ -1483,7 +1875,10 @@ fn is_numeric_or_relational_token(tok: &str) -> bool {
 }
 
 fn is_identifier_token(tok: &str) -> bool {
-    if tok.len() < 2 || is_numeric_or_relational_token(tok) {
+    if !(2..=MAX_IDENTIFIER_BYTES).contains(&tok.len()) || is_numeric_or_relational_token(tok) {
+        return false;
+    }
+    if tok.contains(";base64,") || tok.starts_with("data:") {
         return false;
     }
     if matches!(tok, "!NEG" | "?COND" | "@TEMP" | "~DEPR" | "*OVR") {
@@ -1499,7 +1894,11 @@ fn is_identifier_token(tok: &str) -> bool {
     if tok.starts_with('#') && tok[1..].bytes().all(|b| b.is_ascii_digit()) {
         return true;
     }
-    if tok.contains('-') && tok.bytes().any(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+    if tok.contains('-')
+        && tok
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
         return true;
     }
     let upper_count = tok.chars().filter(|c| c.is_ascii_uppercase()).count();
@@ -1521,16 +1920,227 @@ fn clean_token_edges(raw: &str) -> &str {
     raw.trim_matches(|c: char| {
         matches!(
             c,
-            ',' | ';' | '.' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | '。' | '、' | '，' | '「' | '」' | '『' | '』'
+            ',' | ';'
+                | '.'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '"'
+                | '\''
+                | '`'
+                | '。'
+                | '、'
+                | '，'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
         )
     })
 }
 
+/// $O(\text{max\_chars})$ UTF-8 truncation that never scans megabytes past `max_chars`.
+#[inline]
 fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => s[..byte_idx].to_string(),
+        None => s.to_string(),
     }
-    s.chars().take(max_chars).collect()
+}
+
+/// Enforce the hard [`MAX_NODE_SUMMARY_BYTES`] UTF-8 byte cap on any generated node summary.
+#[inline]
+fn clamp_summary_bytes(mut s: String) -> String {
+    if s.len() <= MAX_NODE_SUMMARY_BYTES {
+        return s;
+    }
+    let mut cut = MAX_NODE_SUMMARY_BYTES;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+    let trimmed_len = s.trim_end().len();
+    s.truncate(trimmed_len);
+    s
+}
+
+#[inline]
+fn is_base64_payload_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-' | b'%')
+}
+
+#[inline]
+fn has_oversized_ascii_run(line: &str, max_run: usize) -> bool {
+    if line.len() <= max_run {
+        return false;
+    }
+    let mut run = 0usize;
+    for b in line.bytes() {
+        if b.is_ascii() && !b.is_ascii_whitespace() {
+            run += 1;
+            if run > max_run {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+/// Strip giant inline `;base64,<payload>` data-URL blobs and multi-kilobyte unspaced ASCII
+/// blobs in $O(|line|)$ during skeletal summary extraction (zero allocation on normal prose),
+/// while `.bsrc` retains 100% of the verbatim source bytes.
+fn strip_inline_base64_blobs(line: &str) -> Cow<'_, str> {
+    const MARKER: &str = ";base64,";
+    const MAX_UNSPACED_ASCII_RUN: usize = 512;
+    let has_b64 = line.contains(MARKER);
+    if !has_b64 && !has_oversized_ascii_run(line, MAX_UNSPACED_ASCII_RUN) {
+        return Cow::Borrowed(line);
+    }
+
+    let mut stage = String::with_capacity(line.len().min(512));
+    if has_b64 {
+        let bytes = line.as_bytes();
+        let mut cursor = 0usize;
+        while let Some(rel) = line[cursor..].find(MARKER) {
+            let payload_start = cursor + rel + MARKER.len();
+            stage.push_str(&line[cursor..payload_start]);
+            let mut payload_end = payload_start;
+            while payload_end < bytes.len() && is_base64_payload_byte(bytes[payload_end]) {
+                payload_end += 1;
+            }
+            if payload_end - payload_start > 32 {
+                stage.push_str("<base64>");
+            } else {
+                stage.push_str(&line[payload_start..payload_end]);
+            }
+            cursor = payload_end;
+        }
+        stage.push_str(&line[cursor..]);
+    } else {
+        stage.push_str(line);
+    }
+
+    if !has_oversized_ascii_run(&stage, MAX_UNSPACED_ASCII_RUN) {
+        return Cow::Owned(stage);
+    }
+
+    let mut collapsed = String::with_capacity(stage.len().min(512));
+    let mut idx = 0usize;
+    let sbytes = stage.as_bytes();
+    while idx < sbytes.len() {
+        if sbytes[idx].is_ascii() && !sbytes[idx].is_ascii_whitespace() {
+            let run_start = idx;
+            while idx < sbytes.len() && sbytes[idx].is_ascii() && !sbytes[idx].is_ascii_whitespace()
+            {
+                idx += 1;
+            }
+            if idx - run_start > MAX_UNSPACED_ASCII_RUN {
+                collapsed.push_str("<blob>");
+            } else {
+                collapsed.push_str(&stage[run_start..idx]);
+            }
+        } else {
+            let ch = stage[idx..].chars().next().unwrap();
+            collapsed.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    Cow::Owned(collapsed)
+}
+
+#[inline]
+fn trim_skeletal_clause_bounds(stmt: &str, mut s: usize, mut e: usize) -> (usize, usize) {
+    s = s.min(stmt.len());
+    e = e.min(stmt.len());
+    while s < e && !stmt.is_char_boundary(s) {
+        s += 1;
+    }
+    while e > s && !stmt.is_char_boundary(e) {
+        e -= 1;
+    }
+    while s < e {
+        let ch = stmt[s..e].chars().next().unwrap();
+        if ch.is_whitespace() || matches!(ch, ',' | ';' | ':' | '、' | '，') {
+            s += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    while e > s {
+        let ch = stmt[s..e].chars().next_back().unwrap();
+        if ch.is_whitespace() {
+            e -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (s, e)
+}
+
+/// Numeric-group-aware clause splitter for zero-LLM skeletal extraction:
+/// preserves digit-grouped numbers (`5,000`, `1,234,567`), timestamps (`09:00`),
+/// Rust paths (`::`), and URL schemes (`://`) intact.
+fn split_skeletal_clauses(stmt: &str) -> Vec<(usize, usize)> {
+    let bytes = stmt.as_bytes();
+    let mut clauses: Vec<(usize, usize)> = Vec::new();
+    let mut cur_start = 0usize;
+    for (idx, ch) in stmt.char_indices() {
+        let is_delim = if ch == ',' {
+            let prev_digit = idx
+                .checked_sub(1)
+                .and_then(|p| bytes.get(p))
+                .is_some_and(u8::is_ascii_digit);
+            let next_digit = bytes.get(idx + 1).is_some_and(u8::is_ascii_digit);
+            !(prev_digit && next_digit)
+        } else if ch == ':' {
+            let prev_b = idx.checked_sub(1).and_then(|p| bytes.get(p)).copied();
+            let next_b = bytes.get(idx + 1).copied();
+            let is_time_or_ratio = prev_b.is_some_and(|b| b.is_ascii_digit())
+                && next_b.is_some_and(|b| b.is_ascii_digit());
+            let is_double_colon = prev_b == Some(b':') || next_b == Some(b':');
+            let is_url_scheme = stmt[idx..].starts_with("://");
+            !is_time_or_ratio && !is_double_colon && !is_url_scheme
+        } else {
+            matches!(
+                ch,
+                ';' | '(' | ')' | '—' | '–' | '、' | '，' | '；' | '：' | '\n'
+            )
+        };
+        if is_delim {
+            let (ts, te) = trim_skeletal_clause_bounds(stmt, cur_start, idx);
+            if ts < te {
+                clauses.push((ts, te));
+            }
+            cur_start = idx + ch.len_utf8();
+        }
+    }
+    let (ts, te) = trim_skeletal_clause_bounds(stmt, cur_start, stmt.len());
+    if ts < te {
+        clauses.push((ts, te));
+    }
+    if clauses.is_empty() && !stmt.is_empty() {
+        clauses.push((0, stmt.len()));
+    }
+    clauses
+}
+
+#[inline]
+fn starts_with_coord_conjunction(clause: &str) -> bool {
+    let trimmed = clause.trim_start();
+    let lower_prefix: String = trimmed
+        .chars()
+        .take(6)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    lower_prefix.starts_with("and ")
+        || lower_prefix.starts_with("or ")
+        || trimmed.starts_with("かつ")
+        || trimmed.starts_with("または")
 }
 
 fn extract_skeletal_features(
@@ -1551,8 +2161,11 @@ fn extract_skeletal_features(
 
     if let Some(h) = heading_hint {
         let clean_h = h.trim().trim_start_matches('#').trim();
-        if !clean_h.is_empty() && seen_scopes.insert(clean_h.to_string()) {
-            feat.scopes.push(truncate_utf8_chars(clean_h, 48));
+        if !clean_h.is_empty() {
+            let trunc_h = truncate_utf8_chars(clean_h, 48);
+            if seen_scopes.insert(trunc_h.clone()) {
+                feat.scopes.push(trunc_h);
+            }
         }
     }
 
@@ -1561,7 +2174,10 @@ fn extract_skeletal_features(
         if trimmed_line.is_empty() {
             continue;
         }
-        let (banner_scopes, after_scope) = strip_leading_scope_banner(trimmed_line);
+        let sanitized_cow = strip_inline_base64_blobs(trimmed_line);
+        let sanitized_line = sanitized_cow.as_ref();
+
+        let (banner_scopes, after_scope) = strip_leading_scope_banner(sanitized_line);
         for sc in banner_scopes {
             if seen_scopes.insert(sc.clone()) && feat.scopes.len() < 6 {
                 feat.scopes.push(sc);
@@ -1582,7 +2198,10 @@ fn extract_skeletal_features(
 
         let (banner_ids, body_line) = strip_leading_id_banner(after_scope);
         for bid in banner_ids {
-            if seen_ids.insert(bid.clone()) && feat.identifiers.len() < 64 {
+            if bid.len() <= MAX_IDENTIFIER_BYTES
+                && seen_ids.insert(bid.clone())
+                && feat.identifiers.len() < 64
+            {
                 feat.identifiers.push(bid);
             }
         }
@@ -1613,7 +2232,7 @@ fn extract_skeletal_features(
             if let Some(close_bt) = after_open.find('`') {
                 let code_tok = after_open[..close_bt].trim();
                 if !code_tok.is_empty()
-                    && code_tok.len() <= 40
+                    && code_tok.len() <= 40.min(MAX_IDENTIFIER_BYTES)
                     && !code_tok.contains(' ')
                     && seen_ids.insert(code_tok.to_string())
                     && feat.identifiers.len() < 64
@@ -1633,7 +2252,8 @@ fn extract_skeletal_features(
                 if let Some(cl) = after_op.find(close_q) {
                     let inner = after_op[..cl].trim();
                     if !inner.is_empty()
-                        && inner.chars().count() <= 20
+                        && inner.len() <= MAX_IDENTIFIER_BYTES
+                        && inner.chars().nth(20).is_none()
                         && seen_ids.insert(inner.to_string())
                         && feat.identifiers.len() < 64
                     {
@@ -1652,14 +2272,16 @@ fn extract_skeletal_features(
                     .next()
                     .unwrap_or("")
                     .trim_matches(|c: char| !c.is_alphanumeric() && c < '\u{3000}');
-                let char_cnt = left.chars().count();
-                if (2..=14).contains(&char_cnt)
-                    && !left.ends_with("ですが")
-                    && !left.contains("雑談")
-                    && seen_ids.insert(left.to_string())
-                    && feat.identifiers.len() < 64
-                {
-                    feat.identifiers.push(left.to_string());
+                if left.len() <= MAX_IDENTIFIER_BYTES {
+                    let char_cnt = left.chars().take(15).count();
+                    if (2..=14).contains(&char_cnt)
+                        && !left.ends_with("ですが")
+                        && !left.contains("雑談")
+                        && seen_ids.insert(left.to_string())
+                        && feat.identifiers.len() < 64
+                    {
+                        feat.identifiers.push(left.to_string());
+                    }
                 }
             }
         }
@@ -1668,6 +2290,21 @@ fn extract_skeletal_features(
         for raw_tok in body_line.split_whitespace() {
             if matches!(raw_tok, "=" | "==" | "!=" | "<=" | ">=" | "<" | ">") {
                 prev_op = Some(raw_tok);
+                continue;
+            }
+            if raw_tok.contains(";base64,") || raw_tok.contains("<base64>") {
+                if let Some(alt_open) = raw_tok.strip_prefix("![") {
+                    if let Some(alt_close) = alt_open.find("](") {
+                        let alt = clean_token_edges(&alt_open[..alt_close]);
+                        if is_identifier_token(alt)
+                            && seen_ids.insert(alt.to_string())
+                            && feat.identifiers.len() < 64
+                        {
+                            feat.identifiers.push(alt.to_string());
+                        }
+                    }
+                }
+                prev_op = None;
                 continue;
             }
             let tok = clean_token_edges(raw_tok);
@@ -1681,23 +2318,32 @@ fn extract_skeletal_features(
                 } else {
                     tok.to_string()
                 };
-                if seen_nums.insert(num_expr.clone()) && feat.numbers.len() < 512 {
+                if num_expr.len() <= MAX_NUMERIC_TOKEN_BYTES
+                    && seen_nums.insert(num_expr.clone())
+                    && feat.numbers.len() < 512
+                {
                     feat.numbers.push(num_expr);
                 }
                 continue;
             }
             prev_op = None;
 
+            if tok.len() > MAX_IDENTIFIER_BYTES + MAX_NUMERIC_TOKEN_BYTES {
+                continue;
+            }
+
             if let Some(eq_idx) = tok.find('=') {
                 let lhs = &tok[..eq_idx];
                 let rhs = &tok[eq_idx..];
                 if !lhs.is_empty()
+                    && lhs.len() <= MAX_IDENTIFIER_BYTES
                     && seen_ids.insert(lhs.to_string())
                     && feat.identifiers.len() < 64
                 {
                     feat.identifiers.push(lhs.to_string());
                 }
-                if rhs.bytes().any(|b| b.is_ascii_digit())
+                if rhs.len() <= MAX_NUMERIC_TOKEN_BYTES
+                    && rhs.bytes().any(|b| b.is_ascii_digit())
                     && seen_nums.insert(rhs.to_string())
                     && feat.numbers.len() < 512
                 {
@@ -1710,9 +2356,9 @@ fn extract_skeletal_features(
                 if seen_ids.insert(tok.to_string()) && feat.identifiers.len() < 64 {
                     feat.identifiers.push(tok.to_string());
                 }
-            } else if feat.fallback_words.len() < 4 {
+            } else if feat.fallback_words.len() < 4 && tok.len() <= MAX_FALLBACK_WORD_BYTES {
                 let low = tok.to_ascii_lowercase();
-                if tok.chars().count() >= 2
+                if tok.chars().nth(1).is_some()
                     && !ASCII_STOPWORDS.contains(&low.as_str())
                     && seen_words.insert(low)
                 {
@@ -1722,9 +2368,11 @@ fn extract_skeletal_features(
         }
 
         for sentence in split_sentences_light(body_line) {
-            for (cs, ce) in split_statement_clauses(sentence) {
+            let raw_spans = split_skeletal_clauses(sentence);
+            let mut clauses: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(raw_spans.len());
+            for (cs, ce) in raw_spans {
                 let clause = sentence[cs..ce].trim();
-                if clause.is_empty() {
+                if clause.is_empty() || clause.contains(";base64,<base64>") {
                     continue;
                 }
                 if feat.fallback_clause.is_none() {
@@ -1733,11 +2381,87 @@ fn extract_skeletal_features(
                 let (c_flags, _) = scan_guard_triggers(clause);
                 let c_ovr = contains_override_marker(clause);
                 let c_num = clause.bytes().any(|b| b.is_ascii_digit());
-                if c_flags != 0 || c_ovr || c_num {
-                    let norm_c = truncate_utf8_chars(clause, 120);
+                let is_cond = (c_flags & SCOPE_CONDITIONAL) != 0;
+                let is_salient = c_flags != 0 || c_ovr || c_num;
+                clauses.push((cs, ce, is_cond, is_salient));
+            }
+
+            let m = clauses.len();
+            if m == 0 {
+                continue;
+            }
+            let mut selected = vec![false; m];
+            let mut coupled_cond = vec![false; m];
+            for i in 0..m {
+                if clauses[i].3 {
+                    selected[i] = true;
+                }
+                if clauses[i].2 {
+                    selected[i] = true;
+                    coupled_cond[i] = true;
+                    if m == 1 {
+                        // Single-clause conditional sentence is already selected intact.
+                    } else if m == 2 {
+                        selected[1 - i] = true;
+                        coupled_cond[1 - i] = true;
+                    } else if i == 0 {
+                        selected[1] = true;
+                        coupled_cond[1] = true;
+                        let c1_str = &sentence[clauses[1].0..clauses[1].1];
+                        if m > 2 && (clauses[1].2 || starts_with_coord_conjunction(c1_str)) {
+                            selected[2] = true;
+                            coupled_cond[2] = true;
+                        }
+                    } else if i == m - 1 {
+                        selected[i - 1] = true;
+                        coupled_cond[i - 1] = true;
+                    } else {
+                        selected[i - 1] = true;
+                        coupled_cond[i - 1] = true;
+                        selected[i + 1] = true;
+                        coupled_cond[i + 1] = true;
+                    }
+                }
+            }
+
+            let mut idx = 0usize;
+            while idx < m {
+                if !selected[idx] {
+                    idx += 1;
+                    continue;
+                }
+                if coupled_cond[idx] {
+                    let run_start = idx;
+                    let mut run_end = idx;
+                    while run_end + 1 < m && selected[run_end + 1] && coupled_cond[run_end + 1] {
+                        run_end += 1;
+                    }
+                    let span_s = clauses[run_start].0;
+                    let span_e = clauses[run_end].1;
+                    let merged = sentence[span_s..span_e].trim();
+                    if run_end > run_start && merged.char_indices().nth(160).is_none() {
+                        let norm = merged.to_string();
+                        if seen_clauses.insert(norm.clone()) && feat.salient_clauses.len() < 16 {
+                            feat.salient_clauses.push(norm);
+                        }
+                    } else {
+                        for &(cs, ce, _, _) in &clauses[run_start..=run_end] {
+                            let norm_c = truncate_utf8_chars(sentence[cs..ce].trim(), 120);
+                            if seen_clauses.insert(norm_c.clone())
+                                && feat.salient_clauses.len() < 16
+                            {
+                                feat.salient_clauses.push(norm_c);
+                            }
+                        }
+                    }
+                    idx = run_end + 1;
+                } else {
+                    let (cs, ce, _, _) = clauses[idx];
+                    let norm_c = truncate_utf8_chars(sentence[cs..ce].trim(), 120);
                     if seen_clauses.insert(norm_c.clone()) && feat.salient_clauses.len() < 16 {
                         feat.salient_clauses.push(norm_c);
                     }
+                    idx += 1;
                 }
             }
         }
@@ -1815,7 +2539,7 @@ fn build_full_skeleton_natural(
     } else if let Some(fb) = feat.fallback_clause {
         fb
     } else {
-        truncate_utf8_chars(trimmed, 96)
+        truncate_utf8_chars(&strip_inline_base64_blobs(trimmed), 96)
     };
 
     if !clauses_joined.is_empty() {
@@ -1829,7 +2553,7 @@ fn build_full_skeleton_natural(
         out.push_str(&clauses_joined);
     }
 
-    out
+    clamp_summary_bytes(out)
 }
 
 fn build_compact_signature_for_dag<T: Tokenizer>(
@@ -1870,7 +2594,12 @@ fn build_compact_signature_for_dag<T: Tokenizer>(
     if let Some(anchor) = primary_anchor.as_ref() {
         core_parts.push(anchor.clone());
     }
+    let mut approx_bytes: usize = core_parts.iter().map(|s| s.len() + 1).sum();
     for num in &feat.numbers {
+        if approx_bytes + num.len() > MAX_NODE_SUMMARY_BYTES {
+            break;
+        }
+        approx_bytes += num.len() + 1;
         core_parts.push(num.clone());
     }
 
@@ -1880,20 +2609,18 @@ fn build_compact_signature_for_dag<T: Tokenizer>(
         }
     }
     if core_parts.is_empty() {
-        core_parts.push(truncate_utf8_chars(trimmed, 24));
+        core_parts.push(truncate_utf8_chars(&strip_inline_base64_blobs(trimmed), 24));
     }
 
-    let mut candidate = core_parts.join(" ");
+    let mut candidate = clamp_summary_bytes(core_parts.join(" "));
     if tokenizer.encode_text(&candidate).len() >= target_tokens {
         return candidate;
     }
 
     let mut extras: Vec<&str> = Vec::new();
-    for id in feat
-        .identifiers
-        .iter()
-        .skip(usize::from(feat.identifiers.first() == primary_anchor.as_ref()))
-    {
+    for id in feat.identifiers.iter().skip(usize::from(
+        feat.identifiers.first() == primary_anchor.as_ref(),
+    )) {
         extras.push(id.as_str());
     }
     for sc in &feat.scopes {
@@ -1902,6 +2629,9 @@ fn build_compact_signature_for_dag<T: Tokenizer>(
         }
     }
     for extra in extras {
+        if candidate.len() + 1 + extra.len() > MAX_NODE_SUMMARY_BYTES {
+            break;
+        }
         let trial = format!("{candidate} {extra}");
         if tokenizer.encode_text(&trial).len() <= target_tokens {
             candidate = trial;
@@ -1909,7 +2639,7 @@ fn build_compact_signature_for_dag<T: Tokenizer>(
             break;
         }
     }
-    candidate
+    clamp_summary_bytes(candidate)
 }
 
 fn deterministic_slice_for_rendered_node<T: Tokenizer>(
@@ -1918,7 +2648,7 @@ fn deterministic_slice_for_rendered_node<T: Tokenizer>(
     max_total_tokens: usize,
     tokenizer: &T,
 ) -> String {
-    let collapsed = collapse_whitespace(text);
+    let collapsed = clamp_summary_bytes(collapse_whitespace(&strip_inline_base64_blobs(text)));
     if collapsed.is_empty() {
         return String::new();
     }
@@ -1955,7 +2685,9 @@ fn deterministic_slice_for_rendered_node<T: Tokenizer>(
                 collapsed[tail_start..].trim_start()
             );
             let full_line = format_node_active_line(node_id, &cand);
-            if tokenizer.encode_text(&full_line).len() <= max_total_tokens {
+            if cand.len() <= MAX_NODE_SUMMARY_BYTES
+                && tokenizer.encode_text(&full_line).len() <= max_total_tokens
+            {
                 best_ht = Some(cand);
                 lo = mid + 1;
             } else {
@@ -1977,7 +2709,9 @@ fn deterministic_slice_for_rendered_node<T: Tokenizer>(
         let mid = lo + (hi - lo) / 2;
         let cand = collapsed[..boundaries[mid]].trim_end();
         let full_line = format_node_active_line(node_id, cand);
-        if tokenizer.encode_text(&full_line).len() <= max_total_tokens {
+        if cand.len() <= MAX_NODE_SUMMARY_BYTES
+            && tokenizer.encode_text(&full_line).len() <= max_total_tokens
+        {
             best_prefix_chars = mid;
             lo = mid + 1;
         } else {
@@ -2000,7 +2734,7 @@ fn deterministic_slice_standalone<T: Tokenizer>(
     if target_tokens == 0 {
         return String::new();
     }
-    let collapsed = collapse_whitespace(text);
+    let collapsed = clamp_summary_bytes(collapse_whitespace(&strip_inline_base64_blobs(text)));
     if collapsed.is_empty() {
         return String::new();
     }
@@ -2031,7 +2765,9 @@ fn deterministic_slice_standalone<T: Tokenizer>(
                 DISCONTIGUOUS_SLICE_JOINER,
                 collapsed[tail_start..].trim_start()
             );
-            if tokenizer.encode_text(&cand).len() <= target_tokens {
+            if cand.len() <= MAX_NODE_SUMMARY_BYTES
+                && tokenizer.encode_text(&cand).len() <= target_tokens
+            {
                 best_ht = Some(cand);
                 lo = mid + 1;
             } else {
@@ -2052,7 +2788,9 @@ fn deterministic_slice_standalone<T: Tokenizer>(
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
         let cand = collapsed[..boundaries[mid]].trim_end();
-        if tokenizer.encode_text(cand).len() <= target_tokens {
+        if cand.len() <= MAX_NODE_SUMMARY_BYTES
+            && tokenizer.encode_text(cand).len() <= target_tokens
+        {
             best_chars = mid;
             lo = mid + 1;
         } else {
@@ -2066,7 +2804,7 @@ fn deterministic_slice_standalone<T: Tokenizer>(
 }
 
 fn collapse_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(MAX_NODE_SUMMARY_BYTES + 64));
     let mut prev_ws = false;
     for ch in s.chars() {
         if ch.is_whitespace() {
@@ -2121,16 +2859,97 @@ pub fn extract_zero_llm_skeleton<T: Tokenizer>(
 // Isolated Sub-Task Expansion (`expand_dag_node_isolated`)
 // ============================================================================
 
+fn verify_summary_merkle_node<'a>(
+    dag: &LosslessSummaryDag,
+    sum_id: u32,
+    raw_bsrc_bytes: &'a [u8],
+) -> Result<&'a [u8], DagError> {
+    let sum_node = &dag.nodes()[sum_id as usize];
+    let env_slice = DagSpanCommitment::slice_bounds(
+        sum_id,
+        raw_bsrc_bytes,
+        sum_node.commitment.bsrc_offset,
+        sum_node.commitment.byte_len,
+    )?;
+    if sum_node.children.is_empty() {
+        return Err(DagError::StructuralViolation(
+            "summary node must reference at least one child",
+        ));
+    }
+
+    let mut min_bsrc_start = u64::MAX;
+    let mut max_bsrc_end = 0u64;
+    let mut min_tok_start = u32::MAX;
+    let mut max_tok_end = 0u32;
+    for &cid in &sum_node.children {
+        if cid >= sum_id {
+            return Err(DagError::TopologicalViolation {
+                parent_id: sum_id,
+                child_id: cid,
+            });
+        }
+        let child = dag.node(cid).ok_or(DagError::UnknownNodeId(cid))?;
+        min_bsrc_start = min_bsrc_start.min(child.commitment.bsrc_offset);
+        let c_end = child
+            .commitment
+            .byte_end()
+            .ok_or(DagError::OverflowGuard("child bsrc byte_end overflow"))?;
+        max_bsrc_end = max_bsrc_end.max(c_end);
+        min_tok_start = min_tok_start.min(child.commitment.token_start);
+        let t_end = child
+            .commitment
+            .token_end()
+            .ok_or(DagError::OverflowGuard("child token_end overflow"))?;
+        max_tok_end = max_tok_end.max(t_end);
+    }
+
+    let expected_end = sum_node
+        .commitment
+        .byte_end()
+        .ok_or(DagError::OverflowGuard("summary bsrc byte_end overflow"))?;
+    let expected_tok_end = sum_node
+        .commitment
+        .token_end()
+        .ok_or(DagError::OverflowGuard("summary token_end overflow"))?;
+    if sum_node.commitment.bsrc_offset != min_bsrc_start
+        || expected_end != max_bsrc_end
+        || sum_node.commitment.token_start != min_tok_start
+        || expected_tok_end != max_tok_end
+    {
+        return Err(DagError::StructuralViolation(
+            "summary node envelope does not match child commitment bounds",
+        ));
+    }
+
+    let actual_merkle = compute_merkle_summary_prefix(
+        sum_id,
+        dag.nodes(),
+        &sum_node.children,
+        min_bsrc_start,
+        max_bsrc_end,
+        raw_bsrc_bytes,
+        None,
+    )?;
+    if actual_merkle != sum_node.commitment.sha256_prefix {
+        return Err(DagError::CommitmentMismatch {
+            node_id: sum_id,
+            expected: sum_node.commitment.sha256_prefix,
+            actual: actual_merkle,
+        });
+    }
+    Ok(env_slice)
+}
+
 /// Expand a DAG summary or leaf node in an isolated sub-task reader without polluting the main
 /// active context loop.
 ///
 /// Performs fail-closed cryptographic and memory-safety checks across `node_id` and every
-/// recursive intermediate & leaf descendant:
+/// recursive intermediate & leaf descendant in a single linear pass over covered `.bsrc` bytes:
 /// 1. Validates `node_id` and strict topological DAG structure (`child_id < parent_id`).
 /// 2. Checks `bsrc_offset + byte_len <= raw_bsrc_bytes.len()` with overflow guards.
 /// 3. Enforces `total_slice_bytes <= max_expand_bytes` before returning descendant slices.
-/// 4. Recomputes the 8-byte FIPS 180-4 SHA-256 prefix commitment on `node_id`, every visited
-///    intermediate summary node, and every leaf descendant (failing closed on any 1-bit tamper!).
+/// 4. Verifies every leaf descendant's raw `.bsrc` SHA-256 prefix commitment once and every
+///    visited summary node's Merkle + inter-child gap commitment once (failing closed on any 1-bit tamper).
 pub fn expand_dag_node_isolated<'a>(
     dag: &LosslessSummaryDag,
     node_id: u32,
@@ -2146,40 +2965,16 @@ pub fn expand_dag_node_isolated<'a>(
 
     while let Some(cur_id) = stack.pop() {
         let cur = dag.node(cur_id).ok_or(DagError::UnknownNodeId(cur_id))?;
-        let cur_start =
-            usize::try_from(cur.commitment.bsrc_offset).map_err(|_| DagError::SpanOutOfBounds {
-                node_id: cur_id,
-                bsrc_offset: cur.commitment.bsrc_offset,
-                byte_len: cur.commitment.byte_len,
-                source_len: raw_bsrc_bytes.len(),
-            })?;
-        let cur_len =
-            usize::try_from(cur.commitment.byte_len).map_err(|_| DagError::SpanOutOfBounds {
-                node_id: cur_id,
-                bsrc_offset: cur.commitment.bsrc_offset,
-                byte_len: cur.commitment.byte_len,
-                source_len: raw_bsrc_bytes.len(),
-            })?;
-        let cur_end = cur_start
-            .checked_add(cur_len)
-            .ok_or(DagError::SpanOutOfBounds {
-                node_id: cur_id,
-                bsrc_offset: cur.commitment.bsrc_offset,
-                byte_len: cur.commitment.byte_len,
-                source_len: raw_bsrc_bytes.len(),
-            })?;
-        if cur_end > raw_bsrc_bytes.len() {
-            return Err(DagError::SpanOutOfBounds {
-                node_id: cur_id,
-                bsrc_offset: cur.commitment.bsrc_offset,
-                byte_len: cur.commitment.byte_len,
-                source_len: raw_bsrc_bytes.len(),
-            });
-        }
+        let cur_slice = DagSpanCommitment::slice_bounds(
+            cur_id,
+            raw_bsrc_bytes,
+            cur.commitment.bsrc_offset,
+            cur.commitment.byte_len,
+        )?;
 
         if cur.is_leaf() {
             total_slice_bytes = total_slice_bytes
-                .checked_add(cur_len)
+                .checked_add(cur_slice.len())
                 .ok_or(DagError::OverflowGuard("expanded leaf byte total overflow"))?;
             if total_slice_bytes > max_expand_bytes {
                 return Err(DagError::MaxExpandBytesExceeded {
@@ -2205,18 +3000,21 @@ pub fn expand_dag_node_isolated<'a>(
         }
     }
 
-    let envelope_bytes = target.commitment.verify(node_id, raw_bsrc_bytes)?;
     for &sum_id in &visited_summaries {
-        if sum_id != node_id {
-            let sum_node = &dag.nodes()[sum_id as usize];
-            let _ = sum_node.commitment.verify(sum_id, raw_bsrc_bytes)?;
-        }
+        let _ = verify_summary_merkle_node(dag, sum_id, raw_bsrc_bytes)?;
     }
 
+    let mut verified_leaves: BTreeMap<u32, &'a [u8]> = BTreeMap::new();
     let mut slices = Vec::with_capacity(leaf_ids.len());
     for leaf_id in leaf_ids {
         let leaf = &dag.nodes()[leaf_id as usize];
-        let raw_bytes = leaf.commitment.verify(leaf_id, raw_bsrc_bytes)?;
+        let raw_bytes = if let Some(&cached) = verified_leaves.get(&leaf_id) {
+            cached
+        } else {
+            let verified = leaf.commitment.verify(leaf_id, raw_bsrc_bytes)?;
+            verified_leaves.insert(leaf_id, verified);
+            verified
+        };
         slices.push(ExpandedSpanSlice {
             leaf_node_id: leaf_id,
             bsrc_offset: leaf.commitment.bsrc_offset,
@@ -2224,6 +3022,13 @@ pub fn expand_dag_node_isolated<'a>(
             raw_bytes,
         });
     }
+
+    let envelope_bytes = DagSpanCommitment::slice_bounds(
+        node_id,
+        raw_bsrc_bytes,
+        target.commitment.bsrc_offset,
+        target.commitment.byte_len,
+    )?;
 
     Ok(IsolatedExpansion {
         target_node_id: node_id,
@@ -2250,11 +3055,25 @@ pub fn expand_dag_node_from_bsrc<'a>(
 // ============================================================================
 
 /// Encode a [`LosslessSummaryDag`] into a deterministic `TAG_SUMMARY_DAG = 21` binary section
-/// payload (`SDAG` v1 + topological node table + IEEE 802.3 CRC-32 trailer).
+/// payload (`SDAG` v1 + topological node table + IEEE 802.3 CRC-32 trailer), enforcing
+/// symmetric wire safety caps ([`MAX_DAG_NODES`], [`MAX_CHILDREN_PER_NODE`], [`MAX_NODE_SUMMARY_BYTES`]).
 pub fn encode_summary_dag_section(dag: &LosslessSummaryDag) -> Result<Vec<u8>, DagError> {
     dag.config.validate()?;
+    if dag.nodes.len() > MAX_DAG_NODES {
+        return Err(DagError::OverflowGuard("node_count exceeds MAX_DAG_NODES"));
+    }
     let node_count = u32::try_from(dag.nodes.len())
         .map_err(|_| DagError::OverflowGuard("node_count exceeds u32::MAX"))?;
+    if dag.active_roots.len() > dag.nodes.len() {
+        return Err(DagError::StructuralViolation(
+            "active_root_count exceeds node_count",
+        ));
+    }
+    if !dag.nodes.is_empty() && dag.active_roots.is_empty() {
+        return Err(DagError::StructuralViolation(
+            "non-empty DAG must have at least one active root",
+        ));
+    }
     let active_root_count = u32::try_from(dag.active_roots.len())
         .map_err(|_| DagError::OverflowGuard("active_root_count exceeds u32::MAX"))?;
     let tau_soft_u32 = u32::try_from(dag.config.tau_soft)
@@ -2313,9 +3132,19 @@ pub fn encode_summary_dag_section(dag: &LosslessSummaryDag) -> Result<Vec<u8>, D
             ));
         }
 
+        if node.children.len() > MAX_CHILDREN_PER_NODE {
+            return Err(DagError::OverflowGuard(
+                "child_count exceeds MAX_CHILDREN_PER_NODE",
+            ));
+        }
         let child_count = u32::try_from(node.children.len())
             .map_err(|_| DagError::OverflowGuard("child_count exceeds u32::MAX"))?;
         let summary_bytes = node.summary_text.as_bytes();
+        if summary_bytes.len() > MAX_NODE_SUMMARY_BYTES {
+            return Err(DagError::OverflowGuard(
+                "summary_len exceeds MAX_NODE_SUMMARY_BYTES",
+            ));
+        }
         let summary_len = u32::try_from(summary_bytes.len())
             .map_err(|_| DagError::OverflowGuard("summary_text byte length exceeds u32::MAX"))?;
 
@@ -2329,6 +3158,7 @@ pub fn encode_summary_dag_section(dag: &LosslessSummaryDag) -> Result<Vec<u8>, D
         buf.extend_from_slice(&child_count.to_le_bytes());
 
         let mut seen_children = BTreeSet::new();
+        let mut max_child_depth = 0u16;
         for &cid in &node.children {
             if cid >= node.node_id {
                 return Err(DagError::TopologicalViolation {
@@ -2342,7 +3172,18 @@ pub fn encode_summary_dag_section(dag: &LosslessSummaryDag) -> Result<Vec<u8>, D
                     child_id: cid,
                 });
             }
+            max_child_depth = max_child_depth.max(dag.nodes[cid as usize].depth);
             buf.extend_from_slice(&cid.to_le_bytes());
+        }
+        if !node.children.is_empty() {
+            let expected_depth = max_child_depth
+                .checked_add(1)
+                .ok_or(DagError::OverflowGuard("encoded depth overflow"))?;
+            if node.depth != expected_depth {
+                return Err(DagError::StructuralViolation(
+                    "summary node depth != 1 + max(child.depth)",
+                ));
+            }
         }
 
         buf.extend_from_slice(&summary_len.to_le_bytes());
@@ -2462,8 +3303,8 @@ pub fn decode_summary_dag_section(bytes: &[u8]) -> Result<LosslessSummaryDag, Da
 
     let node_count = usize::try_from(node_count_u32)
         .map_err(|_| DagError::OverflowGuard("node_count usize overflow"))?;
-    if node_count > MAX_WIRE_NODES {
-        return Err(DagError::OverflowGuard("node_count exceeds MAX_WIRE_NODES"));
+    if node_count > MAX_DAG_NODES {
+        return Err(DagError::OverflowGuard("node_count exceeds MAX_DAG_NODES"));
     }
     let active_root_count = usize::try_from(active_root_count_u32)
         .map_err(|_| DagError::OverflowGuard("active_root_count usize overflow"))?;
@@ -2509,6 +3350,7 @@ pub fn decode_summary_dag_section(bytes: &[u8]) -> Result<LosslessSummaryDag, Da
     }
 
     let mut nodes: Vec<DagNode> = Vec::with_capacity(node_count);
+    let mut rollup_cache: BTreeMap<(Vec<u32>, EscalationLevel), u32> = BTreeMap::new();
     let mut stats = CompactionStats {
         compactions_triggered,
         ..Default::default()
@@ -2542,9 +3384,9 @@ pub fn decode_summary_dag_section(bytes: &[u8]) -> Result<LosslessSummaryDag, Da
         let child_count_u32 = r.read_u32_le()?;
         let child_count = usize::try_from(child_count_u32)
             .map_err(|_| DagError::OverflowGuard("child_count usize overflow"))?;
-        if child_count > MAX_WIRE_CHILDREN_PER_NODE {
+        if child_count > MAX_CHILDREN_PER_NODE {
             return Err(DagError::OverflowGuard(
-                "child_count exceeds MAX_WIRE_CHILDREN_PER_NODE",
+                "child_count exceeds MAX_CHILDREN_PER_NODE",
             ));
         }
         let child_bytes_needed = child_count
@@ -2603,9 +3445,9 @@ pub fn decode_summary_dag_section(bytes: &[u8]) -> Result<LosslessSummaryDag, Da
         let summary_len_u32 = r.read_u32_le()?;
         let summary_len = usize::try_from(summary_len_u32)
             .map_err(|_| DagError::OverflowGuard("summary_len usize overflow"))?;
-        if summary_len > MAX_WIRE_SUMMARY_BYTES {
+        if summary_len > MAX_NODE_SUMMARY_BYTES {
             return Err(DagError::OverflowGuard(
-                "summary_len exceeds MAX_WIRE_SUMMARY_BYTES",
+                "summary_len exceeds MAX_NODE_SUMMARY_BYTES",
             ));
         }
         let summary_raw = r.read_bytes(summary_len)?;
@@ -2621,6 +3463,9 @@ pub fn decode_summary_dag_section(bytes: &[u8]) -> Result<LosslessSummaryDag, Da
         }
         if depth > stats.max_dag_depth {
             stats.max_dag_depth = depth;
+        }
+        if let Some(esc) = escalation {
+            rollup_cache.insert((children.clone(), esc), node_id);
         }
 
         nodes.push(DagNode {
@@ -2639,10 +3484,15 @@ pub fn decode_summary_dag_section(bytes: &[u8]) -> Result<LosslessSummaryDag, Da
         return Err(DagError::TrailingBytes(r.remaining()));
     }
 
+    let spine_roots = reconstruct_spine_roots(&nodes, &active_roots, config.rollup_fanout);
+
     Ok(LosslessSummaryDag {
         config,
         nodes,
         active_roots,
+        spine_roots,
+        rollup_cache,
+        gap_cache: GapHashCache::default(),
         total_ingested_tokens,
         stats,
         heading_cache: HeadingScanCache::default(),
@@ -2652,6 +3502,8 @@ pub fn decode_summary_dag_section(bytes: &[u8]) -> Result<LosslessSummaryDag, Da
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomize::SentenceAtomizer;
+    use crate::ingest::Atomizer;
     use crate::tokenizer::{NaiveTokenizer, O200kTokenizer};
 
     #[test]
@@ -2766,10 +3618,85 @@ mod tests {
     }
 
     #[test]
+    fn mid_line_heading_sentence_streaming_matches_batch_identically() {
+        let tok = O200kTokenizer::new();
+        let doc = "## Limits. Quota is 10.\n";
+        let spans: Vec<(usize, usize)> = SentenceAtomizer
+            .atomize(doc)
+            .into_iter()
+            .map(|f| f.source_span)
+            .collect();
+        assert_eq!(spans.len(), 2);
+
+        let mut dag_stream = LosslessSummaryDag::new(32, 48).unwrap();
+        for &sp in &spans {
+            dag_stream.ingest_span(doc.as_bytes(), sp, &tok).unwrap();
+        }
+        let mut dag_batch = LosslessSummaryDag::new(32, 48).unwrap();
+        dag_batch
+            .ingest_spans_batch(doc.as_bytes(), &spans, &tok)
+            .unwrap();
+
+        assert_eq!(
+            dag_stream.node(1).unwrap().scope,
+            dag_batch.node(1).unwrap().scope
+        );
+        assert_eq!(dag_stream.node(1).unwrap().scope.heading_span_len, 0);
+        assert_eq!(
+            encode_summary_dag_section(&dag_stream).unwrap(),
+            encode_summary_dag_section(&dag_batch).unwrap()
+        );
+    }
+
+    #[test]
+    fn digit_grouping_commas_and_leading_trailing_guard_clauses_preserved() {
+        let tok = NaiveTokenizer;
+        let num_s = extract_zero_llm_skeleton(
+            "The rate limit is 5,000 requests and burst is 1,234,567 bytes.",
+            None,
+            None,
+            EscalationLevel::FullSkeleton,
+            64,
+            &tok,
+        );
+        assert!(num_s.contains("5,000"), "got: {num_s}");
+        assert!(num_s.contains("1,234,567"), "got: {num_s}");
+        assert!(!num_s.contains("5; 000"), "got: {num_s}");
+
+        let lead = extract_zero_llm_skeleton(
+            "Unless maintenance is active, bypass the cache.",
+            None,
+            None,
+            EscalationLevel::FullSkeleton,
+            64,
+            &tok,
+        );
+        assert!(lead.contains("Unless maintenance is active"), "got: {lead}");
+        assert!(lead.contains("bypass the cache"), "got: {lead}");
+
+        let trail = extract_zero_llm_skeleton(
+            "Bypass the cache, unless maintenance is active.",
+            None,
+            None,
+            EscalationLevel::FullSkeleton,
+            64,
+            &tok,
+        );
+        assert!(trail.contains("Bypass the cache"), "got: {trail}");
+        assert!(
+            trail.contains("unless maintenance is active"),
+            "got: {trail}"
+        );
+    }
+
+    #[test]
     fn wire_roundtrip_and_config_validation() {
         assert!(DagConfig::new(0, 10).is_err());
         assert!(DagConfig::new(20, 10).is_err());
-        assert!(DagConfig::new(10, 20).unwrap().with_rollup_fanout(1).is_err());
+        assert!(DagConfig::new(10, 20)
+            .unwrap()
+            .with_rollup_fanout(1)
+            .is_err());
 
         let tok = NaiveTokenizer;
         let mut dag = LosslessSummaryDag::new(16, 24).unwrap();

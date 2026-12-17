@@ -5,9 +5,11 @@
 
 use babelea::atomize::lossless_dag::{
     decode_summary_dag_section, encode_summary_dag_section, expand_dag_node_from_bsrc,
-    expand_dag_node_isolated, extract_zero_llm_skeleton, sha256_prefix8, DagConfig, DagError,
-    DagSpanCommitment, EscalationLevel, LosslessSpanPtr, LosslessSummaryDag, SUMMARY_DAG_MAGIC,
-    SUMMARY_DAG_VERSION, TAG_SUMMARY_DAG,
+    expand_dag_node_isolated, extract_zero_llm_skeleton, reset_sha256_byte_counter,
+    sha256_bytes_hashed, sha256_prefix8, DagConfig, DagError, DagSpanCommitment, EscalationLevel,
+    LosslessSpanPtr, LosslessSummaryDag, MAX_CHILDREN_PER_NODE, MAX_DAG_NODES,
+    MAX_IDENTIFIER_BYTES, MAX_NODE_SUMMARY_BYTES, MAX_WIRE_CHILDREN_PER_NODE, MAX_WIRE_NODES,
+    MAX_WIRE_SUMMARY_BYTES, SUMMARY_DAG_MAGIC, SUMMARY_DAG_VERSION, TAG_SUMMARY_DAG,
 };
 use babelea::atomize::span_scope::SpanScopeRecord;
 use babelea::atomize::SentenceAtomizer;
@@ -465,7 +467,14 @@ fn test_08_wire_codec_roundtrip_and_crc32_corruption_rejection() {
         Err(DagError::UnsupportedVersion(99))
     );
 
-    for pos in [5usize, 14, 28, wire.len() / 2, wire.len() - 5, wire.len() - 1] {
+    for pos in [
+        5usize,
+        14,
+        28,
+        wire.len() / 2,
+        wire.len() - 5,
+        wire.len() - 1,
+    ] {
         let mut flipped = wire.clone();
         flipped[pos] ^= 0x01;
         assert!(
@@ -696,4 +705,426 @@ fn test_12_multilingual_cjk_utf8_boundary_safety_under_extreme_level3_slicing() 
     for sl in &exp.slices {
         assert_eq!(sl.as_str().unwrap(), tricky_utf8);
     }
+}
+
+#[test]
+fn test_13_2000_plus_tight_budget_turns_logarithmic_depth_and_linear_sha256_bytes() {
+    let tok = NaiveTokenizer;
+    let total_turns = 2_200usize;
+
+    let mut dag = LosslessSummaryDag::new(10, 14).unwrap();
+    let mut bsrc = Vec::with_capacity(total_turns * 80);
+    let mut expected_turns = Vec::with_capacity(total_turns);
+
+    reset_sha256_byte_counter();
+    let mut hashed_at_1000 = 0u64;
+
+    for i in 0..total_turns {
+        // Exact Devin Review worst-case pattern: every single turn exceeds both tau_soft (10)
+        // and tau_hard (14), forcing Level-1 + Level-2 + Level-3 convergence on every turn.
+        let turn = format!(
+            "limit {} 100 101 102 103 104 105 106 107 108 109 110 111 112 113",
+            1000 + i
+        );
+        dag.append_turn(&mut bsrc, &turn, &tok).unwrap();
+        expected_turns.push(turn);
+
+        if i + 1 == 1_000 {
+            hashed_at_1000 = sha256_bytes_hashed();
+        }
+    }
+    let ingest_hashed_total = sha256_bytes_hashed();
+
+    assert!(
+        dag.active_view_tokens(&tok) <= 14,
+        "active view tokens {} exceeded tau_hard 14",
+        dag.active_view_tokens(&tok)
+    );
+    assert!(
+        dag.max_depth() <= 32,
+        "expected O(log N) balanced depth <= 32 for {total_turns} turns, got {}",
+        dag.max_depth()
+    );
+    assert!(
+        dag.max_depth() >= 4,
+        "expected genuine hierarchical depth >= 4, got {}",
+        dag.max_depth()
+    );
+
+    // Linear O(N) hashed-byte invariant during ingestion:
+    // Old quadratic O(N^2) implementation hashed ~450+ MiB for 2,200 turns;
+    // balanced Merkle roll-up hashes each raw .bsrc byte once plus small fixed-size Merkle nodes.
+    let bsrc_len_u64 = bsrc.len() as u64;
+    assert!(
+        ingest_hashed_total <= bsrc_len_u64 * 8,
+        "expected O(N) linear ingest hashed bytes (<= {}), got {ingest_hashed_total}",
+        bsrc_len_u64 * 8
+    );
+    let scaling_ratio = (ingest_hashed_total as f64) / (hashed_at_1000.max(1) as f64);
+    assert!(
+        scaling_ratio < 2.8,
+        "expected linear ~2.2x hashed-byte growth from 1000->2200 turns (quadratic would be 4.84x), got {scaling_ratio:.2}x"
+    );
+
+    // Single-pass linear O(N) verification during full root isolated expansion:
+    let root_id = dag.active_root_ids()[0];
+    reset_sha256_byte_counter();
+    let exp = expand_dag_node_isolated(&dag, root_id, &bsrc, bsrc.len()).unwrap();
+    let expand_hashed_total = sha256_bytes_hashed();
+
+    assert_eq!(exp.slices.len(), total_turns);
+    assert_eq!(exp.envelope_bytes, bsrc.as_slice());
+    for (idx, sl) in exp.slices.iter().enumerate() {
+        assert_eq!(sl.as_str().unwrap(), expected_turns[idx]);
+    }
+    assert!(
+        expand_hashed_total <= bsrc_len_u64 * 3,
+        "expected single-pass leaf + Merkle expansion hashed bytes (<= {}), got {expand_hashed_total}",
+        bsrc_len_u64 * 3
+    );
+
+    // Verify wire round-trip + resumed streaming appends preserve O(log N) depth:
+    let wire = encode_summary_dag_section(&dag).unwrap();
+    let mut resumed = decode_summary_dag_section(&wire).unwrap();
+    assert_eq!(resumed, dag);
+    for extra in 0..128usize {
+        let turn = format!(
+            "limit {} 100 101 102 103 104 105 106 107 108 109 110 111 112 113",
+            50_000 + extra
+        );
+        resumed.append_turn(&mut bsrc, &turn, &tok).unwrap();
+    }
+    assert!(resumed.max_depth() <= 32);
+    assert!(resumed.active_view_tokens(&tok) <= 14);
+
+    // Also verify minimum fanout = 2 across 2,048 tight-budget turns stays <= 32 depth:
+    let cfg_f2 = DagConfig::new(10, 14)
+        .unwrap()
+        .with_rollup_fanout(2)
+        .unwrap();
+    let mut dag_f2 = LosslessSummaryDag::with_config(cfg_f2).unwrap();
+    let mut bsrc_f2 = Vec::with_capacity(2048 * 72);
+    for i in 0..2_048usize {
+        let turn = format!(
+            "limit {} 100 101 102 103 104 105 106 107 108 109 110 111 112 113",
+            i
+        );
+        dag_f2.append_turn(&mut bsrc_f2, &turn, &tok).unwrap();
+    }
+    assert!(
+        dag_f2.max_depth() <= 32,
+        "fanout=2 max_depth {} exceeded 32 on 2,048 turns",
+        dag_f2.max_depth()
+    );
+    assert!(dag_f2.active_view_tokens(&tok) <= 14);
+}
+
+#[test]
+fn test_14_5mib_inline_base64_data_url_roundtrip_and_symmetric_wire_limits() {
+    assert_eq!(MAX_DAG_NODES, MAX_WIRE_NODES);
+    assert_eq!(MAX_CHILDREN_PER_NODE, MAX_WIRE_CHILDREN_PER_NODE);
+    assert_eq!(MAX_NODE_SUMMARY_BYTES, MAX_WIRE_SUMMARY_BYTES);
+    assert_eq!(MAX_NODE_SUMMARY_BYTES, 16 * 1024);
+    assert_eq!(MAX_IDENTIFIER_BYTES, 128);
+
+    let tok = NaiveTokenizer;
+    let payload_len = 5 * 1024 * 1024 + 256 * 1024; // ~5.25 MiB Base64 blob (> old 4 MiB wire cap)
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64_blob = String::with_capacity(payload_len + 2);
+    for i in 0..payload_len {
+        b64_blob.push(alphabet[(i * 7 + 3) & 63] as char);
+    }
+    b64_blob.push_str("==");
+
+    let huge_turn = format!(
+        "## Architecture Diagram
+Embedded screenshot ![ClusterTopology_v2](data:image/png;base64,{b64_blob}) requires max_frame_kb = 4096 unless emergency_strip is active."
+    );
+    // Also test a multi-megabyte unspaced `key=value` / identifier blob without `;base64,`:
+    let raw_hex_blob = format!("oversized_token_{}=99", "A1b2C3d4".repeat(200_000));
+
+    let mut dag = LosslessSummaryDag::new(18, 32).unwrap();
+    let mut bsrc = Vec::with_capacity(huge_turn.len() + raw_hex_blob.len() + 256);
+    dag.append_turn(&mut bsrc, &huge_turn, &tok).unwrap();
+    dag.append_turn(&mut bsrc, &raw_hex_blob, &tok).unwrap();
+    dag.append_turn(
+        &mut bsrc,
+        "Follow-up turn: enforce replica_quorum >= 3.",
+        &tok,
+    )
+    .unwrap();
+
+    for node in dag.nodes() {
+        assert!(
+            node.summary_text.len() <= MAX_NODE_SUMMARY_BYTES,
+            "node {} summary len {} exceeded MAX_NODE_SUMMARY_BYTES ({MAX_NODE_SUMMARY_BYTES})",
+            node.node_id,
+            node.summary_text.len()
+        );
+        assert!(
+            !node.summary_text.contains(&b64_blob[..256]),
+            "giant Base64 payload leaked into skeletal summary"
+        );
+    }
+    assert!(dag
+        .node(0)
+        .unwrap()
+        .summary_text
+        .contains("ClusterTopology_v2"));
+    assert!(dag.node(0).unwrap().summary_text.contains("4096"));
+
+    // Wire encode + decode + isolated lossless expansion of the 5.25 MiB turn must round-trip 100%:
+    let wire = encode_summary_dag_section(&dag).expect("encode 5 MiB Base64 DAG");
+    let decoded = decode_summary_dag_section(&wire).expect("decode 5 MiB Base64 DAG");
+    assert_eq!(decoded, dag);
+
+    let root_id = decoded.active_root_ids()[0];
+    let exp = expand_dag_node_isolated(&decoded, root_id, &bsrc, bsrc.len()).unwrap();
+    assert_eq!(exp.slices.len(), 3);
+    assert_eq!(exp.slices[0].as_str().unwrap(), huge_turn);
+    assert_eq!(exp.slices[1].as_str().unwrap(), raw_hex_blob);
+
+    // Flipping 1 bit deep inside the 5.25 MiB Base64 payload in .bsrc must still fail closed:
+    let mut tampered = bsrc.clone();
+    tampered[2 * 1024 * 1024 + 137] ^= 0x04;
+    assert!(matches!(
+        expand_dag_node_isolated(&decoded, root_id, &tampered, tampered.len()),
+        Err(DagError::CommitmentMismatch { .. })
+    ));
+
+    // Verify decoder rejects crafted wire payloads exceeding MAX_NODE_SUMMARY_BYTES:
+    let mut small_dag = LosslessSummaryDag::new(32, 64).unwrap();
+    let mut small_bsrc = Vec::new();
+    small_dag
+        .append_turn(&mut small_bsrc, "alpha = 10", &tok)
+        .unwrap();
+    let clean_small_wire = encode_summary_dag_section(&small_dag).unwrap();
+    let body_end = clean_small_wire.len() - 4;
+    let summary_len_off = 44 + 60; // header(40) + 1 root(4) + fixed node prefix before summary_len(60)
+    let mut oversized_summary_wire = Vec::from(&clean_small_wire[..summary_len_off]);
+    let illegal_len = (MAX_NODE_SUMMARY_BYTES + 1) as u32;
+    oversized_summary_wire.extend_from_slice(&illegal_len.to_le_bytes());
+    oversized_summary_wire.resize(
+        oversized_summary_wire.len() + MAX_NODE_SUMMARY_BYTES + 1,
+        b'x',
+    );
+    let _ = body_end;
+    oversized_summary_wire.extend_from_slice(&0u32.to_le_bytes());
+    resign_wire_crc32(&mut oversized_summary_wire);
+    assert!(matches!(
+        decode_summary_dag_section(&oversized_summary_wire),
+        Err(DagError::OverflowGuard(_))
+    ));
+}
+
+#[test]
+fn test_15_digit_grouping_commas_stay_intact_across_skeleton_and_dag_rollups() {
+    let tok = O200kTokenizer::new();
+    let sentence = "The rate limit is 5,000 requests.";
+    let l1 = extract_zero_llm_skeleton(
+        sentence,
+        None,
+        None,
+        EscalationLevel::FullSkeleton,
+        64,
+        &tok,
+    );
+    assert!(
+        l1.contains("5,000"),
+        "expected '5,000' intact in FullSkeleton, got: {l1}"
+    );
+    assert!(
+        !l1.contains("5; 000"),
+        "digit-grouping comma must never split into '5; 000', got: {l1}"
+    );
+
+    let l2 = extract_zero_llm_skeleton(
+        sentence,
+        None,
+        None,
+        EscalationLevel::CompactSignature,
+        32,
+        &tok,
+    );
+    assert!(
+        l2.contains("5,000"),
+        "expected '5,000' intact in CompactSignature, got: {l2}"
+    );
+
+    let mut dag = LosslessSummaryDag::new(40, 80).unwrap();
+    let mut bsrc = Vec::new();
+    dag.append_turn(&mut bsrc, sentence, &tok).unwrap();
+    dag.append_turn(
+        &mut bsrc,
+        "Regional quota is 1,234,567 events, and burst cap >= 25,000 ops/sec.",
+        &tok,
+    )
+    .unwrap();
+    let rendered = dag.render_active_context();
+    assert!(rendered.contains("5,000"), "rendered: {rendered}");
+    assert!(rendered.contains("1,234,567"), "rendered: {rendered}");
+    assert!(rendered.contains("25,000"), "rendered: {rendered}");
+    assert!(!rendered.contains("5; 000"), "rendered: {rendered}");
+    assert!(!rendered.contains("1; 234"), "rendered: {rendered}");
+}
+
+#[test]
+fn test_16_leading_and_trailing_conditional_guard_clauses_preserve_main_action() {
+    let tok = O200kTokenizer::new();
+
+    let cases = [
+        (
+            "Unless maintenance is active, bypass the cache.",
+            "Unless maintenance is active",
+            "bypass the cache",
+        ),
+        (
+            "Bypass the cache, unless maintenance is active.",
+            "Bypass the cache",
+            "unless maintenance is active",
+        ),
+        (
+            "If primary quorum is degraded, reject write transactions.",
+            "If primary quorum is degraded",
+            "reject write transactions",
+        ),
+        (
+            "Reject write transactions, if primary quorum is degraded.",
+            "Reject write transactions",
+            "if primary quorum is degraded",
+        ),
+        (
+            "Provided that signature verification succeeds, admit the webhook.",
+            "Provided that signature verification succeeds",
+            "admit the webhook",
+        ),
+        (
+            "Admit the webhook, only if signature verification succeeds.",
+            "Admit the webhook",
+            "only if signature verification succeeds",
+        ),
+        (
+            "Drain worker queues, in case upstream failover triggers.",
+            "Drain worker queues",
+            "in case upstream failover triggers",
+        ),
+        (
+            "メンテナンスが有効でない限り、キャッシュをバイパスする。",
+            "メンテナンスが有効でない限り",
+            "キャッシュをバイパスする",
+        ),
+    ];
+
+    for (input, expected_a, expected_b) in cases {
+        let skel =
+            extract_zero_llm_skeleton(input, None, None, EscalationLevel::FullSkeleton, 96, &tok);
+        assert!(
+            skel.contains(expected_a) && skel.contains(expected_b),
+            "input: {input:?} -> skeleton lost paired clause: {skel:?}"
+        );
+    }
+
+    // Verify coupled conditional + main action survives multi-turn DAG Level-1 roll-ups,
+    // while unrelated filler in separate sentences is still filtered out:
+    let mut dag = LosslessSummaryDag::new(120, 180).unwrap();
+    let mut bsrc = Vec::new();
+    dag.append_turn(
+        &mut bsrc,
+        "Unless maintenance is active, bypass the cache. Unrelated chat about afternoon coffee pastries and weekend hiking plans in the mountains.",
+        &tok,
+    )
+    .unwrap();
+    dag.append_turn(
+        &mut bsrc,
+        "Rotate session keys, when audit mode is enabled. Side note about sunny weather and casual lunch table reservations downtown today.",
+        &tok,
+    )
+    .unwrap();
+    dag.append_turn(
+        &mut bsrc,
+        "Drop unverified packets, except during loopback diagnostics. Casual hallway conversation regarding office plants and ergonomic chairs.",
+        &tok,
+    )
+    .unwrap();
+    dag.append_turn(
+        &mut bsrc,
+        "Whenever leader lease expires, halt local commits. Extra background chatter about team trivia night and board games.",
+        &tok,
+    )
+    .unwrap();
+
+    assert!(
+        dag.stats().level1_nodes_created >= 1,
+        "expected Level-1 FullSkeleton rollup, stats: {:?}",
+        dag.stats()
+    );
+    assert_eq!(dag.stats().level2_escalations, 0);
+    let ctx = dag.render_active_context();
+    assert!(ctx.contains("bypass the cache"), "ctx: {ctx}");
+    assert!(ctx.contains("Rotate session keys"), "ctx: {ctx}");
+    assert!(ctx.contains("Drop unverified packets"), "ctx: {ctx}");
+    assert!(ctx.contains("halt local commits"), "ctx: {ctx}");
+    assert!(!ctx.contains("afternoon coffee"), "ctx: {ctx}");
+}
+
+#[test]
+fn test_17_mid_line_heading_streaming_vs_batch_exact_scope_and_wire_parity() {
+    let tok = O200kTokenizer::new();
+
+    // 1. Exact Devin Finding 5 document: "## Limits. Quota is 10.\n"
+    let doc = "## Limits. Quota is 10.\n";
+    let spans: Vec<(usize, usize)> = SentenceAtomizer
+        .atomize(doc)
+        .into_iter()
+        .map(|f| f.source_span)
+        .collect();
+    assert_eq!(spans.len(), 2);
+
+    let mut dag_stream = LosslessSummaryDag::new(32, 64).unwrap();
+    for &sp in &spans {
+        dag_stream.ingest_span(doc.as_bytes(), sp, &tok).unwrap();
+    }
+
+    let mut dag_batch = LosslessSummaryDag::new(32, 64).unwrap();
+    dag_batch
+        .ingest_spans_batch(doc.as_bytes(), &spans, &tok)
+        .unwrap();
+
+    assert_eq!(dag_stream.nodes(), dag_batch.nodes());
+    assert_eq!(dag_stream.node(1).unwrap().scope.heading_span_len, 0);
+    assert!(!dag_stream.node(1).unwrap().summary_text.contains("Limits"));
+    assert_eq!(
+        encode_summary_dag_section(&dag_stream).unwrap(),
+        encode_summary_dag_section(&dag_batch).unwrap()
+    );
+
+    // 2. Mixed multi-line + mid-line heading + unterminated EOF line stress check:
+    let mixed_doc = "## Limits. Quota is 10. Burst is 20.
+## True Heading
+First scoped rule sets max_conn = 100. Second mid-line rule sets min_conn = 4.
+[SectionConfig]
+Inline config timeout_ms = 250 unless fallback_mode is set.";
+    let mixed_spans: Vec<(usize, usize)> = SentenceAtomizer
+        .atomize(mixed_doc)
+        .into_iter()
+        .map(|f| f.source_span)
+        .collect();
+    assert!(mixed_spans.len() >= 6);
+
+    let mut mix_stream = LosslessSummaryDag::new(40, 72).unwrap();
+    for &sp in &mixed_spans {
+        mix_stream
+            .ingest_span(mixed_doc.as_bytes(), sp, &tok)
+            .unwrap();
+    }
+    let mut mix_batch = LosslessSummaryDag::new(40, 72).unwrap();
+    mix_batch
+        .ingest_spans_batch(mixed_doc.as_bytes(), &mixed_spans, &tok)
+        .unwrap();
+
+    assert_eq!(mix_stream, mix_batch);
+    assert_eq!(
+        encode_summary_dag_section(&mix_stream).unwrap(),
+        encode_summary_dag_section(&mix_batch).unwrap()
+    );
 }
