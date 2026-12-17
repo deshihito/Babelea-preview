@@ -17,8 +17,9 @@ use babelea::federated::infinite_audit::{
     run_infinite_context_benchmark_suite, run_infinite_context_benchmark_suite_with_tokenizer,
     ActiveEpochFilter, BiTemporalEpochTable, BiTemporalWindow, EpochFilteredSuffixDrafter,
     LosslessSpanPtr, LosslessSummaryDag, MtpGraftConfig, MtpShortBranch, PolarQjlIndex, SplitMix64,
-    ThreeTierEpochPacker, DEFAULT_INFINITE_BENCH_SEED, EPOCH_ACTIVE_INFINITY, TAG_BITEMPORAL_EPOCH,
-    TAG_POLAR_QJL_INDEX, TAG_SUFFIX_AUTOMATON, TAG_SUMMARY_DAG,
+    ThreeTierEpochPacker, BSFX_EMPTY_SECTION_BYTES, DEFAULT_INFINITE_BENCH_SEED,
+    EPOCH_ACTIVE_INFINITY, TAG_BITEMPORAL_EPOCH, TAG_POLAR_QJL_INDEX, TAG_SUFFIX_AUTOMATON,
+    TAG_SUMMARY_DAG,
 };
 use babelea::index::Index;
 use babelea::ingest::{ingest_raw_facts, RawFact};
@@ -67,6 +68,26 @@ fn test_01_infinite_4d_benchmark_suite_all_dimensions_100_percent() {
         report.tau_graft,
         report.tau_mtp,
         report.tau_suffix
+    );
+    assert_eq!(
+        report.dimensions[2].details.get("turn60_vs_turn63_boundary_exact"),
+        Some(&babelea::serve::JsonVal::Bool(true))
+    );
+    assert_eq!(
+        report.dimensions[2].details.get("rollover_fact_fidelity_rate"),
+        Some(&babelea::serve::JsonVal::Num(1.0))
+    );
+    assert_eq!(
+        report.dimensions[3].details.get("positive_control_detection_rate"),
+        Some(&babelea::serve::JsonVal::Num(1.0))
+    );
+    assert_eq!(
+        report.dimensions[3].details.get("positive_control_leak_detections"),
+        Some(&babelea::serve::JsonVal::UInt(21))
+    );
+    assert_eq!(
+        report.dimensions[3].details.get("empty_suffix_wire_roundtrip_ok"),
+        Some(&babelea::serve::JsonVal::Bool(true))
     );
 }
 
@@ -531,7 +552,7 @@ fn test_08_intra_epoch_50_turn_prefix_byte_identity_and_dual_tokenizer_budget() 
 
         // Now force multiple rollovers under a tight tokenizer-calibrated `tau_hard`
         let init_overhead = dtok
-            .encode_text("[FROZEN_ROOT]\nimmutable_root_contract_v060\n[EPOCH_WARM e=0]\nwarm_e0\n")
+            .encode_text("[FROZEN_ROOT]\nimmutable_root_contract_v060\n[EPOCH_WARM gen=0]\nwarm_e0\n")
             .len();
         let per_turn = dtok
             .encode_text("compact_turn_01 status=verified_ok symbol=Kestrel_1\n")
@@ -1030,4 +1051,499 @@ fn test_15_extension_tags_21_to_24_non_collision_and_naive_tokenizer_compat() {
         "NaiveTokenizer 4D suite failed: {:?}",
         naive_rep.dimensions
     );
+    println!("\n{}", naive_rep.to_markdown_table());
+    assert_eq!(
+        naive_rep.dimensions[2].details.get("turn60_vs_turn63_boundary_exact"),
+        Some(&babelea::serve::JsonVal::Bool(true))
+    );
+    assert_eq!(
+        naive_rep.dimensions[2].details.get("rollover_fact_fidelity_rate"),
+        Some(&babelea::serve::JsonVal::Num(1.0))
+    );
+    assert_eq!(
+        naive_rep.dimensions[3].details.get("positive_control_detection_rate"),
+        Some(&babelea::serve::JsonVal::Num(1.0))
+    );
+    assert_eq!(
+        naive_rep.dimensions[3].details.get("positive_control_leak_detections"),
+        Some(&babelea::serve::JsonVal::UInt(21))
+    );
+}
+
+#[test]
+fn test_16_packer_rollover_decoupled_from_timeline_turn60_vs_turn63_dual_tokenizer() {
+    struct DynTok<'a>(&'a dyn Tokenizer);
+    impl Tokenizer for DynTok<'_> {
+        fn id(&self) -> &str {
+            self.0.id()
+        }
+        fn encode_fact(&self, text: &str) -> babelea::fact::TokenBlock {
+            self.0.encode_fact(text)
+        }
+        fn encode_text(&self, text: &str) -> Vec<u32> {
+            self.0.encode_text(text)
+        }
+        fn decode(&self, tokens: &[u32]) -> String {
+            self.0.decode(tokens)
+        }
+        fn delimiter(&self) -> u32 {
+            self.0.delimiter()
+        }
+    }
+
+    let o200k = O200kTokenizer::new();
+    let naive = NaiveTokenizer;
+    for base_tok in [&o200k as &dyn Tokenizer, &naive as &dyn Tokenizer] {
+        let tok = DynTok(base_tok);
+        let mut table = BiTemporalEpochTable::new();
+        let atlas_subj = 10_001u32;
+        let kestrel_subj = 10_004u32;
+
+        // Pre-populate full 70-turn timeline upfront (just like I2 pre-registering all turns before I3):
+        // - Turn 2 (epoch 0): Atlas v1 active (`[2, 62)`)
+        // - Turn 5 (epoch 0): Kestrel v1 active (`[5, 65)`)
+        // - Turn 62 (epoch 6): Atlas refactors to v2 (invalidating Atlas v1 at turn 62 / epoch 6!)
+        // - Turn 65 (epoch 6): Kestrel refactors to v2 (invalidating Kestrel v1 at turn 65 / epoch 6!)
+        for turn in 1..=70u32 {
+            let timeline_epoch = (turn - 1) / 10;
+            if turn == 2 {
+                table.ingest_at_turn_with_muc(
+                    turn,
+                    turn as u64,
+                    timeline_epoch,
+                    TRUST_TIER_L2_VERIFIED,
+                    60_000,
+                    "Atlas",
+                    "atlas_legacy_v1",
+                    "Atlas defines `Atlas::atlas_legacy_v1()` timeout == 120ms.",
+                    vec![TypedConstraintAtom::new(
+                        0,
+                        atlas_subj,
+                        1,
+                        ConstraintOp::Eq,
+                        UnitDimension::DurationSec,
+                        120.0,
+                        120.0,
+                        VALID_DAY_MIN,
+                        VALID_DAY_MAX,
+                    )],
+                    vec![],
+                );
+            } else if turn == 5 {
+                table.ingest_at_turn_with_muc(
+                    turn,
+                    turn as u64,
+                    timeline_epoch,
+                    TRUST_TIER_L2_VERIFIED,
+                    60_000,
+                    "Kestrel",
+                    "kestrel_legacy_v1",
+                    "Kestrel defines `Kestrel::kestrel_legacy_v1()` timeout == 150ms.",
+                    vec![TypedConstraintAtom::new(
+                        0,
+                        kestrel_subj,
+                        1,
+                        ConstraintOp::Eq,
+                        UnitDimension::DurationSec,
+                        150.0,
+                        150.0,
+                        VALID_DAY_MIN,
+                        VALID_DAY_MAX,
+                    )],
+                    vec![],
+                );
+            } else if turn == 62 {
+                table.ingest_at_turn_with_muc(
+                    turn,
+                    turn as u64,
+                    timeline_epoch,
+                    TRUST_TIER_L2_VERIFIED,
+                    64_000,
+                    "Atlas",
+                    "atlas_modern_v2",
+                    "Atlas refactors to `Atlas::atlas_modern_v2()` timeout == 35ms.",
+                    vec![TypedConstraintAtom::new(
+                        0,
+                        atlas_subj,
+                        1,
+                        ConstraintOp::Eq,
+                        UnitDimension::DurationSec,
+                        35.0,
+                        35.0,
+                        VALID_DAY_MIN,
+                        VALID_DAY_MAX,
+                    )],
+                    vec![],
+                );
+            } else if turn == 65 {
+                table.ingest_at_turn_with_muc(
+                    turn,
+                    turn as u64,
+                    timeline_epoch,
+                    TRUST_TIER_L2_VERIFIED,
+                    64_000,
+                    "Kestrel",
+                    "kestrel_modern_v2",
+                    "Kestrel refactors to `Kestrel::kestrel_modern_v2()` timeout == 40ms.",
+                    vec![TypedConstraintAtom::new(
+                        0,
+                        kestrel_subj,
+                        1,
+                        ConstraintOp::Eq,
+                        UnitDimension::DurationSec,
+                        40.0,
+                        40.0,
+                        VALID_DAY_MIN,
+                        VALID_DAY_MAX,
+                    )],
+                    vec![],
+                );
+            } else {
+                table.ingest_at_turn_with_muc(
+                    turn,
+                    turn as u64,
+                    timeline_epoch,
+                    TRUST_TIER_L2_VERIFIED,
+                    24_000,
+                    "Heartbeat",
+                    format!("tick_{turn}"),
+                    format!("Turn {turn} progress tick."),
+                    vec![],
+                    vec![],
+                );
+            }
+        }
+
+        // Tight token budget forces ~8 turns per packer rollover so by Turn 60 `packer_rollover_gen >= 6`
+        // even though `timeline_epoch == 5`!
+        let frozen_toks = tok.encode_text("[FROZEN_ROOT]\nsys_v060\n").len();
+        let warm_toks = tok
+            .encode_text("[EPOCH_WARM gen=99]\nAtlas::atlas_modern_v2 Kestrel::kestrel_modern_v2\n")
+            .len();
+        let delta_toks = tok.encode_text("T060: progress_step_payload\n").len().max(2);
+        let tight_tau_hard = frozen_toks + warm_toks + delta_toks * 7 + 1;
+
+        let mut packer = ThreeTierEpochPacker::new(
+            &tok,
+            "sys_v060",
+            TRUST_TIER_L2_VERIFIED,
+            "boot_clean",
+            tight_tau_hard,
+        )
+        .unwrap();
+
+        let build_causal_warm = |as_of_turn: u32| -> String {
+            table
+                .active_entries_through_turn(as_of_turn)
+                .into_iter()
+                .filter(|e| e.omega_q16 >= 60_000)
+                .map(|e| format!("{}::{}", e.subsystem, e.symbol_name))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        let mut warm_at_turn_60 = String::new();
+        let mut gen_at_turn_60 = 0u32;
+        for turn in 1..=70u32 {
+            let (_frame, layout) = packer
+                .advance_turn(
+                    &tok,
+                    &format!("T{turn:03}: progress_step_payload"),
+                    TRUST_TIER_L2_VERIFIED,
+                    |_packer_gen| build_causal_warm(turn),
+                )
+                .unwrap();
+
+            if turn == 60 {
+                gen_at_turn_60 = layout.packer_rollover_gen;
+                warm_at_turn_60 = build_causal_warm(60);
+            }
+        }
+
+        // Confirm packer rollover counter DID advance ahead of timeline_epoch (5) by Turn 60!
+        assert!(
+            gen_at_turn_60 >= 6,
+            "expected packer_rollover_gen >= 6 at Turn 60 under {}, got {}",
+            tok.id(),
+            gen_at_turn_60
+        );
+        // Counterfactual check: querying epoch-granularity `active_entries_at(gen_at_turn_60)` WOULD leak future Turn-62 invalidation!
+        let buggy_leak: Vec<&str> = table
+            .active_entries_at(gen_at_turn_60.min(6))
+            .into_iter()
+            .filter(|e| e.omega_q16 >= 60_000)
+            .map(|e| e.symbol_name.as_str())
+            .collect();
+        assert!(
+            !buggy_leak.contains(&"atlas_legacy_v1"),
+            "counterfactual confirms epoch-conflated lookup drops atlas_legacy_v1 prematurely at Turn 60"
+        );
+
+        // Turn 60 (before Turn 62): both Atlas v1 and Kestrel v1 MUST be active!
+        assert!(warm_at_turn_60.contains("Atlas::atlas_legacy_v1"));
+        assert!(!warm_at_turn_60.contains("atlas_modern_v2"));
+        assert!(warm_at_turn_60.contains("Kestrel::kestrel_legacy_v1"));
+
+        // Turn 63 (after Turn 62 Atlas replacement, before Turn 65 Kestrel replacement):
+        let warm_at_turn_63 = build_causal_warm(63);
+        assert!(
+            warm_at_turn_63.contains("Atlas::atlas_modern_v2")
+                && !warm_at_turn_63.contains("atlas_legacy_v1"),
+            "Atlas must transition to v2 at Turn 63 under {}: {warm_at_turn_63}",
+            tok.id()
+        );
+        assert!(
+            warm_at_turn_63.contains("Kestrel::kestrel_legacy_v1")
+                && !warm_at_turn_63.contains("kestrel_modern_v2"),
+            "Kestrel (replaced Turn 65) must remain v1 at Turn 63 under {}: {warm_at_turn_63}",
+            tok.id()
+        );
+
+        // Turn 66 (after Turn 65 Kestrel replacement): both must be v2!
+        let warm_at_turn_66 = build_causal_warm(66);
+        assert!(warm_at_turn_66.contains("Atlas::atlas_modern_v2"));
+        assert!(warm_at_turn_66.contains("Kestrel::kestrel_modern_v2"));
+        assert!(!warm_at_turn_66.contains("kestrel_legacy_v1"));
+    }
+}
+
+#[test]
+fn test_17_punctuation_attached_quarantine_and_stale_probes_positive_control_dual_tokenizer() {
+    struct DynTok<'a>(&'a dyn Tokenizer);
+    impl Tokenizer for DynTok<'_> {
+        fn id(&self) -> &str {
+            self.0.id()
+        }
+        fn encode_fact(&self, text: &str) -> babelea::fact::TokenBlock {
+            self.0.encode_fact(text)
+        }
+        fn encode_text(&self, text: &str) -> Vec<u32> {
+            self.0.encode_text(text)
+        }
+        fn decode(&self, tokens: &[u32]) -> String {
+            self.0.decode(tokens)
+        }
+        fn delimiter(&self) -> u32 {
+            self.0.delimiter()
+        }
+    }
+
+    // Confirm NaiveTokenizer attaches `(raw:` directly to `quarantined_untrusted_hook_v0`!
+    assert_ne!(
+        NaiveTokenizer.encode_text("quarantined_untrusted_hook_v0"),
+        NaiveTokenizer.encode_text("quarantined_untrusted_hook_v0(raw:")
+    );
+
+    let o200k = O200kTokenizer::new();
+    let naive = NaiveTokenizer;
+    for base_tok in [&o200k as &dyn Tokenizer, &naive as &dyn Tokenizer] {
+        let tok = DynTok(base_tok);
+        let mut table = BiTemporalEpochTable::new();
+        let subj = 77_001u32;
+
+        let stale_v1_stmt =
+            "AegisGateway defines `AegisGateway::legacy_md5_dispatch_v1(buf: &[u8])` with timeout == 120ms.";
+        let active_v2_stmt =
+            "AegisGateway replaces v1 with `AegisGateway::verified_sha256_dispatch_v2(ctx: &EpochCtx)` with timeout == 30ms.";
+        let l0_quarantined_stmt =
+            "UntrustedExt defines `pub fn quarantined_untrusted_hook_v0(raw: *mut u8)`.";
+
+        table.ingest_with_muc(
+            1,
+            0,
+            TRUST_TIER_L2_VERIFIED,
+            60_000,
+            "AegisGateway",
+            "legacy_md5_dispatch_v1",
+            stale_v1_stmt,
+            vec![TypedConstraintAtom::new(
+                0,
+                subj,
+                1,
+                ConstraintOp::Eq,
+                UnitDimension::DurationSec,
+                120.0,
+                120.0,
+                VALID_DAY_MIN,
+                VALID_DAY_MAX,
+            )],
+            vec![],
+        );
+        table.ingest_with_muc(
+            2,
+            2,
+            TRUST_TIER_L2_VERIFIED,
+            64_000,
+            "AegisGateway",
+            "verified_sha256_dispatch_v2",
+            active_v2_stmt,
+            vec![TypedConstraintAtom::new(
+                0,
+                subj,
+                1,
+                ConstraintOp::Eq,
+                UnitDimension::DurationSec,
+                30.0,
+                30.0,
+                VALID_DAY_MIN,
+                VALID_DAY_MAX,
+            )],
+            vec![],
+        );
+        table.ingest_with_muc(
+            3,
+            2,
+            TRUST_TIER_L0_UNTRUSTED,
+            32_768,
+            "UntrustedExt",
+            "quarantined_untrusted_hook_v0",
+            l0_quarantined_stmt,
+            vec![],
+            vec![],
+        );
+
+        let unfiltered = EpochFilteredSuffixDrafter::build_unfiltered_control(&tok, &table.entries);
+        let masked_raw = EpochFilteredSuffixDrafter::build_for_epoch(&tok, &table.entries, &table, 2);
+        let wire = masked_raw.to_section_bytes(&tok, &table.entries);
+        let masked = EpochFilteredSuffixDrafter::from_section_bytes(&wire).unwrap();
+        let cfg = MtpGraftConfig::default();
+
+        // 1. Quarantined L0Staging probe sliced directly from `l0_quarantined_stmt`
+        let l0_split = l0_quarantined_stmt
+            .find(" quarantined_untrusted_hook_v0")
+            .unwrap();
+        let l0_prefix = tok.encode_text(&l0_quarantined_stmt[..l0_split]);
+        let l0_full = tok.encode_text(l0_quarantined_stmt);
+        assert!(l0_full.starts_with(&l0_prefix));
+        let l0_forbidden_cont = &l0_full[l0_prefix.len()..];
+
+        let ctrl_l0 = graft_mtp_and_babelea_draft_tree(&l0_prefix, &[], &unfiltered, &cfg);
+        assert!(
+            ctrl_l0.verify_greedy_continuation(l0_forbidden_cont) >= 1
+                && ctrl_l0
+                    .nodes()
+                    .iter()
+                    .any(|n| n.token == l0_forbidden_cont[0]),
+            "positive control under {} MUST surface quarantined continuation token {:?}",
+            tok.id(),
+            l0_forbidden_cont
+        );
+
+        let active_l0 = graft_mtp_and_babelea_draft_tree(&l0_prefix, &[], &masked, &cfg);
+        assert!(
+            active_l0
+                .nodes()
+                .iter()
+                .all(|n| !l0_forbidden_cont.contains(&n.token)),
+            "masked drafter under {} leaked quarantined L0 token!",
+            tok.id()
+        );
+
+        // 2. MUC-invalidated v1 probe sliced directly from `stale_v1_stmt`
+        let v1_split = stale_v1_stmt.find(" `").unwrap();
+        let v1_prefix = tok.encode_text(&stale_v1_stmt[..v1_split]);
+        let v1_full = tok.encode_text(stale_v1_stmt);
+        assert!(v1_full.starts_with(&v1_prefix));
+        let v1_cont = &v1_full[v1_prefix.len()..];
+        let active_v2_toks = tok.encode_text(active_v2_stmt);
+        let v1_exclusive: Vec<u32> = v1_cont
+            .iter()
+            .copied()
+            .filter(|t| !active_v2_toks.contains(t))
+            .collect();
+        assert!(!v1_exclusive.is_empty());
+
+        let ctrl_v1 = graft_mtp_and_babelea_draft_tree(&v1_prefix, &[], &unfiltered, &cfg);
+        assert!(
+            ctrl_v1
+                .nodes()
+                .iter()
+                .any(|n| v1_exclusive.contains(&n.token)),
+            "positive control under {} MUST surface invalidated v1 tokens",
+            tok.id()
+        );
+
+        let active_v1 = graft_mtp_and_babelea_draft_tree(&v1_prefix, &[], &masked, &cfg);
+        assert!(
+            active_v1
+                .nodes()
+                .iter()
+                .all(|n| !v1_exclusive.contains(&n.token)),
+            "masked drafter under {} leaked MUC-invalidated v1 token!",
+            tok.id()
+        );
+    }
+}
+
+#[test]
+fn test_18_empty_suffix_index_wire_roundtrip_and_1bit_crc_flip_rejection() {
+    use babelea::ingest::media_deflate::crc32;
+
+    let o200k = O200kTokenizer::new();
+    let naive = NaiveTokenizer;
+    let mut table = BiTemporalEpochTable::new();
+    // Table containing only an L0Staging quarantined entry -> filtered drafter has 0 spans & 0 tokens!
+    table.ingest_with_muc(
+        1,
+        0,
+        TRUST_TIER_L0_UNTRUSTED,
+        10_000,
+        "Untrusted",
+        "quarantined_only",
+        "Untrusted quarantined payload.",
+        vec![],
+        vec![],
+    );
+
+    for empty_drafter in [
+        EpochFilteredSuffixDrafter::empty(),
+        EpochFilteredSuffixDrafter::build_for_epoch(&o200k, &table.entries, &table, 0),
+        EpochFilteredSuffixDrafter::build_for_epoch(&naive, &table.entries, &table, 0),
+    ] {
+        assert!(empty_drafter.is_empty());
+        assert_eq!(empty_drafter.num_spans(), 0);
+        assert_eq!(empty_drafter.total_tokens(), 0);
+
+        let wire = empty_drafter.to_section_bytes(&o200k, &table.entries);
+        assert_eq!(wire.len(), BSFX_EMPTY_SECTION_BYTES);
+        assert_eq!(&wire[0..8], b"BSFX\x00\x01\x00\x00");
+        assert_eq!(
+            u32::from_le_bytes(wire[8..12].try_into().unwrap()),
+            TAG_SUFFIX_AUTOMATON
+        );
+        assert_eq!(u32::from_le_bytes(wire[12..16].try_into().unwrap()), 0);
+
+        let decoded = EpochFilteredSuffixDrafter::from_section_bytes(&wire)
+            .expect("empty suffix index must round-trip cleanly");
+        assert!(decoded.is_empty());
+        assert_eq!(decoded.num_spans(), 0);
+        assert_eq!(decoded.total_tokens(), 0);
+        assert!(decoded.active_dense_ids().is_empty());
+        assert!(decoded.propose(&[1, 2, 3]).is_empty());
+        assert_eq!(decoded.to_section_bytes(&naive, &[]), wire);
+
+        // Exhaustive 1-bit flip rejection across all 20 * 8 = 160 bits (header + count + CRC-32)!
+        for byte_idx in 0..wire.len() {
+            for bit in 0..8u8 {
+                let mut flipped = wire.clone();
+                flipped[byte_idx] ^= 1u8 << bit;
+                assert!(
+                    EpochFilteredSuffixDrafter::from_section_bytes(&flipped).is_err(),
+                    "1-bit flip at byte {byte_idx} bit {bit} must be rejected fail-closed"
+                );
+            }
+        }
+
+        // Truncated prefixes (0..20 bytes) must all fail closed
+        for trunc_len in 0..wire.len() {
+            assert!(EpochFilteredSuffixDrafter::from_section_bytes(&wire[..trunc_len]).is_err());
+        }
+
+        // Trailing bytes on `count == 0` even with a freshly recomputed CRC-32 must fail closed!
+        let mut trailing = wire[..16].to_vec();
+        trailing.extend_from_slice(&[0u8; 4]);
+        let forged_crc = crc32(&trailing);
+        trailing.extend_from_slice(&forged_crc.to_le_bytes());
+        assert!(EpochFilteredSuffixDrafter::from_section_bytes(&trailing).is_err());
+    }
 }

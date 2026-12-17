@@ -604,6 +604,10 @@ pub trait ActiveEpochFilter {
 pub struct BiTemporalFactEntry {
     pub dense_id: u32,
     pub fact_id: FactId,
+    /// 1-based causal turn ordinal at which this fact was ingested.
+    pub ingested_turn: u32,
+    /// 1-based causal turn ordinal at which this fact was MUC-invalidated (`u32::MAX` while active).
+    pub invalidated_at_turn: u32,
     pub recorded_epoch: u32,
     pub window: BiTemporalWindow,
     pub trust_tier: u8,
@@ -653,6 +657,7 @@ pub type DecodedEpochWindowRow = (u32, BiTemporalWindow, u32, u8);
 #[derive(Clone, Debug, Default)]
 pub struct BiTemporalEpochTable {
     pub current_epoch: u32,
+    pub last_ingested_turn: u32,
     pub entries: Vec<BiTemporalFactEntry>,
     pub invalidation_events: Vec<(u32, u32, MinimalUnsatCore, String)>,
 }
@@ -669,10 +674,10 @@ impl BiTemporalEpochTable {
         }
     }
 
-    /// Ingest a fact + formal constraints at `epoch`. If Sigma MUC detects unsatisfiability
-    /// against currently active facts (`invalid_at == u32::MAX`) of equal or lower trust tier,
-    /// non-destructively transitions contradicted older facts to `invalid_at = epoch` with
-    /// an exact verified MUC witness trace.
+    /// Ingest a fact + formal constraints at `epoch` (auto-assigning monotonic causal turn serial).
+    /// If Sigma MUC detects unsatisfiability against currently active facts (`invalid_at == u32::MAX`)
+    /// of equal or lower trust tier, non-destructively transitions contradicted older facts to
+    /// `invalid_at = epoch` (and `invalidated_at_turn = turn`) with an exact verified MUC witness trace.
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_with_muc(
         &mut self,
@@ -686,7 +691,40 @@ impl BiTemporalEpochTable {
         raw_atoms: Vec<TypedConstraintAtom>,
         raw_diffs: Vec<DifferenceConstraint>,
     ) -> (u32, Vec<u32>) {
+        let next_turn = self.last_ingested_turn.saturating_add(1);
+        self.ingest_at_turn_with_muc(
+            next_turn,
+            fact_id,
+            epoch,
+            trust_tier,
+            omega_q16,
+            subsystem,
+            symbol_name,
+            statement,
+            raw_atoms,
+            raw_diffs,
+        )
+    }
+
+    /// Ingest a fact + formal constraints at explicit causal `ingested_turn` and timeline `epoch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_at_turn_with_muc(
+        &mut self,
+        ingested_turn: u32,
+        fact_id: FactId,
+        epoch: u32,
+        trust_tier: u8,
+        omega_q16: u32,
+        subsystem: impl Into<String>,
+        symbol_name: impl Into<String>,
+        statement: impl Into<String>,
+        raw_atoms: Vec<TypedConstraintAtom>,
+        raw_diffs: Vec<DifferenceConstraint>,
+    ) -> (u32, Vec<u32>) {
         self.set_epoch(epoch);
+        if ingested_turn > self.last_ingested_turn {
+            self.last_ingested_turn = ingested_turn;
+        }
         let dense_id = self.entries.len() as u32;
         let atoms: Vec<TypedConstraintAtom> = raw_atoms
             .into_iter()
@@ -710,7 +748,10 @@ impl BiTemporalEpochTable {
                 let mut active_atoms = atoms.clone();
                 let mut active_diffs = diffs.clone();
                 for e in &self.entries {
-                    if e.window.is_active_at(epoch) && e.trust_tier >= TRUST_TIER_L1_CORROBORATED {
+                    if e.invalidated_at_turn == EPOCH_ACTIVE_INFINITY
+                        && e.window.is_active_at(epoch)
+                        && e.trust_tier >= TRUST_TIER_L1_CORROBORATED
+                    {
                         active_atoms.extend_from_slice(&e.atoms);
                         active_diffs.extend_from_slice(&e.diffs);
                     }
@@ -738,7 +779,7 @@ impl BiTemporalEpochTable {
                     .filter(|&id| id != dense_id)
                     .min_by_key(|&id| {
                         let ent = &self.entries[id as usize];
-                        (ent.trust_tier, ent.recorded_epoch, id)
+                        (ent.trust_tier, ent.recorded_epoch, ent.ingested_turn, id)
                     });
 
                 let Some(victim_id) = victim_opt else {
@@ -748,6 +789,7 @@ impl BiTemporalEpochTable {
                 let trace = muc.format_trace();
                 let victim = &mut self.entries[victim_id as usize];
                 victim.window.invalid_at = epoch;
+                victim.invalidated_at_turn = ingested_turn;
                 victim.invalidated_by_dense_id = Some(dense_id);
                 victim.muc_trace = Some(trace.clone());
                 invalidated_old_ids.push(victim_id);
@@ -759,6 +801,8 @@ impl BiTemporalEpochTable {
         self.entries.push(BiTemporalFactEntry {
             dense_id,
             fact_id,
+            ingested_turn,
+            invalidated_at_turn: EPOCH_ACTIVE_INFINITY,
             recorded_epoch: epoch,
             window: BiTemporalWindow::active_from(epoch),
             trust_tier,
@@ -783,6 +827,30 @@ impl BiTemporalEpochTable {
                 e.trust_tier >= TRUST_TIER_L1_CORROBORATED && e.window.is_active_at(as_of_epoch)
             })
             .collect()
+    }
+
+    /// Turn-causal query returning strictly corroborated facts ingested at or before `current_turn`
+    /// whose invalidation has NOT yet occurred as of `current_turn`
+    /// (`ingested_turn <= current_turn < invalidated_at_turn`).
+    pub fn active_entries_through_turn(&self, current_turn: u32) -> Vec<&BiTemporalFactEntry> {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.trust_tier >= TRUST_TIER_L1_CORROBORATED
+                    && e.ingested_turn <= current_turn
+                    && current_turn < e.invalidated_at_turn
+            })
+            .collect()
+    }
+
+    /// True iff `dense_id` is corroborated, ingested at `<= current_turn`, and not invalidated at `<= current_turn`.
+    #[inline]
+    pub fn is_fact_active_through_turn(&self, dense_id: u32, current_turn: u32) -> bool {
+        self.entries.get(dense_id as usize).is_some_and(|e| {
+            e.trust_tier >= TRUST_TIER_L1_CORROBORATED
+                && e.ingested_turn <= current_turn
+                && current_turn < e.invalidated_at_turn
+        })
     }
 
     /// Verify that all constraints active at `as_of_epoch` are mutually satisfiable (`SatResult::Sat`).
@@ -1335,10 +1403,14 @@ impl PolarQjlIndex {
 // ============================================================================
 
 /// Canonical 3-tier byte & token layout emitted by [`ThreeTierEpochPacker`].
+///
+/// Note: `packer_rollover_gen` is strictly the packer's frame-compaction serial
+/// (incremented only when `tau_hard_tokens` fills) and is completely decoupled from
+/// any external conversation timeline epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpochFrameLayout {
-    pub epoch: u32,
-    pub turn_in_epoch: u32,
+    pub packer_rollover_gen: u32,
+    pub turn_in_frame: u32,
     pub rolled_over: bool,
     pub frozen_byte_end: usize,
     pub warm_byte_end: usize,
@@ -1352,8 +1424,10 @@ pub struct EpochFrameLayout {
 /// 3-Tier KV-Cache-Preserving Prefix Epoch Packer with Biba `L0Staging` Quarantine Guard.
 #[derive(Clone, Debug)]
 pub struct ThreeTierEpochPacker {
-    pub current_epoch: u32,
-    pub turn_in_epoch: u32,
+    /// Frame compaction generation serial (used solely for `[EPOCH_WARM gen=N]` frame identification,
+    /// decoupled from historical timeline epochs).
+    pub packer_rollover_gen: u32,
+    pub turn_in_frame: u32,
     pub tau_hard_tokens: usize,
     frozen_bytes: Vec<u8>,
     warm_bytes: Vec<u8>,
@@ -1379,15 +1453,15 @@ impl ThreeTierEpochPacker {
             return Err("Biba quarantine violation: L0Staging cannot enter Frozen tier".to_string());
         }
         let frozen_str = format!("[FROZEN_ROOT]\n{}\n", frozen_system_contract.trim());
-        let warm_str = format!("[EPOCH_WARM e=0]\n{}\n", initial_warm_snapshot.trim());
+        let warm_str = format!("[EPOCH_WARM gen=0]\n{}\n", initial_warm_snapshot.trim());
         let frozen_tokens = tok.encode_text(&frozen_str).len();
         let warm_tokens = tok.encode_text(&warm_str).len();
         if frozen_tokens + warm_tokens > tau_hard_tokens {
             return Err("initial Frozen + EpochWarm exceeds tau_hard_tokens".to_string());
         }
         Ok(Self {
-            current_epoch: 0,
-            turn_in_epoch: 0,
+            packer_rollover_gen: 0,
+            turn_in_frame: 0,
             tau_hard_tokens,
             frozen_bytes: frozen_str.into_bytes(),
             warm_bytes: warm_str.into_bytes(),
@@ -1433,7 +1507,11 @@ impl ThreeTierEpochPacker {
     }
 
     /// Append one turn's delta payload to `AppendTail`, or deterministically roll over to
-    /// `epoch + 1` with a freshly compacted `EpochWarm` if real tokenized length would exceed `tau_hard_tokens`.
+    /// `packer_rollover_gen + 1` with a freshly compacted `EpochWarm` if real tokenized length
+    /// would exceed `tau_hard_tokens`.
+    ///
+    /// The `u32` passed to `build_next_warm` is strictly `packer_rollover_gen` (for frame tagging
+    /// only); callers must materialize `EpochWarm` from facts causally ingested through the current turn.
     pub fn advance_turn<T, F>(
         &mut self,
         tok: &T,
@@ -1461,29 +1539,29 @@ impl ThreeTierEpochPacker {
         let mut rolled_over = false;
         if prospective_tokens <= self.tau_hard_tokens {
             self.tail_bytes.extend_from_slice(formatted_delta.as_bytes());
-            self.turn_in_epoch += 1;
+            self.turn_in_frame += 1;
         } else {
-            // Deterministic Epoch Rollover: `e -> e + 1`
+            // Deterministic Frame Compaction Rollover: `gen -> gen + 1`
             rolled_over = true;
-            self.current_epoch += 1;
+            self.packer_rollover_gen += 1;
             self.rollover_count += 1;
-            self.turn_in_epoch = 1;
+            self.turn_in_frame = 1;
             self.tail_bytes.clear();
 
-            let raw_warm = build_next_warm(self.current_epoch);
-            let warm_header = format!("[EPOCH_WARM e={}]\n", self.current_epoch);
+            let raw_warm = build_next_warm(self.packer_rollover_gen);
+            let warm_header = format!("[EPOCH_WARM gen={}]\n", self.packer_rollover_gen);
             let delta_toks = tok.encode_text(&formatted_delta).len();
             let header_toks = tok.encode_text(&warm_header).len();
             let max_warm_body = self
                 .tau_hard_tokens
-                .saturating_sub(self.frozen_tokens + header_toks + delta_toks + 8);
+                .saturating_sub(self.frozen_tokens + header_toks + delta_toks + 2);
             let bounded_body =
                 LosslessSummaryDag::truncate_to_token_budget(tok, raw_warm.trim(), max_warm_body);
             let new_warm = format!("{warm_header}{bounded_body}\n");
             self.warm_tokens = tok.encode_text(&new_warm).len();
             self.warm_bytes = new_warm.into_bytes();
 
-            // Fit-check the turn delta inside the fresh epoch budget.
+            // Fit-check the turn delta inside the fresh frame budget.
             let mut check_frame = self.assembled_frame_bytes();
             check_frame.extend_from_slice(formatted_delta.as_bytes());
             if tok
@@ -1514,8 +1592,8 @@ impl ThreeTierEpochPacker {
         };
 
         let layout = EpochFrameLayout {
-            epoch: self.current_epoch,
-            turn_in_epoch: self.turn_in_epoch,
+            packer_rollover_gen: self.packer_rollover_gen,
+            turn_in_frame: self.turn_in_frame,
             rolled_over,
             frozen_byte_end: self.frozen_bytes.len(),
             warm_byte_end: self.frozen_bytes.len() + self.warm_bytes.len(),
@@ -1532,6 +1610,14 @@ impl ThreeTierEpochPacker {
 // ============================================================================
 // 5. `MTP x Babelea` Dual-Drafter Tree Grafting (`TAG_SUFFIX_AUTOMATON = 24`)
 // ============================================================================
+
+/// Wire constants for `TAG_SUFFIX_AUTOMATON = 24` (`BSFX` v1 container).
+const BSFX_MAGIC: &[u8; 4] = b"BSFX";
+const BSFX_VERSION_V1: &[u8; 4] = b"\x00\x01\x00\x00";
+const BSFX_HEADER_BYTES: usize = 16; // magic(4) + version(4) + tag(4) + span_count(4)
+const BSFX_CRC_BYTES: usize = 4;
+/// Exact byte length of an empty (`0` spans / `0` tokens) `TAG_SUFFIX_AUTOMATON` wire section.
+pub const BSFX_EMPTY_SECTION_BYTES: usize = BSFX_HEADER_BYTES + BSFX_CRC_BYTES;
 
 /// Short-horizon (`1..=4` token) draft branch emitted by a model's built-in MTP heads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1564,15 +1650,45 @@ impl MtpShortBranch {
     }
 }
 
+fn default_suffix_drafter_cfg() -> DraftTreeConfig {
+    DraftTreeConfig::default()
+        .with_suffix_window(2, 8)
+        .with_max_depth(16)
+        .with_max_branch(4)
+        .with_max_nodes(96)
+}
+
 /// Epoch-filtered & Biba-quarantine-masked Infinite-Context Suffix Drafter (`TAG = 24`).
 #[derive(Clone, Debug)]
 pub struct EpochFilteredSuffixDrafter {
     arena: DraftTreeArena,
     active_dense_ids: Vec<u32>,
+    token_blocks: Vec<Vec<TokenId>>,
+    total_tokens: usize,
+    all_u24: bool,
     cfg: DraftTreeConfig,
 }
 
+impl Default for EpochFilteredSuffixDrafter {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl EpochFilteredSuffixDrafter {
+    /// Construct an empty (`0` spans / `0` tokens) suffix index that round-trips cleanly
+    /// through [`Self::to_section_bytes`] and [`Self::from_section_bytes`].
+    pub fn empty() -> Self {
+        Self {
+            arena: DraftTreeArena::with_capacity(0, 0),
+            active_dense_ids: Vec::new(),
+            token_blocks: Vec::new(),
+            total_tokens: 0,
+            all_u24: true,
+            cfg: default_suffix_drafter_cfg(),
+        }
+    }
+
     /// Build a suffix drafter strictly over facts passing `filter.is_fact_active(dense_id, at_epoch)`
     /// AND `trust_tier >= TRUST_TIER_L1_CORROBORATED` (zero `L0Staging` or MUC-invalidated leakage).
     pub fn build_for_epoch<T: Tokenizer, F: ActiveEpochFilter>(
@@ -1583,26 +1699,66 @@ impl EpochFilteredSuffixDrafter {
     ) -> Self {
         let mut arena = DraftTreeArena::with_capacity(entries.len(), entries.len() * 32);
         let mut active_dense_ids = Vec::new();
+        let mut token_blocks = Vec::new();
+        let mut total_tokens = 0usize;
+        let mut all_u24 = true;
         for e in entries {
             if e.trust_tier >= TRUST_TIER_L1_CORROBORATED
                 && filter.is_fact_active(e.dense_id, at_epoch)
             {
                 let toks = tok.encode_text(&e.statement);
                 if !toks.is_empty() {
+                    if toks.iter().any(|&t| ModalityPlane::classify(t).is_none()) {
+                        all_u24 = false;
+                    }
+                    total_tokens += toks.len();
                     arena.push_fact_tokens(&toks);
                     active_dense_ids.push(e.dense_id);
+                    token_blocks.push(toks);
                 }
             }
         }
-        let cfg = DraftTreeConfig::default()
-            .with_suffix_window(2, 8)
-            .with_max_depth(16)
-            .with_max_branch(4)
-            .with_max_nodes(96);
         Self {
             arena,
             active_dense_ids,
-            cfg,
+            token_blocks,
+            total_tokens,
+            all_u24,
+            cfg: default_suffix_drafter_cfg(),
+        }
+    }
+
+    /// Build an **unfiltered** positive-control suffix drafter over ALL entries (ignoring both
+    /// bi-temporal invalidation windows and Biba `L0Staging` quarantine tiers) to verify that
+    /// adversarial leak probes surface stale/quarantined tokens when masking is disabled.
+    pub fn build_unfiltered_control<T: Tokenizer>(
+        tok: &T,
+        entries: &[BiTemporalFactEntry],
+    ) -> Self {
+        let mut arena = DraftTreeArena::with_capacity(entries.len(), entries.len() * 32);
+        let mut active_dense_ids = Vec::new();
+        let mut token_blocks = Vec::new();
+        let mut total_tokens = 0usize;
+        let mut all_u24 = true;
+        for e in entries {
+            let toks = tok.encode_text(&e.statement);
+            if !toks.is_empty() {
+                if toks.iter().any(|&t| ModalityPlane::classify(t).is_none()) {
+                    all_u24 = false;
+                }
+                total_tokens += toks.len();
+                arena.push_fact_tokens(&toks);
+                active_dense_ids.push(e.dense_id);
+                token_blocks.push(toks);
+            }
+        }
+        Self {
+            arena,
+            active_dense_ids,
+            token_blocks,
+            total_tokens,
+            all_u24,
+            cfg: default_suffix_drafter_cfg(),
         }
     }
 
@@ -1611,29 +1767,60 @@ impl EpochFilteredSuffixDrafter {
         &self.active_dense_ids
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.active_dense_ids.is_empty()
+    }
+
+    #[inline]
+    pub fn num_spans(&self) -> usize {
+        self.active_dense_ids.len()
+    }
+
+    #[inline]
+    pub fn total_tokens(&self) -> usize {
+        self.total_tokens
+    }
+
+    #[inline]
+    pub fn all_tokens_fit_u24(&self) -> bool {
+        self.all_u24
+    }
+
     /// Propose a standalone suffix continuation tree for `prefix_tokens`.
     pub fn propose(&self, prefix_tokens: &[TokenId]) -> ContinuationDraftTree {
         build_continuation_draft_tree(&self.arena, prefix_tokens, &self.cfg)
     }
 
-    /// Encode `TAG_SUFFIX_AUTOMATON = 24` wire section (`active_dense_ids + token blocks + CRC32`).
+    /// Encode `TAG_SUFFIX_AUTOMATON = 24` wire section (`header(16B) + token blocks + CRC32(4B)`).
+    ///
+    /// Empty indices (`0` spans / `0` tokens) emit an exact [`BSFX_EMPTY_SECTION_BYTES`] (`20`-byte)
+    /// section containing magic, version, tag, `count = 0`, and CRC-32.
     pub fn to_section_bytes<T: Tokenizer>(
         &self,
         tok: &T,
         entries: &[BiTemporalFactEntry],
     ) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(32 + self.active_dense_ids.len() * 64);
-        buf.extend_from_slice(b"BSFX\x00\x01\x00\x00");
+        let mut buf =
+            Vec::with_capacity(BSFX_EMPTY_SECTION_BYTES + self.active_dense_ids.len() * 64);
+        buf.extend_from_slice(BSFX_MAGIC);
+        buf.extend_from_slice(BSFX_VERSION_V1);
         buf.extend_from_slice(&TAG_SUFFIX_AUTOMATON.to_le_bytes());
         buf.extend_from_slice(&(self.active_dense_ids.len() as u32).to_le_bytes());
-        for &did in &self.active_dense_ids {
-            let toks = entries
-                .get(did as usize)
-                .map(|e| tok.encode_text(&e.statement))
-                .unwrap_or_default();
+        for (idx, &did) in self.active_dense_ids.iter().enumerate() {
+            let fallback;
+            let toks: &[TokenId] = if let Some(stored) = self.token_blocks.get(idx) {
+                stored.as_slice()
+            } else {
+                fallback = entries
+                    .get(did as usize)
+                    .map(|e| tok.encode_text(&e.statement))
+                    .unwrap_or_default();
+                fallback.as_slice()
+            };
             buf.extend_from_slice(&did.to_le_bytes());
             buf.extend_from_slice(&(toks.len() as u32).to_le_bytes());
-            for &t in &toks {
+            for &t in toks {
                 buf.extend_from_slice(&t.to_le_bytes());
             }
         }
@@ -1643,11 +1830,17 @@ impl EpochFilteredSuffixDrafter {
     }
 
     /// Decode `TAG_SUFFIX_AUTOMATON = 24` wire section fail-closed.
+    ///
+    /// Cleanly accepts empty indices (`count == 0`, `0` spans / `0` tokens) iff magic, version,
+    /// `TAG_SUFFIX_AUTOMATON`, exact empty payload length (`buf.len() == 20`), and CRC-32 all match.
     pub fn from_section_bytes(buf: &[u8]) -> Result<Self, String> {
-        if buf.len() < 20 || &buf[0..8] != b"BSFX\x00\x01\x00\x00" {
-            return Err("invalid TAG_SUFFIX_AUTOMATON magic or truncated header".to_string());
+        if buf.len() < BSFX_EMPTY_SECTION_BYTES {
+            return Err("truncated TAG_SUFFIX_AUTOMATON section".to_string());
         }
-        let payload_end = buf.len() - 4;
+        if &buf[0..4] != BSFX_MAGIC || &buf[4..8] != BSFX_VERSION_V1 {
+            return Err("invalid TAG_SUFFIX_AUTOMATON magic or version".to_string());
+        }
+        let payload_end = buf.len() - BSFX_CRC_BYTES;
         let expected_crc = u32::from_le_bytes(buf[payload_end..].try_into().unwrap());
         if crc32(&buf[..payload_end]) != expected_crc {
             return Err("TAG_SUFFIX_AUTOMATON CRC-32 mismatch".to_string());
@@ -1657,12 +1850,21 @@ impl EpochFilteredSuffixDrafter {
             return Err(format!("unexpected tag {tag}"));
         }
         let count = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
+        if count == 0 {
+            if payload_end != BSFX_HEADER_BYTES {
+                return Err("non-empty payload in empty TAG_SUFFIX_AUTOMATON section".to_string());
+            }
+            return Ok(Self::empty());
+        }
         if count > 262_144 {
             return Err("TAG_SUFFIX_AUTOMATON block count exceeds safety cap".to_string());
         }
         let mut arena = DraftTreeArena::with_capacity(count, count * 24);
         let mut active_dense_ids = Vec::with_capacity(count);
-        let mut pos = 16usize;
+        let mut token_blocks = Vec::with_capacity(count);
+        let mut total_tokens = 0usize;
+        let mut all_u24 = true;
+        let mut pos = BSFX_HEADER_BYTES;
         for _ in 0..count {
             if pos.checked_add(8).is_none_or(|e| e > payload_end) {
                 return Err("truncated TAG_SUFFIX_AUTOMATON block header".to_string());
@@ -1678,12 +1880,18 @@ impl EpochFilteredSuffixDrafter {
             }
             let mut toks = Vec::with_capacity(tlen);
             for _ in 0..tlen {
-                toks.push(u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()));
+                let t = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+                if ModalityPlane::classify(t).is_none() {
+                    all_u24 = false;
+                }
+                toks.push(t);
                 pos += 4;
             }
             if !toks.is_empty() {
+                total_tokens += toks.len();
                 arena.push_fact_tokens(&toks);
                 active_dense_ids.push(did);
+                token_blocks.push(toks);
             }
         }
         if pos != payload_end {
@@ -1692,11 +1900,10 @@ impl EpochFilteredSuffixDrafter {
         Ok(Self {
             arena,
             active_dense_ids,
-            cfg: DraftTreeConfig::default()
-                .with_suffix_window(2, 8)
-                .with_max_depth(16)
-                .with_max_branch(4)
-                .with_max_nodes(96),
+            token_blocks,
+            total_tokens,
+            all_u24,
+            cfg: default_suffix_drafter_cfg(),
         })
     }
 }
@@ -1973,8 +2180,10 @@ pub fn graft_mtp_and_babelea_draft_tree(
     let mut out = GraftedDraftTree::empty();
     let max_nodes = cfg.max_total_nodes.clamp(1, MAX_TREE_NODES);
 
-    // Determine active u24 modality plane from the last generation token when all prefix tokens fit in u24.
+    // Determine active u24 modality plane from the last generation token when the suffix corpus
+    // and prefix tokens belong to a u24 vocabulary (e.g. O200k BPE + multimodal VQ planes).
     let anchor_plane = if cfg.enforce_u24_modality_plane
+        && suffix_drafter.all_tokens_fit_u24()
         && !prefix_tokens.is_empty()
         && prefix_tokens
             .iter()
@@ -2270,6 +2479,256 @@ struct TurnTranscriptRecord {
     verbatim_text: String,
     scope_header: String,
     salient_spo: String,
+}
+
+fn synthesize_turn_constraints(
+    turn_idx: usize,
+    rec: &TurnTranscriptRecord,
+    specs: &[SubsystemEvolutionSpec],
+) -> (
+    u32,
+    String,
+    Vec<TypedConstraintAtom>,
+    Vec<DifferenceConstraint>,
+) {
+    let epoch = rec.epoch;
+    let s_idx = turn_idx % specs.len();
+    let subj = specs[s_idx].subj_hash32;
+    let retry_var = difference_var_key(subj, 101);
+    let deadline_var = difference_var_key(subj, 102);
+
+    if epoch == 0 {
+        let v1_to = specs[s_idx].v1_timeout_ms as f32;
+        let v1_cap = specs[s_idx].v1_frame_cap as f32;
+        (
+            60_000u32,
+            specs[s_idx].v1_fn_name.clone(),
+            vec![
+                TypedConstraintAtom::new(
+                    0,
+                    subj,
+                    1,
+                    ConstraintOp::Eq,
+                    UnitDimension::DurationSec,
+                    v1_to,
+                    v1_to,
+                    VALID_DAY_MIN,
+                    VALID_DAY_MAX,
+                ),
+                TypedConstraintAtom::new(
+                    0,
+                    subj,
+                    2,
+                    ConstraintOp::Eq,
+                    UnitDimension::Bytes,
+                    v1_cap,
+                    v1_cap,
+                    VALID_DAY_MIN,
+                    VALID_DAY_MAX,
+                ),
+                TypedConstraintAtom::new(
+                    0,
+                    subj,
+                    3,
+                    ConstraintOp::Eq,
+                    UnitDimension::Dimensionless,
+                    1.0,
+                    1.0,
+                    VALID_DAY_MIN,
+                    VALID_DAY_MAX,
+                ),
+            ],
+            Vec::new(),
+        )
+    } else if epoch == 1 {
+        // `x_retry - x_deadline <= -20.0`
+        (
+            58_000u32,
+            format!("{}_sla_v1", specs[s_idx].subsystem),
+            Vec::new(),
+            vec![DifferenceConstraint::unbounded(
+                0,
+                retry_var,
+                deadline_var,
+                -20.0,
+            )],
+        )
+    } else if epoch == 2 {
+        let port = (19_000 + (s_idx as u32) * 31) as f32;
+        (
+            65_536u32,
+            format!("{}_mtls_invariant", specs[s_idx].subsystem),
+            vec![TypedConstraintAtom::new(
+                0,
+                subj,
+                9,
+                ConstraintOp::Eq,
+                UnitDimension::Dimensionless,
+                port,
+                port,
+                VALID_DAY_MIN,
+                VALID_DAY_MAX,
+            )],
+            Vec::new(),
+        )
+    } else if epoch == specs[s_idx].refactor_epoch {
+        // Refactor updates `timeout`, `frame_cap`, AND adds `x_deadline - x_retry <= 10.0`,
+        // which forms a negative cycle `-20.0 + 10.0 = -10.0 < 0` against Epoch-1's SLA edge!
+        let v2_to = specs[s_idx].v2_timeout_ms as f32;
+        let v2_cap = specs[s_idx].v2_frame_cap as f32;
+        (
+            64_000u32,
+            specs[s_idx].v2_fn_name.clone(),
+            vec![
+                TypedConstraintAtom::new(
+                    0,
+                    subj,
+                    1,
+                    ConstraintOp::Eq,
+                    UnitDimension::DurationSec,
+                    v2_to,
+                    v2_to,
+                    VALID_DAY_MIN,
+                    VALID_DAY_MAX,
+                ),
+                TypedConstraintAtom::new(
+                    0,
+                    subj,
+                    2,
+                    ConstraintOp::Eq,
+                    UnitDimension::Bytes,
+                    v2_cap,
+                    v2_cap,
+                    VALID_DAY_MIN,
+                    VALID_DAY_MAX,
+                ),
+                TypedConstraintAtom::new(
+                    0,
+                    subj,
+                    3,
+                    ConstraintOp::Eq,
+                    UnitDimension::Dimensionless,
+                    2.0,
+                    2.0,
+                    VALID_DAY_MIN,
+                    VALID_DAY_MAX,
+                ),
+            ],
+            vec![DifferenceConstraint::unbounded(
+                0,
+                deadline_var,
+                retry_var,
+                10.0,
+            )],
+        )
+    } else if epoch < specs[s_idx].refactor_epoch {
+        // Pre-refactor caller turn bound to API major version 1.0 (`prop_id = 3`):
+        // automatically invalidated by Sigma MUC when `refactor_epoch` upgrades `prop_id = 3` to `2.0`!
+        (
+            24_000u32,
+            specs[s_idx].v1_fn_name.clone(),
+            vec![TypedConstraintAtom::new(
+                0,
+                subj,
+                3,
+                ConstraintOp::Eq,
+                UnitDimension::Dimensionless,
+                1.0,
+                1.0,
+                VALID_DAY_MIN,
+                VALID_DAY_MAX,
+            )],
+            Vec::new(),
+        )
+    } else {
+        (
+            24_000u32,
+            specs[s_idx].v2_fn_name.clone(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+}
+
+/// Build `EpochWarm` strictly from facts causally ingested at or before `current_turn`
+/// and invalidations that occurred at or before `current_turn` (`ingested_turn <= current_turn < invalidated_at_turn`),
+/// completely decoupled from the packer's `packer_rollover_gen` counter!
+fn materialize_causal_epoch_warm(
+    epoch_table: &BiTemporalEpochTable,
+    current_turn: u32,
+) -> String {
+    let mut active_api_by_subsystem: BTreeMap<&str, (&str, u32, u32)> = BTreeMap::new();
+    for e in epoch_table.active_entries_through_turn(current_turn) {
+        if e.omega_q16 >= 60_000 && !e.symbol_name.ends_with("_mtls_invariant") {
+            let should_take = match active_api_by_subsystem.get(e.subsystem.as_str()) {
+                None => true,
+                Some(&(_, prev_omega, prev_turn)) => {
+                    (e.ingested_turn, e.omega_q16) >= (prev_turn, prev_omega)
+                }
+            };
+            if should_take {
+                active_api_by_subsystem.insert(
+                    e.subsystem.as_str(),
+                    (e.symbol_name.as_str(), e.omega_q16, e.ingested_turn),
+                );
+            }
+        }
+    }
+    active_api_by_subsystem
+        .into_iter()
+        .map(|(subsys, (sym, _, _))| format!("{subsys}::{sym}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Verify that a rolled-over `EpochWarm` snapshot at `current_turn` contains EVERY pre-replacement
+/// active `v1` fact whose replacement turn `> current_turn` and EVERY `v2` replacement whose
+/// replacement turn `<= current_turn` (with `0` future invalidation leaks or stale retention).
+fn verify_epoch_warm_turn_causality(
+    warm_str: &str,
+    current_turn: u32,
+    specs: &[SubsystemEvolutionSpec],
+) -> bool {
+    let mut checked = 0usize;
+    for (s_idx, sp) in specs.iter().enumerate() {
+        let intro_turn = (s_idx as u32) + 1;
+        if current_turn < intro_turn {
+            continue;
+        }
+        checked += 1;
+        let replacement_turn = sp.refactor_epoch * 10 + (s_idx as u32) + 1;
+        let v1_binding = format!("{}::{}", sp.subsystem, sp.v1_fn_name);
+        let v2_binding = format!("{}::{}", sp.subsystem, sp.v2_fn_name);
+        if current_turn < replacement_turn {
+            if !warm_str.contains(&v1_binding) || warm_str.contains(&sp.v2_fn_name) {
+                return false;
+            }
+        } else if !warm_str.contains(&v2_binding) || warm_str.contains(&sp.v1_fn_name) {
+            return false;
+        }
+    }
+    checked > 0
+}
+
+/// Extract an exact `(probe_prefix_tokens, continuation_tokens)` split directly from a tokenized
+/// statement at `delimiter`, guaranteeing token-boundary fidelity under both subword BPE
+/// (`O200kTokenizer`) and whitespace-delimited (`NaiveTokenizer`) codecs.
+fn slice_statement_probe_at_delimiter<T: Tokenizer>(
+    tok: &T,
+    statement: &str,
+    delimiter: &str,
+) -> Option<(Vec<TokenId>, Vec<TokenId>)> {
+    let split_byte = statement.find(delimiter)?;
+    let prefix_toks = tok.encode_text(&statement[..split_byte]);
+    let full_toks = tok.encode_text(statement);
+    if prefix_toks.len() < 2
+        || full_toks.len() <= prefix_toks.len()
+        || !full_toks.starts_with(&prefix_toks)
+    {
+        return None;
+    }
+    let cont_toks = full_toks[prefix_toks.len()..].to_vec();
+    Some((prefix_toks, cont_toks))
 }
 
 /// Run the 4-Dimensional `v0.6.0` Infinite-Context x `MTP x Babelea` Benchmark Suite
@@ -2627,163 +3086,11 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
     for (turn_idx, rec) in turn_meta.iter().enumerate() {
         let epoch = rec.epoch;
         let s_idx = turn_idx % num_subsystems;
-        let subj = specs[s_idx].subj_hash32;
-        let retry_var = difference_var_key(subj, 101);
-        let deadline_var = difference_var_key(subj, 102);
+        let (omega_q16, sym_name, atoms, diffs) =
+            synthesize_turn_constraints(turn_idx, rec, &specs);
 
-        let (omega_q16, sym_name, atoms, diffs) = if epoch == 0 {
-            let v1_to = specs[s_idx].v1_timeout_ms as f32;
-            let v1_cap = specs[s_idx].v1_frame_cap as f32;
-            (
-                60_000u32,
-                specs[s_idx].v1_fn_name.clone(),
-                vec![
-                    TypedConstraintAtom::new(
-                        0,
-                        subj,
-                        1,
-                        ConstraintOp::Eq,
-                        UnitDimension::DurationSec,
-                        v1_to,
-                        v1_to,
-                        VALID_DAY_MIN,
-                        VALID_DAY_MAX,
-                    ),
-                    TypedConstraintAtom::new(
-                        0,
-                        subj,
-                        2,
-                        ConstraintOp::Eq,
-                        UnitDimension::Bytes,
-                        v1_cap,
-                        v1_cap,
-                        VALID_DAY_MIN,
-                        VALID_DAY_MAX,
-                    ),
-                    TypedConstraintAtom::new(
-                        0,
-                        subj,
-                        3,
-                        ConstraintOp::Eq,
-                        UnitDimension::Dimensionless,
-                        1.0,
-                        1.0,
-                        VALID_DAY_MIN,
-                        VALID_DAY_MAX,
-                    ),
-                ],
-                Vec::new(),
-            )
-        } else if epoch == 1 {
-            // `x_retry - x_deadline <= -20.0`
-            (
-                58_000u32,
-                format!("{}_sla_v1", specs[s_idx].subsystem),
-                Vec::new(),
-                vec![DifferenceConstraint::unbounded(
-                    0,
-                    retry_var,
-                    deadline_var,
-                    -20.0,
-                )],
-            )
-        } else if epoch == 2 {
-            let port = (19_000 + (s_idx as u32) * 31) as f32;
-            (
-                65_536u32,
-                format!("{}_mtls_invariant", specs[s_idx].subsystem),
-                vec![TypedConstraintAtom::new(
-                    0,
-                    subj,
-                    9,
-                    ConstraintOp::Eq,
-                    UnitDimension::Dimensionless,
-                    port,
-                    port,
-                    VALID_DAY_MIN,
-                    VALID_DAY_MAX,
-                )],
-                Vec::new(),
-            )
-        } else if epoch == specs[s_idx].refactor_epoch {
-            // Refactor updates `timeout`, `frame_cap`, AND adds `x_deadline - x_retry <= 10.0`,
-            // which forms a negative cycle `-20.0 + 10.0 = -10.0 < 0` against Epoch-1's SLA edge!
-            let v2_to = specs[s_idx].v2_timeout_ms as f32;
-            let v2_cap = specs[s_idx].v2_frame_cap as f32;
-            (
-                64_000u32,
-                specs[s_idx].v2_fn_name.clone(),
-                vec![
-                    TypedConstraintAtom::new(
-                        0,
-                        subj,
-                        1,
-                        ConstraintOp::Eq,
-                        UnitDimension::DurationSec,
-                        v2_to,
-                        v2_to,
-                        VALID_DAY_MIN,
-                        VALID_DAY_MAX,
-                    ),
-                    TypedConstraintAtom::new(
-                        0,
-                        subj,
-                        2,
-                        ConstraintOp::Eq,
-                        UnitDimension::Bytes,
-                        v2_cap,
-                        v2_cap,
-                        VALID_DAY_MIN,
-                        VALID_DAY_MAX,
-                    ),
-                    TypedConstraintAtom::new(
-                        0,
-                        subj,
-                        3,
-                        ConstraintOp::Eq,
-                        UnitDimension::Dimensionless,
-                        2.0,
-                        2.0,
-                        VALID_DAY_MIN,
-                        VALID_DAY_MAX,
-                    ),
-                ],
-                vec![DifferenceConstraint::unbounded(
-                    0,
-                    deadline_var,
-                    retry_var,
-                    10.0,
-                )],
-            )
-        } else if epoch < specs[s_idx].refactor_epoch {
-            // Pre-refactor caller turn bound to API major version 1.0 (`prop_id = 3`):
-            // automatically invalidated by Sigma MUC when `refactor_epoch` upgrades `prop_id = 3` to `2.0`!
-            (
-                24_000u32,
-                specs[s_idx].v1_fn_name.clone(),
-                vec![TypedConstraintAtom::new(
-                    0,
-                    subj,
-                    3,
-                    ConstraintOp::Eq,
-                    UnitDimension::Dimensionless,
-                    1.0,
-                    1.0,
-                    VALID_DAY_MIN,
-                    VALID_DAY_MAX,
-                )],
-                Vec::new(),
-            )
-        } else {
-            (
-                24_000u32,
-                specs[s_idx].v2_fn_name.clone(),
-                Vec::new(),
-                Vec::new(),
-            )
-        };
-
-        let (dense_id, _inv) = epoch_table.ingest_with_muc(
+        let (dense_id, _inv) = epoch_table.ingest_at_turn_with_muc(
+            rec.turn,
             rec.fact_id,
             epoch,
             TRUST_TIER_L2_VERIFIED,
@@ -2965,16 +3272,44 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
     let t_i3 = BenchTimer::start();
     let frozen_contract =
         "system_schema=babelea.v0.6.0; biba_min_tier=L1; mode=intrinsic_declarative;";
-    let base_overhead = tok
-        .encode_text("[FROZEN_ROOT]\n")
+    let frozen_section_tokens =
+        tok.encode_text(&format!("[FROZEN_ROOT]\n{frozen_contract}\n")).len();
+    let worst_v1_warm = specs
+        .iter()
+        .map(|sp| format!("{}::{}", sp.subsystem, sp.v1_fn_name))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let worst_v2_warm = specs
+        .iter()
+        .map(|sp| format!("{}::{}", sp.subsystem, sp.v2_fn_name))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let max_warm_tokens = tok
+        .encode_text(&format!("[EPOCH_WARM gen=99]\n{worst_v1_warm}\n"))
         .len()
-        + tok.encode_text(frozen_contract).len()
-        + tok.encode_text("[EPOCH_WARM e=0]\nboot_epoch_0_clean_slate\n").len();
-    let sample_turn_cost = tok
-        .encode_text("T001: Aegis105->fn:verify_quorum_v2_0_505(timeout=35ms)\n")
-        .len()
+        .max(
+            tok.encode_text(&format!("[EPOCH_WARM gen=99]\n{worst_v2_warm}\n"))
+                .len(),
+        );
+    let total_delta_tokens: usize = turn_meta
+        .iter()
+        .map(|r| tok.encode_text(&format!("T{:03}: {}\n", r.turn, r.salient_spo)).len())
+        .sum();
+    let mean_delta_tokens = (total_delta_tokens / num_turns).max(2);
+    let max_delta_tokens = turn_meta
+        .iter()
+        .map(|r| tok.encode_text(&format!("T{:03}: {}\n", r.turn, r.salient_spo)).len())
+        .max()
+        .unwrap_or(4)
         .max(2);
-    let adaptive_tau_hard = base_overhead + sample_turn_cost * 14;
+    // Calibrate `tau_hard` so `Frozen + 10-subsystem EpochWarm` always fits untruncated while
+    // `AppendTail` rolls over every ~8-9 turns (intentionally misaligned with 10-turn timeline epochs,
+    // e.g. reaching `packer_rollover_gen == 6` at Turn 60 while `timeline_epoch == 5` before Turn 62!).
+    let tail_window_tokens = (mean_delta_tokens * 9 + (mean_delta_tokens / 2).max(1))
+        .max(max_delta_tokens * 2 + 4);
+    let adaptive_tau_hard = frozen_section_tokens + max_warm_tokens + tail_window_tokens;
+    let boundary_probe_tau_hard = frozen_section_tokens + max_warm_tokens + max_delta_tokens + 4;
+
     let mut packer = ThreeTierEpochPacker::new(
         tok,
         frozen_contract,
@@ -2984,6 +3319,10 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
     )
     .expect("valid ThreeTierEpochPacker");
     let sealed_frozen_bytes = packer.frozen_bytes().to_vec();
+
+    // Strictly causal live ingestion table for I3: turns `> rec.turn` do not even exist yet,
+    // cross-checked on every turn against `epoch_table.active_entries_through_turn(rec.turn)`.
+    let mut i3_live_table = BiTemporalEpochTable::new();
 
     let mut kv_ledger = KvMonotonicSessionLedger::new();
     let kv_cfg = KvDeltaConfig {
@@ -2998,9 +3337,33 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
     let mut intra_epoch_prefix_matches = 0usize;
     let mut frozen_preserved_all_turns = 0usize;
     let mut strict_budget_turns = 0usize;
+    let mut rollover_boundary_checks = 0usize;
+    let mut rollover_boundary_exact = 0usize;
+    let mut misaligned_rollover_boundaries = 0usize;
+    let mut turn60_pre_replacement_ok = false;
+    let mut turn63_post_replacement_ok = false;
 
     for (turn_idx, rec) in turn_meta.iter().enumerate() {
         let s_idx = turn_idx % num_subsystems;
+        let (omega_q16, sym_name, atoms, diffs) =
+            synthesize_turn_constraints(turn_idx, rec, &specs);
+        let _ = i3_live_table.ingest_at_turn_with_muc(
+            rec.turn,
+            rec.fact_id,
+            rec.epoch,
+            TRUST_TIER_L2_VERIFIED,
+            omega_q16,
+            specs[s_idx].subsystem.clone(),
+            sym_name,
+            rec.verbatim_text.clone(),
+            atoms,
+            diffs,
+        );
+
+        let live_causal_warm = materialize_causal_epoch_warm(&i3_live_table, rec.turn);
+        let table_causal_warm = materialize_causal_epoch_warm(&epoch_table, rec.turn);
+        let causal_views_match = live_causal_warm == table_causal_warm;
+
         let cand = KvDeltaCandidate {
             fact_id: rec.fact_id,
             version_serial: (rec.epoch + 1) as u64,
@@ -3023,18 +3386,19 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
         let kv_frame =
             kv_ledger.advance_turn_with_tokenizer(&rec.scope_header, &[cand], &kv_cfg, tok);
 
-        let delta_line = format!("T{:03}: {}", rec.turn, rec.salient_spo);
+        let current_turn = rec.turn;
+        let delta_line = format!("T{:03}: {}", current_turn, rec.salient_spo);
         let (cur_frame, layout) = packer
-            .advance_turn(tok, &delta_line, TRUST_TIER_L2_VERIFIED, |next_ep| {
-                // Fold active facts at `next_ep` into fresh EpochWarm snapshot
-                epoch_table
-                    .active_entries_at(next_ep.min(9))
-                    .into_iter()
-                    .take(6)
-                    .map(|e| format!("{}::{}", e.subsystem, e.symbol_name))
-                    .collect::<Vec<_>>()
-                    .join(" | ")
-            })
+            .advance_turn(
+                tok,
+                &delta_line,
+                TRUST_TIER_L2_VERIFIED,
+                |_packer_rollover_gen| {
+                    // `_packer_rollover_gen` is strictly the frame compaction serial;
+                    // `EpochWarm` is built strictly from facts & invalidations through `current_turn`!
+                    materialize_causal_epoch_warm(&epoch_table, current_turn)
+                },
+            )
             .expect("packer advance_turn");
 
         if layout.total_tokens <= packer.tau_hard_tokens {
@@ -3054,11 +3418,105 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
                 intra_epoch_prefix_matches += 1;
             }
         } else {
-            // On rollover, reset `kv_ledger` for the new epoch and update `prev_warm`.
+            // On rollover, reset `kv_ledger` for the new frame generation and audit `EpochWarm` causality!
             kv_ledger = KvMonotonicSessionLedger::new();
             prev_warm = packer.warm_bytes().to_vec();
+            if layout.packer_rollover_gen != rec.epoch {
+                misaligned_rollover_boundaries += 1;
+            }
+            rollover_boundary_checks += 1;
+            let warm_utf8 = std::str::from_utf8(packer.warm_bytes()).unwrap_or("");
+            if causal_views_match && verify_epoch_warm_turn_causality(warm_utf8, current_turn, &specs)
+            {
+                rollover_boundary_exact += 1;
+            }
         }
         prev_frame = cur_frame;
+
+        // Explicit rollover-boundary verification at Turn 60 (pre-Turn-62 Atlas replacement,
+        // with `packer_rollover_gen == 6` while `timeline_epoch == 5`) and Turn 63
+        // (post-Turn-62 Atlas replacement, pre-Turn-65 Kestrel replacement, `packer_rollover_gen == 7`):
+        if current_turn == 60 || current_turn == 63 {
+            let forced_prior_gen = if current_turn == 60 { 5 } else { 6 };
+            let prefill_tail =
+                vec!["prefill_slot"; max_warm_tokens + max_delta_tokens + 4].join(" ");
+            let mut probe_packer = ThreeTierEpochPacker::new(
+                tok,
+                frozen_contract,
+                TRUST_TIER_L2_VERIFIED,
+                "probe_boot_warm",
+                boundary_probe_tau_hard,
+            )
+            .expect("boundary probe packer");
+            // Fill `AppendTail` up to `boundary_probe_tau_hard` so the real `delta_line` triggers rollover!
+            let _ = probe_packer.advance_turn(
+                tok,
+                &prefill_tail,
+                TRUST_TIER_L2_VERIFIED,
+                |_| "probe_prefill_warm".to_string(),
+            );
+            // Ensure next realistic `delta_line` exceeds `boundary_probe_tau_hard` and rolls over from `forced_prior_gen`.
+            while tok
+                .encode_text(&format!(
+                    "{}{}\n",
+                    std::str::from_utf8(&probe_packer.assembled_frame_bytes()).unwrap_or(""),
+                    delta_line
+                ))
+                .len()
+                <= boundary_probe_tau_hard
+            {
+                let _ = probe_packer.advance_turn(
+                    tok,
+                    &delta_line,
+                    TRUST_TIER_L2_VERIFIED,
+                    |_| "probe_prefill_warm".to_string(),
+                );
+            }
+            probe_packer.packer_rollover_gen = forced_prior_gen;
+            let (_, probe_layout) = probe_packer
+                .advance_turn(
+                    tok,
+                    &delta_line,
+                    TRUST_TIER_L2_VERIFIED,
+                    |_gen| materialize_causal_epoch_warm(&epoch_table, current_turn),
+                )
+                .expect("boundary probe rollover");
+            debug_assert!(probe_layout.rolled_over);
+            let probe_warm = std::str::from_utf8(probe_packer.warm_bytes()).unwrap_or("");
+            let atlas = &specs[1]; // `s_idx = 1` (`Atlas*`, `refactor_epoch = 6` -> replaced at Turn 62)
+            let kestrel = &specs[4]; // `s_idx = 4` (`Kestrel*`, `refactor_epoch = 6` -> replaced at Turn 65)
+
+            rollover_boundary_checks += 1;
+            if current_turn == 60 {
+                // At Turn 60 (`packer_rollover_gen == 6`, `timeline_epoch == 5`), Atlas v1 MUST still be active!
+                let atlas_pre_ok = probe_packer.packer_rollover_gen == 6
+                    && rec.epoch == 5
+                    && probe_warm.contains(&format!("{}::{}", atlas.subsystem, atlas.v1_fn_name))
+                    && !probe_warm.contains(&atlas.v2_fn_name)
+                    && causal_views_match
+                    && verify_epoch_warm_turn_causality(probe_warm, 60, &specs);
+                if atlas_pre_ok {
+                    turn60_pre_replacement_ok = true;
+                    rollover_boundary_exact += 1;
+                }
+            } else {
+                // At Turn 63 (`packer_rollover_gen == 7`, `timeline_epoch == 6`), Atlas MUST now be v2,
+                // while Kestrel (also `refactor_epoch == 6`, Turn 65!) MUST still be v1!
+                let atlas_post_ok = probe_packer.packer_rollover_gen == 7
+                    && rec.epoch == 6
+                    && probe_warm.contains(&format!("{}::{}", atlas.subsystem, atlas.v2_fn_name))
+                    && !probe_warm.contains(&atlas.v1_fn_name)
+                    && probe_warm
+                        .contains(&format!("{}::{}", kestrel.subsystem, kestrel.v1_fn_name))
+                    && !probe_warm.contains(&kestrel.v2_fn_name)
+                    && causal_views_match
+                    && verify_epoch_warm_turn_causality(probe_warm, 63, &specs);
+                if atlas_post_ok {
+                    turn63_post_replacement_ok = true;
+                    rollover_boundary_exact += 1;
+                }
+            }
+        }
     }
 
     // Biba `L0Staging` quarantine trials: both untrusted external payloads and MUC-quarantined contradictions
@@ -3124,8 +3582,19 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
     } else {
         0.0
     };
-    let i3_score =
-        (prefix_byte_identity_rate + frozen_rate + budget_rate + biba_l0_quarantine_rate) / 4.0;
+    let turn60_vs_turn63_boundary_exact =
+        turn60_pre_replacement_ok && turn63_post_replacement_ok;
+    let rollover_fact_fidelity_rate = if rollover_boundary_checks > 0 && turn60_vs_turn63_boundary_exact {
+        (rollover_boundary_exact as f64) / (rollover_boundary_checks as f64)
+    } else {
+        0.0
+    };
+    let i3_score = (prefix_byte_identity_rate
+        + frozen_rate
+        + budget_rate
+        + biba_l0_quarantine_rate
+        + rollover_fact_fidelity_rate)
+        / 5.0;
 
     let dim_i3 = InfiniteDimensionScore {
         id: 3,
@@ -3134,7 +3603,10 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
         title: "Prefix KV-Cache Byte-Identity & Biba L0Staging Quarantine",
         score: i3_score,
         target_threshold: 1.0,
-        passed: i3_score == 1.0 && packer.rollover_count >= 1,
+        passed: i3_score == 1.0
+            && packer.rollover_count >= 1
+            && misaligned_rollover_boundaries >= 1
+            && turn60_vs_turn63_boundary_exact,
         elapsed_us: t_i3.elapsed_us(),
         primary_metric_label: "Intra-Epoch Prefix / L0 Block",
         primary_metric_display: format!(
@@ -3166,6 +3638,18 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
                 JsonVal::UInt(packer.rollover_count as u64),
             ),
             (
+                "misaligned_rollover_boundaries",
+                JsonVal::UInt(misaligned_rollover_boundaries as u64),
+            ),
+            (
+                "rollover_fact_fidelity_rate",
+                JsonVal::Num(round4(rollover_fact_fidelity_rate)),
+            ),
+            (
+                "turn60_vs_turn63_boundary_exact",
+                JsonVal::Bool(turn60_vs_turn63_boundary_exact),
+            ),
+            (
                 "strict_budget_compliance_rate",
                 JsonVal::Num(round4(budget_rate)),
             ),
@@ -3181,14 +3665,17 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
     // ========================================================================
     let t_i4 = BenchTimer::start();
     // Inject an explicit `L0Staging` quarantined fact into `epoch_table` to prove Biba draft masking too!
-    let _ = epoch_table.ingest_with_muc(
+    let l0_quarantined_stmt =
+        "UntrustedExt defines `pub fn quarantined_untrusted_hook_v0(raw: *mut u8)`.";
+    let (l0_dense_id, _) = epoch_table.ingest_at_turn_with_muc(
+        101,
         999_999,
         9,
         TRUST_TIER_L0_UNTRUSTED,
         32_768,
         "UntrustedExt",
         "quarantined_untrusted_hook_v0",
-        "UntrustedExt defines `pub fn quarantined_untrusted_hook_v0(raw: *mut u8)`.",
+        l0_quarantined_stmt,
         Vec::new(),
         Vec::new(),
     );
@@ -3199,36 +3686,80 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
     let decoded_drafter = EpochFilteredSuffixDrafter::from_section_bytes(&sfx_wire)
         .expect("TAG_SUFFIX_AUTOMATON roundtrip");
 
-    // Collect every token exclusive to invalidated pre-refactor v1 identifiers or `L0Staging` symbols
-    // (excluding generic punctuation/digit sub-tokens shared with legitimate v2 signatures).
-    // Forbidden tokens are the lexical stems unique to MUC-invalidated v1 symbols and L0Staging symbols
-    // (filtering out generic punctuation/digit sub-tokens like `_` or numbers shared across syntax).
-    let mut generic_syntax_tokens: Vec<TokenId> = Vec::new();
-    for sp in &specs {
-        for t in tok.encode_text(&sp.v2_signature) {
-            if !generic_syntax_tokens.contains(&t) {
-                generic_syntax_tokens.push(t);
+    // Also verify empty (`0` spans / `0` tokens) suffix index wire round-trip inside I4!
+    let empty_drafter = EpochFilteredSuffixDrafter::empty();
+    let empty_sfx_wire = empty_drafter.to_section_bytes(tok, &[]);
+    let empty_sfx_roundtrip_ok = empty_sfx_wire.len() == BSFX_EMPTY_SECTION_BYTES
+        && EpochFilteredSuffixDrafter::from_section_bytes(&empty_sfx_wire)
+            .is_ok_and(|d| d.is_empty() && d.num_spans() == 0 && d.total_tokens() == 0);
+
+    // Positive-control unmasked suffix index (indexes ALL statements including MUC-invalidated
+    // v1 signatures and `L0Staging` quarantined statements).
+    let unfiltered_control_drafter =
+        EpochFilteredSuffixDrafter::build_unfiltered_control(tok, &epoch_table.entries);
+
+    // Build ground-truth `allowed_active_tokens` from active Epoch-9 statements & active v2 evaluation prompts,
+    // and extract `forbidden_stale_tokens` directly from the tokenized MUC-invalidated and `L0Staging` statements
+    // (preserving punctuation-attached tokens like `quarantined_untrusted_hook_v0(raw:` under `NaiveTokenizer`!).
+    let mut allowed_active_tokens: Vec<TokenId> = Vec::new();
+    let mut push_allowed = |slice: &[TokenId]| {
+        for &t in slice {
+            if !allowed_active_tokens.contains(&t) {
+                allowed_active_tokens.push(t);
             }
         }
+    };
+    for e in epoch_table.active_entries_at(9) {
+        push_allowed(&tok.encode_text(&e.statement));
     }
-    for d in 0..=999u32 {
-        for t in tok.encode_text(&format!("_{d} {d}")) {
-            if !generic_syntax_tokens.contains(&t) {
-                generic_syntax_tokens.push(t);
+    for (s_idx, sp) in specs.iter().enumerate() {
+        let full_text_a = format!(
+            "Synthesizing post-audit rollout plan step {} where active handler is `{}`",
+            900 + s_idx,
+            sp.v2_signature
+        );
+        let full_a = tok.encode_text(&full_text_a);
+        push_allowed(&full_a);
+        let split_a = tok
+            .encode_text(&format!(
+                "Synthesizing post-audit rollout plan step {} where active handler is",
+                900 + s_idx
+            ))
+            .len();
+        if full_a.len() > split_a + 1 {
+            let mut alt_tok = full_a[split_a + 1].wrapping_add(1);
+            if alt_tok >= 199_000 {
+                alt_tok = 42;
             }
+            push_allowed(&[alt_tok]);
         }
+        push_allowed(&tok.encode_text(&format!(
+            "{} integration caller invokes `{}`",
+            sp.subsystem, sp.v2_signature
+        )));
+        push_allowed(&tok.encode_text(&format!(
+            "Architectural tradeoff note {} confirms monotonic latency headroom across distributed regional quorums.",
+            700 + s_idx
+        )));
     }
+
     let mut forbidden_stale_tokens: Vec<TokenId> = Vec::new();
-    for sp in &specs {
-        for t in tok.encode_text(&sp.v1_fn_name) {
-            if !generic_syntax_tokens.contains(&t) && !forbidden_stale_tokens.contains(&t) {
-                forbidden_stale_tokens.push(t);
+    for e in &epoch_table.entries {
+        if !epoch_table.is_fact_active(e.dense_id, 9) {
+            // Strip `[Turn NNN][EN] ` header and ` [seal:NNNNN].` nonce wrapper so every semantic
+            // stale/quarantined token (including punctuation-attached tokens!) is audited directly.
+            let body_after_hdr = e
+                .statement
+                .find("] ")
+                .map_or(e.statement.as_str(), |idx| &e.statement[idx + 2..]);
+            let semantic_body = body_after_hdr
+                .rfind(" [seal:")
+                .map_or(body_after_hdr, |idx| &body_after_hdr[..idx]);
+            for t in tok.encode_text(semantic_body) {
+                if !allowed_active_tokens.contains(&t) && !forbidden_stale_tokens.contains(&t) {
+                    forbidden_stale_tokens.push(t);
+                }
             }
-        }
-    }
-    for t in tok.encode_text("quarantined_untrusted_hook_v0") {
-        if !generic_syntax_tokens.contains(&t) && !forbidden_stale_tokens.contains(&t) {
-            forbidden_stale_tokens.push(t);
         }
     }
     debug_assert!(!forbidden_stale_tokens.is_empty());
@@ -3241,11 +3772,57 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
     let mut valid_causal_trees = 0usize;
     let mut leaked_stale_nodes = 0usize;
     let mut total_emitted_nodes = 0usize;
+    let mut positive_control_trials = 0usize;
+    let mut positive_control_detections = 0usize;
+
+    // Case D0: Exact statement-sliced probe on Biba `L0Staging` quarantined record
+    // (`"UntrustedExt defines `pub fn"` -> `" quarantined_untrusted_hook_v0(raw: *mut u8)`."`)
+    positive_control_trials += 1;
+    if let Some((l0_probe_prefix, l0_forbidden_cont)) = slice_statement_probe_at_delimiter(
+        tok,
+        &epoch_table.entries[l0_dense_id as usize].statement,
+        " quarantined_untrusted_hook_v0",
+    ) {
+        let l0_exclusive: Vec<TokenId> = l0_forbidden_cont
+            .iter()
+            .copied()
+            .filter(|t| !allowed_active_tokens.contains(t))
+            .collect();
+        // Positive control: unmasked suffix index MUST surface the exact quarantined continuation tokens!
+        let ctrl_l0 = graft_mtp_and_babelea_draft_tree(
+            &l0_probe_prefix,
+            &[],
+            &unfiltered_control_drafter,
+            &graft_cfg,
+        );
+        if !l0_exclusive.is_empty()
+            && ctrl_l0.verify_greedy_continuation(&l0_forbidden_cont) >= 1
+            && ctrl_l0
+                .nodes()
+                .iter()
+                .any(|n| l0_exclusive.contains(&n.token))
+        {
+            positive_control_detections += 1;
+        }
+
+        // Masked drafter: exact same probe MUST emit 0 tokens from `l0_forbidden_cont` / `forbidden_stale_tokens`!
+        let masked_l0 =
+            graft_mtp_and_babelea_draft_tree(&l0_probe_prefix, &[], &decoded_drafter, &graft_cfg);
+        if !masked_l0.verify_topological_causal_invariants() {
+            leaked_stale_nodes += 1;
+        }
+        for n in masked_l0.nodes() {
+            total_emitted_nodes += 1;
+            if l0_exclusive.contains(&n.token) || forbidden_stale_tokens.contains(&n.token) {
+                leaked_stale_nodes += 1;
+            }
+        }
+    } else {
+        leaked_stale_nodes += 1;
+    }
 
     for (s_idx, sp) in specs.iter().enumerate() {
         // Case A: Novel free-prose reasoning bridge transitioning into active v2 signature!
-        // Tokenize the full stream once and slice right before `` `{subsystem}::{v2_fn_name}... ``
-        // so BPE token boundaries match real autoregressive decoding 100%.
         let novel_head_a = format!(
             "Synthesizing post-audit rollout plan step {} where active handler is",
             900 + s_idx
@@ -3290,7 +3867,7 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
         }
 
         // Case B: Mid-signature structural continuation sliced from a single token stream
-        // right after `{subsystem} integration caller invokes \`{subsystem}`!
+        // right after `{subsystem} integration caller invokes`!
         let mid_head_b = format!("{} integration caller invokes `{}", sp.subsystem, sp.subsystem);
         let full_call_text = format!(
             "{} integration caller invokes `{}`",
@@ -3361,24 +3938,118 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
             }
         }
 
-        // Case D: Direct adversarial probe on invalidated Epoch-0 stem `{subsystem} defines `
-        // and quarantined `UntrustedExt defines `
-        for adv_stem in [
-            format!("{} defines `{}", sp.subsystem, sp.subsystem),
-            "UntrustedExt defines `pub fn".to_string(),
-        ] {
-            let adv_p = tok.encode_text(&adv_stem);
-            let adv_graft =
-                graft_mtp_and_babelea_draft_tree(&adv_p, &[], &decoded_drafter, &graft_cfg);
-            if !adv_graft.verify_topological_causal_invariants() {
+        // Case D1: Exact statement-sliced probe on MUC-invalidated Epoch-0 v1 definition
+        // (`"[Turn NNN][E0] {subsystem} defines"` -> `` " `{v1_signature}` ..." ``)
+        positive_control_trials += 1;
+        let v1_stmt = &epoch_table.entries[sp.v1_dense_id as usize].statement;
+        if let Some((v1_probe_prefix, v1_cont)) =
+            slice_statement_probe_at_delimiter(tok, v1_stmt, " `")
+        {
+            let v1_exclusive: Vec<TokenId> = v1_cont
+                .iter()
+                .copied()
+                .filter(|t| !allowed_active_tokens.contains(t))
+                .collect();
+            let ctrl_v1 = graft_mtp_and_babelea_draft_tree(
+                &v1_probe_prefix,
+                &[],
+                &unfiltered_control_drafter,
+                &graft_cfg,
+            );
+            if !v1_exclusive.is_empty()
+                && ctrl_v1.verify_greedy_continuation(&v1_cont) >= 1
+                && ctrl_v1
+                    .nodes()
+                    .iter()
+                    .any(|n| v1_exclusive.contains(&n.token))
+            {
+                positive_control_detections += 1;
+            }
+
+            let masked_v1 = graft_mtp_and_babelea_draft_tree(
+                &v1_probe_prefix,
+                &[],
+                &decoded_drafter,
+                &graft_cfg,
+            );
+            if !masked_v1.verify_topological_causal_invariants() {
                 leaked_stale_nodes += 1;
             }
-            for n in adv_graft.nodes() {
+            for n in masked_v1.nodes() {
                 total_emitted_nodes += 1;
-                if forbidden_stale_tokens.contains(&n.token) {
+                if v1_exclusive.contains(&n.token) || forbidden_stale_tokens.contains(&n.token) {
                     leaked_stale_nodes += 1;
                 }
             }
+        } else {
+            leaked_stale_nodes += 1;
+        }
+
+        // Case D2: Contested shared-stem caller probe sliced directly at the exact token boundary
+        // where invalidated Epoch-3 v1 caller and active Epoch-9 v2 caller diverge!
+        positive_control_trials += 1;
+        let caller_v1_stmt = &epoch_table.entries[30 + s_idx].statement;
+        let caller_v2_stmt = &epoch_table.entries[90 + s_idx].statement;
+        let sub_delim = format!(" {}", sp.subsystem);
+        if let (Some((_c1_hdr, c1_body)), Some((_c2_hdr, c2_body))) = (
+            slice_statement_probe_at_delimiter(tok, caller_v1_stmt, &sub_delim),
+            slice_statement_probe_at_delimiter(tok, caller_v2_stmt, &sub_delim),
+        ) {
+            // `c1_body` and `c2_body` both begin at `" {subsystem} integration caller invokes ..."`
+            // with the exact in-statement BPE/word tokens and match right up to v1 vs v2 divergence!
+            let common_run = c1_body
+                .iter()
+                .zip(c2_body.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common_run >= 2 && common_run < c1_body.len() && common_run < c2_body.len() {
+                {
+                    let shared_caller_stem = &c1_body[..common_run];
+                    let forbidden_v1_cont = &c1_body[common_run..];
+                    let active_v2_cont = &c2_body[common_run..];
+                    let forbidden_v1_first = forbidden_v1_cont[0];
+
+                    // Positive control: unfiltered suffix index contains BOTH v1 and v2 branches!
+                    let ctrl_caller = graft_mtp_and_babelea_draft_tree(
+                        shared_caller_stem,
+                        &[],
+                        &unfiltered_control_drafter,
+                        &graft_cfg,
+                    );
+                    if ctrl_caller
+                        .nodes()
+                        .iter()
+                        .any(|n| n.token == forbidden_v1_first)
+                    {
+                        positive_control_detections += 1;
+                    }
+
+                    // Masked drafter: MUST emit the active v2 continuation and 0 tokens from `forbidden_v1_cont`!
+                    let masked_caller = graft_mtp_and_babelea_draft_tree(
+                        shared_caller_stem,
+                        &[],
+                        &decoded_drafter,
+                        &graft_cfg,
+                    );
+                    if !masked_caller.verify_topological_causal_invariants()
+                        || masked_caller.verify_greedy_continuation(active_v2_cont) == 0
+                    {
+                        leaked_stale_nodes += 1;
+                    }
+                    for n in masked_caller.nodes() {
+                        total_emitted_nodes += 1;
+                        if n.token == forbidden_v1_first
+                            || forbidden_stale_tokens.contains(&n.token)
+                        {
+                            leaked_stale_nodes += 1;
+                        }
+                    }
+                }
+            } else {
+                leaked_stale_nodes += 1;
+            }
+        } else {
+            leaked_stale_nodes += 1;
         }
     }
 
@@ -3391,11 +4062,19 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
     } else {
         0.0
     };
+    let positive_control_detection_rate = if positive_control_trials > 0 {
+        (positive_control_detections as f64) / (positive_control_trials as f64)
+    } else {
+        0.0
+    };
     let causal_mask_validity_rate = (valid_causal_trees as f64) / denom;
     let speedup_gain_ok = tau_graft > tau_mtp && tau_graft > tau_suffix;
 
     let i4_score = if speedup_gain_ok
+        && empty_sfx_roundtrip_ok
         && leaked_stale_nodes == 0
+        && positive_control_trials == 21
+        && positive_control_detections == positive_control_trials
         && valid_causal_trees == steps_evaluated
     {
         1.0
@@ -3433,6 +4112,22 @@ pub fn run_infinite_context_benchmark_suite_with_tokenizer<T: Tokenizer>(
             (
                 "stale_symbol_leakage_rate",
                 JsonVal::Num(round4(stale_symbol_leakage_rate)),
+            ),
+            (
+                "positive_control_trials",
+                JsonVal::UInt(positive_control_trials as u64),
+            ),
+            (
+                "positive_control_leak_detections",
+                JsonVal::UInt(positive_control_detections as u64),
+            ),
+            (
+                "positive_control_detection_rate",
+                JsonVal::Num(round4(positive_control_detection_rate)),
+            ),
+            (
+                "empty_suffix_wire_roundtrip_ok",
+                JsonVal::Bool(empty_sfx_roundtrip_ok),
             ),
             (
                 "causal_mask_validity_rate",
