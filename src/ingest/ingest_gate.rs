@@ -335,20 +335,34 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
     out_blocks.join("\n")
 }
 
+/// Find the byte after a tag's closing `>`. A quote delimits an attribute value only when it is the
+/// first character after `=`; anywhere else (`title=Bob's`) it is an ordinary character.
 #[inline]
 fn scan_tag_end(bytes: &[u8], mut pos: usize) -> usize {
     let len = bytes.len();
     let mut quote: u8 = 0;
+    let mut value_start = false;
+    let mut unquoted_value = false;
     while pos < len {
         let c = bytes[pos];
         if quote != 0 {
             if c == quote {
                 quote = 0;
             }
-        } else if c == b'"' || c == b'\'' {
-            quote = c;
         } else if c == b'>' {
             return pos + 1;
+        } else if value_start {
+            if c == b'"' || c == b'\'' {
+                quote = c;
+                value_start = false;
+            } else if !c.is_ascii_whitespace() {
+                unquoted_value = true;
+                value_start = false;
+            }
+        } else if unquoted_value {
+            unquoted_value = !c.is_ascii_whitespace();
+        } else {
+            value_start = c == b'=';
         }
         pos += 1;
     }
@@ -1517,5 +1531,22 @@ mod tests {
             ),
             GateDecision::ArchiveCold
         );
+    }
+
+    #[test]
+    fn quote_inside_unquoted_attribute_does_not_swallow_the_body() {
+        for tag in [
+            "<p title=Bob's>",
+            "<p title=5\">",
+            "<p data-x=a=\"b>",
+            "<p it's>",
+            "<p title = 'a > b' class=\"c > d\">",
+        ] {
+            assert_eq!(
+                extract_clean_body_from_html(&format!("{tag}First paragraph.</p><p>Second one.</p>")),
+                "First paragraph.\nSecond one.",
+                "{tag}"
+            );
+        }
     }
 }
