@@ -614,3 +614,51 @@ fn end_to_end_raster_to_u24_visual_tokens_bpack_v2_round_trip() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].dense_id, 1);
 }
+
+#[test]
+fn bmp_24bit_bi_clr_used_color_table_offset_validation() {
+    // 1x1 24-bit BMP with RGB pixel (0x12, 0x34, 0x56).
+    let rgb = vec![0x12, 0x34, 0x56];
+    let base = build_bmp(1, 1, &rgb, 40, 24, false, 0x00);
+    assert_eq!(base.len(), 54 + 4);
+
+    // (a) Valid 24-bit BMP with biClrUsed = 1 (4-byte RGBQUAD color table) and pixel_offset = 58.
+    let mut valid_with_palette = Vec::with_capacity(58 + 4);
+    valid_with_palette.extend_from_slice(&base[..54]);
+    valid_with_palette.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0x00]); // 1 color-table entry
+    valid_with_palette.extend_from_slice(&base[54..]);
+    let valid_len = valid_with_palette.len() as u32;
+    valid_with_palette[2..6].copy_from_slice(&valid_len.to_le_bytes()); // bfSize
+    valid_with_palette[10..14].copy_from_slice(&58u32.to_le_bytes()); // bfOffBits = 58
+    valid_with_palette[46..50].copy_from_slice(&1u32.to_le_bytes()); // biClrUsed = 1
+
+    let decoded = decode_bmp(&valid_with_palette)
+        .expect("valid 24-bit BMP with biClrUsed = 1 and pixel_offset = 58");
+    assert_eq!(decoded.width, 1);
+    assert_eq!(decoded.height, 1);
+    assert_eq!(decoded.rgb24, rgb);
+
+    // (b) Invalid 24-bit BMP with biClrUsed = 1 and pixel_offset = 54 (overlaps color table).
+    let mut overlapping = valid_with_palette.clone();
+    overlapping[10..14].copy_from_slice(&54u32.to_le_bytes()); // bfOffBits = 54 < 58
+    assert_eq!(
+        decode_bmp(&overlapping),
+        Err(RasterDecodeError::InvalidPixelOffset {
+            offset: 54,
+            header_end: 58,
+            file_len: overlapping.len(),
+        })
+    );
+
+    // (c) Overflowing biClrUsed (biClrUsed * 4 overflows u32) rejected fail-closed.
+    let mut overflow_clr = base.clone();
+    overflow_clr[46..50].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        decode_bmp(&overflow_clr),
+        Err(RasterDecodeError::InvalidPixelOffset {
+            offset: 54,
+            header_end: 54,
+            file_len: overflow_clr.len(),
+        })
+    );
+}

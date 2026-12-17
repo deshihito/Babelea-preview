@@ -88,11 +88,11 @@ pub enum RasterDecodeError {
     UnsupportedBitsPerPixel(u16),
     /// BMP compression method is not uncompressed `BI_RGB` (`0`).
     UnsupportedCompression(u32),
-    /// BMP pixel data offset falls inside the header or past the end of the buffer.
+    /// BMP pixel data offset falls inside the header/color table or past the end of the buffer.
     InvalidPixelOffset {
         /// Declared `bfOffBits` offset.
         offset: usize,
-        /// End of the BMP file + DIB header.
+        /// Minimum valid pixel offset (end of BMP file + DIB header + declared color table).
         header_end: usize,
         /// Total input buffer length.
         file_len: usize,
@@ -428,10 +428,30 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<DecodedRgbImage, RasterDecodeError> {
 
     let (_pixels, rgb_len) = validate_dimensions(width, height)?;
 
-    if pixel_offset < header_end || pixel_offset > bytes.len() {
-        return Err(RasterDecodeError::InvalidPixelOffset {
+    // `biClrUsed` resides at offset 32 within the DIB header (file offset 46)
+    // whenever `dib_size >= 40` (already enforced above via `BMP_MIN_DIB_HEADER_LEN`).
+    let bi_clr_used = read_le_u32(bytes, BMP_FILE_HEADER_LEN + 32);
+    let color_table_bytes = bi_clr_used
+        .checked_mul(4)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or(RasterDecodeError::InvalidPixelOffset {
             offset: pixel_offset,
             header_end,
+            file_len: bytes.len(),
+        })?;
+    let min_pixel_offset =
+        header_end
+            .checked_add(color_table_bytes)
+            .ok_or(RasterDecodeError::InvalidPixelOffset {
+                offset: pixel_offset,
+                header_end,
+                file_len: bytes.len(),
+            })?;
+
+    if pixel_offset < min_pixel_offset || pixel_offset > bytes.len() {
+        return Err(RasterDecodeError::InvalidPixelOffset {
+            offset: pixel_offset,
+            header_end: min_pixel_offset,
             file_len: bytes.len(),
         });
     }
