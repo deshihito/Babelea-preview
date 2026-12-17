@@ -1059,7 +1059,9 @@ fn verify_claim_zero_drift(source_slice: &str, claim: &str) -> Result<(), Handof
     // 1. Exact numeric + unit verification (including 3-digit comma groups & scientific notation `1e-3 A`).
     let src_nums = extract_numeric_mentions(source_slice);
     let clm_nums = extract_numeric_mentions(trimmed);
-    if !numeric_mentions_exact_eq(&src_nums, &clm_nums) {
+    if !numeric_mentions_exact_eq(&src_nums, &clm_nums)
+        || comparison_operators(source_slice) != comparison_operators(trimmed)
+    {
         return Err(HandoffRejectReason::NumericDriftDetected {
             source_slice: source_slice.to_string(),
             claimed_paraphrase: claim.to_string(),
@@ -1152,6 +1154,35 @@ fn verify_claim_zero_drift(source_slice: &str, claim: &str) -> Result<(), Handof
     Ok(())
 }
 
+/// Inequality operators of `text` in order, with every spelling of one operator unified
+/// (`<=`, `≤`, `≦`). `=` and arrows are left out: prose renders them as "is" and "to".
+fn comparison_operators(text: &str) -> Vec<&'static str> {
+    let is_operator_char =
+        |c: char| matches!(c, '<' | '>' | '=' | '!' | '-' | '≤' | '≦' | '≥' | '≧' | '≠' | '＜' | '＞' | '＝');
+    text.split(|c: char| !is_operator_char(c))
+        .filter_map(|run| {
+            let ascii: String = run
+                .chars()
+                .map(|c| match c {
+                    '＜' => '<',
+                    '＞' => '>',
+                    '＝' => '=',
+                    c => c,
+                })
+                .collect();
+            // `x<-5` compares with a negative number.
+            match ascii.strip_suffix('-').unwrap_or(&ascii) {
+                "<" => Some("<"),
+                ">" => Some(">"),
+                "<=" | "=<" | "≤" | "≦" => Some("<="),
+                ">=" | "≥" | "≧" => Some(">="),
+                "!=" | "!==" | "<>" | "≠" => Some("!="),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 fn numeric_mentions_exact_eq(a: &[NumericMention], b: &[NumericMention]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -1188,7 +1219,8 @@ pub fn audit_serial_chain_drift(
         if !numeric_mentions_exact_eq(
             &extract_numeric_mentions(orig),
             &extract_numeric_mentions(res),
-        ) {
+        ) || comparison_operators(orig) != comparison_operators(res)
+        {
             numeric_drifted += 1;
         }
         if has_negation_marker(orig) != has_negation_marker(res) {
@@ -1226,6 +1258,47 @@ mod tests {
         let bytes = c.to_le_bytes();
         assert_eq!(bytes.len(), 16);
         assert_eq!(SpanCoordinateRef::from_le_bytes(bytes), c);
+    }
+
+    #[test]
+    fn comparison_operators_must_match() {
+        for (source, claim) in [
+            ("Pressure <= 14.82 MPa.", "Pressure >= 14.82 MPa."),
+            ("Pressure <= 14.82 MPa.", "Pressure < 14.82 MPa."),
+            ("Pressure <= 14.82 MPa.", "Pressure 14.82 MPa."),
+            ("Exit code != 0.", "Exit code == 0."),
+            ("圧力は14.82 MPa以下(≦14.82 MPa)", "圧力は14.82 MPa以下(≧14.82 MPa)"),
+            (
+                "Pump A <= 10 MPa and Pump B >= 20 MPa.",
+                "Pump A >= 10 MPa and Pump B <= 20 MPa.",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    verify_claim_zero_drift(source, claim),
+                    Err(HandoffRejectReason::NumericDriftDetected { .. })
+                ),
+                "{source} / {claim}"
+            );
+            let resolved = ResolvedPeerSpan {
+                shard_name: "s".into(),
+                coord: SpanCoordinateRef::from_le_bytes([0; 16]),
+                fact_id: 1,
+                verbatim_text: claim.into(),
+                canonical_tokens: Vec::new(),
+                slice_fnv1a64: 0,
+                trust_tier: TrustTier::L0,
+            };
+            assert_eq!(audit_serial_chain_drift(&[source], &[resolved]).numeric_drifted_spans, 1);
+        }
+        for (source, claim) in [
+            ("Pressure <= 14.82 MPa.", "Pressure ≤ 14.820 MPa."),
+            ("Exit code != 0.", "Exit code ≠ 0."),
+            ("Exit code == 0.", "Exit code is 0."),
+            ("Route A -> B takes 5 ms.", "Route A to B takes 5 ms."),
+        ] {
+            assert_eq!(verify_claim_zero_drift(source, claim), Ok(()), "{source} / {claim}");
+        }
     }
 
     #[test]
