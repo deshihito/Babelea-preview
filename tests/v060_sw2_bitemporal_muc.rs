@@ -9,7 +9,8 @@ use babelea::code::bitemporal_muc::{
     evaluate_decayed_omega_q16, pow2_neg_q16, ActiveEpochFilter, BiTemporalCodecError,
     BiTemporalEpochTable, BiTemporalError, BiTemporalWindow, DecayConfig, EpochFactInput,
     InvalidationReceipt, OperationalCues, SurvivalSignals, TrustTier, VictimSelectionPolicy,
-    BITEMPORAL_MAGIC, BITEMPORAL_WIRE_VERSION, EPOCH_ACTIVE, Q16_ONE, TAG_BITEMPORAL_EPOCH,
+    BITEMPORAL_MAGIC, BITEMPORAL_WIRE_VERSION, BITEMPORAL_WIRE_VERSION_V1, EPOCH_ACTIVE,
+    MAX_COMPONENT_CONSTRAINTS, NO_FACT_SENTINEL, Q16_ONE, TAG_BITEMPORAL_EPOCH,
 };
 use babelea::code::constraint_atoms::{ConstraintOp, UnitDimension};
 use babelea::code::unsat_engine::DifferenceConstraint;
@@ -698,7 +699,9 @@ fn corrupt_binary_wire_fail_closed_rejection_and_ledger_error_guards() {
     resign_crc32(&mut bad_tag);
     assert_eq!(
         decode_bitemporal_epoch_section(&bad_tag),
-        Err(BiTemporalCodecError::UnexpectedTag(TAG_BITEMPORAL_EPOCH + 1))
+        Err(BiTemporalCodecError::UnexpectedTag(
+            TAG_BITEMPORAL_EPOCH + 1
+        ))
     );
 
     // 5. Crafted CRC-valid semantic invariant violations:
@@ -885,4 +888,843 @@ fn wire_decoder_rejects_crafted_csr_offset_epoch_and_receipt_anomalies() {
         decode_bitemporal_epoch_section(&bad_victim),
         Err(BiTemporalCodecError::InvalidReceipt { receipt_index: 0 })
     );
+}
+
+#[test]
+fn devin_finding_1_wire_v2_persists_all_constraints_and_policy_and_v1_readonly_guard() {
+    // 1. Exact Devin Finding 1 repro: `timeout = 30` -> encode_wire -> decode_wire -> `timeout = 10`
+    let subj = 0xCAFE_0001;
+    let prop_timeout = 42u16;
+
+    let mut table = BiTemporalEpochTable::with_config(
+        DecayConfig::default(),
+        VictimSelectionPolicy::StrictBiba,
+    )
+    .unwrap();
+    table
+        .ingest_fact(
+            1,
+            EpochFactInput::new(10)
+                .with_trust_tier(TrustTier::L1)
+                .with_numeric_eq(subj, prop_timeout, UnitDimension::DurationSec, 30.0)
+                .with_key_value(subj, 100, 0xABCD_EF01)
+                .with_polarity(subj, 101, true)
+                .with_diff(DifferenceConstraint::unbounded(
+                    10,
+                    epoch_var_key(subj, 10),
+                    epoch_var_key(subj, 11),
+                    -5.0,
+                )),
+        )
+        .unwrap();
+
+    let wire = table.encode_wire();
+    let mut restored = BiTemporalEpochTable::decode_wire(&wire).unwrap();
+    assert!(!restored.is_read_only_legacy_v1());
+    assert_eq!(restored.victim_policy(), VictimSelectionPolicy::StrictBiba);
+    assert_eq!(restored, table);
+
+    // Restored StrictBiba policy MUST reject lower-trust L0 `timeout = 99`!
+    let rejected = restored
+        .ingest_fact(
+            2,
+            EpochFactInput::new(15)
+                .with_trust_tier(TrustTier::L0)
+                .with_numeric_eq(subj, prop_timeout, UnitDimension::DurationSec, 99.0),
+        )
+        .unwrap();
+    assert_eq!(rejected.receipts.len(), 1);
+    assert_eq!(rejected.receipts[0].victim_id, 15);
+    assert_eq!(rejected.receipts[0].killer_id, 10);
+    assert!(restored.is_active_at(10, 2));
+    assert!(!restored.is_active_at(15, 2));
+
+    // Higher-trust L2 `timeout = 10` MUST invalidate restored `timeout = 30` (#10)!
+    let superseded = restored
+        .ingest_fact(
+            3,
+            EpochFactInput::new(20)
+                .with_trust_tier(TrustTier::L2)
+                .with_numeric_eq(subj, prop_timeout, UnitDimension::DurationSec, 10.0),
+        )
+        .unwrap();
+    assert_eq!(superseded.receipts.len(), 1);
+    assert_eq!(
+        superseded.receipts[0],
+        InvalidationReceipt {
+            victim_id: 10,
+            killer_id: 20,
+            epoch: 3,
+            muc_fact_ids: vec![10, 20],
+        }
+    );
+    assert!(!restored.is_active_at(10, 3));
+    assert!(restored.is_active_at(20, 3));
+    assert_eq!(restored.row(10).unwrap().superseded_by, Some(20));
+
+    // Also verify LowerTrustFirst policy round-trips through wire
+    let mut ltf_table = BiTemporalEpochTable::with_config(
+        DecayConfig::default(),
+        VictimSelectionPolicy::LowerTrustFirst,
+    )
+    .unwrap();
+    ltf_table
+        .ingest_fact(
+            1,
+            EpochFactInput::new(1)
+                .with_trust_tier(TrustTier::L3)
+                .with_key_value(0x9000, 1, 0x1111),
+        )
+        .unwrap();
+    let mut ltf_decoded = BiTemporalEpochTable::decode_wire(&ltf_table.encode_wire()).unwrap();
+    assert_eq!(
+        ltf_decoded.victim_policy(),
+        VictimSelectionPolicy::LowerTrustFirst
+    );
+    let kv_out = ltf_decoded
+        .ingest_fact(
+            2,
+            EpochFactInput::new(2)
+                .with_trust_tier(TrustTier::L1)
+                .with_key_value(0x9000, 1, 0x2222),
+        )
+        .unwrap();
+    assert_eq!(kv_out.receipts[0].victim_id, 1);
+    assert_eq!(kv_out.receipts[0].killer_id, 2);
+
+    // 2. Legacy v1 wire payload decodes cleanly as read-only and blocks mutation/audit fail-closed!
+    let mut legacy_v1 = Vec::new();
+    legacy_v1.extend_from_slice(&BITEMPORAL_MAGIC);
+    legacy_v1.extend_from_slice(&BITEMPORAL_WIRE_VERSION_V1.to_le_bytes());
+    legacy_v1.extend_from_slice(&0u16.to_le_bytes());
+    legacy_v1.extend_from_slice(&TAG_BITEMPORAL_EPOCH.to_le_bytes());
+    legacy_v1.extend_from_slice(&1u32.to_le_bytes()); // num_rows = 1
+    legacy_v1.extend_from_slice(&0u32.to_le_bytes()); // num_receipts = 0
+    legacy_v1.extend_from_slice(&1u32.to_le_bytes()); // latest_epoch = 1
+    legacy_v1.extend_from_slice(&16u32.to_le_bytes()); // base_half_life_epochs
+    legacy_v1.extend_from_slice(&32_768u32.to_le_bytes()); // eta_q16
+                                                           // 1 row (24 bytes)
+    legacy_v1.extend_from_slice(&10u32.to_le_bytes()); // dense_id = 10
+    legacy_v1.extend_from_slice(&1u32.to_le_bytes()); // ingested_epoch = 1
+    legacy_v1.extend_from_slice(&1u32.to_le_bytes()); // valid_from = 1
+    legacy_v1.extend_from_slice(&EPOCH_ACTIVE.to_le_bytes()); // invalid_at = active
+    legacy_v1.extend_from_slice(&NO_FACT_SENTINEL.to_le_bytes()); // superseded_by = None
+    legacy_v1.extend_from_slice(&32_768u32.to_le_bytes()); // packed meta
+                                                           // 1 receipt CSR offset = 0
+    legacy_v1.extend_from_slice(&0u32.to_le_bytes());
+    legacy_v1.extend_from_slice(&0u32.to_le_bytes()); // placeholder CRC
+    resign_crc32(&mut legacy_v1);
+
+    let mut v1_decoded = BiTemporalEpochTable::decode_wire(&legacy_v1).unwrap();
+    assert!(v1_decoded.is_read_only_legacy_v1());
+    assert!(v1_decoded.is_active_at(10, 1));
+    assert_eq!(
+        v1_decoded.ingest_fact(2, EpochFactInput::new(20)),
+        Err(BiTemporalError::ReadOnlyLegacyV1Ledger)
+    );
+    assert_eq!(
+        v1_decoded.audit_active_consistency(1),
+        Err(BiTemporalError::ReadOnlyLegacyV1Ledger)
+    );
+
+    // 3. Invalid victim policy byte in v2 wire fails closed
+    let empty_table = BiTemporalEpochTable::new();
+    let mut bad_policy_wire = empty_table.encode_wire();
+    // Header (32) + 0 rows + 1 receipt CSR offset (4) = offset 36 is v2 policy byte
+    bad_policy_wire[36] = 99;
+    resign_crc32(&mut bad_policy_wire);
+    assert_eq!(
+        decode_bitemporal_epoch_section(&bad_policy_wire),
+        Err(BiTemporalCodecError::InvalidVictimPolicy(99))
+    );
+}
+
+#[test]
+fn devin_finding_2_strict_biba_rejected_fact_aborts_staged_lower_trust_invalidations() {
+    let subj_x = 0x1000_0001;
+    let subj_y = 0x2000_0002;
+    let subj_z = 0x3000_0003;
+
+    // Order A: x (L0) processed before y (L3)
+    for swap_subjects in [false, true] {
+        let (sx, sy) = if swap_subjects {
+            (subj_y, subj_x)
+        } else {
+            (subj_x, subj_y)
+        };
+        let mut table = BiTemporalEpochTable::with_config(
+            DecayConfig::default(),
+            VictimSelectionPolicy::StrictBiba,
+        )
+        .unwrap();
+
+        // L0(x = 1) and L3(y = 1)
+        table
+            .ingest_fact(
+                1,
+                EpochFactInput::new(1)
+                    .with_trust_tier(TrustTier::L0)
+                    .with_numeric_eq(sx, 1, UnitDimension::Dimensionless, 1.0),
+            )
+            .unwrap();
+        table
+            .ingest_fact(
+                1,
+                EpochFactInput::new(2)
+                    .with_trust_tier(TrustTier::L3)
+                    .with_numeric_eq(sy, 1, UnitDimension::Dimensionless, 1.0),
+            )
+            .unwrap();
+
+        // Incoming L1(x = 2, y = 2) -> rejected against L3(y = 1), L0(x = 1) MUST remain active!
+        let out = table
+            .ingest_fact(
+                2,
+                EpochFactInput::new(3)
+                    .with_trust_tier(TrustTier::L1)
+                    .with_numeric_eq(sx, 1, UnitDimension::Dimensionless, 2.0)
+                    .with_numeric_eq(sy, 1, UnitDimension::Dimensionless, 2.0),
+            )
+            .unwrap();
+
+        assert_eq!(
+            out.receipts,
+            vec![InvalidationReceipt {
+                victim_id: 3,
+                killer_id: 2,
+                epoch: 2,
+                muc_fact_ids: vec![2, 3],
+            }]
+        );
+        assert!(table.is_active_at(1, 2), "L0(x=1) must remain active");
+        assert_eq!(table.row(1).unwrap().invalid_at, EPOCH_ACTIVE);
+        assert_eq!(table.row(1).unwrap().superseded_by, None);
+        assert!(table.receipts_for_victim(1).is_empty());
+        assert!(table.is_active_at(2, 2));
+        assert!(!table.is_active_at(3, 2));
+        assert_eq!(table.active_dense_ids_at(2), vec![1, 2]);
+        assert!(table.audit_active_consistency(2).unwrap().is_sat());
+    }
+
+    // Mixed symbolic + numeric multi-conflict rollback vs commit under StrictBiba
+    let mut mixed = BiTemporalEpochTable::with_config(
+        DecayConfig::default(),
+        VictimSelectionPolicy::StrictBiba,
+    )
+    .unwrap();
+    mixed
+        .ingest_fact(
+            1,
+            EpochFactInput::new(10)
+                .with_trust_tier(TrustTier::L0)
+                .with_polarity(subj_x, 1, true),
+        )
+        .unwrap();
+    mixed
+        .ingest_fact(
+            1,
+            EpochFactInput::new(11)
+                .with_trust_tier(TrustTier::L0)
+                .with_key_value(subj_z, 1, 0xAAAA),
+        )
+        .unwrap();
+    mixed
+        .ingest_fact(
+            1,
+            EpochFactInput::new(12)
+                .with_trust_tier(TrustTier::L3)
+                .with_numeric_eq(subj_y, 1, UnitDimension::Dimensionless, 1.0),
+        )
+        .unwrap();
+
+    // L1 conflicts with both L0 symbolic facts AND L3 numeric fact -> rejected, both L0s untouched!
+    let rej = mixed
+        .ingest_fact(
+            2,
+            EpochFactInput::new(20)
+                .with_trust_tier(TrustTier::L1)
+                .with_polarity(subj_x, 1, false)
+                .with_key_value(subj_z, 1, 0xBBBB)
+                .with_numeric_eq(subj_y, 1, UnitDimension::Dimensionless, 2.0),
+        )
+        .unwrap();
+    assert_eq!(rej.receipts.len(), 1);
+    assert_eq!(rej.receipts[0].victim_id, 20);
+    assert_eq!(rej.receipts[0].killer_id, 12);
+    assert_eq!(mixed.active_dense_ids_at(2), vec![10, 11, 12]);
+
+    // L1 conflicts ONLY with the two L0 symbolic facts and agrees with L3 numeric -> commits both!
+    let acc = mixed
+        .ingest_fact(
+            3,
+            EpochFactInput::new(21)
+                .with_trust_tier(TrustTier::L1)
+                .with_polarity(subj_x, 1, false)
+                .with_key_value(subj_z, 1, 0xBBBB)
+                .with_numeric_eq(subj_y, 1, UnitDimension::Dimensionless, 1.0),
+        )
+        .unwrap();
+    assert_eq!(acc.receipts.len(), 2);
+    assert_eq!(mixed.active_dense_ids_at(3), vec![12, 21]);
+    assert!(mixed.audit_active_consistency(3).unwrap().is_sat());
+}
+
+#[test]
+fn devin_finding_3_unbounded_solver_catches_connected_components_above_256_in_ingest_and_audit() {
+    let v_a = epoch_var_key(0x5000, 1);
+    let v_b = epoch_var_key(0x5001, 1);
+    let v_c = epoch_var_key(0x5002, 1);
+
+    let mut table = BiTemporalEpochTable::new();
+
+    // 254 harmless difference constraints connected to A: `A - X_i <= 5` (IDs 1..=254)
+    for i in 1..=254u32 {
+        let v_xi = epoch_var_key(0x6000 + i, 1);
+        table
+            .ingest_fact(
+                1,
+                EpochFactInput::new(i)
+                    .with_diff(DifferenceConstraint::unbounded(i, v_a, v_xi, 5.0)),
+            )
+            .unwrap();
+    }
+    // ID 901 (epoch 1): `A - B <= -10`
+    table
+        .ingest_fact(
+            1,
+            EpochFactInput::new(901)
+                .with_trust_tier(TrustTier::L1)
+                .with_diff(DifferenceConstraint::unbounded(901, v_a, v_b, -10.0)),
+        )
+        .unwrap();
+    // ID 902 (epoch 2): `B - C <= -10` (total active connected edges = 256)
+    table
+        .ingest_fact(
+            2,
+            EpochFactInput::new(902)
+                .with_trust_tier(TrustTier::L2)
+                .with_diff(DifferenceConstraint::unbounded(902, v_b, v_c, -10.0)),
+        )
+        .unwrap();
+    assert!(table.audit_active_consistency(2).unwrap().is_sat());
+    assert!(table.verify_active_satisfiability_at(2).is_sat());
+
+    // 1. Test `audit_active_consistency` & `verify_active_satisfiability_at` on > 256 connected
+    //    constraints by scheduling `C - A <= 15` (ID 903) for future `valid_from = 5` at epoch 2.
+    let mut audit_table = table.clone();
+    audit_table
+        .ingest_fact(
+            2,
+            EpochFactInput::new(903)
+                .with_valid_from(5)
+                .with_trust_tier(TrustTier::L3)
+                .with_diff(DifferenceConstraint::unbounded(903, v_c, v_a, 15.0)),
+        )
+        .unwrap();
+    // At epoch 2, only 256 edges are active -> SAT.
+    assert!(audit_table.audit_active_consistency(2).unwrap().is_sat());
+    // At as_of_epoch = 5 (prior to advancing ledger epoch to 5), all 257 connected edges are active
+    // and form negative cycle (-10 - 10 + 15 = -5 < 0) across >256 boundary -> MUST be UNSAT!
+    assert!(audit_table.audit_active_consistency(5).unwrap().is_unsat());
+    assert!(audit_table.verify_active_satisfiability_at(5).is_unsat());
+
+    // Advancing `audit_table` to epoch 5 triggers scheduled reconciliation & restores SAT!
+    audit_table
+        .ingest_fact(5, EpochFactInput::new(999))
+        .unwrap();
+    assert!(!audit_table.is_active_at(901, 5));
+    assert!(audit_table.is_active_at(902, 5));
+    assert!(audit_table.is_active_at(903, 5));
+    assert!(audit_table.audit_active_consistency(5).unwrap().is_sat());
+
+    // 2. Test direct ingest at epoch 3 on `table` (257 connected edges in single component):
+    let ingest_out = table
+        .ingest_fact(
+            3,
+            EpochFactInput::new(903)
+                .with_trust_tier(TrustTier::L3)
+                .with_diff(DifferenceConstraint::unbounded(903, v_c, v_a, 15.0)),
+        )
+        .unwrap();
+    assert_eq!(
+        ingest_out.receipts,
+        vec![InvalidationReceipt {
+            victim_id: 901,
+            killer_id: 903,
+            epoch: 3,
+            muc_fact_ids: vec![901, 902, 903],
+        }]
+    );
+    // All 254 innocent connected facts remain active!
+    for i in 1..=254u32 {
+        assert!(table.is_active_at(i, 3));
+    }
+    assert!(table.audit_active_consistency(3).unwrap().is_sat());
+
+    // 3. Single-fact self-contradiction beyond 256 constraints (at indices 258 & 259)
+    let mut big_self_unsat = EpochFactInput::new(1500);
+    for i in 0..258u32 {
+        big_self_unsat =
+            big_self_unsat.with_numeric_eq(0x80000 + i, 1, UnitDimension::Dimensionless, i as f32);
+    }
+    big_self_unsat = big_self_unsat
+        .with_numeric_eq(0x99999, 1, UnitDimension::Dimensionless, 10.0)
+        .with_numeric_eq(0x99999, 1, UnitDimension::Dimensionless, 20.0);
+
+    let self_out = table.ingest_fact(4, big_self_unsat).unwrap();
+    assert_eq!(self_out.receipts.len(), 1);
+    assert_eq!(self_out.receipts[0].victim_id, 1500);
+    assert_eq!(self_out.receipts[0].muc_fact_ids, vec![1500]);
+    assert!(!table.is_active_at(1500, 4));
+
+    // 4. ComponentTooLarge fail-closed guard (> MAX_COMPONENT_CONSTRAINTS = 65_536) with zero mutation
+    let prev_len = table.len();
+    let prev_epoch = table.latest_epoch();
+    let mut oversized = EpochFactInput::new(2000);
+    oversized.diffs_reserve_or_fill_for_test();
+    let mut huge_diffs = Vec::with_capacity(MAX_COMPONENT_CONSTRAINTS + 1);
+    for i in 0..=(MAX_COMPONENT_CONSTRAINTS as u32) {
+        huge_diffs.push(DifferenceConstraint::unbounded(
+            2000,
+            v_a,
+            epoch_var_key(0x10_0000 + i, 1),
+            1.0,
+        ));
+    }
+    oversized = oversized.with_diffs(&huge_diffs);
+    assert_eq!(
+        table.ingest_fact(10, oversized),
+        Err(BiTemporalError::ComponentTooLarge {
+            constraint_count: MAX_COMPONENT_CONSTRAINTS + 1,
+            max_allowed: MAX_COMPONENT_CONSTRAINTS,
+        })
+    );
+    assert_eq!(table.len(), prev_len);
+    assert_eq!(table.latest_epoch(), prev_epoch);
+}
+
+trait OversizedTestHelper {
+    fn diffs_reserve_or_fill_for_test(&mut self) {}
+}
+impl OversizedTestHelper for EpochFactInput {}
+
+#[test]
+fn devin_finding_4_same_valid_from_batch_excludes_unprocessed_siblings_and_validates_killer_in_muc()
+{
+    let subj = 0x7777_0001;
+    let prop_x = 1u16;
+
+    // Case A: Immediate same-epoch batch `[ID1: x >= 0, ID2: x = 2, ID3: x = 3]`
+    let mut immediate = BiTemporalEpochTable::new();
+    let outcomes = immediate
+        .ingest_epoch_batch(
+            5,
+            &[
+                EpochFactInput::new(1).with_numeric_range(
+                    subj,
+                    prop_x,
+                    ConstraintOp::Ge,
+                    UnitDimension::Dimensionless,
+                    0.0,
+                    f32::INFINITY,
+                ),
+                EpochFactInput::new(2).with_numeric_eq(
+                    subj,
+                    prop_x,
+                    UnitDimension::Dimensionless,
+                    2.0,
+                ),
+                EpochFactInput::new(3).with_numeric_eq(
+                    subj,
+                    prop_x,
+                    UnitDimension::Dimensionless,
+                    3.0,
+                ),
+            ],
+        )
+        .unwrap();
+
+    assert!(outcomes[0].receipts.is_empty());
+    assert!(outcomes[1].receipts.is_empty());
+    assert_eq!(
+        outcomes[2].receipts,
+        vec![InvalidationReceipt {
+            victim_id: 2,
+            killer_id: 3,
+            epoch: 5,
+            muc_fact_ids: vec![2, 3],
+        }]
+    );
+    assert!(outcomes[2].receipts[0].muc_fact_ids.contains(&3));
+    assert!(immediate.is_active_at(1, 5), "ID1 (x >= 0) must stay valid");
+    assert_eq!(immediate.row(1).unwrap().superseded_by, None);
+    assert!(!immediate.is_active_at(2, 5));
+    assert_eq!(
+        immediate.row(2).unwrap().superseded_by,
+        Some(3),
+        "ID2 must be superseded by ID3, not ID1"
+    );
+    assert!(immediate.is_active_at(3, 5));
+    assert_eq!(immediate.active_dense_ids_at(5), vec![1, 3]);
+
+    // Case B: Scheduled batch at epoch 1 all targeting future `valid_from = 5`, reconciled at epoch 5
+    let mut scheduled = BiTemporalEpochTable::new();
+    scheduled
+        .ingest_epoch_batch(
+            1,
+            &[
+                EpochFactInput::new(1)
+                    .with_valid_from(5)
+                    .with_numeric_range(
+                        subj,
+                        prop_x,
+                        ConstraintOp::Ge,
+                        UnitDimension::Dimensionless,
+                        0.0,
+                        f32::INFINITY,
+                    ),
+                EpochFactInput::new(2).with_valid_from(5).with_numeric_eq(
+                    subj,
+                    prop_x,
+                    UnitDimension::Dimensionless,
+                    2.0,
+                ),
+                EpochFactInput::new(3).with_valid_from(5).with_numeric_eq(
+                    subj,
+                    prop_x,
+                    UnitDimension::Dimensionless,
+                    3.0,
+                ),
+            ],
+        )
+        .unwrap();
+    assert!(scheduled.receipts().is_empty());
+
+    // Advance ledger to epoch 5 -> sequential activation of scheduled siblings!
+    scheduled.ingest_fact(5, EpochFactInput::new(99)).unwrap();
+
+    assert!(scheduled.is_active_at(1, 5), "ID1 (x >= 0) must stay valid");
+    assert_eq!(scheduled.row(1).unwrap().superseded_by, None);
+    assert!(!scheduled.is_active_at(2, 5));
+    assert_eq!(
+        scheduled.row(2).unwrap().superseded_by,
+        Some(3),
+        "ID2 must be superseded by ID3, never ID1"
+    );
+    assert_eq!(
+        scheduled.receipts(),
+        &[InvalidationReceipt {
+            victim_id: 2,
+            killer_id: 3,
+            epoch: 5,
+            muc_fact_ids: vec![2, 3],
+        }]
+    );
+    assert_eq!(scheduled.active_dense_ids_at(5), vec![1, 3, 99]);
+    assert!(scheduled.audit_active_consistency(5).unwrap().is_sat());
+}
+
+#[test]
+fn devin_finding_5_disjoint_symbolic_and_numeric_domains_have_zero_xor_collisions() {
+    let mut table = BiTemporalEpochTable::new();
+    let s: u32 = 0x1357_9BDF;
+    let prop: u16 = 1;
+
+    // Legacy XOR masks that previously collided across domains:
+    let xor_polarity: u32 = 0x5A5A_A5A5;
+    let xor_kv_lo: u32 = 0x3C6E_F372;
+    let xor_kv_hi: u32 = 0xA5A5_5A5A;
+
+    // 1. Exact Devin Finding 5 test: Bool(s, prop=1, true) alongside Numeric(s ^ 0x5A5A_A5A5, prop=1, 2)
+    let out1 = table
+        .ingest_fact(1, EpochFactInput::new(1).with_polarity(s, prop, true))
+        .unwrap();
+    let out2 = table
+        .ingest_fact(
+            2,
+            EpochFactInput::new(2).with_numeric_eq(
+                s ^ xor_polarity,
+                prop,
+                UnitDimension::Dimensionless,
+                2.0,
+            ),
+        )
+        .unwrap();
+    assert!(out1.receipts.is_empty());
+    assert!(
+        out2.receipts.is_empty(),
+        "Boolean polarity and numeric constraint on XOR-shifted subject must never collide"
+    );
+
+    // 2. Also add KeyValue on `s`, Numeric on `s`, Numeric on `s ^ xor_kv_lo`, Numeric on `s ^ xor_kv_hi`,
+    //    Polarity on `s ^ xor_kv_lo ^ xor_polarity`, and KeyValue on `s ^ xor_kv_lo ^ xor_kv_hi`!
+    let cross_domain_facts = [
+        EpochFactInput::new(3).with_key_value(s, prop, 0xDEAD_BEEF),
+        EpochFactInput::new(4).with_numeric_eq(s, prop, UnitDimension::Dimensionless, 42.0),
+        EpochFactInput::new(5).with_numeric_eq(
+            s ^ xor_kv_lo,
+            prop,
+            UnitDimension::Dimensionless,
+            999.0,
+        ),
+        EpochFactInput::new(6).with_numeric_eq(
+            s ^ xor_kv_hi,
+            prop,
+            UnitDimension::Dimensionless,
+            777.0,
+        ),
+        EpochFactInput::new(7).with_polarity(s ^ xor_kv_lo ^ xor_polarity, prop, false),
+        EpochFactInput::new(8).with_key_value(s ^ xor_kv_lo ^ xor_kv_hi, prop, 0x1111_2222),
+    ];
+    let batch_outs = table.ingest_epoch_batch(3, &cross_domain_facts).unwrap();
+    assert!(batch_outs.iter().all(|o| o.receipts.is_empty()));
+    assert_eq!(table.active_dense_ids_at(3), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(table.audit_active_consistency(3).unwrap().is_sat());
+
+    // 3. Genuine same-domain symbolic contradictions still trigger exact 2-element MUCs!
+    let pol_flip = table
+        .ingest_fact(4, EpochFactInput::new(9).with_polarity(s, prop, false))
+        .unwrap();
+    assert_eq!(pol_flip.receipts.len(), 1);
+    assert_eq!(pol_flip.receipts[0].victim_id, 1);
+    assert_eq!(pol_flip.receipts[0].killer_id, 9);
+    // Numeric(s, 1, 42.0) (#4), KeyValue(s, 1, 0xDEAD_BEEF) (#3), and Numeric(s ^ xor, 1, 2.0) (#2) remain active!
+    assert_eq!(table.active_dense_ids_at(4), vec![2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+#[test]
+fn devin_finding_6_no_fact_sentinel_u32_max_rejected_fail_closed_in_single_and_batch_ingest() {
+    let mut table = BiTemporalEpochTable::new();
+
+    // 1. Single ingest with dense_id == u32::MAX rejected before mutating state
+    assert_eq!(
+        table.ingest_fact(1, EpochFactInput::new(u32::MAX)),
+        Err(BiTemporalError::ReservedSentinelFactId {
+            dense_id: NO_FACT_SENTINEL,
+        })
+    );
+    assert!(table.is_empty());
+    assert_eq!(table.latest_epoch(), 0);
+
+    // Seed one valid fact at epoch 2
+    table.ingest_fact(2, EpochFactInput::new(10)).unwrap();
+    assert_eq!(table.len(), 1);
+    assert_eq!(table.latest_epoch(), 2);
+
+    // 2. Batch ingest where 2nd element has dense_id == u32::MAX fails closed atomically
+    assert_eq!(
+        table.ingest_epoch_batch(
+            5,
+            &[
+                EpochFactInput::new(20),
+                EpochFactInput::new(NO_FACT_SENTINEL),
+            ]
+        ),
+        Err(BiTemporalError::ReservedSentinelFactId {
+            dense_id: NO_FACT_SENTINEL,
+        })
+    );
+    assert_eq!(table.len(), 1);
+    assert_eq!(table.latest_epoch(), 2);
+    assert!(table.row(20).is_none());
+
+    // Roundtrip wire of valid table succeeds cleanly
+    let decoded = BiTemporalEpochTable::decode_wire(&table.encode_wire()).unwrap();
+    assert_eq!(decoded, table);
+}
+
+#[test]
+fn devin_finding_7_malformed_32bit_boundary_lengths_fail_closed_without_overflow() {
+    // 1. Craft CRC-valid v1 & v2 headers whose section end lands at `0xFFFF_FFFC..=0xFFFF_FFFF`
+    //    (where `expected_end + 4` would overflow 32-bit `usize` on `wasm32-unknown-unknown`!).
+    //    With `num_rows = 178_956_969` (`178_956_969 * 24 = 4_294_967_256`),
+    //    `HEADER_BYTES (32) + rows_bytes (4_294_967_256) + offsets_bytes (4) = 4_294_967_292 = 0xFFFF_FFFC`!
+    //    Adding 4 bytes for CRC32 reaches `0x1_0000_0000` (exact 32-bit `usize` wrap to 0 if unchecked!).
+    for ver in [BITEMPORAL_WIRE_VERSION_V1, BITEMPORAL_WIRE_VERSION] {
+        for num_rows in [178_956_968u32, 178_956_969u32, 178_956_970u32] {
+            let mut crafted = Vec::new();
+            crafted.extend_from_slice(&BITEMPORAL_MAGIC);
+            crafted.extend_from_slice(&ver.to_le_bytes());
+            crafted.extend_from_slice(&0u16.to_le_bytes());
+            crafted.extend_from_slice(&TAG_BITEMPORAL_EPOCH.to_le_bytes());
+            crafted.extend_from_slice(&num_rows.to_le_bytes());
+            crafted.extend_from_slice(&0u32.to_le_bytes()); // num_receipts = 0
+            crafted.extend_from_slice(&1u32.to_le_bytes());
+            crafted.extend_from_slice(&16u32.to_le_bytes());
+            crafted.extend_from_slice(&32_768u32.to_le_bytes());
+            crafted.extend_from_slice(&0u32.to_le_bytes()); // 1 CSR offset
+            crafted.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+            resign_crc32(&mut crafted);
+
+            assert!(matches!(
+                decode_bitemporal_epoch_section(&crafted),
+                Err(BiTemporalCodecError::Truncated { .. })
+                    | Err(BiTemporalCodecError::LengthMismatch { .. })
+            ));
+        }
+    }
+
+    // 2. Craft `num_rows = 0, num_receipts = 1` with `receipt_offsets[1] = 1_073_741_811`
+    //    so `muc_flat_start (32 + 0 + 8 + 12 = 52) + 1_073_741_811 * 4 = 4_294_967_296` / `4_294_967_292`!
+    for total_muc_ids in [1_073_741_810u32, 1_073_741_811u32, u32::MAX] {
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&BITEMPORAL_MAGIC);
+        crafted.extend_from_slice(&BITEMPORAL_WIRE_VERSION_V1.to_le_bytes());
+        crafted.extend_from_slice(&0u16.to_le_bytes());
+        crafted.extend_from_slice(&TAG_BITEMPORAL_EPOCH.to_le_bytes());
+        crafted.extend_from_slice(&0u32.to_le_bytes()); // num_rows = 0
+        crafted.extend_from_slice(&1u32.to_le_bytes()); // num_receipts = 1
+        crafted.extend_from_slice(&1u32.to_le_bytes());
+        crafted.extend_from_slice(&16u32.to_le_bytes());
+        crafted.extend_from_slice(&32_768u32.to_le_bytes());
+        // receipt_offsets: [0, total_muc_ids]
+        crafted.extend_from_slice(&0u32.to_le_bytes());
+        crafted.extend_from_slice(&total_muc_ids.to_le_bytes());
+        // 1 receipt header (12 bytes)
+        crafted.extend_from_slice(&0u32.to_le_bytes());
+        crafted.extend_from_slice(&0u32.to_le_bytes());
+        crafted.extend_from_slice(&1u32.to_le_bytes());
+        crafted.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+        resign_crc32(&mut crafted);
+
+        assert!(decode_bitemporal_epoch_section(&crafted).is_err());
+    }
+}
+
+#[test]
+fn devin_finding_8_retroactive_same_valid_from_prioritizes_trust_tier_ahead_of_ingested_epoch() {
+    let subj = 0xBEEF_1234;
+    let prop = 1u16;
+
+    for policy in [
+        VictimSelectionPolicy::OlderEpochFirst,
+        VictimSelectionPolicy::LowerTrustFirst,
+    ] {
+        let mut table = BiTemporalEpochTable::with_config(DecayConfig::default(), policy).unwrap();
+
+        // Epoch 1: L3 `x <= 10` (valid_from = 1, ingested_epoch = 1, dense_id = 10)
+        table
+            .ingest_fact(
+                1,
+                EpochFactInput::new(10)
+                    .with_trust_tier(TrustTier::L3)
+                    .with_numeric_range(
+                        subj,
+                        prop,
+                        ConstraintOp::Le,
+                        UnitDimension::Dimensionless,
+                        f32::NEG_INFINITY,
+                        10.0,
+                    ),
+            )
+            .unwrap();
+
+        // Epoch 2: Retroactive `valid_from = 1` L0 `x >= 10` (ingested_epoch = 2, dense_id = 20)
+        table
+            .ingest_fact(
+                2,
+                EpochFactInput::new(20)
+                    .with_valid_from(1)
+                    .with_trust_tier(TrustTier::L0)
+                    .with_numeric_range(
+                        subj,
+                        prop,
+                        ConstraintOp::Ge,
+                        UnitDimension::Dimensionless,
+                        10.0,
+                        f32::INFINITY,
+                    ),
+            )
+            .unwrap();
+        assert!(table.audit_active_consistency(2).unwrap().is_sat());
+
+        // Epoch 3: `x != 10` (dense_id = 30) -> 3-way MUC [10, 20, 30].
+        // Both #10 and #20 have `valid_from == 1`, so L0 (#20) MUST be evicted and L3 (#10) MUST survive!
+        let out = table
+            .ingest_fact(
+                3,
+                EpochFactInput::new(30)
+                    .with_trust_tier(TrustTier::L2)
+                    .with_numeric_range(
+                        subj,
+                        prop,
+                        ConstraintOp::Ne,
+                        UnitDimension::Dimensionless,
+                        10.0,
+                        10.0,
+                    ),
+            )
+            .unwrap();
+
+        assert_eq!(
+            out.receipts,
+            vec![InvalidationReceipt {
+                victim_id: 20,
+                killer_id: 30,
+                epoch: 3,
+                muc_fact_ids: vec![10, 20, 30],
+            }],
+            "failed under policy {policy:?}"
+        );
+        assert!(
+            table.is_active_at(10, 3),
+            "L3 must survive under {policy:?}"
+        );
+        assert!(
+            !table.is_active_at(20, 3),
+            "L0 must be evicted under {policy:?}"
+        );
+
+        // Equal `valid_from` AND equal `trust_tier` tie-breaker must use `dense_id` (not `ingested_epoch`)
+        let mut tie_table =
+            BiTemporalEpochTable::with_config(DecayConfig::default(), policy).unwrap();
+        tie_table
+            .ingest_fact(
+                1,
+                EpochFactInput::new(50)
+                    .with_trust_tier(TrustTier::L1)
+                    .with_numeric_range(
+                        subj,
+                        prop,
+                        ConstraintOp::Le,
+                        UnitDimension::Dimensionless,
+                        f32::NEG_INFINITY,
+                        10.0,
+                    ),
+            )
+            .unwrap();
+        tie_table
+            .ingest_fact(
+                2,
+                EpochFactInput::new(40)
+                    .with_valid_from(1)
+                    .with_trust_tier(TrustTier::L1)
+                    .with_numeric_range(
+                        subj,
+                        prop,
+                        ConstraintOp::Ge,
+                        UnitDimension::Dimensionless,
+                        10.0,
+                        f32::INFINITY,
+                    ),
+            )
+            .unwrap();
+        let tie_out = tie_table
+            .ingest_fact(
+                3,
+                EpochFactInput::new(60)
+                    .with_trust_tier(TrustTier::L1)
+                    .with_numeric_range(
+                        subj,
+                        prop,
+                        ConstraintOp::Ne,
+                        UnitDimension::Dimensionless,
+                        10.0,
+                        10.0,
+                    ),
+            )
+            .unwrap();
+        assert_eq!(tie_out.receipts[0].victim_id, 40);
+        assert!(tie_table.is_active_at(50, 3));
+    }
 }
