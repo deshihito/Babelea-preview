@@ -2065,4 +2065,6 @@ mod tests {
 pub mod biba_manifest;
 pub mod ingest_gate;
 pub mod corroborate;
+pub mod media_raster;
+pub mod media_wav;
 pub mod vq_ndjson;
