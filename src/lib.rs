@@ -15,6 +15,7 @@
 pub mod atomize;
 pub mod bpack;
 pub mod bsrc_compress;
+pub mod bpack_compress;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cli_media;
 pub mod code;
