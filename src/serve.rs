@@ -651,7 +651,7 @@ fn tools_list_result() -> JsonVal {
                     ("facet", "string", "Optional pack/facet name filter."),
                     ("anchors", "array", "Optional anchor phrases to boost during retrieval."),
                     ("multihop", "boolean", "Expand 2-3 hop directional entity bridges (RHS -> LHS) across .bpack + delta (default false, or true when 'reason' is true)."),
-                    ("reason", "boolean", "Run deterministic v0.5.0 symbolic/multi-hop/multi-clause reasoning and possessive U4 audit over packed slots (default false)."),
+                    ("reason", "boolean", "Run deterministic symbolic/multi-hop/multi-clause reasoning and possessive U4 audit over packed slots (default false)."),
                     ("dedup", "boolean", "Suppress near-duplicate paraphrases while preserving numeric and negation contrasts (default false)."),
                     ("dedup_threshold", "number", "Stem-overlap threshold for conflict-safe DedupSignature (0.5..1.0, default 0.88)."),
                     ("gate", "boolean", "Apply attribute & possessive U4 confidence gate ([EVIDENCE: INSUFFICIENT]) when ungrounded (default false)."),
@@ -664,7 +664,7 @@ fn tools_list_result() -> JsonVal {
             ),
             tool_schema(
                 "babelea_reason",
-                "Retrieve (Block-Max WAND + zero-dict Katakana<->ASCII Metaphone + 2-3 hop RHS->LHS bridge expansion + conflict-safe DedupSignature) and execute deterministic v0.5.0 reasoning (2-3 hop chain synthesis, symbolic date/math operators, coordinated multi-clause pairing, and possessive target-attribute U4 abstention).",
+                "Retrieve (Block-Max WAND + zero-dict Katakana<->ASCII Metaphone + 2-3 hop RHS->LHS bridge expansion + conflict-safe DedupSignature) and execute deterministic reasoning (2-3 hop chain synthesis, symbolic date/math operators, coordinated multi-clause pairing, and possessive target-attribute U4 abstention).",
                 vec![
                     ("query", "string", "Question or task query text."),
                     ("top_k", "integer", "Max candidate hits after multi-hop expansion (default 24, max 4096)."),
@@ -702,7 +702,7 @@ fn tools_list_result() -> JsonVal {
                     ("title", "string", "Optional fact title."),
                     ("supersede_fact_id", "string", "Optional 64-bit base FactId (decimal string; integer also accepted) to mark dead in .btomb."),
                     ("auto_supersede", "boolean", "Automatically supersede conflicting older facts in the same subject/predicate (default false)."),
-                    ("trust_tier", "string", "Optional Biba trust tier (L0Untrusted | L1Corroborated | L2Verified | L3Sovereign). When set, enforces IngestGate quarantine and Biba non-overwrite policy."),
+                    ("trust_tier", "string", "Optional Biba trust tier (L0Untrusted | L1Corroborated | L2Verified | L3Sovereign). Defaults to L0Untrusted when supersede_fact_id is omitted, enforcing IngestGate quarantine and Biba non-overwrite policy."),
                 ],
                 &["text"],
             ),
@@ -1528,59 +1528,58 @@ fn dispatch_tool<T: Tokenizer>(
                     ));
                 }
             };
-            if let Some(tier) = trust_tier_opt {
-                if supersede_id.is_none() {
-                    let rep = engine
-                        .upsert_fact_with_biba_policy_options(
-                            tokenizer,
-                            text,
-                            pack,
-                            title,
-                            Vec::new(),
-                            tier,
-                            auto_super,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    return Ok(obj(vec![
-                        (
-                            "fact_ids",
-                            JsonVal::Arr(
-                                rep.fact_ids
-                                    .into_iter()
-                                    .map(|id| JsonVal::Str(id.to_string()))
-                                    .collect(),
-                            ),
+            if supersede_id.is_none() {
+                let tier = trust_tier_opt.unwrap_or(crate::ingest::biba_manifest::TrustTier::L0Staging);
+                let rep = engine
+                    .upsert_fact_with_biba_policy_options(
+                        tokenizer,
+                        text,
+                        pack,
+                        title,
+                        Vec::new(),
+                        tier,
+                        auto_super,
+                    )
+                    .map_err(|e| e.to_string())?;
+                return Ok(obj(vec![
+                    (
+                        "fact_ids",
+                        JsonVal::Arr(
+                            rep.fact_ids
+                                .into_iter()
+                                .map(|id| JsonVal::Str(id.to_string()))
+                                .collect(),
                         ),
-                        (
-                            "superseded_ids",
-                            JsonVal::Arr(
-                                rep.superseded_ids
-                                    .into_iter()
-                                    .map(|id| JsonVal::Str(id.to_string()))
-                                    .collect(),
-                            ),
+                    ),
+                    (
+                        "superseded_ids",
+                        JsonVal::Arr(
+                            rep.superseded_ids
+                                .into_iter()
+                                .map(|id| JsonVal::Str(id.to_string()))
+                                .collect(),
                         ),
-                        (
-                            "protected_ids",
-                            JsonVal::Arr(
-                                rep.protected_ids
-                                    .into_iter()
-                                    .map(|id| JsonVal::Str(id.to_string()))
-                                    .collect(),
-                            ),
+                    ),
+                    (
+                        "protected_ids",
+                        JsonVal::Arr(
+                            rep.protected_ids
+                                .into_iter()
+                                .map(|id| JsonVal::Str(id.to_string()))
+                                .collect(),
                         ),
-                        (
-                            "quarantined_directive",
-                            JsonVal::Bool(rep.quarantined_directive),
-                        ),
-                        ("disputed_fork", JsonVal::Bool(rep.disputed_fork)),
-                        (
-                            "trust_tier",
-                            JsonVal::Str(rep.trust_tier.as_str().to_string()),
-                        ),
-                        ("delta_facts", JsonVal::Num(engine.stats().delta_facts as f64)),
-                    ]));
-                }
+                    ),
+                    (
+                        "quarantined_directive",
+                        JsonVal::Bool(rep.quarantined_directive),
+                    ),
+                    ("disputed_fork", JsonVal::Bool(rep.disputed_fork)),
+                    (
+                        "trust_tier",
+                        JsonVal::Str(rep.trust_tier.as_str().to_string()),
+                    ),
+                    ("delta_facts", JsonVal::Num(engine.stats().delta_facts as f64)),
+                ]));
             }
             let (ids, auto_superseded) = if auto_super && supersede_id.is_none() {
                 engine

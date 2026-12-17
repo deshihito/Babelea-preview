@@ -1091,8 +1091,12 @@ impl<'a> BvocabView<'a> {
             ));
         }
 
-        let meta_padded = align4(id_len.saturating_add(delim_text_len));
-        let blob_padded = align4(piece_blob_len);
+        let meta_padded = id_len
+            .checked_add(delim_text_len)
+            .and_then(checked_align4)
+            .ok_or(BvocabError::MalformedSection("metadata alignment overflow"))?;
+        let blob_padded = checked_align4(piece_blob_len)
+            .ok_or(BvocabError::MalformedSection("piece blob alignment overflow"))?;
         let first_bounds_len = 257usize * 4;
         let offsets_len = num_pieces
             .checked_add(1)
@@ -1675,6 +1679,11 @@ impl<'a> Tokenizer for BvocabView<'a> {
 #[inline]
 const fn align4(n: usize) -> usize {
     (n + 3) & !3
+}
+
+#[inline]
+fn checked_align4(n: usize) -> Option<usize> {
+    n.checked_add(3).map(|v| v & !3)
 }
 
 #[inline]

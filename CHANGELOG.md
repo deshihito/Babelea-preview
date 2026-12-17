@@ -10,6 +10,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Web ingestion reuses page fingerprints, and MCP session turns share search results across the regular and KV delta responses.
 - `babelea sync` reuses source bytes and batches file updates. Pack compilation releases intermediate buffers earlier to reduce peak memory.
 
+### Security
+- **Web cache & `.bproof` verification (`src/web/cache_pack.rs`)**: Eliminate circular self-verification in `verify_packed_bproof` by requiring `bsrc_merkle_root_hex`, checking persisted `.bproof` file bytes against the in-memory certificate, and verifying `PackedWebSpan` slices against `.bsrc` contents. Validate `.bsrc` Merkle root and claim byte spans on warm TTL cache loads.
+- **Default Biba quarantine on MCP `babelea_upsert` (`src/serve.rs`)**: Route `babelea_upsert` calls without an explicit `trust_tier` (when `supersede_fact_id` is omitted) through `L0Staging` (`IngestGate` + Biba non-overwrite policy) instead of bypassing quarantine.
+
+### Fixed
+- **Core storage & tokenizer edge cases (`src/bpack.rs`, `src/memory.rs`, `src/tokenizer/bvocab.rs`)**:
+  - Make `BsrcStore::excerpt` $O(\text{span})$ instead of re-validating UTF-8 over the entire `.bsrc` payload on every call.
+  - Deduplicate per-fact phonetic postings in `compile_to_bytes_with_version`, matching `merge_bpacks_core` and `MemoryIndex`.
+  - Reject duplicate section tags, directory-overlapping section offsets, and mismatched `TAG_FACT_META` lengths in `Bpack::from_backing` / `PagedBpack::open`.
+  - Enforce `BMEM_AUX_MAX_*` bounds, safe `usize::try_from` varint conversion, and `u32::MAX` turn sentinel guards in `merge_bmem_shards`.
+  - Use checked alignment arithmetic in `BvocabView::from_bytes` to prevent 32-bit/`wasm32` overflow.
+- **Documentation & version alignment (`README.md`, `README.ja.md`, `docs/SPEC.md`, `CHANGELOG.md`, `integrations/hermes/*`, `src/serve.rs`)**: Align version references to `0.4.0`, clarify zero-dep fallback tokenizer and evidence-recall benchmark semantics, document all 21 MCP tools and v0.4.0 Σ subsystems (explicitly noting `.bproof` certificates are SHA-256 Merkle integrity commitments without asymmetric signatures), and update Hermes plugin metadata/docstrings.
+
+## [0.4.0] - 2026-12-17
+
+### Added
+- **Babelea Σ (Phase 5A–9)** & **v0.4.0 Zero-Dep Core (Phase 10–14)** (PR #125):
+  - Pure-Rust `.bvocab` v1 BPE codec (`tiktoken-rs` made optional via `--features tiktoken`), `PagedCacheBacking`, and AVX2 / NEON / WASM32 `simd128` bit-parallel kernels.
+  - Pure-Rust FIPS 180-4 SHA-256 and 4 KiB-page `.bproof` Merkle integrity certificates (`babelea verify-proof`, `babelea_issue_proof`, `babelea_verify_proof`).
+  - Token-space `babelea diff` / `babelea merge` (`DISPUTED_BY`), bounded `babelea what-if` / MUC contradiction tracing, and 7D `babelea sigma-bench` (`babelea_sigma_bench`, `babelea_sigma_capabilities`).
+  - `BMAN v3` Biba trust lattice (`L0`–`L3`), `IngestGate` quarantine, `kv_delta` Turn-1 prefix pinning + Tail Δ-Frame delivery, and DSH integration (`integrations/dsh/`).
+  - Localhost RustXNG web search bridge (`babelea web-search`, `babelea web-sync`, `babelea_web_search`) and C-ABI FFI (`include/babelea.h`) + `wasm32-unknown-unknown` support.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

@@ -1913,3 +1913,128 @@ fn issue92_mcp_zero_budget_and_security_guards() {
     bad_handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&engine_dir);
 }
+
+#[test]
+fn verify_packed_bproof_rejects_self_signed_tamper_and_meta_cache_mismatch() {
+    use babelea::serve::bproof::{
+        compute_bsrc_merkle_root, hex_encode_32, BproofCertificate, BproofIssueParams,
+        BproofSpanInput, BsrcMerkleTree, TRUST_TIER_L0_UNTRUSTED,
+    };
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        verify_packed_bproof, RustXngClient, RustXngSearchRequest, WebCacheConfig, WebCachePacker,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    let body = r#"{
+        "query": "cache integrity",
+        "number_of_results": 1,
+        "results": [{
+            "title": "Cache Spec",
+            "url": "https://cache.example.org/spec",
+            "content": "Cache entries are verified against their .bsrc source."
+        }],
+        "unresponsive_engines": []
+    }"#;
+    let (base_url, handle) = spawn_mock_server(2, move |_| {
+        calls_srv.fetch_add(1, Ordering::SeqCst);
+        http_ok_json(body)
+    });
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_meta_tamper_{uniq}"));
+    let client = RustXngClient::new(&base_url).unwrap();
+    let packer = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 200,
+        ..WebCacheConfig::default()
+    });
+    let tok = NaiveTokenizer;
+    let req = RustXngSearchRequest::new("cache integrity");
+
+    let mut res = packer
+        .search_cached_at(&client, &req, &tok, 1_700_000_000)
+        .unwrap();
+    assert!(verify_packed_bproof(&res).unwrap().valid);
+
+    // 1. Self-consistent re-issued certificate for a modified .bsrc must NOT verify against
+    //    the original expected bsrc_merkle_root_hex.
+    let fake_bsrc = "[URL: https://evil.example/]\nFabricated claim.";
+    let fake_tree = BsrcMerkleTree::build(fake_bsrc.as_bytes());
+    let fake_cert = BproofCertificate::issue(
+        &fake_tree,
+        BproofIssueParams {
+            manifest_gen: 1,
+            as_of_day: 20_804,
+            modality: 0,
+            conformal_alpha_q8: 13,
+            min_trust_tier: TRUST_TIER_L0_UNTRUSTED,
+            unsat_checked: true,
+        },
+        &[BproofSpanInput {
+            fact_id: res.packed_spans[0].fact_id,
+            byte_start: 0,
+            byte_len: fake_bsrc.len(),
+            trust_tier: TRUST_TIER_L0_UNTRUSTED,
+        }],
+    )
+    .unwrap();
+    res.bproof = Some(fake_cert);
+    assert!(
+        verify_packed_bproof(&res).is_err(),
+        "mismatch against persisted .bproof / forged cert must fail"
+    );
+
+    // Even without bproof_path check, missing/forged root must fail closed.
+    res.bproof_path = std::path::PathBuf::new();
+    let rep = verify_packed_bproof(&res).unwrap();
+    assert!(!rep.valid, "self-consistent fake cert must fail expected_merkle_root check");
+
+    res.bsrc_merkle_root_hex = Some(hex_encode_32(&compute_bsrc_merkle_root(fake_bsrc.as_bytes())));
+    let rep2 = verify_packed_bproof(&res).unwrap();
+    assert!(
+        !rep2.valid,
+        "forged cert + forged root must still fail against actual .bsrc bytes"
+    );
+
+    // Restoring root but tampering packed_spans statement must fail span binding check.
+    res.bsrc_merkle_root_hex = Some(hex_encode_32(&compute_bsrc_merkle_root(
+        std::fs::read(&res.bsrc_path).unwrap().get(24..).unwrap(),
+    )));
+    res.packed_spans[0].statement = "Tampered claim statement".to_string();
+    assert!(
+        verify_packed_bproof(&res).is_err(),
+        "tampered packed_spans statement must fail .bsrc span verification"
+    );
+
+    // 2. Tampering .meta.json on disk must invalidate the warm TTL cache hit and trigger refetch.
+    let meta_path = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .find(|p| p.to_string_lossy().ends_with(".meta.json"))
+        .expect("meta.json exists");
+    let raw_meta = std::fs::read_to_string(&meta_path).unwrap();
+    let tampered_meta = raw_meta.replace(
+        "Cache entries are verified against their .bsrc source.",
+        "Injected statement not present in .bsrc!",
+    );
+    std::fs::write(&meta_path, tampered_meta).unwrap();
+
+    let r2 = packer
+        .search_cached_at(&client, &req, &tok, 1_700_000_100)
+        .unwrap();
+    assert!(!r2.cache_hit, "tampered .meta.json must not produce a cache hit");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "must refetch from upstream");
+    assert!(r2.packed_text.contains("Cache entries are verified"));
+
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

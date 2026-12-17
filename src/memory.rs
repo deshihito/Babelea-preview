@@ -3363,8 +3363,14 @@ pub fn merge_bmem_shards<T: Tokenizer>(
             total_stem_len_sum += meta.stem_len();
             meta.encode_into(&mut turn_metas);
 
+            if new_num_turns == u32::MAX {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "merged .bmem shard turn count exceeds u32::MAX - 1",
+                ));
+            }
             turn_remaps[s_idx][ti] = new_num_turns;
-            new_num_turns = new_num_turns.saturating_add(1);
+            new_num_turns += 1;
         }
     }
 
@@ -3459,7 +3465,10 @@ pub fn merge_bmem_shards<T: Tokenizer>(
                         let (Ok(delta), Ok(tf)) = (get_varint(post, &mut pos), get_varint(post, &mut pos)) else {
                             break;
                         };
-                        doc = doc.saturating_add(delta as usize);
+                        let Ok(d_usize) = usize::try_from(delta) else {
+                            break;
+                        };
+                        doc = doc.saturating_add(d_usize);
                         if let Some(&new_id) = remap.get(doc) {
                             if new_id != u32::MAX {
                                 merged_list.push((new_id, tf));
@@ -3533,7 +3542,10 @@ pub fn merge_bmem_shards<T: Tokenizer>(
                     let Ok(delta) = get_varint(sub, &mut pos) else {
                         break;
                     };
-                    doc = doc.saturating_add(delta as usize);
+                    let Ok(d_usize) = usize::try_from(delta) else {
+                        break;
+                    };
+                    doc = doc.saturating_add(d_usize);
                     if let Some(&new_id) = remap.get(doc) {
                         if new_id != u32::MAX {
                             dst.push(new_id as usize);
@@ -3574,6 +3586,7 @@ pub fn merge_bmem_shards<T: Tokenizer>(
     let mut aux_sec = Vec::new();
     let mut sp_sorted: Vec<&String> = all_speakers.iter().collect();
     sp_sorted.sort();
+    sp_sorted.truncate(BMEM_AUX_MAX_SPEAKERS);
     put_varint(&mut aux_sec, sp_sorted.len() as u64);
     for ss in sp_sorted {
         mem_bloom_insert(&mut bloom, 1, ss.as_bytes());
@@ -3581,12 +3594,14 @@ pub fn merge_bmem_shards<T: Tokenizer>(
     }
     let mut lex_keys: Vec<&String> = all_lex.keys().collect();
     lex_keys.sort();
+    lex_keys.truncate(BMEM_AUX_MAX_ALIASES);
     put_varint(&mut aux_sec, lex_keys.len() as u64);
     for k in lex_keys {
         put_str(&mut aux_sec, k);
         let exps = &all_lex[k];
-        put_varint(&mut aux_sec, exps.len() as u64);
-        for e in exps {
+        let n_exp = exps.len().min(BMEM_AUX_MAX_ALIAS_EXPANSIONS);
+        put_varint(&mut aux_sec, n_exp as u64);
+        for e in &exps[..n_exp] {
             put_str(&mut aux_sec, e);
         }
     }
