@@ -5,16 +5,70 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  test-fast:
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify C-ABI header syntax (C11)
+        run: cc -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror include/babelea.h
+      - name: Run unit tests (zero-dep)
+        run: cargo test --lib --no-default-features
+
+  lint-and-docs:
+    name: Clippy & Rustdoc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: github.event_name != 'pull_request'
+      - name: Verify zero external crates in default build
+        run: |
+          deps=$(cargo tree --no-default-features --prefix none | wc -l)
+          test "$deps" -eq 1
+      - name: Run cargo clippy (--no-default-features)
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            cargo clippy --lib --bins --no-default-features -- -D warnings
+          else
+            cargo clippy --all-targets --no-default-features -- -D warnings
+          fi
+      - name: Run cargo clippy (--all-features)
+        if: github.event_name != 'pull_request'
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Build rustdoc without warnings (--no-default-features)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --no-default-features
+      - name: Build rustdoc without warnings (--all-features)
+        if: github.event_name != 'pull_request'
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --all-features
+
   test:
     name: Test (${{ matrix.os }}, ${{ matrix.feature_flags }})
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -37,6 +91,7 @@ jobs:
 
   wasm32:
     name: WASM32 (scalar & simd128)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,6 +116,7 @@ jobs:
 
   msrv:
     name: MSRV (Rust 1.85)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,36 +134,9 @@ jobs:
       - name: Check MSRV wasm32 compatibility
         run: cargo check --target wasm32-unknown-unknown --lib --no-default-features
 
-  lint-and-docs:
-    name: Clippy & Rustdoc
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Verify zero external crates in default build
-        run: |
-          deps=$(cargo tree --no-default-features --prefix none | wc -l)
-          test "$deps" -eq 1
-      - name: Run cargo clippy (--no-default-features)
-        run: cargo clippy --all-targets --no-default-features -- -D warnings
-      - name: Run cargo clippy (--all-features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Build rustdoc without warnings (--no-default-features)
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps --no-default-features
-      - name: Build rustdoc without warnings (--all-features)
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps --all-features
-
   hermes-integration:
     name: Hermes Python Integration (Zero-Dep Default)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
