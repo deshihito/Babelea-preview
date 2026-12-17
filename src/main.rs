@@ -2405,6 +2405,8 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea sigma-bench [--seed N] [--json]\n  \
      babelea web-search <query> [--rustxng <url>] [--budget N] [--include-domains d1,d2] [--max-results N] [--ttl SECS] [--cache-dir DIR] [--json]\n  \
      babelea web-sync <query> [--rustxng <url>] [--budget N] [--include-domains d1,d2] [--max-results N] [--ttl SECS] [--cache-dir DIR] [--json]\n  \
+     babelea ingest-media <file> --pack <out.bpack> [--caption <text>] [--modality auto|image-rgb|audio-pcm|vq-tokens] [--width <W>] [--height <H>] [--store-raw-bsrc] [--json]\n  \
+     babelea query-media <query_file> --pack <in.bpack> [--modality auto|image-rgb|audio-pcm|vq-tokens] [--width <W>] [--height <H>] [--top-k <N>] [--mode wand|bfmi] [--verify-proof] [--json]\n  \
      note: pass a fixed --pack NAME to `babelea export` across revisions for diff/merge.";
 
 fn usage() -> ! {
@@ -3602,6 +3604,27 @@ fn main() {
                         search_with_provider(&packer, &client, &req, &NaiveTokenizer, now)
                     };
                     run_exec(res);
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        "ingest-media" => {
+            let tok = resolve_cli_tokenizer();
+            match babelea::cli_media::exec_ingest_media_cli(&tok, &args[1..]) {
+                Ok(out) => println!("{out}"),
+                Err(err) => {
+                    eprintln!("ingest-media error: {err}");
+                    std::process::exit(err.exit_code());
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        "query-media" => {
+            match babelea::cli_media::exec_query_media_cli(&args[1..]) {
+                Ok(out) => println!("{out}"),
+                Err(err) => {
+                    eprintln!("query-media error: {err}");
+                    std::process::exit(err.exit_code());
                 }
             }
         }

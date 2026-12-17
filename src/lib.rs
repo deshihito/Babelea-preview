@@ -14,6 +14,8 @@
 
 pub mod atomize;
 pub mod bpack;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cli_media;
 pub mod code;
 pub mod derive;
 pub mod entities;
