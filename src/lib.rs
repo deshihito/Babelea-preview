@@ -29,6 +29,7 @@ pub mod neveremem;
 pub mod normalize;
 pub mod overlay;
 pub mod pack;
+pub mod posting_compress;
 pub mod reader;
 pub mod reasoning;
 pub mod repack;
