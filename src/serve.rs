@@ -973,7 +973,7 @@ fn dispatch_tool<T: Tokenizer>(
                 } else {
                     ""
                 };
-                let raw_slots: Vec<String> = if eval_source_text.is_empty() {
+                let raw_slots = if !(reason || emit_slots) || eval_source_text.is_empty() {
                     Vec::new()
                 } else {
                     let toks = tokenizer.encode_text(eval_source_text);
@@ -1127,7 +1127,11 @@ fn dispatch_tool<T: Tokenizer>(
                 .map(|h| (h.score, engine.hit_tokens(h)))
                 .collect();
             let conf = assess_hit_confidence(tokenizer, query, &scored_items);
-            let raw_slots = split_pack_tokens_into_slots(tokenizer, &packed.tokens);
+            let raw_slots = if reason || emit_slots {
+                split_pack_tokens_into_slots(tokenizer, &packed.tokens)
+            } else {
+                Vec::new()
+            };
             let reasoning_opt = if reason {
                 Some(reason_over_pack(query, &raw_slots))
             } else {
@@ -1929,8 +1933,15 @@ fn dispatch_tool<T: Tokenizer>(
                 .and_then(JsonVal::as_usize)
                 .unwrap_or_else(|| budget.min(64))
                 .min(budget);
-            let res =
-                engine.session_turn(tokenizer, session_id, query, budget, resident_ratio, top_k);
+            let (res, kv) = engine.session_turn_with_optional_delta(
+                tokenizer,
+                session_id,
+                query,
+                budget,
+                resident_ratio,
+                top_k,
+                kv_delta.then_some(delta_budget),
+            );
             let mut fields = vec![
                 ("session_id", JsonVal::Str(res.session_id)),
                 ("passthrough", JsonVal::Bool(res.passthrough)),
@@ -1981,16 +1992,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("elapsed_us", JsonVal::Num(res.elapsed_us as f64)),
                 ("kv_delta_mode", JsonVal::Bool(kv_delta)),
             ];
-            if kv_delta {
-                let kv = engine.kv_delta_session_turn(
-                    tokenizer,
-                    session_id,
-                    query,
-                    budget,
-                    delta_budget,
-                    None,
-                    top_k,
-                );
+            if let Some(kv) = kv {
                 fields.push(("kv_turn", JsonVal::UInt(kv.turn as u64)));
                 fields.push((
                     "prefix_byte_identical",
@@ -2806,6 +2808,73 @@ mod tests {
         let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
         let eng = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).unwrap());
         (tok, eng)
+    }
+
+    #[test]
+    fn query_slots_and_reasoning_are_independently_optional() {
+        for session in [false, true] {
+            for reason in [false, true] {
+                for emit_slots in [false, true] {
+                    let (tok, mut engine) = build_two_facet_engine();
+                    let mut args = vec![
+                        ("query", JsonVal::Str("Alpha secret launch code".into())),
+                        ("reason", JsonVal::Bool(reason)),
+                        ("emit_slots", JsonVal::Bool(emit_slots)),
+                    ];
+                    if session {
+                        args.push(("session_id", JsonVal::Str("test".into())));
+                    }
+                    let out =
+                        dispatch_tool(&mut engine, &tok, "babelea_query", &obj(args)).unwrap();
+                    assert_eq!(out.get("abstain").is_some(), reason);
+                    assert_eq!(out.get("slots").is_some(), emit_slots);
+                    if emit_slots {
+                        let slots = out.get("slots").unwrap().as_arr().unwrap();
+                        assert!(slots.iter().any(|s| s.as_str().unwrap().contains("ORION")));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combined_session_matches_independent_turns_across_topic_changes() {
+        let (tok, mut combined) = build_two_facet_engine();
+        let (_, mut independent) = build_two_facet_engine();
+        for (query, budget) in [
+            ("Alpha secret launch code", 128),
+            ("Alpha secret launch code", 128),
+            ("Beta secret launch code", 128),
+            ("unrelatedxyz", 64),
+            ("Alpha", 0),
+            ("", 32),
+        ] {
+            let (turn, kv) = combined.session_turn_with_optional_delta(
+                &tok,
+                "session",
+                query,
+                budget,
+                0.55,
+                8,
+                Some(32),
+            );
+            let expected = independent.session_turn(&tok, "session", query, budget, 0.55, 8);
+            let delta =
+                independent.kv_delta_session_turn(&tok, "session", query, budget, 32, None, 8);
+            let kv = kv.unwrap();
+            assert_eq!(turn.premise.premise_text, expected.premise.premise_text);
+            assert_eq!(turn.resident_prefix_tokens, expected.resident_prefix_tokens);
+            assert_eq!(turn.fleeting_tail_tokens, expected.fleeting_tail_tokens);
+            assert_eq!(kv.turn, delta.turn);
+            assert_eq!(kv.prefix_text, delta.prefix_text);
+            assert_eq!(kv.tail_delta_text, delta.tail_delta_text);
+            assert_eq!(kv.delivered_text, delta.delivered_text);
+            assert_eq!(kv.newly_emitted_fact_ids, delta.newly_emitted_fact_ids);
+            assert_eq!(
+                kv.total_suppressed_duplicate_tokens,
+                delta.total_suppressed_duplicate_tokens
+            );
+        }
     }
 
     #[test]

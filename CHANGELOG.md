@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- Web ingestion reuses page fingerprints, and MCP session turns share search results across the regular and KV delta responses.
+- `babelea sync` reuses source bytes and batches file updates. Pack compilation releases intermediate buffers earlier to reduce peak memory.
+
 ### Security
 - **Web cache & `.bproof` verification (`src/web/cache_pack.rs`)**: Eliminate circular self-verification in `verify_packed_bproof` by requiring `bsrc_merkle_root_hex`, checking persisted `.bproof` file bytes against the in-memory certificate, and verifying `PackedWebSpan` slices against `.bsrc` contents. Validate `.bsrc` Merkle root and claim byte spans on warm TTL cache loads.
 - **Default Biba quarantine on MCP `babelea_upsert` (`src/serve.rs`)**: Route `babelea_upsert` calls without an explicit `trust_tier` (when `supersede_fact_id` is omitted) through `L0Staging` (`IngestGate` + Biba non-overwrite policy) instead of bypassing quarantine.
