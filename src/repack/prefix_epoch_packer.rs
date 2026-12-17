@@ -21,13 +21,14 @@
 //! Every prospective turn frame is measured with [`Tokenizer::encode_text`] before committing.
 //! Whenever appending a turn would push `total_tokens > tau_hard` (and prior tail turns exist),
 //! [`PrefixStableEpochPacker`] executes a transactional rollover (`epoch -> epoch + 1`):
-//! - Filters out invalidated and superseded items,
+//! - Re-evaluates supersession links for all active corroborated items and filters out invalidated
+//!   and slot-superseded items across both CSR facts and atomic DAG summary fragments,
 //! - Enforces the Biba `L0Staging` quarantine guard ([`BibaQuarantineMode`]),
-//! - Folds verified `AppendTail` knowledge into compacted `EpochWarm` DAG summaries and active CSR
-//!   facts strictly within `warm_budget <= tau_soft`,
+//! - Folds verified `AppendTail` slot winners into compacted `EpochWarm` DAG summaries and active
+//!   CSR facts strictly within `warm_budget <= tau_soft`,
 //! - Resets `AppendTail` to hold the incoming turn (deterministically truncating the incoming tail
-//!   slice on valid UTF-8 boundaries if a single oversized turn exceeds remaining `tau_hard`
-//!   headroom).
+//!   slice on valid UTF-8 boundaries in $O(\log K)$ bounded-prefix steps if a single oversized turn
+//!   exceeds remaining `tau_hard` headroom).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +39,10 @@ use crate::federated::epistemic_diff::TrustTier as EpistemicTrustTier;
 pub use crate::ingest::biba_manifest::TrustTier;
 use crate::repack::modal_packer::default_o200k_tokenizer;
 use crate::tokenizer::Tokenizer;
+
+/// Canonical `subject::attribute` slot identifier used for deterministic ordering and monotonic
+/// slot-winner deduplication across `EpochWarm` CSR facts and `WarmDagNode` atomic fragments.
+pub type SlotKey = String;
 
 /// Conversion trait unifying [`crate::ingest::biba_manifest::TrustTier`] (`L0Staging..=L3Axiom`)
 /// and [`crate::federated::epistemic_diff::TrustTier`] (`L0..=L3`) into the canonical 5-level
@@ -126,8 +131,8 @@ impl Default for EpochPackerConfig {
 }
 
 impl EpochPackerConfig {
-    /// Construct a validated watermark configuration with `warm_budget = tau_soft` and default
-    /// quarantine settings.
+    /// Construct a validated watermark configuration with explicit `(tau_soft, tau_hard, warm_budget)`
+    /// and default quarantine settings.
     pub fn new(tau_soft: usize, tau_hard: usize, warm_budget: usize) -> Self {
         Self {
             tau_soft,
@@ -190,6 +195,16 @@ impl EpochPackerConfig {
             });
         }
         Ok(())
+    }
+
+    #[inline]
+    fn effective_min_domains(&self) -> u32 {
+        self.min_corroboration_domains.max(1)
+    }
+
+    #[inline]
+    fn effective_max_dag_summary_chars(&self) -> usize {
+        self.max_dag_summary_chars.max(24)
     }
 }
 
@@ -372,6 +387,14 @@ pub struct WarmDagNode {
     pub summary_text: String,
     /// Sorted, deduplicated `FactId`s folded into this summary node.
     pub covered_fact_ids: Vec<FactId>,
+    /// Atomic per-fact summary fragments `(fact_id, slot_key, version_serial, trust_tier, fragment)`.
+    ///
+    /// Whenever any `FactId` is invalidated or superseded by a newer slot version, the node purges
+    /// the affected fragment(s) and deterministically regenerates `summary_text` strictly from
+    /// surviving active fragments. Legacy or external nodes lacking atomic fragments covering all
+    /// `covered_fact_ids` are dropped as undecomposable if any covered `FactId` is invalidated or
+    /// superseded.
+    pub fact_fragments: Vec<(FactId, SlotKey, u64, TrustTier, String)>,
     /// Deterministic retention priority in basis points (`10_000` = `1.0x`).
     pub priority_bp: u32,
     /// Effective Biba trust tier (`>= TrustTier::L1Corroborated` inside `EpochWarm`).
@@ -396,6 +419,7 @@ impl WarmDagNode {
             topic_key: topic_key.into(),
             summary_text: summary_text.into(),
             covered_fact_ids: Vec::new(),
+            fact_fragments: Vec::new(),
             priority_bp: 10_000,
             trust_tier: TrustTier::L2Verified,
         }
@@ -406,6 +430,24 @@ impl WarmDagNode {
         ids.sort_unstable();
         ids.dedup();
         self.covered_fact_ids = ids;
+        self
+    }
+
+    /// Attach atomic per-fact fragments `(fact_id, slot_key, version_serial, trust_tier, fragment)`
+    /// and synchronize `covered_fact_ids`.
+    pub fn with_fact_fragments(
+        mut self,
+        fragments: Vec<(FactId, SlotKey, u64, TrustTier, String)>,
+    ) -> Self {
+        let mut ids: Vec<FactId> = self
+            .covered_fact_ids
+            .into_iter()
+            .chain(fragments.iter().map(|f| f.0))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        self.covered_fact_ids = ids;
+        self.fact_fragments = fragments;
         self
     }
 
@@ -829,24 +871,28 @@ impl PrefixStableEpochPacker {
 
         let empty_invalidated = BTreeSet::new();
         let mut quarantined_items = Vec::new();
-        let (warm_str, warm_tokens, active_warm_dag, active_warm_csr) = materialize_epoch_warm(
-            0,
-            &frozen_str,
-            frozen_tokens,
-            initial_warm_dag,
-            initial_warm_csr,
-            &empty_invalidated,
-            &cfg,
-            QuarantineReason::UncorroboratedWarmSeed,
-            tokenizer,
-            &mut quarantined_items,
-        )?;
+        let (warm_str, warm_tokens, total_tokens, active_warm_dag, active_warm_csr) =
+            materialize_epoch_warm(
+                0,
+                &frozen_str,
+                frozen_tokens,
+                initial_warm_dag,
+                initial_warm_csr,
+                &empty_invalidated,
+                &cfg,
+                QuarantineReason::UncorroboratedWarmSeed,
+                tokenizer,
+                &mut quarantined_items,
+            )?;
         let warm_digest = fnv1a(warm_str.as_bytes());
 
-        let mut rendered_prompt = String::with_capacity(frozen_str.len() + warm_str.len());
+        let cap = frozen_str
+            .len()
+            .checked_add(warm_str.len())
+            .expect("prefix byte capacity overflow");
+        let mut rendered_prompt = String::with_capacity(cap);
         rendered_prompt.push_str(&frozen_str);
         rendered_prompt.push_str(&warm_str);
-        let total_tokens = count_tokens(&rendered_prompt, tokenizer);
 
         let cached_tokens = EpochTokenBreakdown {
             frozen_tokens,
@@ -897,11 +943,12 @@ impl PrefixStableEpochPacker {
     ///   to the end of `rendered_prompt`, guaranteeing `100.00%` byte-for-byte prefix preservation
     ///   of all previously emitted `Frozen`, `EpochWarm`, and prior `AppendTail` bytes.
     /// - **Epoch rollover (`prospective_tokens > tau_hard` with non-empty `AppendTail`)**:
-    ///   Transactionally increments `epoch -> epoch + 1`, filters invalidated/superseded items,
-    ///   enforces the Biba `L0Staging` quarantine policy, folds verified `AppendTail` items into
-    ///   compacted deterministic `EpochWarm` entries (`<= warm_budget <= tau_soft`), and places
-    ///   the new turn into the fresh `AppendTail` (deterministically truncating the incoming tail
-    ///   slice if a single oversized turn exceeds remaining `tau_hard` budget).
+    ///   Transactionally increments `epoch -> epoch + 1`, resolves all corroborated supersession
+    ///   links, filters invalidated and slot-superseded items, enforces the Biba `L0Staging`
+    ///   quarantine policy, folds verified `AppendTail` slot winners into compacted deterministic
+    ///   `EpochWarm` entries (`<= warm_budget <= tau_soft`), and places the new turn into the fresh
+    ///   `AppendTail` (deterministically truncating the incoming tail slice in $O(\log K)$ steps if
+    ///   a single oversized turn exceeds remaining `tau_hard` budget).
     pub fn advance_turn_with_tokenizer<T: Tokenizer + ?Sized>(
         &mut self,
         turn_input: TurnDeltaInput,
@@ -919,23 +966,41 @@ impl PrefixStableEpochPacker {
             self.rendered_prompt.as_bytes().to_vec()
         };
 
+        let prefix_byte_end = self
+            .frozen_str
+            .len()
+            .checked_add(self.warm_str.len())
+            .expect("prefix byte offset overflow");
+
         // Fast path: check if appending `raw_turn_frame` fits within `tau_hard` in the current epoch.
-        let mut prospective =
-            String::with_capacity(self.rendered_prompt.len() + raw_turn_frame.len());
+        let prospective_cap = self
+            .rendered_prompt
+            .len()
+            .checked_add(raw_turn_frame.len())
+            .expect("prospective prompt byte capacity overflow");
+        let mut prospective = String::with_capacity(prospective_cap);
         prospective.push_str(&self.rendered_prompt);
         prospective.push_str(&raw_turn_frame);
 
-        let current_tail_plus_new = &prospective[self.frozen_str.len() + self.warm_str.len()..];
+        let current_tail_plus_new = &prospective[prefix_byte_end..];
         let prospective_tail_tokens = count_tokens(current_tail_plus_new, tokenizer);
-        let prospective_full_tokens = count_tokens(&prospective, tokenizer);
-        let fits_current_epoch = prospective_full_tokens <= self.cfg.tau_hard
-            && self
-                .frozen_tokens
-                .saturating_add(self.warm_tokens)
-                .saturating_add(prospective_tail_tokens)
-                <= self.cfg.tau_hard;
+        let sum_fits_current = self
+            .frozen_tokens
+            .saturating_add(self.warm_tokens)
+            .saturating_add(prospective_tail_tokens)
+            <= self.cfg.tau_hard;
+        let prospective_full_tokens = if sum_fits_current {
+            let full = count_tokens(&prospective, tokenizer);
+            if full <= self.cfg.tau_hard {
+                Some(full)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        if fits_current_epoch {
+        if let Some(full_toks) = prospective_full_tokens {
             // Intra-epoch append-only path: 0 prior bytes modified!
             self.record_turn_side_effects(next_turn, &turn_input);
             self.rendered_prompt = prospective;
@@ -944,10 +1009,11 @@ impl PrefixStableEpochPacker {
                 frozen_tokens: self.frozen_tokens,
                 warm_tokens: self.warm_tokens,
                 tail_tokens: prospective_tail_tokens,
-                total_tokens: prospective_full_tokens,
+                total_tokens: full_toks,
             };
 
-            let reused = longest_common_byte_prefix(&prev_turn_bytes, self.rendered_prompt.as_bytes());
+            let reused =
+                longest_common_byte_prefix(&prev_turn_bytes, self.rendered_prompt.as_bytes());
             self.last_turn_bytes_len = prev_turn_bytes.len();
             self.last_kv_prefix_reused_bytes = reused;
             self.last_rollover_occurred = false;
@@ -962,19 +1028,12 @@ impl PrefixStableEpochPacker {
         //         epoch & warm prefix, and deterministically truncate this oversized turn's tail slice.
         if !self.tail_turns.is_empty() {
             let next_epoch = self.epoch.saturating_add(1);
-            let mut next_invalidated = self.invalidated_fact_ids.clone();
-            for &inv_id in &turn_input.invalidated_fact_ids {
-                next_invalidated.insert(inv_id);
-            }
-            for item in &turn_input.items {
-                if let Some(old_id) = item.supersedes_fact_id {
-                    if item.trust_tier >= TrustTier::L1Corroborated
-                        || self.fact_corroborations.contains_key(&item.fact_id)
-                    {
-                        next_invalidated.insert(old_id);
-                    }
-                }
-            }
+            let next_invalidated = resolve_rollover_invalidations(
+                &self.invalidated_fact_ids,
+                &self.tail_turns,
+                &turn_input,
+                &self.fact_corroborations,
+            );
 
             let mut staged_quarantine = Vec::new();
             let mut candidate_dag = self.active_warm_dag.clone();
@@ -995,22 +1054,31 @@ impl PrefixStableEpochPacker {
                 &mut staged_quarantine,
             )?;
 
-            let (new_warm_str, new_warm_tokens, compacted_dag, compacted_csr) =
-                materialize_epoch_warm(
-                    next_epoch,
-                    &self.frozen_str,
-                    self.frozen_tokens,
-                    &candidate_dag,
-                    &candidate_csr,
-                    &next_invalidated,
-                    &self.cfg,
-                    QuarantineReason::UncorroboratedRolloverPromotion,
-                    tokenizer,
-                    &mut staged_quarantine,
-                )?;
+            let (
+                new_warm_str,
+                new_warm_tokens,
+                new_prefix_tokens,
+                compacted_dag,
+                compacted_csr,
+            ) = materialize_epoch_warm(
+                next_epoch,
+                &self.frozen_str,
+                self.frozen_tokens,
+                &candidate_dag,
+                &candidate_csr,
+                &next_invalidated,
+                &self.cfg,
+                QuarantineReason::UncorroboratedRolloverPromotion,
+                tokenizer,
+                &mut staged_quarantine,
+            )?;
 
-            let mut new_prefix =
-                String::with_capacity(self.frozen_str.len() + new_warm_str.len());
+            let new_prefix_cap = self
+                .frozen_str
+                .len()
+                .checked_add(new_warm_str.len())
+                .expect("new prefix byte capacity overflow");
+            let mut new_prefix = String::with_capacity(new_prefix_cap);
             new_prefix.push_str(&self.frozen_str);
             new_prefix.push_str(&new_warm_str);
 
@@ -1018,9 +1086,11 @@ impl PrefixStableEpochPacker {
                 &new_prefix,
                 self.frozen_tokens,
                 new_warm_tokens,
+                Some(new_prefix_tokens),
                 next_turn,
                 &turn_input,
                 &raw_turn_frame,
+                false,
                 self.cfg.tau_hard,
                 tokenizer,
             );
@@ -1040,7 +1110,11 @@ impl PrefixStableEpochPacker {
 
             self.record_turn_side_effects(next_turn, &turn_input);
 
-            let mut full_rendered = String::with_capacity(new_prefix.len() + fitted_tail.len());
+            let full_cap = new_prefix
+                .len()
+                .checked_add(fitted_tail.len())
+                .expect("full rendered byte capacity overflow");
+            let mut full_rendered = String::with_capacity(full_cap);
             full_rendered.push_str(&new_prefix);
             full_rendered.push_str(&fitted_tail);
             self.rendered_prompt = full_rendered;
@@ -1066,19 +1140,25 @@ impl PrefixStableEpochPacker {
 
         // Single oversized turn arriving into an already-empty `AppendTail`: truncate incoming tail
         // deterministically without touching `Frozen` or `EpochWarm`.
-        let current_prefix = &self.rendered_prompt[..self.frozen_str.len() + self.warm_str.len()];
+        let current_prefix = &self.rendered_prompt[..prefix_byte_end];
         let (fitted_tail, tail_tokens, full_tokens, truncated) = fit_single_turn_to_budget(
             current_prefix,
             self.frozen_tokens,
             self.warm_tokens,
+            None,
             next_turn,
             &turn_input,
             &raw_turn_frame,
+            true, // `raw_turn_frame` was already tested against `current_prefix` above
             self.cfg.tau_hard,
             tokenizer,
         );
 
-        let mut next_rendered = String::with_capacity(current_prefix.len() + fitted_tail.len());
+        let next_cap = current_prefix
+            .len()
+            .checked_add(fitted_tail.len())
+            .expect("truncated prompt byte capacity overflow");
+        let mut next_rendered = String::with_capacity(next_cap);
         next_rendered.push_str(current_prefix);
         next_rendered.push_str(&fitted_tail);
 
@@ -1106,9 +1186,12 @@ impl PrefixStableEpochPacker {
             self.invalidated_fact_ids.insert(inv);
         }
         for item in &turn_input.items {
+            if self.invalidated_fact_ids.contains(&item.fact_id) {
+                continue;
+            }
             if let Some(old_id) = item.supersedes_fact_id {
-                if item.trust_tier >= TrustTier::L1Corroborated
-                    || self.fact_corroborations.contains_key(&item.fact_id)
+                if effective_fact_tier(item.trust_tier, self.fact_corroborations.get(&item.fact_id))
+                    >= TrustTier::L1Corroborated
                 {
                     self.invalidated_fact_ids.insert(old_id);
                 }
@@ -1127,7 +1210,8 @@ impl PrefixStableEpochPacker {
     /// `promoted_tier >= TrustTier::L1Corroborated` backed by `independent_domains` witnesses.
     ///
     /// Recorded in the sidecar ledger without modifying any already-emitted bytes in the current
-    /// epoch, enabling safe promotion into `EpochWarm` at the next rollover.
+    /// epoch, enabling safe promotion into `EpochWarm` and deterministic supersession of any
+    /// `supersedes_fact_id` target at the next rollover.
     pub fn corroborate_fact(
         &mut self,
         fact_id: FactId,
@@ -1135,23 +1219,49 @@ impl PrefixStableEpochPacker {
         independent_domains: u32,
     ) -> Result<(), EpochPackerError> {
         let tier = promoted_tier.into_epoch_trust_tier();
-        if tier <= TrustTier::L0Staging || independent_domains < self.cfg.min_corroboration_domains
-        {
+        let min_domains = self.cfg.effective_min_domains();
+        if tier <= TrustTier::L0Staging || independent_domains < min_domains {
             return Err(EpochPackerError::InvalidCorroborationUpgrade {
                 item_id: fact_id,
                 target_tier: tier,
                 domain_count: independent_domains,
-                min_required_domains: self.cfg.min_corroboration_domains,
+                min_required_domains: min_domains,
             });
         }
-        self.fact_corroborations.insert(
-            fact_id,
-            CorroborationRecord {
+
+        let record = match self.fact_corroborations.get(&fact_id).copied() {
+            Some(existing) => CorroborationRecord {
+                item_id: fact_id,
+                promoted_tier: existing.promoted_tier.max(tier),
+                independent_domains: existing.independent_domains.max(independent_domains),
+            },
+            None => CorroborationRecord {
                 item_id: fact_id,
                 promoted_tier: tier,
                 independent_domains,
             },
-        );
+        };
+        self.fact_corroborations.insert(fact_id, record);
+
+        // If `fact_id` is currently active in `tail_turns` and carries `supersedes_fact_id`,
+        // schedule the superseded target for rollover invalidation now that `fact_id` is
+        // corroborated (without mutating any already-emitted bytes in the active epoch).
+        if !self.invalidated_fact_ids.contains(&fact_id) {
+            let mut newly_superseded = Vec::new();
+            for rec in &self.tail_turns {
+                for item in &rec.items {
+                    if item.fact_id == fact_id {
+                        if let Some(old_id) = item.supersedes_fact_id {
+                            newly_superseded.push(old_id);
+                        }
+                    }
+                }
+            }
+            for old_id in newly_superseded {
+                self.invalidated_fact_ids.insert(old_id);
+            }
+        }
+
         Ok(())
     }
 
@@ -1164,23 +1274,28 @@ impl PrefixStableEpochPacker {
         independent_domains: u32,
     ) -> Result<(), EpochPackerError> {
         let tier = promoted_tier.into_epoch_trust_tier();
-        if tier <= TrustTier::L0Staging || independent_domains < self.cfg.min_corroboration_domains
-        {
+        let min_domains = self.cfg.effective_min_domains();
+        if tier <= TrustTier::L0Staging || independent_domains < min_domains {
             return Err(EpochPackerError::InvalidCorroborationUpgrade {
                 item_id: turn_number,
                 target_tier: tier,
                 domain_count: independent_domains,
-                min_required_domains: self.cfg.min_corroboration_domains,
+                min_required_domains: min_domains,
             });
         }
-        self.turn_corroborations.insert(
-            turn_number,
-            CorroborationRecord {
+        let record = match self.turn_corroborations.get(&turn_number).copied() {
+            Some(existing) => CorroborationRecord {
+                item_id: turn_number,
+                promoted_tier: existing.promoted_tier.max(tier),
+                independent_domains: existing.independent_domains.max(independent_domains),
+            },
+            None => CorroborationRecord {
                 item_id: turn_number,
                 promoted_tier: tier,
                 independent_domains,
             },
-        );
+        };
+        self.turn_corroborations.insert(turn_number, record);
         Ok(())
     }
 
@@ -1193,7 +1308,9 @@ impl PrefixStableEpochPacker {
     /// Build an [`EpochRenderSnapshot`] reflecting the current 3-tier state.
     pub fn current_snapshot(&self) -> EpochRenderSnapshot {
         let frozen_byte_end = self.frozen_str.len();
-        let warm_byte_end = frozen_byte_end + self.warm_str.len();
+        let warm_byte_end = frozen_byte_end
+            .checked_add(self.warm_str.len())
+            .expect("warm_byte_end overflow");
         let total_bytes = self.rendered_prompt.len();
         let prefix_reuse_bps = if self.last_turn_bytes_len == 0 {
             if self.turn_count == 0 {
@@ -1236,7 +1353,9 @@ impl PrefixStableEpochPacker {
     #[inline]
     pub fn verify_warm_integrity(&self) -> bool {
         let start = self.frozen_str.len();
-        let end = start + self.warm_str.len();
+        let Some(end) = start.checked_add(self.warm_str.len()) else {
+            return false;
+        };
         self.rendered_prompt.len() >= end
             && &self.rendered_prompt.as_bytes()[start..end] == self.warm_str.as_bytes()
             && fnv1a(&self.rendered_prompt.as_bytes()[start..end]) == self.warm_digest
@@ -1275,7 +1394,12 @@ impl PrefixStableEpochPacker {
     /// Current epoch's append-only `AppendTail` tier bytes (`warm_byte_end..total_bytes`).
     #[inline]
     pub fn tail_bytes(&self) -> &[u8] {
-        &self.rendered_prompt.as_bytes()[self.frozen_str.len() + self.warm_str.len()..]
+        let start = self
+            .frozen_str
+            .len()
+            .checked_add(self.warm_str.len())
+            .expect("tail_bytes start offset overflow");
+        &self.rendered_prompt.as_bytes()[start..]
     }
 
     /// Active materialized DAG summary nodes in `EpochWarm`.
@@ -1301,6 +1425,88 @@ impl PrefixStableEpochPacker {
     pub fn config(&self) -> &EpochPackerConfig {
         &self.cfg
     }
+}
+
+#[inline]
+fn effective_fact_tier(base: TrustTier, corr: Option<&CorroborationRecord>) -> TrustTier {
+    match corr {
+        Some(c) => base.max(c.promoted_tier),
+        None => base,
+    }
+}
+
+#[inline]
+fn effective_turn_tier(base: TrustTier, corr: Option<&CorroborationRecord>) -> TrustTier {
+    match corr {
+        Some(c) => base.max(c.promoted_tier),
+        None => base,
+    }
+}
+
+#[inline]
+fn normalize_slot_key(raw_slot: &str, fact_id: FactId) -> SlotKey {
+    if raw_slot.trim().is_empty() {
+        format!("fact::s{fact_id}")
+    } else {
+        sanitize_identifier_key(raw_slot, "fact")
+    }
+}
+
+#[inline]
+fn normalize_topic_key(raw_topic: &str, norm_slot: &str) -> String {
+    if raw_topic.trim().is_empty() {
+        norm_slot
+            .split("::")
+            .next()
+            .map(|p| sanitize_identifier_key(p, "facts"))
+            .unwrap_or_else(|| "facts".to_string())
+    } else {
+        sanitize_identifier_key(raw_topic, "facts")
+    }
+}
+
+/// Re-evaluate all `supersedes_fact_id` links across existing tail turns (in chronological order)
+/// and the incoming rollover turn using current effective Biba trust tiers.
+fn resolve_rollover_invalidations(
+    base_invalidated: &BTreeSet<FactId>,
+    tail_turns: &[RecordedTailTurn],
+    incoming_turn: &TurnDeltaInput,
+    fact_corroborations: &BTreeMap<FactId, CorroborationRecord>,
+) -> BTreeSet<FactId> {
+    let mut resolved = base_invalidated.clone();
+    for &inv_id in &incoming_turn.invalidated_fact_ids {
+        resolved.insert(inv_id);
+    }
+
+    for rec in tail_turns {
+        for item in &rec.items {
+            if resolved.contains(&item.fact_id) {
+                continue;
+            }
+            if let Some(old_id) = item.supersedes_fact_id {
+                if effective_fact_tier(item.trust_tier, fact_corroborations.get(&item.fact_id))
+                    >= TrustTier::L1Corroborated
+                {
+                    resolved.insert(old_id);
+                }
+            }
+        }
+    }
+
+    for item in &incoming_turn.items {
+        if resolved.contains(&item.fact_id) {
+            continue;
+        }
+        if let Some(old_id) = item.supersedes_fact_id {
+            if effective_fact_tier(item.trust_tier, fact_corroborations.get(&item.fact_id))
+                >= TrustTier::L1Corroborated
+            {
+                resolved.insert(old_id);
+            }
+        }
+    }
+
+    resolved
 }
 
 /// Canonicalize `FrozenEntry` items into a deterministic, volatile-stripped `[FROZEN v1]` block.
@@ -1552,6 +1758,70 @@ fn truncate_chars_deterministic(s: &str, max_chars: usize) -> String {
     format!("{}...", prefix.trim_end())
 }
 
+fn extract_turns_prefix(summary_text: &str) -> Option<&str> {
+    let first_tok = summary_text.split_whitespace().next()?;
+    let suffix = first_tok.strip_prefix("turns=")?;
+    if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        Some(first_tok)
+    } else {
+        None
+    }
+}
+
+fn regenerate_dag_summary_from_fragments(
+    level: u8,
+    source_epoch_start: u64,
+    source_epoch_end: u64,
+    prior_summary_text: &str,
+    fragments: &[(FactId, SlotKey, u64, TrustTier, String)],
+    max_summary_chars: usize,
+) -> String {
+    if fragments.is_empty() {
+        return String::new();
+    }
+    let joined: String = fragments
+        .iter()
+        .map(|(_, _, _, _, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let raw = if level == 0 {
+        if let Some(turns_hdr) = extract_turns_prefix(prior_summary_text) {
+            format!("{turns_hdr} {joined}")
+        } else {
+            joined
+        }
+    } else {
+        format!("[e{source_epoch_start}..{source_epoch_end}] {joined}")
+    };
+    truncate_chars_deterministic(&raw, max_summary_chars)
+}
+
+#[derive(Clone)]
+struct ValidatedTailFact {
+    fact_id: FactId,
+    slot_key: SlotKey,
+    version_serial: u64,
+    topic_key: String,
+    statement: String,
+    priority_bp: u32,
+    trust_tier: TrustTier,
+}
+
+#[inline]
+fn slot_candidate_rank(
+    version_serial: u64,
+    trust_tier: TrustTier,
+    priority_bp: u32,
+    fact_id: FactId,
+) -> (u64, u8, u32, FactId) {
+    (
+        version_serial.max(1),
+        trust_tier.as_u8(),
+        priority_bp,
+        fact_id,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fold_tail_into_warm_candidates(
     completed_epoch: u64,
@@ -1566,19 +1836,18 @@ fn fold_tail_into_warm_candidates(
     csr_out: &mut Vec<WarmCsrFact>,
     quarantined_out: &mut Vec<QuarantinedItemRecord>,
 ) -> Result<(), EpochPackerError> {
-    // Group verified tail snippets by topic_key to produce deterministic level-0 DAG nodes.
-    // Key: canonical topic_key -> (min_trust, max_priority_bp, fact_ids, snippets)
-    type TopicAccum = (TrustTier, u32, BTreeSet<FactId>, Vec<String>);
-    let mut topic_groups: BTreeMap<String, TopicAccum> = BTreeMap::new();
-
+    let max_summary_chars = cfg.effective_max_dag_summary_chars();
     let first_turn = tail_turns.first().map(|t| t.turn).unwrap_or(0);
     let last_turn = tail_turns.last().map(|t| t.turn).unwrap_or(0);
 
+    let mut dialogue_min_tier: Option<TrustTier> = None;
+    let mut dialogue_snippets: Vec<String> = Vec::new();
+    let mut staged_tail_facts: Vec<ValidatedTailFact> = Vec::new();
+
+    // Pass 1: Enforce Biba quarantine across all tail dialogue turns and active tail facts.
     for rec in tail_turns {
-        let eff_turn_tier = turn_corroborations
-            .get(&rec.turn)
-            .map(|c| c.promoted_tier)
-            .unwrap_or(rec.turn_trust_tier);
+        let eff_turn_tier =
+            effective_turn_tier(rec.turn_trust_tier, turn_corroborations.get(&rec.turn));
 
         let clean_delta = collapse_inline_whitespace(&rec.prompt_delta);
         if !clean_delta.is_empty() {
@@ -1606,16 +1875,16 @@ fn fold_tail_into_warm_candidates(
                     }
                 }
             } else {
-                let entry = topic_groups
-                    .entry("dialogue".to_string())
-                    .or_insert_with(|| (eff_turn_tier, 9_500, BTreeSet::new(), Vec::new()));
-                if eff_turn_tier < entry.0 {
-                    entry.0 = eff_turn_tier;
-                }
+                dialogue_min_tier = Some(match dialogue_min_tier {
+                    Some(cur) => cur.min(eff_turn_tier),
+                    None => eff_turn_tier,
+                });
                 let role_tag = sanitize_identifier_key(&rec.role, "turn");
-                entry
-                    .3
-                    .push(format!("t{}({role_tag}):{}", rec.turn, truncate_chars_deterministic(&clean_delta, 64)));
+                dialogue_snippets.push(format!(
+                    "t{}({role_tag}):{}",
+                    rec.turn,
+                    truncate_chars_deterministic(&clean_delta, 64)
+                ));
             }
         }
 
@@ -1623,10 +1892,8 @@ fn fold_tail_into_warm_candidates(
             if invalidated_ids.contains(&item.fact_id) {
                 continue;
             }
-            let eff_tier = fact_corroborations
-                .get(&item.fact_id)
-                .map(|c| c.promoted_tier)
-                .unwrap_or(item.trust_tier);
+            let eff_tier =
+                effective_fact_tier(item.trust_tier, fact_corroborations.get(&item.fact_id));
 
             if eff_tier <= TrustTier::L0Staging {
                 match cfg.biba_mode {
@@ -1653,55 +1920,223 @@ fn fold_tail_into_warm_candidates(
                 }
             }
 
-            let slot = if item.slot_key.trim().is_empty() {
-                format!("fact::s{}", item.fact_id)
-            } else {
-                sanitize_identifier_key(&item.slot_key, "fact")
-            };
             let clean_stmt = collapse_inline_whitespace(&item.text);
-            csr_out.push(WarmCsrFact {
-                fact_id: item.fact_id,
-                slot_key: slot.clone(),
-                version_serial: item.version_serial.max(1),
-                statement: clean_stmt.clone(),
-                priority_bp: item.priority_bp,
-                valid_from_epoch: completed_epoch,
-                valid_to_epoch: None,
-                trust_tier: eff_tier,
-                is_invalidated: false,
-            });
-
-            let topic = if item.topic_key.trim().is_empty() {
-                slot.split("::")
-                    .next()
-                    .map(|p| sanitize_identifier_key(p, "facts"))
-                    .unwrap_or_else(|| "facts".to_string())
-            } else {
-                sanitize_identifier_key(&item.topic_key, "facts")
-            };
-            let group = topic_groups
-                .entry(topic)
-                .or_insert_with(|| (eff_tier, item.priority_bp, BTreeSet::new(), Vec::new()));
-            if eff_tier < group.0 {
-                group.0 = eff_tier;
+            if clean_stmt.is_empty() {
+                continue;
             }
-            group.1 = group.1.max(item.priority_bp);
-            group.2.insert(item.fact_id);
-            group.3.push(format!(
-                "#s{}:{}",
-                item.fact_id,
-                truncate_chars_deterministic(&clean_stmt, 48)
-            ));
+            let slot_key = normalize_slot_key(&item.slot_key, item.fact_id);
+            let topic_key = normalize_topic_key(&item.topic_key, &slot_key);
+            staged_tail_facts.push(ValidatedTailFact {
+                fact_id: item.fact_id,
+                slot_key,
+                version_serial: item.version_serial.max(1),
+                topic_key,
+                statement: clean_stmt,
+                priority_bp: item.priority_bp,
+                trust_tier: eff_tier,
+            });
         }
     }
 
-    for (topic, (tier, prio_bp, fact_set, snippets)) in topic_groups {
-        if snippets.is_empty() && fact_set.is_empty() {
+    // Pass 2: Perform global slot-winner deduplication across ALL active EpochWarm CSR facts,
+    // active EpochWarm DAG fragments, AND verified tail facts BEFORE building topic summaries so
+    // superseded slot values never enter either `[CSR]` or `[DAG]` summaries.
+    type SlotRankKey = (u64, u8, u32, FactId);
+    let mut best_by_slot: BTreeMap<SlotKey, (SlotRankKey, FactId)> = BTreeMap::new();
+
+    for fact in csr_out.iter() {
+        if fact.is_invalidated
+            || invalidated_ids.contains(&fact.fact_id)
+            || fact.trust_tier <= TrustTier::L0Staging
+        {
             continue;
         }
-        let joined = snippets.join("; ");
+        if fact.valid_from_epoch > next_epoch
+            || fact.valid_to_epoch.is_some_and(|max_ep| next_epoch > max_ep)
+        {
+            continue;
+        }
+        if collapse_inline_whitespace(&fact.statement).is_empty() {
+            continue;
+        }
+        let slot = normalize_slot_key(&fact.slot_key, fact.fact_id);
+        let rank = slot_candidate_rank(
+            fact.version_serial,
+            fact.trust_tier,
+            fact.priority_bp,
+            fact.fact_id,
+        );
+        match best_by_slot.get(&slot) {
+            Some(&(cur_rank, _)) if cur_rank >= rank => {}
+            _ => {
+                best_by_slot.insert(slot, (rank, fact.fact_id));
+            }
+        }
+    }
+
+    for node in dag_out.iter() {
+        if node.trust_tier <= TrustTier::L0Staging {
+            continue;
+        }
+        for (frag_id, frag_slot, frag_ver, frag_tier, frag_text) in &node.fact_fragments {
+            if invalidated_ids.contains(frag_id) || *frag_tier <= TrustTier::L0Staging {
+                continue;
+            }
+            if collapse_inline_whitespace(frag_text).is_empty() {
+                continue;
+            }
+            let slot = normalize_slot_key(frag_slot, *frag_id);
+            let rank = slot_candidate_rank(*frag_ver, *frag_tier, 0, *frag_id);
+            match best_by_slot.get(&slot) {
+                Some(&(_, cur_id)) if cur_id == *frag_id => {}
+                Some(&(cur_rank, _)) if cur_rank >= rank => {}
+                _ => {
+                    best_by_slot.insert(slot, (rank, *frag_id));
+                }
+            }
+        }
+    }
+
+    for tf in &staged_tail_facts {
+        let rank =
+            slot_candidate_rank(tf.version_serial, tf.trust_tier, tf.priority_bp, tf.fact_id);
+        match best_by_slot.get(&tf.slot_key) {
+            Some(&(cur_rank, _)) if cur_rank >= rank => {}
+            _ => {
+                best_by_slot.insert(tf.slot_key.clone(), (rank, tf.fact_id));
+            }
+        }
+    }
+
+    // Deduplicate winning tail facts by `fact_id` (if a caller repeated the same winning `fact_id`
+    // across turns, keep its highest-ranked entry at its first deterministic position).
+    let mut best_tail_by_id: BTreeMap<FactId, ValidatedTailFact> = BTreeMap::new();
+    let mut winning_tail_order: Vec<FactId> = Vec::new();
+    for tf in staged_tail_facts {
+        let is_slot_winner = best_by_slot
+            .get(&tf.slot_key)
+            .is_some_and(|&(_, win_id)| win_id == tf.fact_id);
+        if !is_slot_winner {
+            continue;
+        }
+        let rank =
+            slot_candidate_rank(tf.version_serial, tf.trust_tier, tf.priority_bp, tf.fact_id);
+        match best_tail_by_id.get(&tf.fact_id) {
+            None => {
+                winning_tail_order.push(tf.fact_id);
+                best_tail_by_id.insert(tf.fact_id, tf);
+            }
+            Some(prev) => {
+                let prev_rank = slot_candidate_rank(
+                    prev.version_serial,
+                    prev.trust_tier,
+                    prev.priority_bp,
+                    prev.fact_id,
+                );
+                if rank >= prev_rank {
+                    best_tail_by_id.insert(tf.fact_id, tf);
+                }
+            }
+        }
+    }
+
+    // Emit pure conversational dialogue summary node (if any verified prompt_delta turns exist).
+    if !dialogue_snippets.is_empty() {
+        let tier = dialogue_min_tier.unwrap_or(TrustTier::L2Verified);
+        let joined = dialogue_snippets.join("; ");
         let summary_raw = format!("turns={first_turn}..{last_turn} {joined}");
-        let summary_text = truncate_chars_deterministic(&summary_raw, cfg.max_dag_summary_chars);
+        let summary_text = truncate_chars_deterministic(&summary_raw, max_summary_chars);
+        if !summary_text.is_empty() {
+            let node_hash = fnv1a(
+                format!(
+                    "dag:{completed_epoch}:dialogue:{}:{summary_text}",
+                    *next_dag_seq
+                )
+                .as_bytes(),
+            );
+            *next_dag_seq = next_dag_seq.saturating_add(1);
+            dag_out.push(WarmDagNode {
+                node_id: node_hash,
+                level: 0,
+                source_epoch_start: completed_epoch,
+                source_epoch_end: completed_epoch,
+                topic_key: "dialogue".to_string(),
+                summary_text,
+                covered_fact_ids: Vec::new(),
+                fact_fragments: Vec::new(),
+                priority_bp: 9_500,
+                trust_tier: tier,
+            });
+        }
+    }
+
+    // Group winning tail facts by topic into pure atomic fact-fragment DAG nodes + CSR candidates.
+    type FactTopicAccum = (
+        TrustTier,
+        u32,
+        BTreeSet<FactId>,
+        Vec<(FactId, SlotKey, u64, TrustTier, String)>,
+    );
+    let mut fact_topic_groups: BTreeMap<String, FactTopicAccum> = BTreeMap::new();
+
+    for fid in winning_tail_order {
+        let Some(tf) = best_tail_by_id.remove(&fid) else {
+            continue;
+        };
+
+        csr_out.push(WarmCsrFact {
+            fact_id: tf.fact_id,
+            slot_key: tf.slot_key.clone(),
+            version_serial: tf.version_serial,
+            statement: tf.statement.clone(),
+            priority_bp: tf.priority_bp,
+            valid_from_epoch: completed_epoch,
+            valid_to_epoch: None,
+            trust_tier: tf.trust_tier,
+            is_invalidated: false,
+        });
+
+        let fragment_str = format!(
+            "#s{}:{}",
+            tf.fact_id,
+            truncate_chars_deterministic(&tf.statement, 48)
+        );
+        let group = fact_topic_groups.entry(tf.topic_key).or_insert_with(|| {
+            (
+                tf.trust_tier,
+                tf.priority_bp,
+                BTreeSet::new(),
+                Vec::new(),
+            )
+        });
+        if tf.trust_tier < group.0 {
+            group.0 = tf.trust_tier;
+        }
+        group.1 = group.1.max(tf.priority_bp);
+        group.2.insert(tf.fact_id);
+        group.3.push((
+            tf.fact_id,
+            tf.slot_key,
+            tf.version_serial,
+            tf.trust_tier,
+            fragment_str,
+        ));
+    }
+
+    for (topic, (tier, prio_bp, fact_set, fragments)) in fact_topic_groups {
+        if fragments.is_empty() {
+            continue;
+        }
+        let joined: String = fragments
+            .iter()
+            .map(|(_, _, _, _, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let summary_raw = format!("turns={first_turn}..{last_turn} {joined}");
+        let summary_text = truncate_chars_deterministic(&summary_raw, max_summary_chars);
+        if summary_text.is_empty() {
+            continue;
+        }
         let node_hash = fnv1a(
             format!(
                 "dag:{completed_epoch}:{topic}:{}:{summary_text}",
@@ -1718,6 +2153,7 @@ fn fold_tail_into_warm_candidates(
             topic_key: topic,
             summary_text,
             covered_fact_ids: fact_set.into_iter().collect(),
+            fact_fragments: fragments,
             priority_bp: prio_bp,
             trust_tier: tier,
         });
@@ -1725,6 +2161,8 @@ fn fold_tail_into_warm_candidates(
 
     Ok(())
 }
+
+type MaterializedEpochWarm = (String, usize, usize, Vec<WarmDagNode>, Vec<WarmCsrFact>);
 
 #[allow(clippy::too_many_arguments)]
 fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
@@ -1738,9 +2176,12 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
     quarantine_reason: QuarantineReason,
     tokenizer: &T,
     quarantined_out: &mut Vec<QuarantinedItemRecord>,
-) -> Result<(String, usize, Vec<WarmDagNode>, Vec<WarmCsrFact>), EpochPackerError> {
-    // 1. Biba quarantine check & ActiveEpochFilter on DAG summary nodes.
-    let mut clean_dag: Vec<WarmDagNode> = Vec::with_capacity(raw_dag.len());
+) -> Result<MaterializedEpochWarm, EpochPackerError> {
+    let max_summary_chars = cfg.effective_max_dag_summary_chars();
+    let mut inactive_ids: BTreeSet<FactId> = invalidated_ids.clone();
+
+    // 1. Biba quarantine check on incoming DAG summary nodes (and any atomic fragments).
+    let mut biba_ok_dag: Vec<&WarmDagNode> = Vec::with_capacity(raw_dag.len());
     for node in raw_dag {
         if node.trust_tier <= TrustTier::L0Staging {
             match cfg.biba_mode {
@@ -1766,46 +2207,51 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                 }
             }
         }
-        let had_facts = !node.covered_fact_ids.is_empty();
-        let mut surviving_facts: Vec<FactId> = node
-            .covered_fact_ids
-            .iter()
-            .copied()
-            .filter(|id| !invalidated_ids.contains(id))
-            .collect();
-        surviving_facts.sort_unstable();
-        surviving_facts.dedup();
-        if had_facts && surviving_facts.is_empty() {
-            // All underlying facts summarized by this node were invalidated.
-            continue;
+        for (frag_id, _, _, frag_tier, frag_text) in &node.fact_fragments {
+            if inactive_ids.contains(frag_id) {
+                continue;
+            }
+            if *frag_tier <= TrustTier::L0Staging {
+                match cfg.biba_mode {
+                    BibaQuarantineMode::StrictFailClosed => {
+                        return Err(EpochPackerError::BibaWarmPromotionBlocked {
+                            item_id: *frag_id,
+                            tier: *frag_tier,
+                            reason: format!(
+                                "DAG fragment #s{} has unverified tier {:?}",
+                                frag_id, frag_tier
+                            ),
+                        });
+                    }
+                    BibaQuarantineMode::QuarantineAndEvict => {
+                        quarantined_out.push(QuarantinedItemRecord {
+                            item_id: *frag_id,
+                            attempted_epoch: epoch,
+                            tier: *frag_tier,
+                            reason: quarantine_reason,
+                            preview: truncate_chars_deterministic(frag_text, 64),
+                        });
+                        inactive_ids.insert(*frag_id);
+                    }
+                }
+            }
         }
-        let clean_summary =
-            truncate_chars_deterministic(&node.summary_text, cfg.max_dag_summary_chars);
-        if clean_summary.is_empty() {
-            continue;
-        }
-        clean_dag.push(WarmDagNode {
-            node_id: node.node_id,
-            level: node.level,
-            source_epoch_start: node.source_epoch_start,
-            source_epoch_end: node.source_epoch_end.max(node.source_epoch_start),
-            topic_key: sanitize_identifier_key(&node.topic_key, "general"),
-            summary_text: clean_summary,
-            covered_fact_ids: surviving_facts,
-            priority_bp: node.priority_bp,
-            trust_tier: node.trust_tier,
-        });
+        biba_ok_dag.push(node);
     }
 
     // 2. Biba quarantine check, ActiveEpochFilter, and canonical slot deduplication on CSR facts.
-    let mut slot_winners: BTreeMap<String, WarmCsrFact> = BTreeMap::new();
+    //    Any invalidated, out-of-window, quarantined, or slot-losing CSR `FactId` is added to
+    //    `inactive_ids` so existing `WarmDagNode` summaries never retain superseded/retracted prose.
+    let mut slot_winners: BTreeMap<SlotKey, WarmCsrFact> = BTreeMap::new();
     for fact in raw_csr {
-        if fact.is_invalidated || invalidated_ids.contains(&fact.fact_id) {
+        if fact.is_invalidated || inactive_ids.contains(&fact.fact_id) {
+            inactive_ids.insert(fact.fact_id);
             continue;
         }
         if fact.valid_from_epoch > epoch
             || fact.valid_to_epoch.is_some_and(|max_ep| epoch > max_ep)
         {
+            inactive_ids.insert(fact.fact_id);
             continue;
         }
         if fact.trust_tier <= TrustTier::L0Staging {
@@ -1828,17 +2274,15 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                         reason: quarantine_reason,
                         preview: truncate_chars_deterministic(&fact.statement, 64),
                     });
+                    inactive_ids.insert(fact.fact_id);
                     continue;
                 }
             }
         }
-        let norm_slot = if fact.slot_key.trim().is_empty() {
-            format!("fact::s{}", fact.fact_id)
-        } else {
-            sanitize_identifier_key(&fact.slot_key, "fact")
-        };
+        let norm_slot = normalize_slot_key(&fact.slot_key, fact.fact_id);
         let clean_stmt = collapse_inline_whitespace(&fact.statement);
         if clean_stmt.is_empty() {
+            inactive_ids.insert(fact.fact_id);
             continue;
         }
         let normalized_fact = WarmCsrFact {
@@ -1853,55 +2297,257 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             is_invalidated: false,
         };
 
-        let replace = match slot_winners.get(&norm_slot) {
-            None => true,
+        let new_rank = slot_candidate_rank(
+            normalized_fact.version_serial,
+            normalized_fact.trust_tier,
+            normalized_fact.priority_bp,
+            normalized_fact.fact_id,
+        );
+        match slot_winners.get(&norm_slot) {
+            None => {
+                slot_winners.insert(norm_slot, normalized_fact);
+            }
             Some(existing) => {
-                (
-                    normalized_fact.version_serial,
-                    normalized_fact.trust_tier.as_u8(),
-                    normalized_fact.priority_bp,
-                    normalized_fact.fact_id,
-                ) > (
+                let existing_rank = slot_candidate_rank(
                     existing.version_serial,
-                    existing.trust_tier.as_u8(),
+                    existing.trust_tier,
                     existing.priority_bp,
                     existing.fact_id,
-                )
+                );
+                if new_rank > existing_rank {
+                    if existing.fact_id != normalized_fact.fact_id {
+                        inactive_ids.insert(existing.fact_id);
+                    }
+                    slot_winners.insert(norm_slot, normalized_fact);
+                } else if normalized_fact.fact_id != existing.fact_id {
+                    inactive_ids.insert(normalized_fact.fact_id);
+                }
             }
-        };
-        if replace {
-            slot_winners.insert(norm_slot, normalized_fact);
         }
     }
-    let mut clean_csr: Vec<WarmCsrFact> = slot_winners.into_values().collect();
+
+    // Reconcile slot winners across active DAG fragments too (e.g. when an older CSR fact was
+    // budget-evicted in an earlier epoch and a newer version arrives in a later epoch).
+    type SlotRankKey = (u64, u8, u32, FactId);
+    let mut global_slot_winners: BTreeMap<SlotKey, (SlotRankKey, FactId)> = slot_winners
+        .iter()
+        .map(|(slot, f)| {
+            (
+                slot.clone(),
+                (
+                    slot_candidate_rank(f.version_serial, f.trust_tier, f.priority_bp, f.fact_id),
+                    f.fact_id,
+                ),
+            )
+        })
+        .collect();
+
+    for node in &biba_ok_dag {
+        for (frag_id, frag_slot, frag_ver, frag_tier, frag_text) in &node.fact_fragments {
+            if inactive_ids.contains(frag_id) || collapse_inline_whitespace(frag_text).is_empty() {
+                continue;
+            }
+            let norm_slot = normalize_slot_key(frag_slot, *frag_id);
+            let frag_rank = slot_candidate_rank(*frag_ver, *frag_tier, 0, *frag_id);
+            match global_slot_winners.get(&norm_slot).copied() {
+                None => {
+                    global_slot_winners.insert(norm_slot, (frag_rank, *frag_id));
+                }
+                Some((_, win_id)) if win_id == *frag_id => {}
+                Some((win_rank, win_id)) => {
+                    if frag_rank > win_rank {
+                        inactive_ids.insert(win_id);
+                        slot_winners.remove(&norm_slot);
+                        global_slot_winners.insert(norm_slot, (frag_rank, *frag_id));
+                    } else {
+                        inactive_ids.insert(*frag_id);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Filter and deterministically regenerate DAG summary nodes from surviving atomic fragments
+    //    (or drop undecomposable legacy nodes containing any invalidated/superseded `FactId`).
+    let mut clean_dag: Vec<WarmDagNode> = Vec::with_capacity(biba_ok_dag.len());
+    for node in biba_ok_dag {
+        let mut all_covered: BTreeSet<FactId> = node.covered_fact_ids.iter().copied().collect();
+        for (fid, _, _, _, _) in &node.fact_fragments {
+            all_covered.insert(*fid);
+        }
+
+        let norm_end_ep = node.source_epoch_end.max(node.source_epoch_start);
+        let norm_topic = sanitize_identifier_key(&node.topic_key, "general");
+
+        if all_covered.is_empty() {
+            let clean_summary =
+                truncate_chars_deterministic(&node.summary_text, max_summary_chars);
+            if clean_summary.is_empty() {
+                continue;
+            }
+            clean_dag.push(WarmDagNode {
+                node_id: node.node_id,
+                level: node.level,
+                source_epoch_start: node.source_epoch_start,
+                source_epoch_end: norm_end_ep,
+                topic_key: norm_topic,
+                summary_text: clean_summary,
+                covered_fact_ids: Vec::new(),
+                fact_fragments: Vec::new(),
+                priority_bp: node.priority_bp,
+                trust_tier: node.trust_tier,
+            });
+            continue;
+        }
+
+        let frag_id_set: BTreeSet<FactId> = node.fact_fragments.iter().map(|f| f.0).collect();
+        let is_fully_decomposable =
+            !node.fact_fragments.is_empty() && all_covered.iter().all(|id| frag_id_set.contains(id));
+
+        if !is_fully_decomposable {
+            // Legacy/external undecomposable summary node: if ANY covered fact was invalidated or
+            // superseded, drop the entire node rather than leaking retracted/stale prose.
+            if all_covered.iter().any(|id| inactive_ids.contains(id)) {
+                continue;
+            }
+            let clean_summary =
+                truncate_chars_deterministic(&node.summary_text, max_summary_chars);
+            if clean_summary.is_empty() {
+                continue;
+            }
+            clean_dag.push(WarmDagNode {
+                node_id: node.node_id,
+                level: node.level,
+                source_epoch_start: node.source_epoch_start,
+                source_epoch_end: norm_end_ep,
+                topic_key: norm_topic,
+                summary_text: clean_summary,
+                covered_fact_ids: all_covered.into_iter().collect(),
+                fact_fragments: Vec::new(),
+                priority_bp: node.priority_bp,
+                trust_tier: node.trust_tier,
+            });
+            continue;
+        }
+
+        let mut seen_frag_ids: BTreeSet<FactId> = BTreeSet::new();
+        let mut surviving_fragments: Vec<(FactId, SlotKey, u64, TrustTier, String)> =
+            Vec::with_capacity(node.fact_fragments.len());
+        for (frag_id, frag_slot, frag_ver, frag_tier, frag_text) in &node.fact_fragments {
+            if inactive_ids.contains(frag_id) {
+                continue;
+            }
+            let norm_slot = normalize_slot_key(frag_slot, *frag_id);
+            if !global_slot_winners
+                .get(&norm_slot)
+                .is_some_and(|&(_, win_id)| win_id == *frag_id)
+            {
+                continue;
+            }
+            let clean_frag = collapse_inline_whitespace(frag_text);
+            if clean_frag.is_empty() || !seen_frag_ids.insert(*frag_id) {
+                continue;
+            }
+            surviving_fragments.push((
+                *frag_id,
+                norm_slot,
+                (*frag_ver).max(1),
+                *frag_tier,
+                clean_frag,
+            ));
+        }
+
+        if surviving_fragments.is_empty() {
+            continue;
+        }
+
+        let surviving_fact_ids: Vec<FactId> = seen_frag_ids.into_iter().collect();
+        let fragments_changed = surviving_fragments.len() != node.fact_fragments.len()
+            || surviving_fact_ids.len() != all_covered.len()
+            || node.summary_text.trim().is_empty();
+
+        let (clean_summary, eff_tier) = if fragments_changed {
+            let regenerated = regenerate_dag_summary_from_fragments(
+                node.level,
+                node.source_epoch_start,
+                norm_end_ep,
+                &node.summary_text,
+                &surviving_fragments,
+                max_summary_chars,
+            );
+            let min_frag_tier = surviving_fragments
+                .iter()
+                .map(|f| f.3)
+                .min()
+                .unwrap_or(node.trust_tier);
+            (regenerated, min_frag_tier)
+        } else {
+            (
+                truncate_chars_deterministic(&node.summary_text, max_summary_chars),
+                node.trust_tier,
+            )
+        };
+
+        if clean_summary.is_empty() {
+            continue;
+        }
+
+        clean_dag.push(WarmDagNode {
+            node_id: node.node_id,
+            level: node.level,
+            source_epoch_start: node.source_epoch_start,
+            source_epoch_end: norm_end_ep,
+            topic_key: norm_topic,
+            summary_text: clean_summary,
+            covered_fact_ids: surviving_fact_ids,
+            fact_fragments: surviving_fragments,
+            priority_bp: node.priority_bp,
+            trust_tier: eff_tier,
+        });
+    }
+
+    let mut clean_csr: Vec<WarmCsrFact> = slot_winners
+        .into_values()
+        .filter(|f| !inactive_ids.contains(&f.fact_id))
+        .collect();
 
     canonical_sort_warm(&mut clean_dag, &mut clean_csr);
 
     // Check if even an empty `[WARM e={epoch}]\n[/WARM]\n` envelope fits.
     let empty_envelope = render_warm_section(epoch, &[], &[]);
-    let Some(empty_warm_tokens) =
+    let Some((empty_warm_tokens, empty_combined_tokens)) =
         warm_section_fits(frozen_str, frozen_tokens, &empty_envelope, cfg, tokenizer)
     else {
-        return Ok((String::new(), 0, Vec::new(), Vec::new()));
+        return Ok((String::new(), 0, frozen_tokens, Vec::new(), Vec::new()));
     };
+
+    if clean_dag.is_empty() && clean_csr.is_empty() {
+        return Ok((
+            empty_envelope,
+            empty_warm_tokens,
+            empty_combined_tokens,
+            clean_dag,
+            clean_csr,
+        ));
+    }
 
     // Fast path: full DAG + CSR set fits inside `warm_budget` and `Frozen + EpochWarm <= tau_soft`.
     let full_rendered = render_warm_section(epoch, &clean_dag, &clean_csr);
-    if let Some(toks) =
+    if let Some((toks, combined_toks)) =
         warm_section_fits(frozen_str, frozen_tokens, &full_rendered, cfg, tokenizer)
     {
-        return Ok((full_rendered, toks, clean_dag, clean_csr));
+        return Ok((full_rendered, toks, combined_toks, clean_dag, clean_csr));
     }
 
     // Compaction Pass 1: Hierarchically merge older DAG summary nodes into `level + 1` rollups.
     while clean_dag.len() >= 2 {
-        merge_oldest_dag_pair(&mut clean_dag, cfg.max_dag_summary_chars);
+        merge_oldest_dag_pair(&mut clean_dag, max_summary_chars);
         canonical_sort_warm(&mut clean_dag, &mut clean_csr);
         let candidate = render_warm_section(epoch, &clean_dag, &clean_csr);
-        if let Some(toks) =
+        if let Some((toks, combined_toks)) =
             warm_section_fits(frozen_str, frozen_tokens, &candidate, cfg, tokenizer)
         {
-            return Ok((candidate, toks, clean_dag, clean_csr));
+            return Ok((candidate, toks, combined_toks, clean_dag, clean_csr));
         }
     }
 
@@ -1960,6 +2606,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
     let mut accepted_csr: Vec<WarmCsrFact> = Vec::new();
     let mut best_rendered = empty_envelope;
     let mut best_tokens = empty_warm_tokens;
+    let mut best_combined_tokens = empty_combined_tokens;
 
     for cand in ranked {
         match cand {
@@ -1969,13 +2616,14 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                 let mut trial_csr = accepted_csr.clone();
                 canonical_sort_warm(&mut trial_dag, &mut trial_csr);
                 let trial_str = render_warm_section(epoch, &trial_dag, &trial_csr);
-                if let Some(toks) =
+                if let Some((toks, combined_toks)) =
                     warm_section_fits(frozen_str, frozen_tokens, &trial_str, cfg, tokenizer)
                 {
                     accepted_dag = trial_dag;
                     accepted_csr = trial_csr;
                     best_rendered = trial_str;
                     best_tokens = toks;
+                    best_combined_tokens = combined_toks;
                 } else if accepted_dag.is_empty() {
                     // Try tighter summary character caps so epoch lineage still fits tight budgets.
                     for cap in [96usize, 48, 24] {
@@ -1986,7 +2634,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                         let mut compact_csr = accepted_csr.clone();
                         canonical_sort_warm(&mut compact_dag, &mut compact_csr);
                         let compact_str = render_warm_section(epoch, &compact_dag, &compact_csr);
-                        if let Some(toks) = warm_section_fits(
+                        if let Some((toks, combined_toks)) = warm_section_fits(
                             frozen_str,
                             frozen_tokens,
                             &compact_str,
@@ -1997,6 +2645,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                             accepted_csr = compact_csr;
                             best_rendered = compact_str;
                             best_tokens = toks;
+                            best_combined_tokens = combined_toks;
                             break;
                         }
                     }
@@ -2008,19 +2657,26 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                 trial_csr.push(fact);
                 canonical_sort_warm(&mut trial_dag, &mut trial_csr);
                 let trial_str = render_warm_section(epoch, &trial_dag, &trial_csr);
-                if let Some(toks) =
+                if let Some((toks, combined_toks)) =
                     warm_section_fits(frozen_str, frozen_tokens, &trial_str, cfg, tokenizer)
                 {
                     accepted_dag = trial_dag;
                     accepted_csr = trial_csr;
                     best_rendered = trial_str;
                     best_tokens = toks;
+                    best_combined_tokens = combined_toks;
                 }
             }
         }
     }
 
-    Ok((best_rendered, best_tokens, accepted_dag, accepted_csr))
+    Ok((
+        best_rendered,
+        best_tokens,
+        best_combined_tokens,
+        accepted_dag,
+        accepted_csr,
+    ))
 }
 
 fn canonical_sort_warm(dag: &mut [WarmDagNode], csr: &mut [WarmCsrFact]) {
@@ -2043,23 +2699,56 @@ fn canonical_sort_warm(dag: &mut [WarmDagNode], csr: &mut [WarmCsrFact]) {
     csr.sort_by(|a, b| (&a.slot_key, a.fact_id).cmp(&(&b.slot_key, b.fact_id)));
 }
 
+#[inline]
+fn dag_node_is_decomposable_fact_node(node: &WarmDagNode) -> bool {
+    if node.covered_fact_ids.is_empty() && node.fact_fragments.is_empty() {
+        return false;
+    }
+    if node.fact_fragments.is_empty() {
+        return false;
+    }
+    let frag_ids: BTreeSet<FactId> = node.fact_fragments.iter().map(|f| f.0).collect();
+    node.covered_fact_ids.iter().all(|id| frag_ids.contains(id))
+}
+
 fn merge_oldest_dag_pair(dag: &mut Vec<WarmDagNode>, max_summary_chars: usize) {
     if dag.len() < 2 {
         return;
     }
-    // Prefer merging two nodes sharing the same `topic_key` at lowest `(level, source_epoch_start)`,
-    // otherwise merge the two oldest lowest-level nodes overall.
+    // 1. Prefer merging two nodes sharing the same `topic_key` and same fact-bearing category
+    //    at lowest `(level, source_epoch_start)`.
+    // 2. Otherwise prefer merging two fact-free nodes or two fact-bearing nodes so pure fact
+    //    fragment lineage remains cleanly isolated from dialogue rollups.
+    // 3. Fallback: merge the two oldest lowest-level nodes overall.
     dag.sort_by_key(|n| (n.level, n.source_epoch_start, n.priority_bp, n.node_id));
 
     let mut pair_indices: Option<(usize, usize)> = None;
-    'outer: for i in 0..dag.len() {
-        for j in (i + 1)..dag.len() {
-            if dag[i].topic_key == dag[j].topic_key {
+    'same_topic_cat: for (i, node_i) in dag.iter().enumerate() {
+        let i_has_facts = !node_i.covered_fact_ids.is_empty() || !node_i.fact_fragments.is_empty();
+        for (j, node_j) in dag.iter().enumerate().skip(i + 1) {
+            let j_has_facts =
+                !node_j.covered_fact_ids.is_empty() || !node_j.fact_fragments.is_empty();
+            if node_i.topic_key == node_j.topic_key && i_has_facts == j_has_facts {
                 pair_indices = Some((i, j));
-                break 'outer;
+                break 'same_topic_cat;
             }
         }
     }
+    if pair_indices.is_none() {
+        'same_cat: for (i, node_i) in dag.iter().enumerate() {
+            let i_has_facts =
+                !node_i.covered_fact_ids.is_empty() || !node_i.fact_fragments.is_empty();
+            for (j, node_j) in dag.iter().enumerate().skip(i + 1) {
+                let j_has_facts =
+                    !node_j.covered_fact_ids.is_empty() || !node_j.fact_fragments.is_empty();
+                if i_has_facts == j_has_facts {
+                    pair_indices = Some((i, j));
+                    break 'same_cat;
+                }
+            }
+        }
+    }
+
     let (i, j) = pair_indices.unwrap_or((0, 1));
     let second = dag.remove(j);
     let first = dag.remove(i);
@@ -2075,22 +2764,81 @@ fn merge_oldest_dag_pair(dag: &mut Vec<WarmDagNode>, max_summary_chars: usize) {
     let min_tier = first.trust_tier.min(second.trust_tier);
     let max_prio = first.priority_bp.max(second.priority_bp);
 
+    let first_has_facts = !first.covered_fact_ids.is_empty() || !first.fact_fragments.is_empty();
+    let second_has_facts = !second.covered_fact_ids.is_empty() || !second.fact_fragments.is_empty();
+    let first_decomp = dag_node_is_decomposable_fact_node(&first);
+    let second_decomp = dag_node_is_decomposable_fact_node(&second);
+
     let mut covered = first.covered_fact_ids;
     covered.extend(second.covered_fact_ids);
+    for f in &first.fact_fragments {
+        covered.push(f.0);
+    }
+    for f in &second.fact_fragments {
+        covered.push(f.0);
+    }
     covered.sort_unstable();
     covered.dedup();
 
-    let half_cap = (max_summary_chars / 2).max(20);
-    let combined_raw = format!(
-        "[e{}..{}] {}; [e{}..{}] {}",
-        first.source_epoch_start,
-        first.source_epoch_end,
-        truncate_chars_deterministic(&first.summary_text, half_cap),
-        second.source_epoch_start,
-        second.source_epoch_end,
-        truncate_chars_deterministic(&second.summary_text, half_cap),
-    );
-    let summary_text = truncate_chars_deterministic(&combined_raw, max_summary_chars);
+    // Preserve atomic `fact_fragments` iff every fact-bearing contributor is fully decomposable.
+    // If any contributor is an undecomposable legacy fact node, mark `merged_fragments` empty so
+    // future invalidation/supersession of any covered fact safely drops the undecomposable node.
+    let all_fact_sides_decomposable =
+        (!first_has_facts || first_decomp) && (!second_has_facts || second_decomp);
+
+    let merged_fragments = if all_fact_sides_decomposable && (first_has_facts || second_has_facts) {
+        // Interleave `first` and `second` atomic fragments round-robin so multi-topic rollups
+        // fairly represent both merged branches under `max_summary_chars` without starving either.
+        let mut seen = BTreeSet::new();
+        let mut combined =
+            Vec::with_capacity(first.fact_fragments.len() + second.fact_fragments.len());
+        let mut it_a = first.fact_fragments.into_iter();
+        let mut it_b = second.fact_fragments.into_iter();
+        loop {
+            let next_a = it_a.next();
+            let next_b = it_b.next();
+            if next_a.is_none() && next_b.is_none() {
+                break;
+            }
+            if let Some(fa) = next_a {
+                if seen.insert(fa.0) {
+                    combined.push(fa);
+                }
+            }
+            if let Some(fb) = next_b {
+                if seen.insert(fb.0) {
+                    combined.push(fb);
+                }
+            }
+        }
+        combined
+    } else {
+        Vec::new()
+    };
+
+    let summary_text = if first_has_facts && second_has_facts && !merged_fragments.is_empty() {
+        regenerate_dag_summary_from_fragments(
+            next_level,
+            start_ep,
+            end_ep,
+            "",
+            &merged_fragments,
+            max_summary_chars,
+        )
+    } else {
+        let half_cap = (max_summary_chars.saturating_sub(24) / 2).max(20);
+        let combined_raw = format!(
+            "[e{}..{}] {}; [e{}..{}] {}",
+            first.source_epoch_start,
+            first.source_epoch_end,
+            truncate_chars_deterministic(&first.summary_text, half_cap),
+            second.source_epoch_start,
+            second.source_epoch_end,
+            truncate_chars_deterministic(&second.summary_text, half_cap),
+        );
+        truncate_chars_deterministic(&combined_raw, max_summary_chars)
+    };
+
     let node_id = fnv1a(
         format!(
             "merged:{next_level}:{start_ep}:{end_ep}:{merged_topic}:{}:{}",
@@ -2107,6 +2855,7 @@ fn merge_oldest_dag_pair(dag: &mut Vec<WarmDagNode>, max_summary_chars: usize) {
         topic_key: merged_topic,
         summary_text,
         covered_fact_ids: covered,
+        fact_fragments: merged_fragments,
         priority_bp: max_prio,
         trust_tier: min_tier,
     });
@@ -2145,7 +2894,7 @@ fn warm_section_fits<T: Tokenizer + ?Sized>(
     warm_str: &str,
     cfg: &EpochPackerConfig,
     tokenizer: &T,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     let warm_tokens = count_tokens(warm_str, tokenizer);
     if warm_tokens > cfg.warm_budget {
         return None;
@@ -2153,14 +2902,15 @@ fn warm_section_fits<T: Tokenizer + ?Sized>(
     if frozen_tokens.saturating_add(warm_tokens) > cfg.tau_soft {
         return None;
     }
-    let mut combined = String::with_capacity(frozen_str.len() + warm_str.len());
+    let cap = frozen_str.len().checked_add(warm_str.len())?;
+    let mut combined = String::with_capacity(cap);
     combined.push_str(frozen_str);
     combined.push_str(warm_str);
     let combined_tokens = count_tokens(&combined, tokenizer);
     if combined_tokens > cfg.tau_soft {
         return None;
     }
-    Some(warm_tokens)
+    Some((warm_tokens, combined_tokens))
 }
 
 fn render_turn_delta_frame(turn_num: u64, input: &TurnDeltaInput) -> String {
@@ -2188,11 +2938,7 @@ fn render_turn_delta_frame(turn_num: u64, input: &TurnDeltaInput) -> String {
     }
 
     for item in &input.items {
-        let slot = if item.slot_key.trim().is_empty() {
-            format!("fact::s{}", item.fact_id)
-        } else {
-            sanitize_identifier_key(&item.slot_key, "fact")
-        };
+        let slot = normalize_slot_key(&item.slot_key, item.fact_id);
         let tier_lbl = short_trust_label(item.trust_tier);
         let clean_text = collapse_inline_whitespace(&item.text);
         if let Some(old_id) = item.supersedes_fact_id {
@@ -2212,7 +2958,19 @@ fn render_turn_delta_frame(turn_num: u64, input: &TurnDeltaInput) -> String {
     out
 }
 
+#[inline]
+fn floor_char_boundary_idx(s: &str, max_byte: usize) -> usize {
+    let mut b = max_byte.min(s.len());
+    while b > 0 && !s.is_char_boundary(b) {
+        b -= 1;
+    }
+    b
+}
+
 /// Deterministically fit a single turn frame into `tau_hard` against `prefix = frozen + warm`.
+///
+/// Uses bounded UTF-8 byte caps and $O(\log K)$ binary search over UTF-8 character boundaries
+/// (never $O(L)$ linear character stripping over huge inputs).
 ///
 /// Returns `(fitted_tail_str, tail_tokens, full_tokens, was_truncated)`.
 #[allow(clippy::too_many_arguments)]
@@ -2220,22 +2978,42 @@ fn fit_single_turn_to_budget<T: Tokenizer + ?Sized>(
     prefix: &str,
     frozen_tokens: usize,
     warm_tokens: usize,
+    known_prefix_tokens: Option<usize>,
     turn_num: u64,
     turn_input: &TurnDeltaInput,
     raw_turn_frame: &str,
+    skip_full_frame_check: bool,
     tau_hard: usize,
     tokenizer: &T,
 ) -> (String, usize, usize, bool) {
+    let sum_used = frozen_tokens.saturating_add(warm_tokens);
+    if sum_used >= tau_hard {
+        let prefix_toks = known_prefix_tokens.unwrap_or_else(|| count_tokens(prefix, tokenizer));
+        return (String::new(), 0, prefix_toks.min(tau_hard), true);
+    }
+    if let Some(p_toks) = known_prefix_tokens {
+        if p_toks >= tau_hard {
+            return (String::new(), 0, p_toks.min(tau_hard), true);
+        }
+    }
+
+    let remaining_budget = tau_hard.saturating_sub(
+        known_prefix_tokens
+            .map(|p| p.max(sum_used))
+            .unwrap_or(sum_used),
+    );
+    if remaining_budget == 0 {
+        let prefix_toks = known_prefix_tokens.unwrap_or_else(|| count_tokens(prefix, tokenizer));
+        return (String::new(), 0, prefix_toks.min(tau_hard), true);
+    }
+
     let check_candidate = |tail_cand: &str| -> Option<(usize, usize)> {
         let tail_toks = count_tokens(tail_cand, tokenizer);
-        if frozen_tokens
-            .saturating_add(warm_tokens)
-            .saturating_add(tail_toks)
-            > tau_hard
-        {
+        if sum_used.saturating_add(tail_toks) > tau_hard {
             return None;
         }
-        let mut full = String::with_capacity(prefix.len() + tail_cand.len());
+        let cap = prefix.len().checked_add(tail_cand.len())?;
+        let mut full = String::with_capacity(cap);
         full.push_str(prefix);
         full.push_str(tail_cand);
         let full_toks = count_tokens(&full, tokenizer);
@@ -2246,12 +3024,14 @@ fn fit_single_turn_to_budget<T: Tokenizer + ?Sized>(
         }
     };
 
-    if let Some((tail_toks, full_toks)) = check_candidate(raw_turn_frame) {
-        return (raw_turn_frame.to_string(), tail_toks, full_toks, false);
+    if !skip_full_frame_check {
+        if let Some((tail_toks, full_toks)) = check_candidate(raw_turn_frame) {
+            return (raw_turn_frame.to_string(), tail_toks, full_toks, false);
+        }
     }
 
-    // Build flattened single-turn body after header so UTF-8 char-boundary binary search
-    // preserves the `[TURN t ...]` marker whenever headroom permits.
+    // Build header + truncation marker first and check whether `header + suffix` fits BEFORE
+    // materializing any full-body character index vector.
     let role = sanitize_identifier_key(&turn_input.role, "turn");
     let header = if turn_input.turn_trust_tier <= TrustTier::L0Staging {
         format!(
@@ -2263,64 +3043,128 @@ fn fit_single_turn_to_budget<T: Tokenizer + ?Sized>(
     };
     let suffix = " ...[TRUNCATED]\n";
 
-    let body_flat = collapse_inline_whitespace(
-        raw_turn_frame
-            .strip_prefix(header.trim_end())
-            .unwrap_or(raw_turn_frame),
+    let min_framed = format!("{}{}", header.trim_end(), suffix);
+    if let Some((min_tail_toks, min_full_toks)) = check_candidate(&min_framed) {
+        let body_flat = collapse_inline_whitespace(
+            raw_turn_frame
+                .strip_prefix(header.trim_end())
+                .unwrap_or(raw_turn_frame),
+        );
+        if body_flat.is_empty() {
+            return (min_framed, min_tail_toks, min_full_toks, true);
+        }
+
+        // Bound the candidate body window via exponential search starting from a tight prefix cap
+        // `remaining_budget * 16` (minimum 64 bytes) so huge 50k+ char bodies never materialize
+        // full-length character vectors or long probe strings when remaining budget is modest.
+        let mut best_fit: (String, usize, usize) = (min_framed, min_tail_toks, min_full_toks);
+        let mut lo_byte = 0usize;
+        let mut hi_byte = floor_char_boundary_idx(
+            &body_flat,
+            remaining_budget.saturating_mul(16).max(64),
+        );
+        if hi_byte == 0 {
+            hi_byte = body_flat
+                .chars()
+                .next()
+                .map_or(0, |c| c.len_utf8())
+                .min(body_flat.len());
+        }
+
+        loop {
+            let slice = &body_flat[..hi_byte];
+            let cand = format!("{header}{slice}{suffix}");
+            if let Some((t_tok, f_tok)) = check_candidate(&cand) {
+                best_fit = (cand, t_tok, f_tok);
+                lo_byte = hi_byte;
+                if hi_byte >= body_flat.len() {
+                    return (best_fit.0, best_fit.1, best_fit.2, true);
+                }
+                let next_target = hi_byte.saturating_mul(2).min(body_flat.len());
+                let mut next_hi = floor_char_boundary_idx(&body_flat, next_target);
+                if next_hi <= hi_byte {
+                    next_hi = body_flat[hi_byte..]
+                        .chars()
+                        .next()
+                        .map_or(body_flat.len(), |c| hi_byte.saturating_add(c.len_utf8()))
+                        .min(body_flat.len());
+                }
+                hi_byte = next_hi;
+            } else {
+                break;
+            }
+        }
+
+        // Binary search strictly over UTF-8 char boundaries in `body_flat[lo_byte..hi_byte]`.
+        let window = &body_flat[lo_byte..hi_byte];
+        let rel_ends: Vec<usize> = window
+            .char_indices()
+            .map(|(i, c)| lo_byte + i + c.len_utf8())
+            .collect();
+
+        if !rel_ends.is_empty() {
+            let mut lo = 0usize;
+            // `rel_ends.last()` == `hi_byte` which was already tested and failed above, so search
+            // up to `rel_ends.len() - 1`.
+            let mut hi = rel_ends.len().saturating_sub(1);
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                let slice = &body_flat[..rel_ends[mid - 1]];
+                let cand = format!("{header}{slice}{suffix}");
+                if let Some((t_tok, f_tok)) = check_candidate(&cand) {
+                    best_fit = (cand, t_tok, f_tok);
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+        }
+
+        return (best_fit.0, best_fit.1, best_fit.2, true);
+    }
+
+    // Ultra-tight headroom fallback (`remaining_budget` is smaller than `header + suffix`):
+    // Bound candidate slice to at most `remaining_budget.saturating_mul(16).max(64)` UTF-8 bytes
+    // and run `O(log K)` binary search over UTF-8 character boundaries (never `O(L)` calls!).
+    let cap_bytes = floor_char_boundary_idx(
+        raw_turn_frame,
+        remaining_budget.saturating_mul(16).max(64),
     );
-    let char_ends: Vec<usize> = std::iter::once(0usize)
-        .chain(body_flat.char_indices().map(|(i, c)| i + c.len_utf8()))
+    let bounded_raw = &raw_turn_frame[..cap_bytes];
+    let raw_ends: Vec<usize> = bounded_raw
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
         .collect();
 
-    // Check if at least `header + suffix` fits.
-    let min_framed = format!("{}{}", header.trim_end(), suffix);
-    if check_candidate(&min_framed).is_some() {
+    if !raw_ends.is_empty() {
+        let mut best_fit: Option<(String, usize, usize)> = None;
         let mut lo = 0usize;
-        let mut hi = char_ends.len() - 1;
+        let mut hi = raw_ends.len();
         while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            let slice = &body_flat[..char_ends[mid]];
-            let cand = format!("{header}{slice}{suffix}");
-            if check_candidate(&cand).is_some() {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let slice = bounded_raw[..raw_ends[mid - 1]].trim_end_matches('\n');
+            let cand = format!("{slice}\n");
+            if let Some((t_tok, f_tok)) = check_candidate(&cand) {
+                best_fit = Some((cand, t_tok, f_tok));
                 lo = mid;
             } else {
                 hi = mid - 1;
             }
         }
-        // Step down safely in case a non-monotone BPE merge caused a boundary dip.
-        let mut idx = lo;
-        loop {
-            let slice = &body_flat[..char_ends[idx]];
-            let cand = if slice.is_empty() {
-                min_framed.clone()
-            } else {
-                format!("{header}{slice}{suffix}")
-            };
-            if let Some((t_tok, f_tok)) = check_candidate(&cand) {
-                return (cand, t_tok, f_tok, true);
-            }
-            if idx == 0 {
-                break;
-            }
-            idx -= 1;
-        }
-    }
-
-    // Ultra-tight headroom fallback: truncate raw_turn_frame directly on char boundaries with `\n`.
-    let raw_ends: Vec<usize> = std::iter::once(0usize)
-        .chain(raw_turn_frame.char_indices().map(|(i, c)| i + c.len_utf8()))
-        .collect();
-    let mut idx = raw_ends.len() - 1;
-    while idx > 0 {
-        let slice = raw_turn_frame[..raw_ends[idx]].trim_end_matches('\n');
-        let cand = format!("{slice}\n");
-        if let Some((t_tok, f_tok)) = check_candidate(&cand) {
+        if let Some((cand, t_tok, f_tok)) = best_fit {
             return (cand, t_tok, f_tok, true);
         }
-        idx -= 1;
+
+        // Single-token edge case where trailing `\n` pushed a 1-character slice over 1 token.
+        let single_char = bounded_raw[..raw_ends[0]].trim_end_matches('\n');
+        if !single_char.is_empty() {
+            if let Some((t_tok, f_tok)) = check_candidate(single_char) {
+                return (single_char.to_string(), t_tok, f_tok, true);
+            }
+        }
     }
 
-    let prefix_toks = count_tokens(prefix, tokenizer);
+    let prefix_toks = known_prefix_tokens.unwrap_or_else(|| count_tokens(prefix, tokenizer));
     (String::new(), 0, prefix_toks.min(tau_hard), true)
 }
 
@@ -2361,7 +3205,10 @@ mod tests {
 
         let ca = canonicalize_frozen_entries(&a).expect("valid frozen A");
         let cb = canonicalize_frozen_entries(&b).expect("valid frozen B");
-        assert_eq!(ca, cb, "volatile fields and shuffled input order must canonicalize identically");
+        assert_eq!(
+            ca, cb,
+            "volatile fields and shuffled input order must canonicalize identically"
+        );
         assert!(!ca.contains("req-999"));
         assert!(!ca.contains("trace_id"));
         assert!(!ca.contains("2026-12-17"));
@@ -2397,11 +3244,15 @@ mod tests {
             )];
 
             let mut packer = if is_o200k {
-                PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &[], &seed_csr, &o200k)
-                    .unwrap()
+                PrefixStableEpochPacker::try_new_with_tokenizer(
+                    cfg, &frozen, &[], &seed_csr, &o200k,
+                )
+                .unwrap()
             } else {
-                PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &[], &seed_csr, &naive)
-                    .unwrap()
+                PrefixStableEpochPacker::try_new_with_tokenizer(
+                    cfg, &frozen, &[], &seed_csr, &naive,
+                )
+                .unwrap()
             };
 
             let frozen_ref = packer.frozen_bytes().to_vec();

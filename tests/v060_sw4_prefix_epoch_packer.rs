@@ -804,3 +804,655 @@ fn sw4_untrusted_turn_delta_quarantine_and_turn_corroboration() {
     assert_eq!(rolled.epoch, 1);
     assert!(rolled.rollover_occurred);
 }
+
+#[test]
+fn devin1_multi_fact_summary_purges_retracted_fact_and_drops_undecomposable_legacy_node() {
+    let tok = O200kTokenizer::new();
+    let frozen = sample_frozen_entries();
+
+    // 1. Decomposable rollover multi-fact summary (tested under BOTH roomy L0 budget AND
+    //    tight compacted L1+ rollup budget): summarize 2 facts on rollover 0->1, then retract
+    //    ONLY 1 fact and verify rollover 1->2 purges the retracted prose from [DAG] while
+    //    preserving the surviving sibling fact in both [DAG] and [CSR].
+    for (tau_soft, tau_hard, warm_budget, expect_unmerged_l0) in
+        [(720usize, 860usize, 500usize, true), (420, 560, 260, false)]
+    {
+        let cfg = EpochPackerConfig::new(tau_soft, tau_hard, warm_budget);
+        let mut packer =
+            PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &[], &[], &tok).unwrap();
+
+        let _s1 = packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new("user", "Register primary and replica shard topology.")
+                    .with_item(
+                        TailFactItem::new(10, "PRIMARY_SHARD_TOKYO_ACTIVE")
+                            .with_slot("cluster::primary", 1)
+                            .with_topic("cluster"),
+                    )
+                    .with_item(
+                        TailFactItem::new(11, "REPLICA_SHARD_OSAKA_ACTIVE")
+                            .with_slot("cluster::replica", 1)
+                            .with_topic("cluster"),
+                    ),
+                &tok,
+            )
+            .unwrap();
+
+        // Advance to Epoch 1 rollover.
+        let mut ep1_snap = None;
+        for t in 2..=20u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "assistant",
+                        format!("Epoch-0 padding turn {t} advancing toward first rollover boundary."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                ep1_snap = Some(snap);
+                break;
+            }
+        }
+        let ep1 = ep1_snap.expect("must roll over to epoch 1");
+        assert_eq!(ep1.epoch, 1);
+        assert!(ep1.warm_str().contains("PRIMARY_SHARD_TOKYO_ACTIVE"));
+        assert!(ep1.warm_str().contains("REPLICA_SHARD_OSAKA_ACTIVE"));
+
+        let cluster_dag_e1 = packer
+            .active_warm_dag_nodes()
+            .iter()
+            .find(|n| !n.covered_fact_ids.is_empty())
+            .expect("fact-bearing DAG summary node must exist in epoch 1");
+        if expect_unmerged_l0 {
+            assert_eq!(cluster_dag_e1.topic_key, "cluster");
+            assert_eq!(cluster_dag_e1.level, 0);
+        }
+        assert_eq!(cluster_dag_e1.covered_fact_ids, vec![10, 11]);
+        assert_eq!(cluster_dag_e1.fact_fragments.len(), 2);
+        assert!(cluster_dag_e1.summary_text.contains("PRIMARY_SHARD_TOKYO_ACTIVE"));
+        assert!(cluster_dag_e1.summary_text.contains("REPLICA_SHARD_OSAKA_ACTIVE"));
+
+        // Retract ONLY #s10 during Epoch 1; intra-epoch prefix must stay 100% immutable.
+        let pre_retract_bytes = ep1.as_bytes().to_vec();
+        let after_retract = packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new("user", "Decommission Tokyo primary shard immediately.")
+                    .invalidating(10),
+                &tok,
+            )
+            .unwrap();
+        assert_eq!(after_retract.epoch, 1);
+        assert_eq!(
+            &after_retract.as_bytes()[..pre_retract_bytes.len()],
+            pre_retract_bytes.as_slice()
+        );
+
+        // Force rollover 1 -> 2 and verify retracted #s10 prose is completely purged from [DAG] & [CSR].
+        let mut ep2_snap = None;
+        for t in 21..=45u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "assistant",
+                        format!("Epoch-1 padding turn {t} advancing toward second rollover boundary."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                ep2_snap = Some(snap);
+                break;
+            }
+        }
+        let ep2 = ep2_snap.expect("must roll over to epoch 2");
+        assert_eq!(ep2.epoch, 2);
+        assert!(
+            !ep2.warm_str().contains("PRIMARY_SHARD_TOKYO_ACTIVE"),
+            "retracted fact prose leaked into Epoch 2 warm prompt: {}",
+            ep2.warm_str()
+        );
+        assert!(
+            !ep2.warm_str().contains("#s10"),
+            "retracted fact ID #s10 leaked into Epoch 2 warm prompt: {}",
+            ep2.warm_str()
+        );
+        assert!(
+            ep2.warm_str().contains("REPLICA_SHARD_OSAKA_ACTIVE"),
+            "surviving sibling fact must remain in Epoch 2 warm prompt: {}",
+            ep2.warm_str()
+        );
+        let cluster_dag_e2 = packer
+            .active_warm_dag_nodes()
+            .iter()
+            .find(|n| !n.covered_fact_ids.is_empty())
+            .expect("fact-bearing DAG summary node with surviving #s11 must remain");
+        assert_eq!(cluster_dag_e2.covered_fact_ids, vec![11]);
+        assert_eq!(cluster_dag_e2.fact_fragments.len(), 1);
+        assert!(!cluster_dag_e2.summary_text.contains("PRIMARY_SHARD_TOKYO_ACTIVE"));
+        assert!(cluster_dag_e2.summary_text.contains("REPLICA_SHARD_OSAKA_ACTIVE"));
+    }
+
+    // 2. Legacy/external WarmDagNode without atomic `fact_fragments`:
+    //    must be dropped as undecomposable if ANY covered FactId is invalidated OR superseded,
+    //    while keeping surviving active CSR facts intact.
+    for test_slot_supersede in [false, true] {
+        let cfg = EpochPackerConfig::new(420, 560, 260);
+        let legacy_dag = vec![WarmDagNode::new(
+            77,
+            0,
+            0,
+            0,
+            "cluster",
+            "LEGACY_UNDECOMPOSABLE_TOKYO_AND_OSAKA_SUMMARY",
+        )
+        .with_covered_facts(vec![10, 11])];
+        let seed_csr = vec![
+            WarmCsrFact::new(10, "cluster::primary", "PRIMARY_TOKYO_CSR"),
+            WarmCsrFact::new(11, "cluster::replica", "REPLICA_OSAKA_CSR"),
+        ];
+        let mut packer = PrefixStableEpochPacker::try_new_with_tokenizer(
+            cfg,
+            &frozen,
+            &legacy_dag,
+            &seed_csr,
+            &tok,
+        )
+        .unwrap();
+        assert!(
+            packer
+                .current_snapshot()
+                .warm_str()
+                .contains("LEGACY_UNDECOMPOSABLE_TOKYO_AND_OSAKA_SUMMARY")
+        );
+
+        let first_turn = if test_slot_supersede {
+            TurnDeltaInput::new("user", "Failover primary slot to Fukuoka v2.")
+                .with_item(
+                    TailFactItem::new(12, "PRIMARY_FUKUOKA_V2_CSR")
+                        .with_slot("cluster::primary", 2)
+                        .with_topic("cluster"),
+                )
+        } else {
+            TurnDeltaInput::new("user", "Retract primary shard fact #10.").invalidating(10)
+        };
+        packer.advance_turn_with_tokenizer(first_turn, &tok).unwrap();
+
+        let mut rolled = None;
+        for t in 2..=25u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "assistant",
+                        format!("Padding turn {t} to trigger rollover on legacy node test."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                rolled = Some(snap);
+                break;
+            }
+        }
+        let snap = rolled.expect("must roll over");
+        assert!(
+            !snap
+                .warm_str()
+                .contains("LEGACY_UNDECOMPOSABLE_TOKYO_AND_OSAKA_SUMMARY"),
+            "undecomposable legacy DAG node containing invalidated/superseded #10 must be dropped: {}",
+            snap.warm_str()
+        );
+        assert!(!snap.warm_str().contains("PRIMARY_TOKYO_CSR"));
+        assert!(snap.warm_str().contains("REPLICA_OSAKA_CSR"));
+        if test_slot_supersede {
+            assert!(snap.warm_str().contains("PRIMARY_FUKUOKA_V2_CSR"));
+        }
+    }
+}
+
+#[test]
+fn devin2_superseded_slot_value_excluded_from_new_and_prior_epoch_dag_summaries() {
+    let tok = O200kTokenizer::new();
+    let frozen = sample_frozen_entries();
+    let cfg = EpochPackerConfig::new(440, 580, 280);
+
+    let mut packer =
+        PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &[], &[], &tok).unwrap();
+
+    // Epoch 0 records v1=16 and v2=64 on the SAME slot `db::pool_size` WITHOUT `.superseding(...)`,
+    // alongside a sibling fact `db::host` in the same topic `db`.
+    packer
+        .advance_turn_with_tokenizer(
+            TurnDeltaInput::new("user", "Set initial DB pool size and DB host.")
+                .with_item(
+                    TailFactItem::new(201, "POOL_SIZE_OLD_16")
+                        .with_slot("db::pool_size", 1)
+                        .with_topic("db"),
+                )
+                .with_item(
+                    TailFactItem::new(202, "DB_HOST_TOKYO_MAIN")
+                        .with_slot("db::host", 1)
+                        .with_topic("db"),
+                ),
+            &tok,
+        )
+        .unwrap();
+
+    packer
+        .advance_turn_with_tokenizer(
+            TurnDeltaInput::new("assistant", "Scale DB pool size to 64 on the same slot.")
+                .with_item(
+                    TailFactItem::new(203, "POOL_SIZE_V2_64")
+                        .with_slot("db::pool_size", 2)
+                        .with_topic("db"),
+                ),
+            &tok,
+        )
+        .unwrap();
+
+    let mut ep1_snap = None;
+    for t in 3..=20u64 {
+        let snap = packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new(
+                    "user",
+                    format!("Epoch-0 filler turn {t} pushing past tau_hard."),
+                ),
+                &tok,
+            )
+            .unwrap();
+        if snap.rollover_occurred {
+            ep1_snap = Some(snap);
+            break;
+        }
+    }
+    let ep1 = ep1_snap.expect("rollover 0->1");
+    assert_eq!(ep1.epoch, 1);
+    assert!(
+        !ep1.warm_str().contains("POOL_SIZE_OLD_16") && !ep1.warm_str().contains("#s201"),
+        "superseded v1 slot value must not appear in Epoch 1 DAG summary or CSR: {}",
+        ep1.warm_str()
+    );
+    assert!(ep1.warm_str().contains("POOL_SIZE_V2_64"));
+    assert!(ep1.warm_str().contains("DB_HOST_TOKYO_MAIN"));
+
+    // Epoch 1 updates `db::pool_size` again to v3=128 (and also injects a stale lower v1=8)
+    // without `.superseding(...)`: rollover 1->2 must purge v2=64 from Epoch 0's DAG summary AND
+    // reject stale v1=8 from Epoch 1's DAG summary and CSR!
+    packer
+        .advance_turn_with_tokenizer(
+            TurnDeltaInput::new("user", "Upgrade DB pool size to 128 and replay stale v1 packet.")
+                .with_item(
+                    TailFactItem::new(204, "POOL_SIZE_V3_128")
+                        .with_slot("db::pool_size", 3)
+                        .with_topic("db"),
+                )
+                .with_item(
+                    TailFactItem::new(205, "POOL_SIZE_STALE_REPLAY_8")
+                        .with_slot("db::pool_size", 1)
+                        .with_topic("db"),
+                ),
+            &tok,
+        )
+        .unwrap();
+
+    let mut ep2_snap = None;
+    for t in 21..=45u64 {
+        let snap = packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new(
+                    "assistant",
+                    format!("Epoch-1 filler turn {t} pushing past tau_hard."),
+                ),
+                &tok,
+            )
+            .unwrap();
+        if snap.rollover_occurred {
+            ep2_snap = Some(snap);
+            break;
+        }
+    }
+    let ep2 = ep2_snap.expect("rollover 1->2");
+    assert_eq!(ep2.epoch, 2);
+    for forbidden in [
+        "POOL_SIZE_OLD_16",
+        "#s201",
+        "POOL_SIZE_V2_64",
+        "#s203",
+        "POOL_SIZE_STALE_REPLAY_8",
+        "#s205",
+    ] {
+        assert!(
+            !ep2.warm_str().contains(forbidden),
+            "superseded/stale token '{forbidden}' leaked into Epoch 2 warm prompt: {}",
+            ep2.warm_str()
+        );
+    }
+    assert!(ep2.warm_str().contains("POOL_SIZE_V3_128"));
+    assert!(ep2.warm_str().contains("DB_HOST_TOKYO_MAIN"));
+}
+
+#[test]
+fn devin3_tight_remaining_budget_1_to_3_tokens_50k_char_log_bounded_o_log_k_calls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingTokenizer<'a, T: Tokenizer + ?Sized> {
+        inner: &'a T,
+        calls: AtomicUsize,
+    }
+
+    impl<'a, T: Tokenizer + ?Sized> CountingTokenizer<'a, T> {
+        fn new(inner: &'a T) -> Self {
+            Self {
+                inner,
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn reset(&self) {
+            self.calls.store(0, Ordering::SeqCst);
+        }
+
+        fn count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl<T: Tokenizer + ?Sized> Tokenizer for CountingTokenizer<'_, T> {
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+
+        fn encode_fact(&self, text: &str) -> babelea::fact::TokenBlock {
+            self.inner.encode_fact(text)
+        }
+
+        fn encode_text(&self, text: &str) -> Vec<babelea::fact::TokenId> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.encode_text(text)
+        }
+
+        fn decode(&self, tokens: &[babelea::fact::TokenId]) -> String {
+            self.inner.decode(tokens)
+        }
+
+        fn delimiter(&self) -> babelea::fact::TokenId {
+            self.inner.delimiter()
+        }
+    }
+
+    // Build a > 50,000-character multilingual log payload.
+    let mut log_50k = String::with_capacity(56_000);
+    let mut line_idx = 0usize;
+    while log_50k.chars().count() < 50_500 {
+        log_50k.push_str(&format!(
+            "2026-12-18T08:00:{:02}Z [WARN] shard={} 応答遅延=42ms payload_digest=0x{:08x} status=RETRYING\n",
+            line_idx % 60,
+            line_idx % 16,
+            line_idx.wrapping_mul(0x9E37_79B9)
+        ));
+        line_idx += 1;
+    }
+    assert!(log_50k.chars().count() >= 50_000);
+
+    let o200k = O200kTokenizer::new();
+    let naive = NaiveTokenizer;
+    let frozen = sample_frozen_entries();
+
+    fn verify_tight_budgets_for_tokenizer<T: Tokenizer>(
+        raw_tok: &T,
+        frozen: &[FrozenEntry],
+        log_50k: &str,
+    ) {
+        // Measure exact baseline prefix token count (`Frozen + empty EpochWarm`).
+        let probe_cfg = EpochPackerConfig::new(500, 1_000, 200);
+        let probe =
+            PrefixStableEpochPacker::try_new_with_tokenizer(probe_cfg, frozen, &[], &[], raw_tok)
+                .unwrap();
+        let base_snap = probe.current_snapshot();
+        let base_prefix_tokens = base_snap
+            .tokens
+            .total_tokens
+            .max(base_snap.tokens.frozen_tokens + base_snap.tokens.warm_tokens);
+
+        for remaining_budget in 1..=3usize {
+            let tau_soft = base_prefix_tokens;
+            let tau_hard = base_prefix_tokens + remaining_budget;
+            let warm_budget = base_snap.tokens.warm_tokens;
+            let cfg = EpochPackerConfig::new(tau_soft, tau_hard, warm_budget);
+
+            let counting = CountingTokenizer::new(raw_tok);
+            let mut packer =
+                PrefixStableEpochPacker::try_new_with_tokenizer(cfg, frozen, &[], &[], &counting)
+                    .unwrap();
+
+            // Measure `encode_text` calls strictly across the 50,000-char turn truncation.
+            counting.reset();
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new("tool", log_50k.to_string()),
+                    &counting,
+                )
+                .unwrap();
+            let calls = counting.count();
+
+            assert!(
+                calls <= 24,
+                "remaining_budget={remaining_budget} on 50k-char input made {calls} encode_text calls (> 24)"
+            );
+            assert!(snap.tail_truncated);
+            assert!(snap.tokens.total_tokens <= cfg.tau_hard);
+            assert_eq!(
+                snap.tokens.total_tokens,
+                raw_tok.encode_text(snap.as_str()).len()
+            );
+            assert_eq!(snap.frozen_bytes(), packer.frozen_bytes());
+        }
+    }
+
+    verify_tight_budgets_for_tokenizer(&o200k, &frozen, &log_50k);
+    verify_tight_budgets_for_tokenizer(&naive, &frozen, &log_50k);
+}
+
+#[test]
+fn devin4_later_corroborated_l0_staging_superseding_fact_invalidates_old_fact() {
+    let tok = O200kTokenizer::new();
+    let frozen = sample_frozen_entries();
+
+    // Case A: Before corroboration, an unverified `L0Staging` fact carrying `.superseding(10)`
+    // (with distinct default slots `fact::s10` vs `fact::s11`) MUST NOT invalidate `#10` —
+    // `#10` survives rollover while uncorroborated `#11` is quarantined.
+    {
+        let cfg = EpochPackerConfig::new(420, 560, 260)
+            .with_biba_mode(BibaQuarantineMode::QuarantineAndEvict)
+            .with_min_corroboration_domains(2);
+        let mut packer =
+            PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &[], &[], &tok).unwrap();
+
+        packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new("user", "Establish verified v1 endpoint.")
+                    .with_item(TailFactItem::new(10, "VERIFIED_OLD_ENDPOINT_V1")),
+                &tok,
+            )
+            .unwrap();
+
+        packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new("tool", "Unverified external feed proposes v2 replacement.")
+                    .with_item(
+                        TailFactItem::new(11, "UNVERIFIED_REPLACEMENT_ENDPOINT_V2")
+                            .with_trust_tier(TrustTier::L0Staging)
+                            .superseding(10),
+                    ),
+                &tok,
+            )
+            .unwrap();
+
+        let mut rolled_uncorroborated = None;
+        for t in 3..=20u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "assistant",
+                        format!("Padding turn {t} reaching rollover before corroboration."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                rolled_uncorroborated = Some(snap);
+                break;
+            }
+        }
+        let ep1 = rolled_uncorroborated.expect("rollover without corroboration");
+        assert_eq!(ep1.epoch, 1);
+        assert!(
+            ep1.warm_str().contains("VERIFIED_OLD_ENDPOINT_V1"),
+            "old fact #10 must survive rollover when superseding #11 was never corroborated: {}",
+            ep1.warm_str()
+        );
+        assert!(!ep1.warm_str().contains("UNVERIFIED_REPLACEMENT_ENDPOINT_V2"));
+        assert!(
+            packer.quarantined_items().iter().any(|q| q.item_id == 11),
+            "uncorroborated #11 must be quarantined"
+        );
+    }
+
+    // Case B: After 2-domain `corroborate_fact(11, ...)` + rollover, `#10` MUST be deterministically
+    // invalidated and removed from both `[CSR]` and `[DAG]`, while `#11` promotes cleanly!
+    // Verify BOTH intra-epoch (#10 and #11 in same epoch tail) AND cross-epoch (#10 already in EpochWarm).
+    for cross_epoch_old_fact in [false, true] {
+        let cfg = EpochPackerConfig::new(420, 560, 260)
+            .with_strict_biba(true)
+            .with_min_corroboration_domains(2);
+        let seed_csr = if cross_epoch_old_fact {
+            vec![WarmCsrFact::new(10, "fact::s10", "VERIFIED_OLD_ENDPOINT_V1")]
+        } else {
+            Vec::new()
+        };
+        let mut packer =
+            PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &[], &seed_csr, &tok)
+                .unwrap();
+
+        if !cross_epoch_old_fact {
+            packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new("user", "Establish verified v1 endpoint in tail.")
+                        .with_item(TailFactItem::new(10, "VERIFIED_OLD_ENDPOINT_V1")),
+                    &tok,
+                )
+                .unwrap();
+        }
+
+        let snap_before_corr = packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new("tool", "Staged L0 candidate superseding #10.")
+                    .with_item(
+                        TailFactItem::new(11, "CORROBORATED_REPLACEMENT_ENDPOINT_V2")
+                            .with_trust_tier(TrustTier::L0Staging)
+                            .superseding(10),
+                    ),
+                &tok,
+            )
+            .unwrap();
+        assert!(snap_before_corr.as_str().contains("VERIFIED_OLD_ENDPOINT_V1"));
+        let bytes_before_corr = snap_before_corr.as_bytes().to_vec();
+
+        // Corroborate #11 across 2 independent domains; current epoch bytes must remain untouched!
+        packer
+            .corroborate_fact(11, TrustTier::L1Corroborated, 2)
+            .expect("2-domain corroboration of #11");
+        assert_eq!(packer.current_snapshot().as_bytes(), bytes_before_corr.as_slice());
+
+        // Advance until rollover.
+        let mut rolled_after_corr = None;
+        for t in 3..=22u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "assistant",
+                        format!("Padding turn {t} reaching rollover after corroboration."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                rolled_after_corr = Some(snap);
+                break;
+            }
+        }
+        let rolled = rolled_after_corr.expect("rollover after corroboration");
+        assert_eq!(rolled.epoch, 1);
+        assert!(
+            !rolled.warm_str().contains("VERIFIED_OLD_ENDPOINT_V1")
+                && !rolled.warm_str().contains("#s10"),
+            "superseded old fact #10 must be purged after #11 corroboration + rollover (cross_epoch={cross_epoch_old_fact}): {}",
+            rolled.warm_str()
+        );
+        assert!(
+            rolled
+                .warm_str()
+                .contains("CORROBORATED_REPLACEMENT_ENDPOINT_V2"),
+            "corroborated superseding fact #11 must promote into EpochWarm: {}",
+            rolled.warm_str()
+        );
+    }
+}
+
+#[test]
+fn sw4_adversarial_zero_headroom_and_monotonic_corroboration_guards() {
+    let naive = NaiveTokenizer;
+    let frozen = sample_frozen_entries();
+
+    // Exact frozen token count under NaiveTokenizer.
+    let probe = PrefixStableEpochPacker::try_new_with_tokenizer(
+        EpochPackerConfig::new(200, 400, 100),
+        &frozen,
+        &[],
+        &[],
+        &naive,
+    )
+    .unwrap();
+    let frozen_toks = probe.current_snapshot().tokens.frozen_tokens;
+
+    // Zero warm_budget AND zero tail headroom (`tau_soft == tau_hard == frozen_tokens`).
+    let mut zero_cfg = EpochPackerConfig::new(frozen_toks, frozen_toks, 0);
+    zero_cfg.min_corroboration_domains = 0; // Direct struct mutation must still enforce >= 1 domain!
+    zero_cfg.max_dag_summary_chars = 0;
+
+    let mut packer =
+        PrefixStableEpochPacker::try_new_with_tokenizer(zero_cfg, &frozen, &[], &[], &naive)
+            .unwrap();
+    assert!(matches!(
+        packer.corroborate_fact(999, TrustTier::L1Corroborated, 0),
+        Err(EpochPackerError::InvalidCorroborationUpgrade {
+            min_required_domains: 1,
+            ..
+        })
+    ));
+
+    // Monotonic corroboration: upgrading to L2Verified then calling L1Corroborated must retain L2Verified.
+    packer
+        .corroborate_fact(55, TrustTier::L2Verified, 3)
+        .unwrap();
+    packer
+        .corroborate_fact(55, TrustTier::L1Corroborated, 1)
+        .unwrap();
+
+    for t in 1..=4u64 {
+        let snap = packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new("user", format!("Zero-headroom turn {t} payload.")),
+                &naive,
+            )
+            .unwrap();
+        assert!(snap.tail_truncated);
+        assert_eq!(snap.tokens.total_tokens, frozen_toks);
+        assert_eq!(snap.tokens.warm_tokens, 0);
+        assert_eq!(snap.tokens.tail_tokens, 0);
+        assert_eq!(snap.frozen_bytes(), probe.frozen_bytes());
+    }
+    assert!(packer.rollover_count() >= 1);
+}
