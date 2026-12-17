@@ -70,7 +70,10 @@ const BPACKZ_HEADER_BYTES: usize = 64;
 const ENTRY_BYTES: usize = 40;
 
 /// Maximum permitted decompressed `.bpack` size (512 MiB) for zip-bomb protection.
-const MAX_DECOMPRESSED_BPACK_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_DECOMPRESSED_BPACK_BYTES: usize = 512 * 1024 * 1024;
+
+/// Maximum permitted compressed `BPACKZ` wire container size (528 MiB: 512 MiB + 16 MiB overhead).
+pub const MAX_COMPRESSED_BPACK_BYTES: usize = MAX_DECOMPRESSED_BPACK_BYTES + 16 * 1024 * 1024;
 
 /// Errors produced during `.bpack` compression, decompression, or auto-opening.
 #[derive(Debug)]
@@ -314,11 +317,29 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
 }
 
 /// Computes the header + entry-table CRC-32 (excluding header bytes `44..48`).
-fn compute_header_table_crc32(buf: &[u8], table_end: usize) -> u32 {
-    let mut combined = Vec::with_capacity(table_end.saturating_sub(4));
+fn compute_header_table_crc32(buf: &[u8], table_end: usize) -> Result<u32, BpackCompressError> {
+    let needed = table_end.saturating_sub(4);
+    let mut combined = Vec::new();
+    combined.try_reserve_exact(needed).map_err(|_| {
+        BpackCompressError::OutputLimitExceeded {
+            requested: needed,
+            max: MAX_COMPRESSED_BPACK_BYTES,
+        }
+    })?;
     combined.extend_from_slice(&buf[0..44]);
     combined.extend_from_slice(&buf[48..table_end]);
-    crc32(&combined)
+    Ok(crc32(&combined))
+}
+
+#[inline]
+fn validate_raw_bpack_size(len: usize) -> Result<(), BpackCompressError> {
+    if len > MAX_DECOMPRESSED_BPACK_BYTES {
+        return Err(BpackCompressError::OutputLimitExceeded {
+            requested: len,
+            max: MAX_DECOMPRESSED_BPACK_BYTES,
+        });
+    }
+    Ok(())
 }
 
 /// Compresses raw `.bpack` v1/v2 bytes into the deterministic `BPACKZ\x00\x01\x00` wire format.
@@ -327,6 +348,7 @@ fn compute_header_table_crc32(buf: &[u8], table_end: usize) -> u32 {
 /// header+directory prefix) is split into deterministic 64 KiB chunks and compressed using
 /// RFC 1951 Fixed-Huffman LZ77 (falling back to raw storage if a chunk does not shrink).
 pub fn compress_bpack_bytes(raw_bpack: &[u8]) -> Result<Vec<u8>, BpackCompressError> {
+    validate_raw_bpack_size(raw_bpack.len())?;
     let (bytes, _report) = compress_bpack_bytes_with_report(raw_bpack)?;
     Ok(bytes)
 }
@@ -336,6 +358,9 @@ pub fn compress_bpack_bytes(raw_bpack: &[u8]) -> Result<Vec<u8>, BpackCompressEr
 pub fn compress_bpack_bytes_with_report(
     raw_bpack: &[u8],
 ) -> Result<(Vec<u8>, BpackCompressionReport), BpackCompressError> {
+    // Enforce the exact same decompressed size limit before cloning or validating raw_bpack.
+    validate_raw_bpack_size(raw_bpack.len())?;
+
     // Validate input .bpack fail-closed using the canonical reader.
     let parsed = Bpack::from_bytes(raw_bpack.to_vec())
         .map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))?;
@@ -476,7 +501,13 @@ pub fn compress_bpack_bytes_with_report(
 
     let total_comp_len = usize::try_from(payload_offset)
         .map_err(|_| BpackCompressError::InvalidSectionTable("output size overflow"))?;
-    let mut out = Vec::with_capacity(total_comp_len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_comp_len).map_err(|_| {
+        BpackCompressError::OutputLimitExceeded {
+            requested: total_comp_len,
+            max: MAX_COMPRESSED_BPACK_BYTES,
+        }
+    })?;
 
     // Reserve header + entry table.
     out.resize(table_end, 0u8);
@@ -516,7 +547,7 @@ pub fn compress_bpack_bytes_with_report(
     let payload_crc = crc32(&out[table_end..]);
     out[56..60].copy_from_slice(&payload_crc.to_le_bytes());
     out[60..64].copy_from_slice(&0u32.to_le_bytes());
-    let hdr_tbl_crc = compute_header_table_crc32(&out, table_end);
+    let hdr_tbl_crc = compute_header_table_crc32(&out, table_end)?;
     out[44..48].copy_from_slice(&hdr_tbl_crc.to_le_bytes());
 
     let report = BpackCompressionReport {
@@ -541,6 +572,12 @@ struct ParsedBpackzHeader {
 fn parse_bpackz_header_and_table(
     input: &[u8],
 ) -> Result<ParsedBpackzHeader, BpackCompressError> {
+    if input.len() > MAX_COMPRESSED_BPACK_BYTES {
+        return Err(BpackCompressError::OutputLimitExceeded {
+            requested: input.len(),
+            max: MAX_COMPRESSED_BPACK_BYTES,
+        });
+    }
     if input.len() < BPACKZ_HEADER_BYTES {
         return Err(BpackCompressError::InvalidHeader(
             "input smaller than 64-byte BPACKZ header",
@@ -610,7 +647,7 @@ fn parse_bpackz_header_and_table(
     }
 
     let expected_hdr_tbl_crc = read_u32_le(input, 44);
-    let actual_hdr_tbl_crc = compute_header_table_crc32(input, table_end);
+    let actual_hdr_tbl_crc = compute_header_table_crc32(input, table_end)?;
     if expected_hdr_tbl_crc != actual_hdr_tbl_crc {
         return Err(BpackCompressError::CrcMismatch {
             tag: TAG_COMPRESSED_SECTION_TABLE,
@@ -623,8 +660,23 @@ fn parse_bpackz_header_and_table(
     let full_raw_fnv1a = read_u64_le(input, 48);
     let payload_crc32 = read_u32_le(input, 56);
 
-    let mut entries = Vec::with_capacity(entry_count);
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(entry_count).map_err(|_| {
+        BpackCompressError::OutputLimitExceeded {
+            requested: entry_count.saturating_mul(std::mem::size_of::<CompressedEntry>()),
+            max: MAX_COMPRESSED_BPACK_BYTES,
+        }
+    })?;
+    let mut raw_spans: Vec<(u64, u64)> = Vec::new();
+    raw_spans.try_reserve_exact(entry_count).map_err(|_| {
+        BpackCompressError::OutputLimitExceeded {
+            requested: entry_count.saturating_mul(std::mem::size_of::<(u64, u64)>()),
+            max: MAX_COMPRESSED_BPACK_BYTES,
+        }
+    })?;
+
     let mut expected_comp_off = table_end as u64;
+    let mut total_decompressed_bytes = 0u64;
     for i in 0..entry_count {
         let base = table_offset + i * ENTRY_BYTES;
         let entry = CompressedEntry {
@@ -636,6 +688,14 @@ fn parse_bpackz_header_and_table(
             comp_len: read_u32_le(input, base + 32),
             raw_crc32: read_u32_le(input, base + 36),
         };
+        if entry.codec != CODEC_RAW && entry.codec != CODEC_DEFLATE_FIXED {
+            return Err(BpackCompressError::UnsupportedCodec(entry.codec));
+        }
+        if entry.raw_len == 0 {
+            return Err(BpackCompressError::InvalidSectionTable(
+                "zero-length raw section entry",
+            ));
+        }
         if entry.comp_offset != expected_comp_off {
             return Err(BpackCompressError::InvalidSectionTable(
                 "non-contiguous compressed payload offset",
@@ -663,6 +723,18 @@ fn parse_bpackz_header_and_table(
                 "raw section exceeds declared total_raw_len",
             ));
         }
+        total_decompressed_bytes = total_decompressed_bytes
+            .checked_add(entry.raw_len)
+            .ok_or(BpackCompressError::InvalidSectionTable(
+                "cumulative decompressed size overflow",
+            ))?;
+        if total_decompressed_bytes > MAX_DECOMPRESSED_BPACK_BYTES as u64 {
+            return Err(BpackCompressError::OutputLimitExceeded {
+                requested: usize::try_from(total_decompressed_bytes).unwrap_or(usize::MAX),
+                max: MAX_DECOMPRESSED_BPACK_BYTES,
+            });
+        }
+        raw_spans.push((entry.raw_offset, raw_end));
         expected_comp_off = comp_end;
         entries.push(entry);
     }
@@ -671,6 +743,25 @@ fn parse_bpackz_header_and_table(
         return Err(BpackCompressError::InvalidSectionTable(
             "unexpected trailing bytes after compressed payload",
         ));
+    }
+
+    // Fail-closed: all destination ranges [raw_offset, raw_offset + raw_len) must be strictly
+    // non-overlapping to prevent cumulative CPU/inflation DoS across overlapping spans.
+    raw_spans.sort_unstable_by_key(|&(start, end)| (start, end));
+    for pair in raw_spans.windows(2) {
+        let (_prev_start, prev_end) = pair[0];
+        let (cur_start, _cur_end) = pair[1];
+        if prev_end > cur_start {
+            return Err(BpackCompressError::InvalidSectionTable(
+                "overlapping raw section destination ranges",
+            ));
+        }
+    }
+    if total_decompressed_bytes > total_raw_len as u64 {
+        return Err(BpackCompressError::OutputLimitExceeded {
+            requested: usize::try_from(total_decompressed_bytes).unwrap_or(usize::MAX),
+            max: total_raw_len,
+        });
     }
 
     Ok(ParsedBpackzHeader {
@@ -722,8 +813,16 @@ pub fn inspect_bpackz_report(input: &[u8]) -> Result<BpackCompressionReport, Bpa
 /// checksum mismatch.
 pub fn decompress_bpack_bytes(input: &[u8]) -> Result<Vec<u8>, BpackCompressError> {
     if input.len() >= 8 && (input[0..8] == BPACK_MAGIC || input[0..8] == BPACK_MAGIC_V1) {
+        validate_raw_bpack_size(input.len())?;
         // Backward-compatible validated pass-through for uncompressed .bpack v1/v2.
-        let copy = input.to_vec();
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(input.len()).map_err(|_| {
+            BpackCompressError::OutputLimitExceeded {
+                requested: input.len(),
+                max: MAX_DECOMPRESSED_BPACK_BYTES,
+            }
+        })?;
+        copy.extend_from_slice(input);
         Bpack::from_bytes(copy.clone())
             .map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))?;
         return Ok(copy);
@@ -742,7 +841,14 @@ pub fn decompress_bpack_bytes(input: &[u8]) -> Result<Vec<u8>, BpackCompressErro
             actual: actual_payload_crc,
         });
     }
-    let mut out = vec![0u8; parsed.total_raw_len];
+    let mut out = Vec::new();
+    out.try_reserve_exact(parsed.total_raw_len).map_err(|_| {
+        BpackCompressError::OutputLimitExceeded {
+            requested: parsed.total_raw_len,
+            max: MAX_DECOMPRESSED_BPACK_BYTES,
+        }
+    })?;
+    out.resize(parsed.total_raw_len, 0u8);
 
     for entry in &parsed.entries {
         let comp_start = entry.comp_offset as usize;
@@ -813,21 +919,76 @@ pub fn decompress_bpack_bytes(input: &[u8]) -> Result<Vec<u8>, BpackCompressErro
 /// Uncompressed `.bpack` files continue to use zero-copy `mmap` via [`Bpack::open`];
 /// compressed `BPACKZ` files are verified, decompressed in memory, and validated via
 /// [`Bpack::from_bytes`].
+/// Reads up to `buf.len()` bytes from `reader`, retrying on `EINTR` until filled or EOF.
+fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
 pub fn open_bpack_auto(path: &Path) -> Result<Bpack, BpackCompressError> {
     let mut file = File::open(path)?;
-    let mut magic_buf = [0u8; 9];
-    let n = file.read(&mut magic_buf)?;
-    if n >= 8 && (magic_buf[0..8] == BPACK_MAGIC || magic_buf[0..8] == BPACK_MAGIC_V1) {
+    let file_len = file.metadata()?.len();
+
+    // Read ONLY the first 8 bytes before reading the rest of the file.
+    let mut magic8 = [0u8; 8];
+    if read_up_to(&mut file, &mut magic8)? < 8 {
+        return Err(BpackCompressError::InvalidMagic);
+    }
+
+    // Legacy uncompressed BPACK v1/v2: delegate directly to Bpack::open without double-buffering.
+    if magic8 == BPACK_MAGIC || magic8 == BPACK_MAGIC_V1 {
         return Bpack::open(path).map_err(|e| BpackCompressError::InvalidBpack(e.to_string()));
     }
-    if n == 9 && magic_buf == BPACKZ_MAGIC {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&magic_buf);
-        file.read_to_end(&mut bytes)?;
-        let raw = decompress_bpack_bytes(&bytes)?;
-        return Bpack::from_bytes(raw).map_err(|e| BpackCompressError::InvalidBpack(e.to_string()));
+
+    // Check 9-byte BPACKZ magic prefix; fail immediately on any unknown magic.
+    if magic8 != BPACKZ_MAGIC[..8] {
+        return Err(BpackCompressError::InvalidMagic);
     }
-    Err(BpackCompressError::InvalidMagic)
+    let mut magic9 = [0u8; 1];
+    if read_up_to(&mut file, &mut magic9)? != 1 || magic9[0] != BPACKZ_MAGIC[8] {
+        return Err(BpackCompressError::InvalidMagic);
+    }
+
+    // Fail-closed BEFORE reading or allocating if file size exceeds MAX_COMPRESSED_BPACK_BYTES.
+    if file_len > MAX_COMPRESSED_BPACK_BYTES as u64 {
+        return Err(BpackCompressError::OutputLimitExceeded {
+            requested: usize::try_from(file_len).unwrap_or(usize::MAX),
+            max: MAX_COMPRESSED_BPACK_BYTES,
+        });
+    }
+
+    let initial_cap = usize::try_from(file_len)
+        .unwrap_or(MAX_COMPRESSED_BPACK_BYTES)
+        .clamp(BPACKZ_MAGIC.len(), MAX_COMPRESSED_BPACK_BYTES);
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(initial_cap).map_err(|_| {
+        BpackCompressError::OutputLimitExceeded {
+            requested: initial_cap,
+            max: MAX_COMPRESSED_BPACK_BYTES,
+        }
+    })?;
+    bytes.extend_from_slice(&BPACKZ_MAGIC);
+
+    // Bounded read (+1 sentinel byte) guards against files growing past the limit after metadata().
+    let max_remaining = (MAX_COMPRESSED_BPACK_BYTES - BPACKZ_MAGIC.len()) as u64 + 1;
+    file.take(max_remaining).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_COMPRESSED_BPACK_BYTES {
+        return Err(BpackCompressError::OutputLimitExceeded {
+            requested: bytes.len(),
+            max: MAX_COMPRESSED_BPACK_BYTES,
+        });
+    }
+
+    let raw = decompress_bpack_bytes(&bytes)?;
+    Bpack::from_bytes(raw).map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))
 }
 
 /// Transparently loads either uncompressed `.bpack` (v1/v2) or compressed `BPACKZ`

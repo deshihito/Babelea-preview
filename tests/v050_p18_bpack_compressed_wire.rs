@@ -7,8 +7,9 @@ use babelea::bpack::{compile_to_bytes, compile_to_bytes_v1, Bpack, BuildOptions}
 use babelea::bpack_compress::{
     compress_bpack_bytes, compress_bpack_bytes_with_report, decompress_bpack_bytes,
     deflate_fixed_deterministic, inspect_bpackz_report, is_compressed_bpack, open_bpack_auto,
-    open_bpack_auto_bytes, BpackCompressError, BPACKZ_MAGIC, BPACK_FLAG_COMPRESSED_SECTIONS,
-    TAG_COMPRESSED_SECTION_TABLE,
+    open_bpack_auto_bytes, BpackCompressError, BPACKZ_MAGIC, BPACKZ_VERSION,
+    BPACK_FLAG_COMPRESSED_SECTIONS, CODEC_DEFLATE_FIXED, MAX_COMPRESSED_BPACK_BYTES,
+    MAX_DECOMPRESSED_BPACK_BYTES, TAG_COMPRESSED_SECTION_TABLE,
 };
 use babelea::fact::fnv1a;
 use babelea::index::Index;
@@ -409,4 +410,191 @@ fn unit_deflate_fixed_deterministic_edge_cases() {
             .unwrap_or_else(|e| panic!("case {idx} inflate_raw failed: {e}"));
         assert_eq!(&restored, input, "case {idx} roundtrip mismatch");
     }
+}
+
+/// Helper that builds a syntactically valid `BPACKZ` wire container with valid
+/// `header_table_crc32` and `payload_crc32` from arbitrary table entries and payloads
+/// so adversarial section-table invariants can be falsified directly.
+fn craft_bpackz_with_entries(
+    total_raw_len: u64,
+    entries: &[(u32, u32, u64, u64, &[u8])], // (tag, codec, raw_offset, raw_len, comp_payload)
+) -> Vec<u8> {
+    let header_len = 64usize;
+    let entry_len = 40usize;
+    let table_end = header_len + entries.len() * entry_len;
+    let total_payload: usize = entries.iter().map(|e| e.4.len()).sum();
+
+    let mut buf = vec![0u8; table_end + total_payload];
+    buf[0..9].copy_from_slice(&BPACKZ_MAGIC);
+    buf[9] = BPACKZ_VERSION;
+    buf[10..12].copy_from_slice(&0u16.to_le_bytes());
+    buf[12..16].copy_from_slice(&BPACK_FLAG_COMPRESSED_SECTIONS.to_le_bytes());
+    buf[16..24].copy_from_slice(&total_raw_len.to_le_bytes());
+    buf[24..28].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    buf[28..32].copy_from_slice(&TAG_COMPRESSED_SECTION_TABLE.to_le_bytes());
+    buf[32..40].copy_from_slice(&(header_len as u64).to_le_bytes());
+    // Dummy full_raw_crc32 / full_raw_fnv1a (never reached when table validation fails closed).
+    buf[40..44].copy_from_slice(&0u32.to_le_bytes());
+    buf[48..56].copy_from_slice(&0u64.to_le_bytes());
+
+    let mut comp_off = table_end;
+    for (i, &(tag, codec, raw_offset, raw_len, payload)) in entries.iter().enumerate() {
+        let base = header_len + i * entry_len;
+        buf[base..base + 4].copy_from_slice(&tag.to_le_bytes());
+        buf[base + 4..base + 8].copy_from_slice(&codec.to_le_bytes());
+        buf[base + 8..base + 16].copy_from_slice(&raw_offset.to_le_bytes());
+        buf[base + 16..base + 24].copy_from_slice(&raw_len.to_le_bytes());
+        buf[base + 24..base + 32].copy_from_slice(&(comp_off as u64).to_le_bytes());
+        buf[base + 32..base + 36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf[base + 36..base + 40].copy_from_slice(&0u32.to_le_bytes());
+        buf[comp_off..comp_off + payload.len()].copy_from_slice(payload);
+        comp_off += payload.len();
+    }
+
+    let payload_crc = crc32(&buf[table_end..]);
+    buf[56..60].copy_from_slice(&payload_crc.to_le_bytes());
+    buf[60..64].copy_from_slice(&0u32.to_le_bytes());
+
+    let mut hdr_tbl = Vec::with_capacity(table_end - 4);
+    hdr_tbl.extend_from_slice(&buf[0..44]);
+    hdr_tbl.extend_from_slice(&buf[48..table_end]);
+    let hdr_tbl_crc = crc32(&hdr_tbl);
+    buf[44..48].copy_from_slice(&hdr_tbl_crc.to_le_bytes());
+    buf
+}
+
+#[test]
+fn regression_150_1_compress_rejects_oversized_input_before_clone() {
+    // Allocate a demand-paged zero buffer just 1 byte over MAX_DECOMPRESSED_BPACK_BYTES.
+    // Both compress entrypoints must reject immediately before cloning or parsing.
+    let oversized = vec![0u8; MAX_DECOMPRESSED_BPACK_BYTES + 1];
+
+    let err_plain = compress_bpack_bytes(&oversized)
+        .expect_err("compress_bpack_bytes must reject > MAX_DECOMPRESSED_BPACK_BYTES");
+    assert!(
+        matches!(
+            err_plain,
+            BpackCompressError::OutputLimitExceeded { requested, max }
+            if requested == MAX_DECOMPRESSED_BPACK_BYTES + 1 && max == MAX_DECOMPRESSED_BPACK_BYTES
+        ),
+        "unexpected error from compress_bpack_bytes: {err_plain:?}"
+    );
+
+    let err_report = compress_bpack_bytes_with_report(&oversized)
+        .expect_err("compress_bpack_bytes_with_report must reject > MAX_DECOMPRESSED_BPACK_BYTES");
+    assert!(
+        matches!(
+            err_report,
+            BpackCompressError::OutputLimitExceeded { requested, max }
+            if requested == MAX_DECOMPRESSED_BPACK_BYTES + 1 && max == MAX_DECOMPRESSED_BPACK_BYTES
+        ),
+        "unexpected error from compress_bpack_bytes_with_report: {err_report:?}"
+    );
+}
+
+#[test]
+fn regression_150_2_overlapping_destination_ranges_rejected_before_inflation() {
+    // Use invalid deflate payloads on purpose: if overlap detection did NOT run before
+    // inflation, decompress_bpack_bytes would fail with DecompressFailed instead of
+    // InvalidSectionTable.
+    let garbage_deflate = &[0xFF, 0xFF, 0xFF, 0xFF];
+
+    // 1. Partial overlap: [0, 64) and [32, 96) within total_raw_len = 128.
+    let partial_overlap = craft_bpackz_with_entries(
+        128,
+        &[
+            (0, CODEC_DEFLATE_FIXED, 0, 64, garbage_deflate),
+            (1, CODEC_DEFLATE_FIXED, 32, 64, garbage_deflate),
+        ],
+    );
+    let err = decompress_bpack_bytes(&partial_overlap)
+        .expect_err("partially overlapping raw spans must be rejected fail-closed");
+    assert!(
+        matches!(err, BpackCompressError::InvalidSectionTable(_)),
+        "expected InvalidSectionTable before inflation, got {err:?}"
+    );
+    assert!(
+        matches!(
+            inspect_bpackz_report(&partial_overlap),
+            Err(BpackCompressError::InvalidSectionTable(_))
+        ),
+        "inspect_bpackz_report must also reject overlapping spans"
+    );
+
+    // 2. Identical overlapping spans exceeding total_raw_len cumulatively (DoS amplification).
+    let repeated_overlap = craft_bpackz_with_entries(
+        64,
+        &[
+            (0, CODEC_DEFLATE_FIXED, 0, 64, garbage_deflate),
+            (1, CODEC_DEFLATE_FIXED, 0, 64, garbage_deflate),
+            (2, CODEC_DEFLATE_FIXED, 0, 64, garbage_deflate),
+        ],
+    );
+    let err2 = decompress_bpack_bytes(&repeated_overlap)
+        .expect_err("repeated overlapping spans must be rejected fail-closed");
+    assert!(
+        matches!(
+            err2,
+            BpackCompressError::InvalidSectionTable(_) | BpackCompressError::OutputLimitExceeded { .. }
+        ),
+        "expected fail-closed table/limit error before inflation, got {err2:?}"
+    );
+
+    // 3. Zero-length entry rejected fail-closed.
+    let zero_len_entry = craft_bpackz_with_entries(
+        64,
+        &[(0, CODEC_DEFLATE_FIXED, 0, 0, garbage_deflate)],
+    );
+    assert!(matches!(
+        decompress_bpack_bytes(&zero_len_entry),
+        Err(BpackCompressError::InvalidSectionTable(_))
+    ));
+}
+
+#[test]
+fn regression_150_3_open_bpack_auto_rejects_unknown_magic_and_oversized_sparse_file() {
+    use std::io::Write;
+
+    // 1. Oversized sparse file with valid BPACKZ magic (> MAX_COMPRESSED_BPACK_BYTES).
+    let sparse_bpackz = unique_temp_path("oversized_sparse", "bpackz");
+    {
+        let mut f = fs::File::create(&sparse_bpackz).expect("create sparse bpackz");
+        f.write_all(&BPACKZ_MAGIC).expect("write magic");
+        let huge_len = (MAX_COMPRESSED_BPACK_BYTES as u64) + 1024 * 1024 * 1024;
+        f.set_len(huge_len).expect("set_len sparse bpackz");
+    }
+    let res_huge = open_bpack_auto(&sparse_bpackz);
+    let _ = fs::remove_file(&sparse_bpackz);
+    assert!(
+        matches!(
+            res_huge,
+            Err(BpackCompressError::OutputLimitExceeded { max, .. })
+            if max == MAX_COMPRESSED_BPACK_BYTES
+        ),
+        "oversized sparse BPACKZ must fail closed with OutputLimitExceeded without OOM, got {:?}", res_huge.err()
+    );
+
+    // 2. Oversized sparse file with unknown magic -> immediate InvalidMagic without full read.
+    let sparse_unknown = unique_temp_path("oversized_unknown", "bin");
+    {
+        let mut f = fs::File::create(&sparse_unknown).expect("create sparse unknown");
+        f.write_all(b"NOTBPACK1234").expect("write unknown magic");
+        f.set_len(2 * 1024 * 1024 * 1024).expect("set_len sparse unknown");
+    }
+    let res_unknown = open_bpack_auto(&sparse_unknown);
+    let _ = fs::remove_file(&sparse_unknown);
+    assert!(
+        matches!(res_unknown, Err(BpackCompressError::InvalidMagic)),
+        "unknown magic sparse file must immediately return InvalidMagic, got {:?}", res_unknown.err()
+    );
+
+    // 3. Truncated < 8-byte file -> immediate InvalidMagic.
+    let tiny_file = unique_temp_path("tiny_magic", "bin");
+    fs::write(&tiny_file, b"BPA\0").expect("write tiny file");
+    let res_tiny = open_bpack_auto(&tiny_file);
+    let _ = fs::remove_file(&tiny_file);
+    assert!(
+        matches!(res_tiny, Err(BpackCompressError::InvalidMagic)),
+        "short file must return InvalidMagic, got {:?}", res_tiny.err()
+    );
 }
