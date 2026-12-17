@@ -459,6 +459,15 @@ fn is_block_element(tag_name: &str) -> bool {
     )
 }
 
+/// HTML maps numeric references `0x80..=0x9F` to Windows-1252 (`&#150;` is an en dash, not U+0096).
+/// The five bytes that Windows-1252 leaves undefined keep their own code point.
+const WINDOWS_1252_C1: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
 fn decode_html_entity(slice: &[u8]) -> Option<(char, usize)> {
     let max_scan = slice.len().min(MAX_ENTITY_LOOKAHEAD);
     if max_scan < 3 || slice[0] != b'&' {
@@ -488,7 +497,10 @@ fn decode_html_entity(slice: &[u8]) -> Option<(char, usize)> {
         if code == 0 {
             return None;
         }
-        char::from_u32(code)?
+        match code {
+            0x80..=0x9F => WINDOWS_1252_C1[(code - 0x80) as usize],
+            _ => char::from_u32(code)?,
+        }
     } else if body.eq_ignore_ascii_case(b"amp") {
         '&'
     } else if body.eq_ignore_ascii_case(b"lt") {
@@ -1442,6 +1454,16 @@ mod tests {
         assert!(!clean.contains("sponsored sidebar"));
         assert!(!clean.contains("Invisible Icon Text"));
         assert!(!clean.contains("All rights reserved"));
+    }
+
+    #[test]
+    fn numeric_references_80_to_9f_decode_as_windows_1252() {
+        assert_eq!(
+            extract_clean_body_from_html(
+                "<p>Ran 2020&#150;2024, didn&#x92;t exceed &#128;50 &#8212; done.</p>"
+            ),
+            "Ran 2020\u{2013}2024, didn\u{2019}t exceed \u{20ac}50 \u{2014} done."
+        );
     }
 
     #[test]
