@@ -628,6 +628,8 @@ fn derive_retracts_cyclic_provenance_without_base_support() {
                 title: None,
             },
             relation: None,
+            extra_relations: Vec::new(),
+            typed_edges: Vec::new(),
             derived_from,
             derivation_depth: 1,
         }
@@ -668,12 +670,14 @@ fn transition_chains_within_budget_never_exceeds_budget() {
             source_span: (0, 0),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
         RawFact {
             statement: "Cache TTL is 600 seconds.".to_string(),
             source_span: (0, 0),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
     ];
     let ids = ingest_raw_facts(&mut store, &mut index, &tok, &raws, "ops", 20_000);
@@ -888,6 +892,7 @@ fn mcp_rejects_float_or_malformed_fact_ids() {
         source_span: (0, 22),
         title: None,
         aliases: vec![],
+        ..Default::default()
     }];
     ingest_raw_facts(&mut store, &mut index, &tok, &raw, "ops", 20_000);
     let bytes = babelea::bpack::compile_to_bytes(&store, &index, &tok, &BuildOptions::default());

@@ -23,6 +23,7 @@ impl Atomizer for LineAtomizer {
                 source_span: (0, l.len()),
                 aliases: Vec::new(),
                 title: None,
+                ..Default::default()
             })
             .collect()
     }

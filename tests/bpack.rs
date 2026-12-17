@@ -612,12 +612,14 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
                 source_span: (10, 48),
                 aliases: vec![],
                 title: Some("OldProxy".to_string()),
+                ..Default::default()
             },
             RawFact {
                 statement: "Shared cache cluster uses allkeys-lru eviction.".to_string(),
                 source_span: (100, 147),
                 aliases: vec![],
                 title: Some("TitleV1".to_string()),
+                ..Default::default()
             },
         ],
         "pack_a",
@@ -649,6 +651,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
                 source_span: (idx * 100, idx * 100 + 40),
                 aliases: vec![],
                 title: None,
+                ..Default::default()
             }],
             &format!("mod_{idx:03}"),
             19_600 + (idx as i64),
@@ -663,6 +666,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
             source_span: (9000, 9060),
             aliases: vec![],
             title: None,
+            ..Default::default()
         }],
         "monitoring",
         19_700,
@@ -683,6 +687,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
             source_span: (500, 547),
             aliases: vec![],
             title: Some("TitleV1".to_string()),
+            ..Default::default()
         }],
         "pack_a",
         20_200,
@@ -820,6 +825,7 @@ fn phase2_overlay_compaction_incurs_zero_base_bpe_decodes_and_preserves_64bit_sp
             source_span: (i * 64, i * 64 + 52),
             aliases: Vec::new(),
             title: None,
+            ..Default::default()
         });
     }
     let big_span = if usize::BITS >= 64 {
@@ -835,6 +841,7 @@ fn phase2_overlay_compaction_incurs_zero_base_bpe_decodes_and_preserves_64bit_sp
             ("France".to_string(), "仏国".to_string()),
         ],
         title: Some("GeoAtlas".to_string()),
+        ..Default::default()
     });
     ingest_raw_facts(&mut store, &mut index, &ctok, &raws, "atlas", 20_050);
 

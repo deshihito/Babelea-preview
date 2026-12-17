@@ -40,6 +40,10 @@
 //! (§12.21 runs the depends-on rendering as a variant: closure
 //! bloat against localization gain).
 
+use crate::fact::{
+    CodeEdgeKind, TypedRelationEdge, EDGE_FLAG_IS_DIRECT_CALL, EDGE_FLAG_IS_TEST_ORIGIN,
+    EDGE_FLAG_IS_TRAIT_IMPL, EDGE_FLAG_VERIFIED,
+};
 use crate::ingest::RawFact;
 use crate::pack::PackConfig;
 use std::collections::{HashMap, HashSet};
@@ -122,6 +126,8 @@ struct Item {
     body: Option<(usize, usize)>,
     /// Enclosing impl type / trait name, for methods.
     owner: Option<String>,
+    /// Declaring module path (e.g. `lib::app`), distinct from `owner` type.
+    declaring_mod: String,
 }
 
 struct FileScan {
@@ -129,7 +135,7 @@ struct FileScan {
     imports: Vec<String>,
     implements: Vec<(String, String)>, // (type qualified, trait name)
     extends: Vec<(String, String)>,    // (trait qualified, super name)
-    fields: Vec<(String, String, String)>, // (struct qualified, field, type text)
+    fields: Vec<(String, String, String, String)>, // (struct qualified, field, type text, declaring_mod)
     variants: Vec<(String, String)>,   // (enum qualified, variant)
     module_doc: Option<String>,
 }
@@ -614,13 +620,16 @@ fn scan_file(file: &str, src: &str) -> FileScan {
             })
             .collect::<Vec<_>>()
             .join("::");
+        let declaring_mod = if mod_prefix.is_empty() {
+            module.clone()
+        } else {
+            format!("{module}::{mod_prefix}")
+        };
         let qualify = |name: &str| -> String {
             if let Some(o) = &owner {
                 format!("{o}::{name}")
-            } else if mod_prefix.is_empty() {
-                format!("{module}::{name}")
             } else {
-                format!("{module}::{mod_prefix}::{name}")
+                format!("{declaring_mod}::{name}")
             }
         };
 
@@ -723,7 +732,12 @@ fn scan_file(file: &str, src: &str) -> FileScan {
                     if kw == "struct" {
                         if let Some((bs, be)) = body {
                             for (fname, ftype) in struct_fields(&code[bs..be]) {
-                                scan.fields.push((qualified.clone(), fname, ftype));
+                                scan.fields.push((
+                                    qualified.clone(),
+                                    fname,
+                                    ftype,
+                                    declaring_mod.clone(),
+                                ));
                             }
                         }
                     }
@@ -748,6 +762,7 @@ fn scan_file(file: &str, src: &str) -> FileScan {
                         span: (start, item_end),
                         body,
                         owner: owner.clone(),
+                        declaring_mod: declaring_mod.clone(),
                     });
                     if kw == "trait" && has_body {
                         depth += 1;
@@ -1337,6 +1352,229 @@ pub fn pin_candidates(
 /// Atomize a set of Rust files `(repo-relative path, source)`
 /// into relation facts. Deterministic: same input, same facts,
 /// in file order then source order, deduplicated by statement.
+/// Conservative resolution guard against ambiguous short/generic names (`new`, `len`, `get`,
+/// `from`, etc.) so bare unqualified calls never mint false cross-file edges (Phase 15, #118).
+pub fn is_ambiguous_short_call_name(name: &str) -> bool {
+    matches!(
+        name,
+        "new"
+            | "len"
+            | "get"
+            | "set"
+            | "from"
+            | "into"
+            | "default"
+            | "clone"
+            | "fmt"
+            | "drop"
+            | "init"
+            | "run"
+            | "push"
+            | "pop"
+            | "next"
+            | "iter"
+            | "read"
+            | "write"
+            | "open"
+            | "close"
+            | "send"
+            | "recv"
+            | "map"
+            | "ok"
+            | "err"
+            | "eq"
+            | "cmp"
+            | "hash"
+            | "clear"
+            | "is_empty"
+            | "as_ref"
+            | "as_str"
+            | "to_string"
+    )
+}
+
+fn is_test_origin_path_or_name(file: &str, name: &str) -> bool {
+    let lower_file = file.to_lowercase();
+    let lower_name = name.to_lowercase();
+    lower_file.contains("test")
+        || lower_file.ends_with("_test.go")
+        || lower_file.ends_with(".test.ts")
+        || lower_file.ends_with(".spec.ts")
+        || lower_name.starts_with("test_")
+        || lower_name.starts_with("test") && name.starts_with("Test")
+}
+
+/// Extract capitalized user-defined type identifiers referenced inside a type expression or signature,
+/// skipping common builtin/stdlib wrapper names.
+fn extract_type_refs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_uppercase() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            if ident.len() >= 2
+                && !matches!(
+                    ident,
+                    "Self"
+                        | "Option"
+                        | "Result"
+                        | "Vec"
+                        | "String"
+                        | "Box"
+                        | "Arc"
+                        | "Rc"
+                        | "HashMap"
+                        | "HashSet"
+                        | "BTreeMap"
+                        | "BTreeSet"
+                        | "Send"
+                        | "Sync"
+                        | "Copy"
+                        | "Clone"
+                        | "Debug"
+                        | "Default"
+                        | "PartialEq"
+                        | "Eq"
+                        | "PartialOrd"
+                        | "Ord"
+                        | "Hash"
+                        | "Iterator"
+                        | "Into"
+                        | "From"
+                        | "Promise"
+                        | "Array"
+                        | "Record"
+                        | "Map"
+                        | "Set"
+                        | "List"
+                        | "Dict"
+                        | "Tuple"
+                        | "Optional"
+                        | "Any"
+                        | "None"
+                        | "True"
+                        | "False"
+                        | "Error"
+                )
+                && !out.iter().any(|s| s == ident)
+            {
+                out.push(ident.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn is_builtin_type_name(ident: &str) -> bool {
+    matches!(
+        ident,
+        "Self"
+            | "Option"
+            | "Result"
+            | "Vec"
+            | "String"
+            | "Box"
+            | "Arc"
+            | "Rc"
+            | "HashMap"
+            | "HashSet"
+            | "BTreeMap"
+            | "BTreeSet"
+            | "Send"
+            | "Sync"
+            | "Copy"
+            | "Clone"
+            | "Debug"
+            | "Default"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "Hash"
+            | "Iterator"
+            | "Into"
+            | "From"
+            | "Promise"
+            | "Array"
+            | "Record"
+            | "Map"
+            | "Set"
+            | "List"
+            | "Dict"
+            | "Tuple"
+            | "Optional"
+            | "Any"
+            | "None"
+            | "True"
+            | "False"
+            | "Error"
+    )
+}
+
+/// Extract Rust type paths (preserving `mod::Type` qualifiers such as `cache::Config`
+/// or `crate::network::Config`) referenced inside a Rust type expression or signature.
+fn extract_rust_type_refs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            let mut end = i;
+            loop {
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end + 2 <= bytes.len() && &bytes[end..end + 2] == b"::" {
+                    let next = end + 2;
+                    if next < bytes.len()
+                        && (bytes[next].is_ascii_alphabetic() || bytes[next] == b'_')
+                    {
+                        end = next;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let path = &text[start..end];
+            i = end;
+            let tail = path.rsplit("::").next().unwrap_or("");
+            if tail.len() >= 2
+                && tail.as_bytes()[0].is_ascii_uppercase()
+                && !is_builtin_type_name(tail)
+                && !out.iter().any(|existing| existing == path)
+            {
+                out.push(path.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Compute `(start_byte, end_byte)` offsets for each line of `src` so `.bsrc` spans stay accurate.
+fn line_byte_spans(src: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    for line in src.split('\n') {
+        let len = line.len();
+        let trimmed_len = line.strip_suffix('\r').map_or(len, str::len);
+        spans.push((offset, offset + trimmed_len));
+        offset += len + 1;
+    }
+    spans
+}
+
 pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFacts {
     let mut scans: Vec<(String, String, FileScan)> = Vec::new(); // file, stripped code, scan
     for (file, src) in files {
@@ -1359,6 +1597,7 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
     let mut fn_by_name: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut method_by_name: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut trait_by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut type_by_name: HashMap<&str, Vec<&str>> = HashMap::new();
     for s in &symbols {
         if s.kind == "function" {
             fn_by_name.entry(&s.name).or_default().push(&s.qualified);
@@ -1369,6 +1608,14 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 .push(&s.qualified);
         } else if s.kind == "trait" {
             trait_by_name
+                .entry(&s.name)
+                .or_default()
+                .push(&s.qualified);
+        }
+        if matches!(s.kind, "struct" | "enum" | "trait" | "type")
+            || s.name.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
+        {
+            type_by_name
                 .entry(&s.name)
                 .or_default()
                 .push(&s.qualified);
@@ -1406,7 +1653,7 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
         }
         let name = &segments[0];
         if is_method {
-            // Same-owner method first, then unique method.
+            // Same-owner method first, then unique method (with conservative short-name guard).
             if let Some(owner) = &caller.owner {
                 let q = format!("{owner}::{name}");
                 if by_qualified.contains_key(&q) {
@@ -1429,17 +1676,122 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
             }
         }
     };
+    let resolve_rust_type_ref =
+        |tref: &str, declaring_mod: &str, file_imports: &[String]| -> Option<(String, u16)> {
+            let resolve_crate_rooted = |rest: &str| -> Option<String> {
+                if rest.is_empty() {
+                    return None;
+                }
+                if by_qualified.contains_key(rest) {
+                    return Some(rest.to_string());
+                }
+                let root_prefix = declaring_mod.split("::").next().unwrap_or("");
+                if matches!(root_prefix, "lib" | "main") {
+                    let rooted = format!("{root_prefix}::{rest}");
+                    if by_qualified.contains_key(&rooted) {
+                        return Some(rooted);
+                    }
+                }
+                for root in ["lib", "main"] {
+                    if root != root_prefix {
+                        let rooted = format!("{root}::{rest}");
+                        if by_qualified.contains_key(&rooted) {
+                            return Some(rooted);
+                        }
+                    }
+                }
+                None
+            };
+
+            if tref.contains("::") {
+                if let Some(rest) = tref.strip_prefix("self::") {
+                    let cand = if declaring_mod.is_empty() {
+                        rest.to_string()
+                    } else {
+                        format!("{declaring_mod}::{rest}")
+                    };
+                    if by_qualified.contains_key(&cand) {
+                        return Some((cand, EDGE_FLAG_VERIFIED));
+                    }
+                    return Some((tref.to_string(), 0));
+                }
+                if tref.starts_with("super::") {
+                    let mut super_count = 0usize;
+                    let mut rest = tref;
+                    while let Some(r) = rest.strip_prefix("super::") {
+                        super_count += 1;
+                        rest = r;
+                    }
+                    let mod_segs: Vec<&str> = declaring_mod
+                        .split("::")
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if super_count <= mod_segs.len() && !rest.is_empty() {
+                        let parent = &mod_segs[..mod_segs.len() - super_count];
+                        if parent.is_empty() {
+                            if let Some(cand) = resolve_crate_rooted(rest) {
+                                return Some((cand, EDGE_FLAG_VERIFIED));
+                            }
+                        } else {
+                            let cand = format!("{}::{rest}", parent.join("::"));
+                            if by_qualified.contains_key(&cand) {
+                                return Some((cand, EDGE_FLAG_VERIFIED));
+                            }
+                        }
+                    }
+                    return Some((tref.to_string(), 0));
+                }
+                if let Some(rest) = tref.strip_prefix("crate::") {
+                    if let Some(cand) = resolve_crate_rooted(rest) {
+                        return Some((cand, EDGE_FLAG_VERIFIED));
+                    }
+                    return Some((rest.to_string(), 0));
+                }
+                // Non-anchored relative/qualified path (e.g. `cache::Config` or `network::Config`).
+                if !declaring_mod.is_empty() {
+                    let local = format!("{declaring_mod}::{tref}");
+                    if by_qualified.contains_key(&local) {
+                        return Some((local, EDGE_FLAG_VERIFIED));
+                    }
+                }
+                if by_qualified.contains_key(tref) {
+                    return Some((tref.to_string(), EDGE_FLAG_VERIFIED));
+                }
+                return Some((tref.to_string(), 0));
+            }
+            if !declaring_mod.is_empty() {
+                let same_mod = format!("{declaring_mod}::{tref}");
+                if by_qualified.contains_key(&same_mod) {
+                    return Some((same_mod, EDGE_FLAG_VERIFIED));
+                }
+            }
+            for imp in file_imports {
+                let shown = imp.strip_prefix("crate::").unwrap_or(imp);
+                if shown.rsplit("::").next() == Some(tref) {
+                    if let Some(cand) = resolve_crate_rooted(shown) {
+                        return Some((cand, EDGE_FLAG_VERIFIED));
+                    }
+                }
+            }
+            match type_by_name.get(tref) {
+                Some(v) if v.len() == 1 => Some((v[0].to_string(), EDGE_FLAG_VERIFIED)),
+                Some(v) if v.len() > 1 => None, // Ambiguous bare name across modules: do not emit false edge
+                _ => Some((tref.to_string(), 0)),
+            }
+        };
 
     let mut raws: Vec<RawFact> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
-    let push = |raws: &mut Vec<RawFact>,
-                counts: &mut HashMap<&'static str, usize>,
-                seen: &mut HashSet<String>,
-                kind: &'static str,
-                statement: String,
-                file: &str,
-                subject: Option<&Symbol>| {
+    let push_with_edges = |raws: &mut Vec<RawFact>,
+                           counts: &mut HashMap<&'static str, usize>,
+                           seen: &mut HashSet<String>,
+                           kind: &'static str,
+                           statement: String,
+                           file: &str,
+                           subject: Option<&Symbol>,
+                           source_span: (usize, usize),
+                           typed_edges: Vec<TypedRelationEdge>| {
         if !seen.insert(statement.clone()) {
             return;
         }
@@ -1454,10 +1806,21 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
         }
         raws.push(RawFact {
             statement,
-            source_span: (0, 0),
+            source_span,
             aliases,
             title: Some(file.to_string()),
+            typed_edges,
+            ..Default::default()
         });
+    };
+    let push = |raws: &mut Vec<RawFact>,
+                counts: &mut HashMap<&'static str, usize>,
+                seen: &mut HashSet<String>,
+                kind: &'static str,
+                statement: String,
+                file: &str,
+                subject: Option<&Symbol>| {
+        push_with_edges(raws, counts, seen, kind, statement, file, subject, (0, 0), Vec::new());
     };
 
     let mut units: Vec<CodeUnit> = Vec::new();
@@ -1492,7 +1855,7 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
             // still import facts about this file).
             let shown = imp.strip_prefix("crate::").unwrap_or(imp);
             let stmt = format!("{file} imports {shown}.");
-            push(
+            push_with_edges(
                 &mut raws,
                 &mut counts,
                 &mut seen,
@@ -1500,6 +1863,13 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 stmt,
                 file,
                 None,
+                (0, 0),
+                vec![TypedRelationEdge::code(
+                    CodeEdgeKind::Imports,
+                    file,
+                    shown,
+                    EDGE_FLAG_VERIFIED,
+                )],
             );
         }
         for (ty, tr) in &scan.implements {
@@ -1510,7 +1880,7 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
             };
             let subj = by_qualified.get(ty).map(|&idx| &symbols[idx]);
             let stmt = format!("{ty} implements {shown}.");
-            push(
+            push_with_edges(
                 &mut raws,
                 &mut counts,
                 &mut seen,
@@ -1518,12 +1888,19 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 stmt,
                 file,
                 subj,
+                (0, 0),
+                vec![TypedRelationEdge::code(
+                    CodeEdgeKind::Implements,
+                    ty,
+                    shown,
+                    EDGE_FLAG_IS_TRAIT_IMPL | EDGE_FLAG_VERIFIED,
+                )],
             );
         }
         for (tr, sup) in &scan.extends {
             let subj = by_qualified.get(tr).map(|&idx| &symbols[idx]);
             let stmt = format!("{tr} extends {sup}.");
-            push(
+            push_with_edges(
                 &mut raws,
                 &mut counts,
                 &mut seen,
@@ -1531,12 +1908,39 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 stmt,
                 file,
                 subj,
+                (0, 0),
+                vec![TypedRelationEdge::code(
+                    CodeEdgeKind::Implements,
+                    tr,
+                    sup,
+                    EDGE_FLAG_IS_TRAIT_IMPL | EDGE_FLAG_VERIFIED,
+                )],
             );
         }
-        for (st, field, ty) in &scan.fields {
+        for (st, field, ty, decl_mod) in &scan.fields {
             let subj = by_qualified.get(st).map(|&idx| &symbols[idx]);
             let stmt = format!("{st} has field {field} of type {ty}.");
-            push(
+            let mut field_edges = vec![TypedRelationEdge::code(
+                CodeEdgeKind::HasField,
+                st,
+                format!("{st}::{field}"),
+                EDGE_FLAG_VERIFIED,
+            )];
+            for tref in extract_rust_type_refs(ty) {
+                if let Some((resolved_tref, verified_flag)) =
+                    resolve_rust_type_ref(&tref, decl_mod, &scan.imports)
+                {
+                    if resolved_tref != *st {
+                        field_edges.push(TypedRelationEdge::code(
+                            CodeEdgeKind::TypeRef,
+                            st,
+                            resolved_tref,
+                            verified_flag,
+                        ));
+                    }
+                }
+            }
+            push_with_edges(
                 &mut raws,
                 &mut counts,
                 &mut seen,
@@ -1544,12 +1948,14 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 stmt,
                 file,
                 subj,
+                (0, 0),
+                field_edges,
             );
         }
         for (en, var) in &scan.variants {
             let subj = by_qualified.get(en).map(|&idx| &symbols[idx]);
             let stmt = format!("{en} has variant {var}.");
-            push(
+            push_with_edges(
                 &mut raws,
                 &mut counts,
                 &mut seen,
@@ -1557,6 +1963,13 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 stmt,
                 file,
                 subj,
+                (0, 0),
+                vec![TypedRelationEdge::code(
+                    CodeEdgeKind::HasVariant,
+                    en,
+                    format!("{en}::{var}"),
+                    EDGE_FLAG_VERIFIED,
+                )],
             );
         }
         for item in &scan.items {
@@ -1587,7 +2000,7 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 "{} is defined in {} at line {} as a {}.",
                 s.qualified, file, s.line, s.kind
             );
-            push(
+            push_with_edges(
                 &mut raws,
                 &mut counts,
                 &mut seen,
@@ -1595,10 +2008,31 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 stmt,
                 file,
                 Some(s),
+                item.span,
+                Vec::new(),
             );
             if opts.signature {
                 let stmt = format!("{} signature: {}.", s.qualified, s.signature);
-                push(
+                let mut sig_edges = Vec::new();
+                let test_flag = if s.is_test { EDGE_FLAG_IS_TEST_ORIGIN } else { 0 };
+                for tref in extract_rust_type_refs(&s.signature) {
+                    let tail = tref.rsplit("::").next().unwrap_or(tref.as_str());
+                    if tail != s.name {
+                        if let Some((resolved_tref, verified_flag)) =
+                            resolve_rust_type_ref(&tref, &item.declaring_mod, &scan.imports)
+                        {
+                            if resolved_tref != s.qualified {
+                                sig_edges.push(TypedRelationEdge::code(
+                                    CodeEdgeKind::TypeRef,
+                                    &s.qualified,
+                                    resolved_tref,
+                                    verified_flag | test_flag,
+                                ));
+                            }
+                        }
+                    }
+                }
+                push_with_edges(
                     &mut raws,
                     &mut counts,
                     &mut seen,
@@ -1606,6 +2040,8 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                     stmt,
                     file,
                     Some(s),
+                    item.span,
+                    sig_edges,
                 );
             }
             if opts.doc {
@@ -1650,9 +2086,10 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
         call_edges += 1;
         let caller_sym = by_qualified.get(caller).map(|&idx| &symbols[idx]);
         let callee_sym = by_qualified.get(callee).map(|&idx| &symbols[idx]);
+        let test_flag = if *is_test { EDGE_FLAG_IS_TEST_ORIGIN } else { 0 };
         if *is_test {
             let stmt = format!("{caller} covers {callee}.");
-            push(
+            push_with_edges(
                 &mut raws,
                 &mut counts,
                 &mut seen,
@@ -1660,11 +2097,18 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 stmt,
                 file,
                 caller_sym,
+                (0, 0),
+                vec![TypedRelationEdge::code(
+                    CodeEdgeKind::TestCovers,
+                    caller,
+                    callee,
+                    EDGE_FLAG_IS_TEST_ORIGIN | EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED,
+                )],
             );
         }
         if opts.calls_as_depends {
             let stmt = format!("{caller} depends on {callee}.");
-            push(
+            push_with_edges(
                 &mut raws,
                 &mut counts,
                 &mut seen,
@@ -1672,10 +2116,17 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 stmt,
                 file,
                 caller_sym,
+                (0, 0),
+                vec![TypedRelationEdge::code(
+                    CodeEdgeKind::Calls,
+                    caller,
+                    callee,
+                    EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED | test_flag,
+                )],
             );
         } else {
             let stmt = format!("{caller} calls {callee}.");
-            push(
+            push_with_edges(
                 &mut raws,
                 &mut counts,
                 &mut seen,
@@ -1683,6 +2134,13 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 stmt,
                 file,
                 caller_sym,
+                (0, 0),
+                vec![TypedRelationEdge::code(
+                    CodeEdgeKind::Calls,
+                    caller,
+                    callee,
+                    EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED | test_flag,
+                )],
             );
             // Called-by filed under the callee's file: its title
             // prefix then names the callee's file, which is the
@@ -1741,13 +2199,19 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
 // Built-in zero-dependency multi-language AST atomizers (Python, TS/JS, Go)
 // ---------------------------------------------------------------------------
 
-fn make_raw_code_fact(file: &str, statement: String) -> RawFact {
-    let len = statement.len();
+fn make_raw_code_fact_with_edges(
+    file: &str,
+    statement: String,
+    source_span: (usize, usize),
+    typed_edges: Vec<TypedRelationEdge>,
+) -> RawFact {
     RawFact {
         statement,
-        source_span: (0, len),
+        source_span,
         aliases: Vec::new(),
         title: Some(file.to_string()),
+        typed_edges,
+        ..Default::default()
     }
 }
 
@@ -1919,12 +2383,66 @@ fn strip_c_like_comments_and_strings(
     cleaned.lines().map(str::to_string).collect()
 }
 
-/// Lightweight zero-dependency Python AST atomizer (classes, defs, async defs, imports).
+/// Lightweight zero-dependency Python AST atomizer (classes, defs, async defs, imports)
+/// emitting direct [`CodeEdgeKind`] typed multigraph edges (Phase 15, #118).
 pub fn atomize_python(files: &[(String, String)]) -> Vec<RawFact> {
+    let mut known_fns: HashSet<String> = HashSet::new();
+    for (_, src) in files {
+        let mut cur_cls: Option<(usize, String)> = None;
+        for line in strip_python_comments_and_strings(src) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if let Some((c_indent, _)) = &cur_cls {
+                if indent <= *c_indent && !trimmed.starts_with('@') {
+                    cur_cls = None;
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("class ") {
+                let cls = rest
+                    .split(|c: char| c == '(' || c == ':' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !cls.is_empty() {
+                    cur_cls = Some((indent, cls.to_string()));
+                }
+            } else if let Some(rest) = trimmed
+                .strip_prefix("async def ")
+                .or_else(|| trimmed.strip_prefix("def "))
+            {
+                let name = rest
+                    .split(|c: char| c == '(' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if name.len() >= 2 && !is_ambiguous_short_call_name(name) {
+                    match &cur_cls {
+                        Some((_, cls)) => {
+                            known_fns.insert(format!("{cls}.{name}"));
+                        }
+                        None => {
+                            known_fns.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut facts = Vec::new();
     for (file, src) in files {
+        let mut calls_by_line: HashMap<usize, Vec<String>> = HashMap::new();
+        for (ce, decl_line) in extract_call_edges_with_lines(file, src, &known_fns) {
+            if !is_ambiguous_short_call_name(&ce.callee) {
+                calls_by_line.entry(decl_line).or_default().push(ce.callee);
+            }
+        }
         let mut current_class: Option<(usize, String)> = None;
         let orig_lines: Vec<&str> = src.lines().collect();
+        let spans = line_byte_spans(src);
         let clean_lines = strip_python_comments_and_strings(src);
         for (idx, clean_line) in clean_lines.iter().enumerate() {
             let trimmed = clean_line.trim();
@@ -1932,6 +2450,7 @@ pub fn atomize_python(files: &[(String, String)]) -> Vec<RawFact> {
                 continue;
             }
             let orig_trimmed = orig_lines.get(idx).copied().unwrap_or(clean_line).trim();
+            let span = spans.get(idx).copied().unwrap_or((0, orig_trimmed.len()));
             let indent = clean_line.len() - clean_line.trim_start().len();
             if let Some((c_indent, _)) = &current_class {
                 if indent <= *c_indent && !trimmed.starts_with('@') {
@@ -1946,9 +2465,27 @@ pub fn atomize_python(files: &[(String, String)]) -> Vec<RawFact> {
                     .trim();
                 if !name.is_empty() {
                     let sig = orig_trimmed.trim_end_matches(':');
-                    facts.push(make_raw_code_fact(
+                    let mut typed_edges = Vec::new();
+                    if let (Some(lp), Some(rp)) = (rest.find('('), rest.find(')')) {
+                        if lp < rp {
+                            for base in rest[lp + 1..rp].split(',') {
+                                let base_name = base.trim().rsplit('.').next().unwrap_or("").trim();
+                                if !base_name.is_empty() && base_name != "object" {
+                                    typed_edges.push(TypedRelationEdge::code(
+                                        CodeEdgeKind::Implements,
+                                        name,
+                                        base_name,
+                                        EDGE_FLAG_IS_TRAIT_IMPL | EDGE_FLAG_VERIFIED,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    facts.push(make_raw_code_fact_with_edges(
                         file,
                         format!("{file} defines Python {sig}."),
+                        span,
+                        typed_edges,
                     ));
                     current_class = Some((indent, name.to_string()));
                 }
@@ -1963,18 +2500,74 @@ pub fn atomize_python(files: &[(String, String)]) -> Vec<RawFact> {
                     .trim();
                 if !name.is_empty() {
                     let sig = orig_trimmed.trim_end_matches(':');
+                    let qual = match &current_class {
+                        Some((_, cls)) => format!("{cls}.{name}"),
+                        None => name.to_string(),
+                    };
                     let stmt = match &current_class {
                         Some((_, cls)) => {
                             format!("{file} defines method {cls}.{name} ({sig}).")
                         }
                         None => format!("{file} defines Python function {name} ({sig})."),
                     };
-                    facts.push(make_raw_code_fact(file, stmt));
+                    let is_test = is_test_origin_path_or_name(file, name);
+                    let test_flag = if is_test { EDGE_FLAG_IS_TEST_ORIGIN } else { 0 };
+                    let mut typed_edges = Vec::new();
+                    for tref in extract_type_refs(sig) {
+                        if tref != name {
+                            typed_edges.push(TypedRelationEdge::code(
+                                CodeEdgeKind::TypeRef,
+                                &qual,
+                                tref,
+                                EDGE_FLAG_VERIFIED | test_flag,
+                            ));
+                        }
+                    }
+                    if let Some(callees) = calls_by_line.get(&idx) {
+                        for callee in callees {
+                            typed_edges.push(TypedRelationEdge::code(
+                                CodeEdgeKind::Calls,
+                                &qual,
+                                callee,
+                                EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED | test_flag,
+                            ));
+                            if is_test {
+                                typed_edges.push(TypedRelationEdge::code(
+                                    CodeEdgeKind::TestCovers,
+                                    &qual,
+                                    callee,
+                                    EDGE_FLAG_IS_TEST_ORIGIN | EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED,
+                                ));
+                            }
+                        }
+                    }
+                    facts.push(make_raw_code_fact_with_edges(file, stmt, span, typed_edges));
                 }
             } else if trimmed.starts_with("from ") || trimmed.starts_with("import ") {
-                facts.push(make_raw_code_fact(
+                let target = trimmed
+                    .strip_prefix("from ")
+                    .and_then(|r| r.split_whitespace().next())
+                    .or_else(|| {
+                        trimmed
+                            .strip_prefix("import ")
+                            .and_then(|r| r.split(|c: char| c == ',' || c.is_whitespace()).next())
+                    })
+                    .unwrap_or("")
+                    .trim();
+                let mut typed_edges = Vec::new();
+                if !target.is_empty() {
+                    typed_edges.push(TypedRelationEdge::code(
+                        CodeEdgeKind::Imports,
+                        file,
+                        target,
+                        EDGE_FLAG_VERIFIED,
+                    ));
+                }
+                facts.push(make_raw_code_fact_with_edges(
                     file,
                     format!("{file} imports `{orig_trimmed}`."),
+                    span,
+                    typed_edges,
                 ));
             }
         }
@@ -1982,11 +2575,40 @@ pub fn atomize_python(files: &[(String, String)]) -> Vec<RawFact> {
     facts
 }
 
-/// Lightweight zero-dependency TypeScript / JavaScript AST atomizer.
+/// Lightweight zero-dependency TypeScript / JavaScript AST atomizer emitting direct
+/// [`CodeEdgeKind`] typed multigraph edges (Phase 15, #118).
 pub fn atomize_typescript(files: &[(String, String)]) -> Vec<RawFact> {
+    let mut known_fns: HashSet<String> = HashSet::new();
+    for (_, src) in files {
+        for line in strip_c_like_comments_and_strings(src, true, true) {
+            let trimmed = line.trim();
+            let core = trimmed
+                .strip_prefix("export default ")
+                .or_else(|| trimmed.strip_prefix("export "))
+                .unwrap_or(trimmed);
+            let core = core.strip_prefix("async ").unwrap_or(core);
+            if let Some(rest) = core.strip_prefix("function ") {
+                let name = rest
+                    .split(|c: char| c == '(' || c == '<' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("");
+                if name.len() >= 2 && !is_ambiguous_short_call_name(name) {
+                    known_fns.insert(name.to_string());
+                }
+            }
+        }
+    }
+
     let mut facts = Vec::new();
     for (file, src) in files {
+        let mut calls_by_line: HashMap<usize, Vec<String>> = HashMap::new();
+        for (ce, decl_line) in extract_call_edges_with_lines(file, src, &known_fns) {
+            if !is_ambiguous_short_call_name(&ce.callee) {
+                calls_by_line.entry(decl_line).or_default().push(ce.callee);
+            }
+        }
         let orig_lines: Vec<&str> = src.lines().collect();
+        let spans = line_byte_spans(src);
         let clean_lines = strip_c_like_comments_and_strings(src, true, true);
         for (idx, clean_line) in clean_lines.iter().enumerate() {
             let trimmed = clean_line.trim();
@@ -1994,6 +2616,7 @@ pub fn atomize_typescript(files: &[(String, String)]) -> Vec<RawFact> {
                 continue;
             }
             let orig_trimmed = orig_lines.get(idx).copied().unwrap_or(clean_line).trim();
+            let span = spans.get(idx).copied().unwrap_or((0, orig_trimmed.len()));
             let core = trimmed
                 .strip_prefix("export default ")
                 .or_else(|| trimmed.strip_prefix("export "))
@@ -2006,9 +2629,42 @@ pub fn atomize_typescript(files: &[(String, String)]) -> Vec<RawFact> {
                     .unwrap_or("");
                 if !name.is_empty() {
                     let sig = orig_trimmed.trim_end_matches('{').trim();
-                    facts.push(make_raw_code_fact(
+                    let is_test = is_test_origin_path_or_name(file, name);
+                    let test_flag = if is_test { EDGE_FLAG_IS_TEST_ORIGIN } else { 0 };
+                    let mut typed_edges = Vec::new();
+                    for tref in extract_type_refs(sig) {
+                        if tref != name {
+                            typed_edges.push(TypedRelationEdge::code(
+                                CodeEdgeKind::TypeRef,
+                                name,
+                                tref,
+                                EDGE_FLAG_VERIFIED | test_flag,
+                            ));
+                        }
+                    }
+                    if let Some(callees) = calls_by_line.get(&idx) {
+                        for callee in callees {
+                            typed_edges.push(TypedRelationEdge::code(
+                                CodeEdgeKind::Calls,
+                                name,
+                                callee,
+                                EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED | test_flag,
+                            ));
+                            if is_test {
+                                typed_edges.push(TypedRelationEdge::code(
+                                    CodeEdgeKind::TestCovers,
+                                    name,
+                                    callee,
+                                    EDGE_FLAG_IS_TEST_ORIGIN | EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED,
+                                ));
+                            }
+                        }
+                    }
+                    facts.push(make_raw_code_fact_with_edges(
                         file,
                         format!("{file} defines TS/JS function {name} ({sig})."),
+                        span,
+                        typed_edges,
                     ));
                 }
             } else if let Some(rest) = core
@@ -2022,15 +2678,56 @@ pub fn atomize_typescript(files: &[(String, String)]) -> Vec<RawFact> {
                     .unwrap_or("");
                 if !name.is_empty() {
                     let sig = orig_trimmed.trim_end_matches('{').trim();
-                    facts.push(make_raw_code_fact(
+                    let mut typed_edges = Vec::new();
+                    for kw in [" implements ", " extends "] {
+                        if let Some(pos) = rest.find(kw) {
+                            let tail = &rest[pos + kw.len()..];
+                            let clause = tail.split('{').next().unwrap_or(tail);
+                            for target in clause.split(',') {
+                                let tname = target
+                                    .trim()
+                                    .split(|c: char| c == '<' || c.is_whitespace())
+                                    .next()
+                                    .unwrap_or("");
+                                if !tname.is_empty() && tname != "implements" && tname != "extends" {
+                                    typed_edges.push(TypedRelationEdge::code(
+                                        CodeEdgeKind::Implements,
+                                        name,
+                                        tname,
+                                        EDGE_FLAG_IS_TRAIT_IMPL | EDGE_FLAG_VERIFIED,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    facts.push(make_raw_code_fact_with_edges(
                         file,
                         format!("{file} defines TS/JS symbol {name} ({sig})."),
+                        span,
+                        typed_edges,
                     ));
                 }
             } else if trimmed.starts_with("import ") {
-                facts.push(make_raw_code_fact(
+                let mut typed_edges = Vec::new();
+                if let Some(from_pos) = orig_trimmed.find(" from ") {
+                    let mod_path = orig_trimmed[from_pos + 6..]
+                        .trim()
+                        .trim_end_matches(';')
+                        .trim_matches(|c: char| c == '\'' || c == '"');
+                    if !mod_path.is_empty() {
+                        typed_edges.push(TypedRelationEdge::code(
+                            CodeEdgeKind::Imports,
+                            file,
+                            mod_path,
+                            EDGE_FLAG_VERIFIED,
+                        ));
+                    }
+                }
+                facts.push(make_raw_code_fact_with_edges(
                     file,
                     format!("{file} imports `{orig_trimmed}`."),
+                    span,
+                    typed_edges,
                 ));
             }
         }
@@ -2038,11 +2735,37 @@ pub fn atomize_typescript(files: &[(String, String)]) -> Vec<RawFact> {
     facts
 }
 
-/// Lightweight zero-dependency Go AST atomizer (structs, interfaces, funcs, methods).
+/// Lightweight zero-dependency Go AST atomizer (structs, interfaces, funcs, methods)
+/// emitting direct [`CodeEdgeKind`] typed multigraph edges (Phase 15, #118).
 pub fn atomize_go(files: &[(String, String)]) -> Vec<RawFact> {
+    let mut known_fns: HashSet<String> = HashSet::new();
+    for (_, src) in files {
+        for line in strip_c_like_comments_and_strings(src, true, false) {
+            if let Some((recv_ty, name)) = extract_go_func_signature(line.trim()) {
+                if name.len() >= 2 && !is_ambiguous_short_call_name(&name) {
+                    match recv_ty {
+                        Some(r) => {
+                            known_fns.insert(format!("{r}.{name}"));
+                        }
+                        None => {
+                            known_fns.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut facts = Vec::new();
     for (file, src) in files {
+        let mut calls_by_line: HashMap<usize, Vec<String>> = HashMap::new();
+        for (ce, decl_line) in extract_call_edges_with_lines(file, src, &known_fns) {
+            if !is_ambiguous_short_call_name(&ce.callee) {
+                calls_by_line.entry(decl_line).or_default().push(ce.callee);
+            }
+        }
         let orig_lines: Vec<&str> = src.lines().collect();
+        let spans = line_byte_spans(src);
         let clean_lines = strip_c_like_comments_and_strings(src, true, false);
         for (idx, clean_line) in clean_lines.iter().enumerate() {
             let trimmed = clean_line.trim();
@@ -2050,34 +2773,110 @@ pub fn atomize_go(files: &[(String, String)]) -> Vec<RawFact> {
                 continue;
             }
             let orig_trimmed = orig_lines.get(idx).copied().unwrap_or(clean_line).trim();
-            if let Some(rest) = trimmed.strip_prefix("func ") {
+            let span = spans.get(idx).copied().unwrap_or((0, orig_trimmed.len()));
+            if trimmed.starts_with("func ") {
                 let sig = orig_trimmed.trim_end_matches('{').trim();
-                let name = if rest.starts_with('(') {
-                    rest.split(')')
-                        .nth(1)
-                        .unwrap_or("")
-                        .trim()
-                        .split(|c: char| c == '(' || c == '[' || c.is_whitespace())
-                        .next()
-                        .unwrap_or("")
-                } else {
-                    rest.split(|c: char| c == '(' || c == '[' || c.is_whitespace())
-                        .next()
-                        .unwrap_or("")
-                };
-                if !name.is_empty() {
-                    facts.push(make_raw_code_fact(
+                if let Some((recv_ty, name)) = extract_go_func_signature(trimmed) {
+                    let qual = match &recv_ty {
+                        Some(r) => format!("{r}.{name}"),
+                        None => name.clone(),
+                    };
+                    let is_test = is_test_origin_path_or_name(file, &name);
+                    let test_flag = if is_test { EDGE_FLAG_IS_TEST_ORIGIN } else { 0 };
+                    let mut typed_edges = Vec::new();
+                    for tref in extract_type_refs(sig) {
+                        if tref != name && tref != qual {
+                            typed_edges.push(TypedRelationEdge::code(
+                                CodeEdgeKind::TypeRef,
+                                &qual,
+                                tref,
+                                EDGE_FLAG_VERIFIED | test_flag,
+                            ));
+                        }
+                    }
+                    if let Some(callees) = calls_by_line.get(&idx) {
+                        for callee in callees {
+                            typed_edges.push(TypedRelationEdge::code(
+                                CodeEdgeKind::Calls,
+                                &qual,
+                                callee,
+                                EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED | test_flag,
+                            ));
+                            if is_test {
+                                typed_edges.push(TypedRelationEdge::code(
+                                    CodeEdgeKind::TestCovers,
+                                    &qual,
+                                    callee,
+                                    EDGE_FLAG_IS_TEST_ORIGIN | EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED,
+                                ));
+                            }
+                        }
+                    }
+                    facts.push(make_raw_code_fact_with_edges(
                         file,
-                        format!("{file} defines Go func {name} ({sig})."),
+                        format!("{file} defines Go func {qual} ({sig})."),
+                        span,
+                        typed_edges,
                     ));
                 }
             } else if let Some(rest) = trimmed.strip_prefix("type ") {
                 let name = rest.split_whitespace().next().unwrap_or("");
                 if !name.is_empty() {
                     let sig = orig_trimmed.trim_end_matches('{').trim();
-                    facts.push(make_raw_code_fact(
+                    let mut typed_edges = Vec::new();
+                    if rest.contains(" struct") {
+                        for fld_line in clean_lines.iter().skip(idx + 1) {
+                            let ft = fld_line.trim();
+                            if ft.starts_with('}') {
+                                break;
+                            }
+                            let mut parts = ft.split_whitespace();
+                            if let (Some(fname), Some(ftype)) = (parts.next(), parts.next()) {
+                                if fname
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                                {
+                                    typed_edges.push(TypedRelationEdge::code(
+                                        CodeEdgeKind::HasField,
+                                        name,
+                                        format!("{name}.{fname}"),
+                                        EDGE_FLAG_VERIFIED,
+                                    ));
+                                    for tref in extract_type_refs(ftype) {
+                                        if tref != name {
+                                            typed_edges.push(TypedRelationEdge::code(
+                                                CodeEdgeKind::TypeRef,
+                                                name,
+                                                tref,
+                                                EDGE_FLAG_VERIFIED,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    facts.push(make_raw_code_fact_with_edges(
                         file,
                         format!("{file} defines Go type {name} ({sig})."),
+                        span,
+                        typed_edges,
+                    ));
+                }
+            } else if let Some(rest) = orig_trimmed.strip_prefix("import ") {
+                let pkg = rest.trim().trim_matches('"');
+                if !pkg.is_empty() && !pkg.starts_with('(') {
+                    facts.push(make_raw_code_fact_with_edges(
+                        file,
+                        format!("{file} imports `{pkg}`."),
+                        span,
+                        vec![TypedRelationEdge::code(
+                            CodeEdgeKind::Imports,
+                            file,
+                            pkg,
+                            EDGE_FLAG_VERIFIED,
+                        )],
                     ));
                 }
             }
@@ -2122,6 +2921,19 @@ pub fn extract_call_edges(
     src: &str,
     known_symbols: &std::collections::HashSet<String>,
 ) -> Vec<CallEdge> {
+    let dedup: std::collections::BTreeSet<CallEdge> =
+        extract_call_edges_with_lines(file, src, known_symbols)
+            .into_iter()
+            .map(|(edge, _)| edge)
+            .collect();
+    dedup.into_iter().collect()
+}
+
+fn extract_call_edges_with_lines(
+    file: &str,
+    src: &str,
+    known_symbols: &std::collections::HashSet<String>,
+) -> Vec<(CallEdge, usize)> {
     let is_py = file.ends_with(".py");
     let is_rs = file.ends_with(".rs");
     let is_ts = file.ends_with(".ts")
@@ -2141,34 +2953,87 @@ pub fn extract_call_edges(
         strip_c_like_comments_and_strings(src, true, !is_go)
     };
 
-    let mut local_defs: Vec<(String, usize)> = Vec::new();
+    // Each entry: (qualified_caller, bare_name, declaration_line_idx)
+    let mut local_defs: Vec<(String, String, usize)> = Vec::new();
+    let mut current_py_class: Option<(usize, String)> = None;
     for (line_idx, raw_line) in lines.iter().enumerate() {
         let trimmed = raw_line.trim();
-        let def_name = if is_rs {
-            extract_ident_after(trimmed, "fn ")
+        if is_py && !trimmed.is_empty() {
+            let indent = raw_line.len() - raw_line.trim_start().len();
+            if let Some((c_indent, _)) = &current_py_class {
+                if indent <= *c_indent && !trimmed.starts_with('@') {
+                    current_py_class = None;
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("class ") {
+                let cls_name = rest
+                    .split(|c: char| c == '(' || c == ':' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !cls_name.is_empty() {
+                    current_py_class = Some((indent, cls_name.to_string()));
+                }
+            }
+        }
+        let def_pair: Option<(String, String)> = if is_rs {
+            extract_ident_after(trimmed, "fn ").map(|n| (n.clone(), n))
         } else if is_py {
-            extract_ident_after(trimmed, "def ")
+            extract_ident_after(trimmed, "def ").map(|bare| {
+                let qual = match &current_py_class {
+                    Some((_, cls)) => format!("{cls}.{bare}"),
+                    None => bare.clone(),
+                };
+                (qual, bare)
+            })
         } else if is_ts {
-            extract_ident_after(trimmed, "function ")
+            extract_ident_after(trimmed, "function ").map(|n| (n.clone(), n))
         } else if is_go {
-            extract_go_func_name(trimmed)
+            extract_go_func_signature(trimmed).map(|(recv, bare)| {
+                let qual = match recv {
+                    Some(r) => format!("{r}.{bare}"),
+                    None => bare.clone(),
+                };
+                (qual, bare)
+            })
         } else {
             None
         };
-        if let Some(name) = def_name {
-            if name.len() >= 2 {
-                local_defs.push((name, line_idx));
+        if let Some((qual, bare)) = def_pair {
+            if bare.len() >= 2 {
+                local_defs.push((qual, bare, line_idx));
             }
         }
     }
 
     let mut targets: std::collections::HashSet<String> = known_symbols.clone();
-    for (name, _) in &local_defs {
-        targets.insert(name.clone());
+    let mut free_fns: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut methods_by_bare: HashMap<String, Vec<String>> = HashMap::new();
+    let mut register_method = |bare: &str, qual: &str| {
+        let entry = methods_by_bare.entry(bare.to_string()).or_default();
+        if !entry.iter().any(|q| q == qual) {
+            entry.push(qual.to_string());
+        }
+    };
+    for sym in known_symbols {
+        if let Some((_, bare)) = sym.split_once('.') {
+            register_method(bare, sym);
+        } else {
+            free_fns.insert(sym.clone());
+        }
+    }
+    for (qual, bare, _) in &local_defs {
+        targets.insert(bare.clone());
+        targets.insert(qual.clone());
+        if qual.contains('.') {
+            register_method(bare, qual);
+        } else {
+            free_fns.insert(bare.clone());
+        }
     }
 
-    let mut edges = std::collections::BTreeSet::new();
-    for (caller, start_line) in &local_defs {
+    let mut edges: std::collections::BTreeSet<(usize, CallEdge)> = std::collections::BTreeSet::new();
+    for (caller, bare_caller, start_line) in &local_defs {
         let body = if is_py {
             let def_line = &lines[*start_line];
             let def_indent = def_line.len() - def_line.trim_start().len();
@@ -2345,6 +3210,12 @@ pub fn extract_call_edges(
             parts.join("\n")
         };
 
+        let caller_owner = caller.split_once('.').map(|(o, _)| o);
+        let go_recv_var: Option<String> = if is_go && caller_owner.is_some() {
+            extract_go_receiver_var(lines[*start_line].trim())
+        } else {
+            None
+        };
         let bytes = body.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -2359,20 +3230,89 @@ pub fn extract_call_edges(
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if j < bytes.len() && bytes[j] == b'(' && ident != caller && targets.contains(ident)
-                {
-                    edges.insert(CallEdge {
-                        caller: caller.clone(),
-                        callee: ident.to_string(),
-                        file: file.to_string(),
-                    });
+                if j < bytes.len() && bytes[j] == b'(' {
+                    if is_py || is_go {
+                        // Check for preceding `<receiver>.` qualifier (e.g. `self.foo()`, `Class.foo()`, `w.Process()`).
+                        let mut k = start;
+                        while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+                            k -= 1;
+                        }
+                        let dot_recv: Option<&str> = if k > 0 && bytes[k - 1] == b'.' {
+                            let mut r_end = k - 1;
+                            while r_end > 0 && bytes[r_end - 1].is_ascii_whitespace() {
+                                r_end -= 1;
+                            }
+                            let mut r_start = r_end;
+                            while r_start > 0
+                                && (bytes[r_start - 1].is_ascii_alphanumeric()
+                                    || bytes[r_start - 1] == b'_')
+                            {
+                                r_start -= 1;
+                            }
+                            Some(&body[r_start..r_end])
+                        } else {
+                            None
+                        };
+
+                        let resolved_callee: Option<String> = if let Some(recv) = dot_recv {
+                            if is_py && matches!(recv, "self" | "cls") {
+                                caller_owner.and_then(|owner| {
+                                    let q = format!("{owner}.{ident}");
+                                    targets.contains(&q).then_some(q)
+                                })
+                            } else if is_go
+                                && go_recv_var.as_deref() == Some(recv)
+                                && caller_owner.is_some()
+                            {
+                                caller_owner.and_then(|owner| {
+                                    let q = format!("{owner}.{ident}");
+                                    targets.contains(&q).then_some(q)
+                                })
+                            } else if !recv.is_empty() && targets.contains(&format!("{recv}.{ident}"))
+                            {
+                                Some(format!("{recv}.{ident}"))
+                            } else {
+                                match methods_by_bare.get(ident) {
+                                    Some(v) if v.len() == 1 => Some(v[0].clone()),
+                                    Some(_) => None, // Ambiguous across multiple classes/receivers
+                                    None => free_fns.contains(ident).then(|| ident.to_string()),
+                                }
+                            }
+                        } else if free_fns.contains(ident) {
+                            Some(ident.to_string())
+                        } else {
+                            None
+                        };
+
+                        if let Some(callee) = resolved_callee {
+                            if callee != *caller {
+                                edges.insert((
+                                    *start_line,
+                                    CallEdge {
+                                        caller: caller.clone(),
+                                        callee,
+                                        file: file.to_string(),
+                                    },
+                                ));
+                            }
+                        }
+                    } else if ident != caller && ident != bare_caller && targets.contains(ident) {
+                        edges.insert((
+                            *start_line,
+                            CallEdge {
+                                caller: caller.clone(),
+                                callee: ident.to_string(),
+                                file: file.to_string(),
+                            },
+                        ));
+                    }
                 }
             } else {
                 i += 1;
             }
         }
     }
-    edges.into_iter().collect()
+    edges.into_iter().map(|(line, edge)| (edge, line)).collect()
 }
 
 fn extract_ident_after(line: &str, kw: &str) -> Option<String> {
@@ -2385,15 +3325,52 @@ fn extract_ident_after(line: &str, kw: &str) -> Option<String> {
     if ident.is_empty() { None } else { Some(ident) }
 }
 
-fn extract_go_func_name(line: &str) -> Option<String> {
+fn extract_go_func_signature(line: &str) -> Option<(Option<String>, String)> {
     let rest = line.strip_prefix("func ")?.trim_start();
-    let after_recv = if rest.starts_with('(') {
+    let (recv_ty, after_recv) = if rest.starts_with('(') {
         let close = rest.find(')')?;
-        rest[close + 1..].trim_start()
+        let recv_inner = rest[1..close].trim();
+        let recv_base = recv_inner.split('[').next().unwrap_or("");
+        let ty_token = recv_base.split_whitespace().last().unwrap_or("");
+        let ty_clean = ty_token
+            .trim_start_matches('*')
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let recv = if ty_clean.is_empty() {
+            None
+        } else {
+            Some(ty_clean.to_string())
+        };
+        (recv, rest[close + 1..].trim_start())
     } else {
-        rest
+        (None, rest)
     };
     let ident: String = after_recv
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.is_empty() {
+        None
+    } else {
+        Some((recv_ty, ident))
+    }
+}
+
+fn extract_go_receiver_var(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("func ")?.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close = rest.find(')')?;
+    let recv_inner = rest[1..close].trim();
+    let recv_base = recv_inner.split('[').next().unwrap_or("");
+    let mut parts = recv_base.split_whitespace();
+    let first = parts.next()?;
+    // Only return receiver var when both `<var> <Type>` are present.
+    parts.next()?;
+    let ident: String = first
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
@@ -2406,11 +3383,31 @@ fn extract_go_func_name(line: &str) -> Option<String> {
 pub fn call_edges_to_raw_facts(edges: &[CallEdge]) -> Vec<RawFact> {
     edges
         .iter()
-        .map(|e| RawFact {
-            statement: format!("{} depends on {}", e.caller, e.callee),
-            source_span: (0, 0),
-            aliases: Vec::new(),
-            title: Some(e.file.clone()),
+        .map(|e| {
+            let is_test = is_test_origin_path_or_name(&e.file, &e.caller);
+            let test_flag = if is_test { EDGE_FLAG_IS_TEST_ORIGIN } else { 0 };
+            let mut typed_edges = vec![TypedRelationEdge::code(
+                CodeEdgeKind::Calls,
+                &e.caller,
+                &e.callee,
+                EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED | test_flag,
+            )];
+            if is_test {
+                typed_edges.push(TypedRelationEdge::code(
+                    CodeEdgeKind::TestCovers,
+                    &e.caller,
+                    &e.callee,
+                    EDGE_FLAG_IS_TEST_ORIGIN | EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED,
+                ));
+            }
+            RawFact {
+                statement: format!("{} depends on {}", e.caller, e.callee),
+                source_span: (0, 0),
+                aliases: Vec::new(),
+                title: Some(e.file.clone()),
+                typed_edges,
+                ..Default::default()
+            }
         })
         .collect()
 }

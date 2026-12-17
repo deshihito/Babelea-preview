@@ -86,6 +86,8 @@ fn make_multimodal_fact(id: FactId, tokens: Vec<TokenId>, span: (usize, usize)) 
         predicate_token_seqs: Vec::new(),
         predicate_ids: Vec::new(),
         relation: None,
+        extra_relations: Vec::new(),
+        typed_edges: Vec::new(),
         derived_from: Vec::new(),
         word_hashes: Vec::new(),
         derivation_depth: 0,

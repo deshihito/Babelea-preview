@@ -692,6 +692,119 @@ impl MucStagingGate {
     }
 }
 
+
+// ============================================================================
+// Phase 15 (#120): Epistemic Proof-Graph MUC Trace over CompactRelationEdge
+// ============================================================================
+
+/// Minimal Unsatisfiable Core (MUC) and transitive taint trace over epistemic/proof
+/// edges (`RequiresPremise`, `Contradicts`, `Taints`, `Supersedes`, `DependsOn`)
+/// (Phase 15, #120).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EpistemicMucTrace {
+    /// Minimal deduplicated root conflict/premise `fact_dense_id`s directly explaining
+    /// the unsatisfiable seed set.
+    pub core_fact_ids: Vec<u32>,
+    /// All deduplicated downstream tainted entity hashes (zero diamond double-counting).
+    pub tainted_entities: Vec<u64>,
+    /// All deduplicated impacted `fact_dense_id`s along the reverse closure.
+    pub impacted_fact_ids: Vec<u32>,
+    /// Maximum hop depth reached during closure.
+    pub max_depth: u32,
+    /// Number of cycle / diamond back-edges safely pruned.
+    pub cycles_pruned: usize,
+}
+
+/// Extract a deterministic [`EpistemicMucTrace`] from `TAG_RELATION_CSR` edges in $O(V + E)$
+/// time with zero double-counting on diamond DAGs and guaranteed termination on cycles.
+pub fn extract_epistemic_muc_trace(
+    edges: &[crate::bpack::CompactRelationEdge],
+    failing_premises: &[u64],
+) -> EpistemicMucTrace {
+    use crate::fact::EpistemicProofEdgeKind;
+
+    let trace = crate::code::unsat_engine::compute_epistemic_taint_closure_with_trace(
+        edges,
+        failing_premises,
+    );
+    let closure = trace.closure;
+    let is_seed = |h: u64| closure.seed_entities.contains(&h);
+
+    let mut core_fact_ids: Vec<u32> = Vec::new();
+    if let Some(&(witness_u, contra_fid)) = trace
+        .tainted_contra_witnesses
+        .iter()
+        .min_by_key(|&&(u, fid)| (trace.depth_of[u], fid, trace.hash_of[u]))
+    {
+        // Start from the shortest-depth BFS contradiction witness chain, then run an
+        // inclusion-minimality deletion pass so redundant facts (e.g. shortcut edges when
+        // another candidate fact already provides an alternate multi-edge derivation) are dropped.
+        core_fact_ids.push(contra_fid);
+        let mut cur = witness_u;
+        let mut steps = 0usize;
+        while let Some((parent, edge_fid)) = trace.parent_of[cur] {
+            core_fact_ids.push(edge_fid);
+            cur = parent;
+            steps += 1;
+            if steps > trace.parent_of.len() {
+                break;
+            }
+        }
+        core_fact_ids.sort_unstable();
+        core_fact_ids.dedup();
+
+        if core_fact_ids.len() > 1 {
+            let candidate_edges: Vec<crate::bpack::CompactRelationEdge> = edges
+                .iter()
+                .copied()
+                .filter(|e| core_fact_ids.binary_search(&e.fact_dense_id).is_ok())
+                .collect();
+            let trial_ids = core_fact_ids.clone();
+            for cand_fid in trial_ids {
+                let reduced_edges: Vec<crate::bpack::CompactRelationEdge> = candidate_edges
+                    .iter()
+                    .copied()
+                    .filter(|e| {
+                        e.fact_dense_id != cand_fid
+                            && core_fact_ids.binary_search(&e.fact_dense_id).is_ok()
+                    })
+                    .collect();
+                let reduced_closure = crate::code::unsat_engine::compute_epistemic_taint_closure(
+                    &reduced_edges,
+                    failing_premises,
+                );
+                if !reduced_closure.contradiction_fact_ids.is_empty() {
+                    core_fact_ids.retain(|&id| id != cand_fid);
+                }
+            }
+        }
+    } else {
+        // No contradiction reachable; check only for a direct root `Supersedes` invalidation witness.
+        let supersedes_code = EpistemicProofEdgeKind::Supersedes.as_u8();
+        if let Some(root_sup_fid) = edges
+            .iter()
+            .filter(|e| {
+                e.rel_kind == supersedes_code
+                    && (is_seed(e.src_entity_hash) || is_seed(e.dst_entity_hash))
+            })
+            .map(|e| e.fact_dense_id)
+            .min()
+        {
+            core_fact_ids.push(root_sup_fid);
+        }
+    }
+    core_fact_ids.sort_unstable();
+    core_fact_ids.dedup();
+
+    EpistemicMucTrace {
+        core_fact_ids,
+        tainted_entities: closure.tainted_entities,
+        impacted_fact_ids: closure.tainted_fact_ids,
+        max_depth: closure.max_depth,
+        cycles_pruned: closure.cycles_pruned,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

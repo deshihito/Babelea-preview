@@ -300,6 +300,7 @@ fn export_pack<T: Tokenizer>(
                 source_span: (span_start, span_end),
                 aliases,
                 title,
+                ..Default::default()
             });
         }
         for (pack_name, raws) in by_pack {

@@ -37,6 +37,7 @@ const WAL_TAG_UPSERT: u8 = 1;
 const WAL_TAG_TOMBSTONE: u8 = 2;
 const WAL_TAG_MEMORY_TURN: u8 = 3;
 const WAL_TAG_UPSERT_V2: u8 = 4;
+const WAL_TAG_UPSERT_V3: u8 = 5;
 
 const BMAN_V1_MAGIC: [u8; 8] = *b"BMAN\x00\x01\x00\x00";
 const BMAN_V2_MAGIC: [u8; 8] = *b"BMAN\x00\x02\x00\x00";
@@ -898,6 +899,9 @@ struct WalUpsertEntry {
     aliases: Vec<(String, String)>,
     text: String,
     trust_tier: TrustTier,
+    relation: Option<crate::fact::RelationEdge>,
+    extra_relations: Vec<crate::fact::RelationEdge>,
+    typed_edges: Vec<crate::fact::TypedRelationEdge>,
 }
 
 pub struct OverlayEngine {
@@ -1968,6 +1972,7 @@ impl OverlayEngine {
             source_span: (0, 0),
             aliases,
             title: title.map(str::to_string),
+            ..Default::default()
         };
         self.upsert_raw_fact_with_tier_locked(
             tokenizer,
@@ -2009,6 +2014,9 @@ impl OverlayEngine {
         let wal_text = raw.statement.clone();
         let wal_title = raw.title.clone();
         let wal_aliases = raw.aliases.clone();
+        let wal_relation = raw.relation.clone();
+        let wal_extra_relations = raw.extra_relations.clone();
+        let wal_typed_edges = raw.typed_edges.clone();
         let ids = self.upsert_raw_fact_internal_with_tier(tokenizer, raw, pack, day, trust_tier);
         if let Some(old_id) = supersede_base_fact_id {
             self.next_fact_version = self.next_fact_version.saturating_add(1);
@@ -2035,16 +2043,11 @@ impl OverlayEngine {
                 aliases: wal_aliases.clone(),
                 text: wal_text.clone(),
                 trust_tier,
+                relation: wal_relation,
+                extra_relations: wal_extra_relations,
+                typed_edges: wal_typed_edges,
             };
-            append_wal_upsert_with_tier(
-                &wp,
-                day,
-                pack,
-                wal_title.as_deref(),
-                &wal_text,
-                &wal_aliases,
-                trust_tier,
-            )?;
+            append_wal_upsert_entry(&wp, &wal_entry)?;
             if let Some(pending) = self.pending_compaction.as_mut() {
                 let h = fnv1a(&build_upsert_wal_frame(&wal_entry));
                 *pending.local_wal_frame_hashes.entry(h).or_insert(0) += 1;
@@ -2055,26 +2058,6 @@ impl OverlayEngine {
         }
         self.maybe_auto_compact_locked(tokenizer)?;
         Ok(ids)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn upsert_fact_internal_with_tier<T: Tokenizer>(
-        &mut self,
-        tokenizer: &T,
-        text: &str,
-        pack: &str,
-        title: Option<&str>,
-        aliases: Vec<(String, String)>,
-        day: Day,
-        trust_tier: TrustTier,
-    ) -> Vec<FactId> {
-        let raw = RawFact {
-            statement: text.to_string(),
-            source_span: (0, 0),
-            aliases,
-            title: title.map(str::to_string),
-        };
-        self.upsert_raw_fact_internal_with_tier(tokenizer, raw, pack, day, trust_tier)
     }
 
     fn upsert_raw_fact_internal_with_tier<T: Tokenizer>(
@@ -2088,6 +2071,9 @@ impl OverlayEngine {
         let saved_title = raw.title.clone();
         let saved_aliases = raw.aliases.clone();
         let saved_text = raw.statement.clone();
+        let saved_relation = raw.relation.clone();
+        let saved_extra_relations = raw.extra_relations.clone();
+        let saved_typed_edges = raw.typed_edges.clone();
         let ids = ingest_raw_facts(
             &mut self.delta_store,
             &mut self.delta_index,
@@ -2110,6 +2096,9 @@ impl OverlayEngine {
                 aliases: saved_aliases,
                 text: saved_text,
                 trust_tier,
+                relation: saved_relation,
+                extra_relations: saved_extra_relations,
+                typed_edges: saved_typed_edges,
             });
         }
         self.next_delta_salt = self.next_delta_salt.wrapping_add(1);
@@ -2767,54 +2756,97 @@ impl OverlayEngine {
             pos = rec_end;
 
             match tag {
-                WAL_TAG_UPSERT | WAL_TAG_UPSERT_V2 => {
-                    let mut p = 0usize;
-                    let replayed_tier = if tag == WAL_TAG_UPSERT_V2 {
-                        read_u8(payload, &mut p)
-                            .and_then(TrustTier::from_u8)
-                            .unwrap_or(TrustTier::L2Verified)
-                    } else {
-                        TrustTier::L2Verified
-                    };
-                    if let (Some(day), Some(pack), Some(has_title)) = (
-                        read_i64(payload, &mut p),
-                        read_str(payload, &mut p),
-                        read_u8(payload, &mut p),
-                    ) {
+                WAL_TAG_UPSERT | WAL_TAG_UPSERT_V2 | WAL_TAG_UPSERT_V3 => {
+                    const MIN_ALIAS_BYTES: usize = 8; // 2 x u32 length prefixes
+                    const MIN_REL_EDGE_BYTES: usize = 10; // u8 kind + 2 x u32 + u8 has_label
+                    const MIN_TYPED_EDGE_BYTES: usize = 12; // u8 kind + 2 x u32 + u8 has_label + u16 flags
+
+                    let parsed = (|| -> Option<(TrustTier, i64, String, RawFact)> {
+                        let mut p = 0usize;
+                        let replayed_tier = if tag == WAL_TAG_UPSERT_V2 || tag == WAL_TAG_UPSERT_V3 {
+                            TrustTier::from_u8(read_u8(payload, &mut p)?)
+                                .unwrap_or(TrustTier::L2Verified)
+                        } else {
+                            TrustTier::L2Verified
+                        };
+                        let day = read_i64(payload, &mut p)?;
+                        let pack = read_str(payload, &mut p)?;
+                        let has_title = read_u8(payload, &mut p)?;
                         let title = if has_title != 0 {
-                            read_str(payload, &mut p)
+                            Some(read_str(payload, &mut p)?)
                         } else {
                             None
                         };
-                        if let Some(text) = read_str(payload, &mut p) {
-                            let mut aliases = Vec::new();
-                            if p + 4 <= payload.len() {
-                                if let Some(na) = read_u32(payload, &mut p) {
-                                    for _ in 0..(na as usize).min(256) {
-                                        if let (Some(s), Some(a)) =
-                                            (read_str(payload, &mut p), read_str(payload, &mut p))
-                                        {
-                                            aliases.push((s, a));
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                }
+                        let text = read_str(payload, &mut p)?;
+                        let mut aliases = Vec::new();
+                        if tag == WAL_TAG_UPSERT_V3 || p < payload.len() {
+                            let na = read_u32(payload, &mut p)? as usize;
+                            let rem = payload.len().saturating_sub(p);
+                            if na > rem / MIN_ALIAS_BYTES {
+                                return None;
                             }
-                            let ids = self.upsert_fact_internal_with_tier(
-                                tokenizer,
-                                &text,
-                                &pack,
-                                title.as_deref(),
+                            aliases.reserve(na);
+                            for _ in 0..na {
+                                let s = read_str(payload, &mut p)?;
+                                let a = read_str(payload, &mut p)?;
+                                aliases.push((s, a));
+                            }
+                        }
+                        let mut relation = None;
+                        let mut extra_relations = Vec::new();
+                        let mut typed_edges = Vec::new();
+                        if tag == WAL_TAG_UPSERT_V3 {
+                            let has_rel = read_u8(payload, &mut p)?;
+                            if has_rel != 0 {
+                                relation = Some(read_wal_relation_edge(payload, &mut p)?);
+                            }
+                            let ne = read_u32(payload, &mut p)? as usize;
+                            let rem = payload.len().saturating_sub(p);
+                            if ne > rem / MIN_REL_EDGE_BYTES {
+                                return None;
+                            }
+                            extra_relations.reserve(ne);
+                            for _ in 0..ne {
+                                extra_relations.push(read_wal_relation_edge(payload, &mut p)?);
+                            }
+                            let nt = read_u32(payload, &mut p)? as usize;
+                            let rem = payload.len().saturating_sub(p);
+                            if nt > rem / MIN_TYPED_EDGE_BYTES {
+                                return None;
+                            }
+                            typed_edges.reserve(nt);
+                            for _ in 0..nt {
+                                typed_edges.push(read_wal_typed_edge(payload, &mut p)?);
+                            }
+                        }
+                        Some((
+                            replayed_tier,
+                            day,
+                            pack,
+                            RawFact {
+                                statement: text,
+                                source_span: (0, 0),
                                 aliases,
-                                day,
-                                replayed_tier,
-                            );
-                            if let Some(pending) = self.pending_compaction.as_mut() {
-                                for &id in &ids {
-                                    pending.frozen_delta_ids.remove(&id);
-                                    pending.concurrent_tombstones.remove(&id);
-                                }
+                                title,
+                                relation,
+                                extra_relations,
+                                typed_edges,
+                            },
+                        ))
+                    })();
+
+                    if let Some((replayed_tier, day, pack, raw)) = parsed {
+                        let ids = self.upsert_raw_fact_internal_with_tier(
+                            tokenizer,
+                            raw,
+                            &pack,
+                            day,
+                            replayed_tier,
+                        );
+                        if let Some(pending) = self.pending_compaction.as_mut() {
+                            for &id in &ids {
+                                pending.frozen_delta_ids.remove(&id);
+                                pending.concurrent_tombstones.remove(&id);
                             }
                         }
                     }
@@ -2877,6 +2909,7 @@ impl OverlayEngine {
                 source_span: (0, 0),
                 aliases: Vec::new(),
                 title: Some(file_path.to_string()),
+                ..Default::default()
             })
             .collect();
         self.refresh_file_raw_facts(tokenizer, file_path, pack, &raws)
@@ -2916,12 +2949,10 @@ impl OverlayEngine {
         }
         let mut inserted = 0usize;
         for raw in new_facts {
-            let owned = RawFact {
-                statement: raw.statement.clone(),
-                source_span: raw.source_span,
-                aliases: raw.aliases.clone(),
-                title: raw.title.clone().or_else(|| Some(file_path.to_string())),
-            };
+            let mut owned = raw.clone();
+            if owned.title.is_none() {
+                owned.title = Some(file_path.to_string());
+            }
             let ids = self.upsert_raw_fact_locked(tokenizer, owned, pack, None)?;
             inserted += ids.len();
         }
@@ -4021,6 +4052,7 @@ impl OverlayEngine {
                     statement: text,
                     aliases: Vec::new(),
                     title,
+                    ..Default::default()
                 });
             }
         }
@@ -4037,6 +4069,7 @@ impl OverlayEngine {
                     statement: text,
                     aliases: Vec::new(),
                     title: f.source.title.clone(),
+                    ..Default::default()
                 });
         }
 
@@ -4788,6 +4821,7 @@ impl OverlayEngine {
                             statement: text,
                             aliases: Vec::new(),
                             title,
+                            ..Default::default()
                         });
                     }
                 }
@@ -4805,6 +4839,7 @@ impl OverlayEngine {
                             statement: text,
                             aliases: Vec::new(),
                             title: f.source.title.clone(),
+                            ..Default::default()
                         });
                 }
 
@@ -5247,10 +5282,77 @@ fn collect_external_raw_wal_frames(
     extra
 }
 
-fn build_upsert_wal_frame(u: &WalUpsertEntry) -> Vec<u8> {
+fn write_wal_relation_edge(buf: &mut Vec<u8>, e: &crate::fact::RelationEdge) {
+    buf.push(e.kind.as_u8());
+    write_str(buf, &e.subject);
+    write_str(buf, &e.object);
+    match &e.label {
+        Some(lbl) => {
+            buf.push(1);
+            write_str(buf, lbl);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn read_wal_relation_edge(buf: &[u8], pos: &mut usize) -> Option<crate::fact::RelationEdge> {
+    let kind = crate::fact::RelationKind::from_u8(read_u8(buf, pos)?)?;
+    let subject = read_str(buf, pos)?;
+    let object = read_str(buf, pos)?;
+    let has_label = read_u8(buf, pos)?;
+    let label = if has_label != 0 {
+        Some(read_str(buf, pos)?)
+    } else {
+        None
+    };
+    Some(crate::fact::RelationEdge {
+        kind,
+        subject,
+        object,
+        label,
+    })
+}
+
+fn write_wal_typed_edge(buf: &mut Vec<u8>, e: &crate::fact::TypedRelationEdge) {
+    buf.push(e.kind.as_u8());
+    write_str(buf, &e.subject);
+    write_str(buf, &e.object);
+    match &e.label {
+        Some(lbl) => {
+            buf.push(1);
+            write_str(buf, lbl);
+        }
+        None => buf.push(0),
+    }
+    buf.extend_from_slice(&e.edge_flags.to_le_bytes());
+}
+
+fn read_wal_typed_edge(buf: &[u8], pos: &mut usize) -> Option<crate::fact::TypedRelationEdge> {
+    let kind = crate::fact::TypedEdgeKind::from_u8(read_u8(buf, pos)?)?;
+    let subject = read_str(buf, pos)?;
+    let object = read_str(buf, pos)?;
+    let has_label = read_u8(buf, pos)?;
+    let label = if has_label != 0 {
+        Some(read_str(buf, pos)?)
+    } else {
+        None
+    };
+    let edge_flags = read_u16(buf, pos)?;
+    Some(crate::fact::TypedRelationEdge {
+        kind,
+        subject,
+        object,
+        label,
+        edge_flags,
+    })
+}
+
+fn encode_upsert_wal_payload(u: &WalUpsertEntry) -> (u8, Vec<u8>) {
+    let has_edges = u.relation.is_some() || !u.extra_relations.is_empty() || !u.typed_edges.is_empty();
+    let use_v3 = has_edges;
+    let use_v2 = !use_v3 && u.trust_tier != TrustTier::L2Verified;
     let mut payload = Vec::new();
-    let use_v2 = u.trust_tier != TrustTier::L2Verified;
-    if use_v2 {
+    if use_v3 || use_v2 {
         payload.push(u.trust_tier.as_u8());
     }
     payload.extend_from_slice(&u.day.to_le_bytes());
@@ -5263,19 +5365,47 @@ fn build_upsert_wal_frame(u: &WalUpsertEntry) -> Vec<u8> {
         None => payload.push(0),
     }
     write_str(&mut payload, &u.text);
-    if !u.aliases.is_empty() {
+    if use_v3 {
+        payload.extend_from_slice(&(u.aliases.len() as u32).to_le_bytes());
+        for (s, a) in &u.aliases {
+            write_str(&mut payload, s);
+            write_str(&mut payload, a);
+        }
+        match &u.relation {
+            Some(re) => {
+                payload.push(1);
+                write_wal_relation_edge(&mut payload, re);
+            }
+            None => payload.push(0),
+        }
+        payload.extend_from_slice(&(u.extra_relations.len() as u32).to_le_bytes());
+        for re in &u.extra_relations {
+            write_wal_relation_edge(&mut payload, re);
+        }
+        payload.extend_from_slice(&(u.typed_edges.len() as u32).to_le_bytes());
+        for te in &u.typed_edges {
+            write_wal_typed_edge(&mut payload, te);
+        }
+    } else if !u.aliases.is_empty() {
         payload.extend_from_slice(&(u.aliases.len() as u32).to_le_bytes());
         for (s, a) in &u.aliases {
             write_str(&mut payload, s);
             write_str(&mut payload, a);
         }
     }
-    let mut frame = Vec::new();
-    let tag = if use_v2 {
+    let tag = if use_v3 {
+        WAL_TAG_UPSERT_V3
+    } else if use_v2 {
         WAL_TAG_UPSERT_V2
     } else {
         WAL_TAG_UPSERT
     };
+    (tag, payload)
+}
+
+fn build_upsert_wal_frame(u: &WalUpsertEntry) -> Vec<u8> {
+    let (tag, payload) = encode_upsert_wal_payload(u);
+    let mut frame = Vec::new();
     encode_wal_record_into(&mut frame, tag, &payload);
     frame
 }
@@ -5333,43 +5463,9 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn append_wal_upsert_with_tier(
-    path: &Path,
-    day: Day,
-    pack: &str,
-    title: Option<&str>,
-    text: &str,
-    aliases: &[(String, String)],
-    trust_tier: TrustTier,
-) -> io::Result<()> {
-    let mut buf = Vec::new();
-    let use_v2 = trust_tier != TrustTier::L2Verified;
-    if use_v2 {
-        buf.push(trust_tier.as_u8());
-    }
-    buf.extend_from_slice(&day.to_le_bytes());
-    write_str(&mut buf, pack);
-    match title {
-        Some(t) => {
-            buf.push(1);
-            write_str(&mut buf, t);
-        }
-        None => buf.push(0),
-    }
-    write_str(&mut buf, text);
-    if !aliases.is_empty() {
-        buf.extend_from_slice(&(aliases.len() as u32).to_le_bytes());
-        for (s, a) in aliases {
-            write_str(&mut buf, s);
-            write_str(&mut buf, a);
-        }
-    }
-    let tag = if use_v2 {
-        WAL_TAG_UPSERT_V2
-    } else {
-        WAL_TAG_UPSERT
-    };
-    append_wal_record(path, tag, &buf)
+fn append_wal_upsert_entry(path: &Path, entry: &WalUpsertEntry) -> io::Result<()> {
+    let (tag, payload) = encode_upsert_wal_payload(entry);
+    append_wal_record(path, tag, &payload)
 }
 
 fn append_wal_tombstone(path: &Path, fact_id: FactId) -> io::Result<()> {
@@ -5395,6 +5491,13 @@ fn read_u8(buf: &[u8], pos: &mut usize) -> Option<u8> {
     let v = *buf.get(*pos)?;
     *pos += 1;
     Some(v)
+}
+
+fn read_u16(buf: &[u8], pos: &mut usize) -> Option<u16> {
+    let end = pos.checked_add(2)?;
+    let sl = buf.get(*pos..end)?;
+    *pos = end;
+    Some(u16::from_le_bytes(sl.try_into().ok()?))
 }
 
 fn read_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
@@ -7223,6 +7326,178 @@ impl OverlayEngine {
             elapsed_us: t0.elapsed().as_micros(),
         }
     }
+
+    /// Traverse `TAG_RELATION_CSR` across all shards in this `OverlayEngine` using a zero-allocation
+    /// [`crate::fact::EdgeFilterMask`] and hub-degree decay `1.0 / (2.0 + deg as f32).log2()`
+    /// (Phase 15, #119), respecting per-shard tombstones and returning up to `top_k` live [`OverlayHit`]s.
+    pub fn collect_filtered_relation_hits(
+        &self,
+        seed_hashes: &[u64],
+        mask: &crate::fact::EdgeFilterMask,
+        top_k: usize,
+    ) -> Vec<OverlayHit> {
+        if seed_hashes.is_empty() || mask.max_hops == 0 || top_k == 0 {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        let mut seen_fact_ids: HashSet<FactId> = HashSet::new();
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
+            let scored = shard.bpack.collect_filtered_relation_neighborhood(
+                seed_hashes,
+                mask,
+                Some(&shard.tombstone),
+            );
+            for (dense_id, score) in scored {
+                let Some(meta) = shard.bpack.fact_meta_v2(dense_id) else {
+                    continue;
+                };
+                if seen_fact_ids.insert(meta.fact_id_hash) {
+                    let source = if shard_idx == 0 {
+                        OverlaySource::Base { dense_id }
+                    } else {
+                        OverlaySource::Shard {
+                            shard_idx: shard_idx as u16,
+                            dense_id,
+                        }
+                    };
+                    hits.push(OverlayHit {
+                        fact_id: meta.fact_id_hash,
+                        source,
+                        score: score as f64,
+                        anchor_matched: true,
+                    });
+                }
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.fact_id.cmp(&b.fact_id))
+        });
+        hits.truncate(top_k);
+        hits
+    }
+
+    /// Multi-wave selective-closure stigmergic recall across this `OverlayEngine` and its
+    /// `peer_mounts` constrained by [`crate::fact::EdgeFilterMask`] with hub-degree decay
+    /// (Phase 15, #119).
+    pub fn stigmergic_pack_with_mask<T: Tokenizer>(
+        &self,
+        tokenizer: &T,
+        seed_symbols: &[&str],
+        budget_tokens: usize,
+        top_k: usize,
+        max_waves: usize,
+        mask: &crate::fact::EdgeFilterMask,
+    ) -> OverlayStigmergyResult {
+        let t0 = Instant::now();
+        if seed_symbols.is_empty() || budget_tokens == 0 || top_k == 0 || mask.max_hops == 0 {
+            return OverlayStigmergyResult {
+                passthrough: true,
+                waves_fired: 0,
+                activated_shards: Vec::new(),
+                blackboard_symbols: Vec::new(),
+                intrinsic_premise: String::new(),
+                slots: Vec::new(),
+                total_tokens: 0,
+                elapsed_us: t0.elapsed().as_micros(),
+            };
+        }
+
+        let total_waves = max_waves.min(mask.max_hops as usize).clamp(1, 5);
+        let mut seed_hashes: Vec<u64> = seed_symbols
+            .iter()
+            .map(|s| crate::fact::fnv1a(s.to_lowercase().as_bytes()))
+            .collect();
+        let mut visited_hashes: HashSet<u64> = seed_hashes.iter().copied().collect();
+        let mut seen_fact_ids: HashSet<FactId> = HashSet::new();
+        let mut coalition: Vec<(String, OverlayHit, Vec<TokenId>, String)> = Vec::new();
+        let mut activated_shards: Vec<(String, usize, f64)> = Vec::new();
+        let blackboard: Vec<String> = seed_symbols.iter().map(|s| (*s).to_string()).collect();
+
+        let single_hop_mask = mask.with_max_hops(1);
+        let mut waves_fired = 0usize;
+
+        for wave in 0..total_waves {
+            if seed_hashes.is_empty() {
+                break;
+            }
+            waves_fired = wave + 1;
+            let mut next_hashes: Vec<u64> = Vec::new();
+
+            let mut harvest_engine = |shard_label: &str, eng: &OverlayEngine| {
+                let hits = eng.collect_filtered_relation_hits(&seed_hashes, &single_hop_mask, top_k);
+                let mut best_wave_score = 0.0f64;
+                for h in hits {
+                    if !seen_fact_ids.insert(h.fact_id) {
+                        continue;
+                    }
+                    let toks = eng.hit_tokens(&h);
+                    if toks.is_empty() {
+                        continue;
+                    }
+                    if h.score > best_wave_score {
+                        best_wave_score = h.score;
+                    }
+                    let dec = tokenizer.decode(&toks);
+                    coalition.push((shard_label.to_string(), h, toks, dec));
+                }
+                if best_wave_score > 0.0 {
+                    activated_shards.push((shard_label.to_string(), wave, best_wave_score));
+                }
+                for sh in eng.shards() {
+                    for &eh in &seed_hashes {
+                        for edge in sh.bpack.relation_edges_by_hash_filtered(eh, &single_hop_mask) {
+                            if !sh.tombstone.is_dead(edge.fact_dense_id)
+                                && visited_hashes.insert(edge.dst_entity_hash)
+                            {
+                                next_hashes.push(edge.dst_entity_hash);
+                            }
+                        }
+                    }
+                }
+            };
+
+            harvest_engine("primary", self);
+            for peer in &self.peer_mounts {
+                harvest_engine(&peer.0, &peer.2);
+            }
+            seed_hashes = next_hashes;
+        }
+
+        coalition.sort_by(|a, b| {
+            b.1.score
+                .total_cmp(&a.1.score)
+                .then_with(|| a.1.fact_id.cmp(&b.1.fact_id))
+        });
+        coalition.truncate(top_k);
+
+        let mut slots = Vec::new();
+        let mut used_tokens = 0usize;
+        for (_, _, toks, dec) in coalition {
+            let clean = crate::reasoning::clean_premise_sentence(&dec);
+            if clean.is_empty() || slots.contains(&clean) {
+                continue;
+            }
+            let dc = if slots.is_empty() { 0 } else { 1 };
+            if used_tokens + dc + toks.len() > budget_tokens {
+                continue;
+            }
+            used_tokens += dc + toks.len();
+            slots.push(clean);
+        }
+        let intrinsic_premise = crate::reasoning::join_premise_sentences(&slots);
+        OverlayStigmergyResult {
+            passthrough: slots.is_empty(),
+            waves_fired,
+            activated_shards,
+            blackboard_symbols: blackboard,
+            intrinsic_premise,
+            slots,
+            total_tokens: used_tokens,
+            elapsed_us: t0.elapsed().as_micros(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7241,6 +7516,7 @@ mod tests {
                 source_span: (0, s.len()),
                 aliases: Vec::new(),
                 title: None,
+                ..Default::default()
             })
             .collect();
         ingest_raw_facts(&mut store, &mut index, &tok, &raws, "base", 19000);
@@ -7511,6 +7787,7 @@ mod tests {
                         Vec::new()
                     },
                     title: Some(pack_name.clone()),
+                    ..Default::default()
                 }],
                 &pack_name,
                 19_000 + (idx as Day),
@@ -7877,6 +8154,7 @@ mod tests {
                 source_span: (0, 35),
                 aliases: Vec::new(),
                 title: Some("alpha.rs".to_string()),
+                ..Default::default()
             }],
             "alpha",
             20_000,
@@ -7890,6 +8168,7 @@ mod tests {
                 source_span: (0, 31),
                 aliases: Vec::new(),
                 title: Some("beta.rs".to_string()),
+                ..Default::default()
             }],
             "beta",
             20_000,
@@ -7946,6 +8225,7 @@ mod tests {
                 source_span: (0, 28),
                 aliases: Vec::new(),
                 title: Some("seed.rs".to_string()),
+                ..Default::default()
             }],
             "seed",
             20_000,
@@ -8008,6 +8288,7 @@ mod tests {
                 source_span: (0, 31),
                 aliases: Vec::new(),
                 title: Some("api.rs".to_string()),
+                ..Default::default()
             }],
             "api",
             20_000,
@@ -8752,6 +9033,7 @@ mod tests {
                     source_span: (0, stmt.len()),
                     aliases: Vec::new(),
                     title: None,
+                    ..Default::default()
                 }],
                 "docs",
                 20_100,

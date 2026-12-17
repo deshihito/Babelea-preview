@@ -69,6 +69,7 @@ fn build_phase12_store_and_index<T: Tokenizer>(tok: &T) -> (Store, Index) {
             source_span: (0, stmt.len()),
             title: Some(format!("ops_{i}")),
             aliases: vec![],
+            ..Default::default()
         })
         .collect();
     ingest_raw_facts(&mut store, &mut index, tok, &raws, "ops", 20_400);
@@ -708,12 +709,14 @@ fn issue_85_regression_unknown_attribute_notice_in_kv_mode() {
             source_span: (0, 39),
             title: Some("owner".to_string()),
             aliases: vec![],
+            ..Default::default()
         },
         RawFact {
             statement: "高橋の内線番号は4512番である。".to_string(),
             source_span: (0, 34),
             title: Some("ext".to_string()),
             aliases: vec![],
+            ..Default::default()
         },
     ];
     ingest_raw_facts(&mut store, &mut index, &tok, &raws, "ops", 20_400);

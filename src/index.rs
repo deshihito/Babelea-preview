@@ -220,6 +220,8 @@ mod tests {
                 title: None,
             },
             relation: None,
+            extra_relations: Vec::new(),
+            typed_edges: Vec::new(),
             derived_from: Vec::new(),
             derivation_depth: 0,
         }

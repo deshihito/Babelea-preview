@@ -3049,6 +3049,204 @@ fn opt_day_json(d: Option<Day>) -> String {
     }
 }
 
+
+// ============================================================================
+// Phase 15 (#120): O(E) Sorted Typed-Edge Diffing across Two Shards
+// ============================================================================
+
+/// Attribute-flag state change on a surviving typed CSR edge between two shards (Phase 15, #120).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeFlagChange {
+    pub src_entity_hash: u64,
+    pub dst_entity_hash: u64,
+    pub rel_kind: u8,
+    pub direction: u8,
+    pub old_flags: u16,
+    pub new_flags: u16,
+    pub old_fact_dense_id: u32,
+    pub new_fact_dense_id: u32,
+}
+
+/// Result of an $O(E)$ sorted two-pointer typed-edge diff between two `TAG_RELATION_CSR` edge lists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TypedEdgeDiff {
+    pub added_edges: Vec<crate::bpack::CompactRelationEdge>,
+    pub removed_edges: Vec<crate::bpack::CompactRelationEdge>,
+    pub flag_changed_edges: Vec<EdgeFlagChange>,
+}
+
+impl TypedEdgeDiff {
+    /// Returns `true` iff no edges were added, removed, or flag-modified.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.added_edges.is_empty()
+            && self.removed_edges.is_empty()
+            && self.flag_changed_edges.is_empty()
+    }
+}
+
+#[inline]
+fn edge_canonical_key(e: &crate::bpack::CompactRelationEdge) -> (u64, u64, u8, u8) {
+    (e.src_entity_hash, e.dst_entity_hash, e.rel_kind, e.direction)
+}
+
+/// Compute an $O(E)$ two-pointer diff between two typed CSR edge sets sorted by
+/// `(src_entity_hash, dst_entity_hash, rel_kind, direction)` (Phase 15, #120).
+///
+/// If either input is not yet sorted in canonical key order, it is cloned and sorted
+/// before the linear merge pass. Shard-local `fact_dense_id` differences are ignored when
+/// matching edges across shards; changes to `edge_flags` are emitted in `flag_changed_edges`.
+pub fn diff_typed_edges_sorted(
+    old_edges: &[crate::bpack::CompactRelationEdge],
+    new_edges: &[crate::bpack::CompactRelationEdge],
+) -> TypedEdgeDiff {
+    let is_sorted = |slice: &[crate::bpack::CompactRelationEdge]| -> bool {
+        slice
+            .windows(2)
+            .all(|w| edge_canonical_key(&w[0]) <= edge_canonical_key(&w[1]))
+    };
+
+    let old_owned;
+    let old_slice: &[crate::bpack::CompactRelationEdge] = if is_sorted(old_edges) {
+        old_edges
+    } else {
+        let mut v = old_edges.to_vec();
+        v.sort_unstable_by_key(|e| (edge_canonical_key(e), e.edge_flags, e.fact_dense_id));
+        old_owned = v;
+        &old_owned
+    };
+
+    let new_owned;
+    let new_slice: &[crate::bpack::CompactRelationEdge] = if is_sorted(new_edges) {
+        new_edges
+    } else {
+        let mut v = new_edges.to_vec();
+        v.sort_unstable_by_key(|e| (edge_canonical_key(e), e.edge_flags, e.fact_dense_id));
+        new_owned = v;
+        &new_owned
+    };
+
+    let mut diff = TypedEdgeDiff::default();
+    let (mut i, mut j) = (0usize, 0usize);
+
+    while i < old_slice.len() && j < new_slice.len() {
+        let oe = old_slice[i];
+        let ne = new_slice[j];
+        let ok = edge_canonical_key(&oe);
+        let nk = edge_canonical_key(&ne);
+        match ok.cmp(&nk) {
+            std::cmp::Ordering::Less => {
+                diff.removed_edges.push(oe);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                diff.added_edges.push(ne);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let mut i_end = i + 1;
+                while i_end < old_slice.len() && edge_canonical_key(&old_slice[i_end]) == ok {
+                    i_end += 1;
+                }
+                let mut j_end = j + 1;
+                while j_end < new_slice.len() && edge_canonical_key(&new_slice[j_end]) == nk {
+                    j_end += 1;
+                }
+                if i_end - i == 1 && j_end - j == 1 {
+                    if oe.edge_flags != ne.edge_flags {
+                        diff.flag_changed_edges.push(EdgeFlagChange {
+                            src_entity_hash: oe.src_entity_hash,
+                            dst_entity_hash: oe.dst_entity_hash,
+                            rel_kind: oe.rel_kind,
+                            direction: oe.direction,
+                            old_flags: oe.edge_flags,
+                            new_flags: ne.edge_flags,
+                            old_fact_dense_id: oe.fact_dense_id,
+                            new_fact_dense_id: ne.fact_dense_id,
+                        });
+                    }
+                } else {
+                    let mut old_grp = old_slice[i..i_end].to_vec();
+                    let mut new_grp = new_slice[j..j_end].to_vec();
+                    old_grp.sort_unstable_by_key(|e| (e.edge_flags, e.fact_dense_id));
+                    new_grp.sort_unstable_by_key(|e| (e.edge_flags, e.fact_dense_id));
+
+                    let mut unmatched_old = Vec::new();
+                    let mut unmatched_new = Vec::new();
+                    let (mut oi, mut ni) = (0usize, 0usize);
+                    while oi < old_grp.len() && ni < new_grp.len() {
+                        match old_grp[oi].edge_flags.cmp(&new_grp[ni].edge_flags) {
+                            std::cmp::Ordering::Equal => {
+                                oi += 1;
+                                ni += 1;
+                            }
+                            std::cmp::Ordering::Less => {
+                                unmatched_old.push(old_grp[oi]);
+                                oi += 1;
+                            }
+                            std::cmp::Ordering::Greater => {
+                                unmatched_new.push(new_grp[ni]);
+                                ni += 1;
+                            }
+                        }
+                    }
+                    unmatched_old.extend_from_slice(&old_grp[oi..]);
+                    unmatched_new.extend_from_slice(&new_grp[ni..]);
+
+                    let pair_count = unmatched_old.len().min(unmatched_new.len());
+                    for k in 0..pair_count {
+                        let uo = unmatched_old[k];
+                        let un = unmatched_new[k];
+                        diff.flag_changed_edges.push(EdgeFlagChange {
+                            src_entity_hash: uo.src_entity_hash,
+                            dst_entity_hash: uo.dst_entity_hash,
+                            rel_kind: uo.rel_kind,
+                            direction: uo.direction,
+                            old_flags: uo.edge_flags,
+                            new_flags: un.edge_flags,
+                            old_fact_dense_id: uo.fact_dense_id,
+                            new_fact_dense_id: un.fact_dense_id,
+                        });
+                    }
+                    diff.removed_edges.extend_from_slice(&unmatched_old[pair_count..]);
+                    diff.added_edges.extend_from_slice(&unmatched_new[pair_count..]);
+                }
+                i = i_end;
+                j = j_end;
+            }
+        }
+    }
+    while i < old_slice.len() {
+        diff.removed_edges.push(old_slice[i]);
+        i += 1;
+    }
+    while j < new_slice.len() {
+        diff.added_edges.push(new_slice[j]);
+        j += 1;
+    }
+    diff
+}
+
+/// Diff all live forward (`direction == 0`) typed CSR edges between two compiled `.bpack` shards.
+pub fn diff_bpack_typed_edges(
+    old_pack: &crate::bpack::Bpack,
+    new_pack: &crate::bpack::Bpack,
+) -> TypedEdgeDiff {
+    let mut old_fwd: Vec<crate::bpack::CompactRelationEdge> = old_pack
+        .all_relation_edges(None)
+        .into_iter()
+        .filter(|e| e.is_forward())
+        .collect();
+    let mut new_fwd: Vec<crate::bpack::CompactRelationEdge> = new_pack
+        .all_relation_edges(None)
+        .into_iter()
+        .filter(|e| e.is_forward())
+        .collect();
+    old_fwd.sort_unstable_by_key(|e| (edge_canonical_key(e), e.edge_flags, e.fact_dense_id));
+    new_fwd.sort_unstable_by_key(|e| (edge_canonical_key(e), e.edge_flags, e.fact_dense_id));
+    diff_typed_edges_sorted(&old_fwd, &new_fwd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3068,6 +3266,7 @@ mod tests {
                 source_span: (0, s.len()),
                 aliases: Vec::new(),
                 title: title.map(str::to_string),
+                ..Default::default()
             })
             .collect();
         ingest_raw_facts(&mut store, &mut index, tok, &raws, "spec", 20000);

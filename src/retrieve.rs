@@ -2191,6 +2191,34 @@ pub fn expand_bridge(store: &Store, seeds: &[(FactId, f64)]) -> Vec<FactId> {
     out
 }
 
+
+/// Filter [`crate::bpack::CompactRelationEdge`] records through an [`crate::fact::EdgeFilterMask`]
+/// and score each surviving edge with hub-degree decay `1.0 / (2.0 + deg as f32).log2()`
+/// (Phase 15, #119). Results are sorted by descending decayed weight.
+pub fn filter_relations_by_mask(
+    edges: &[crate::bpack::CompactRelationEdge],
+    mask: &crate::fact::EdgeFilterMask,
+) -> Vec<(crate::bpack::CompactRelationEdge, f32)> {
+    let mut deg_by_src: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for e in edges {
+        *deg_by_src.entry(e.src_entity_hash).or_insert(0) += 1;
+    }
+    let mut out: Vec<(crate::bpack::CompactRelationEdge, f32)> = edges
+        .iter()
+        .copied()
+        .filter(|e| e.matches_filter(mask))
+        .map(|e| {
+            let deg = deg_by_src.get(&e.src_entity_hash).copied().unwrap_or(0);
+            (e, mask.decay_for_degree(deg))
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.0.fact_dense_id.cmp(&b.0.fact_dense_id))
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2652,6 +2680,7 @@ mod tests {
             source_span: (0, 0),
             aliases: Vec::new(),
             title: None,
+            ..Default::default()
         };
         ingest_raw_facts(&mut store, &mut index, &tok, &[
             raw("strings::Join purpose: Join concatenates the elements of its first argument to create a single string."),
@@ -2694,6 +2723,7 @@ mod tests {
             source_span: (0, 0),
             aliases: vec![(subject.into(), "strings".into())],
             title: None,
+            ..Default::default()
         };
         ingest_raw_facts(&mut store, &mut index, &tok, &[
             raw("strings::Split purpose: Split slices a string into substrings separated by a separator; strings::Join is the inverse operation.", "strings::Split"),
@@ -2781,6 +2811,7 @@ mod tests {
                 source_span: (0, 0),
                 aliases: Vec::new(),
                 title: None,
+                ..Default::default()
             }],
             "test",
             0,
@@ -2813,6 +2844,7 @@ mod tests {
             source_span: (0, 0),
             aliases: vec![(subject.into(), "bridge_hub".into())],
             title: None,
+            ..Default::default()
         };
         // Seed facts match "alpha pipeline" in body and mention pkg::Join and pkg::Join_Rarewidget
         // so both enter the bridge tail, while seed subjects ("core::SeedOne", "core::SeedTwo")

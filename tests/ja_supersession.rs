@@ -15,6 +15,7 @@ fn fixture(tok: &O200kTokenizer, base: bool) -> (OverlayEngine, u64) {
             source_span: (0, TOKYO.len()),
             title: None,
             aliases: vec![],
+            ..Default::default()
         };
         ingest_raw_facts(&mut store, &mut index, tok, &[raw], "ops", 15000)[0]
     });

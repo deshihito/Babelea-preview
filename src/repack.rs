@@ -1137,6 +1137,7 @@ mod tests {
             source_span: (0, 0),
             aliases: Vec::new(),
             title: None,
+            ..Default::default()
         };
         ingest_raw_facts(
             &mut store,
@@ -1209,6 +1210,7 @@ mod tests {
             source_span: (0, 0),
             aliases: Vec::new(),
             title: Some(shared_title.clone()),
+            ..Default::default()
         };
         ingest_raw_facts(
             &mut store,

@@ -204,18 +204,21 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
             source_span: (0, f1.len()),
             aliases: vec![],
             title: Some("spec-1".to_string()),
+            ..Default::default()
         },
         RawFact {
             statement: f2.to_string(),
             source_span: (f2_start, f2_start + f2.len()),
             aliases: vec![],
             title: Some("spec-2".to_string()),
+            ..Default::default()
         },
         RawFact {
             statement: f3.to_string(),
             source_span: (f3_start, f3_start + f3.len()),
             aliases: vec![],
             title: Some("spec-3".to_string()),
+            ..Default::default()
         },
     ];
     let ids = ingest_raw_facts(&mut store, &mut index, &tok, &raw_facts, "safety", 20_790);
@@ -267,9 +270,9 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
     }
     latencies_ns.sort_unstable();
     let median_us = (latencies_ns[latencies_ns.len() / 2] as f64) / 1_000.0;
-    #[cfg(any(windows, debug_assertions))]
+    #[cfg(debug_assertions)]
     let sla_limit_us = 1_000.0;
-    #[cfg(all(not(windows), not(debug_assertions)))]
+    #[cfg(not(debug_assertions))]
     let sla_limit_us = 100.0;
     assert!(
         median_us < sla_limit_us,
@@ -400,6 +403,7 @@ fn issue_39_rejects_spanless_appended_facts_before_and_after_shard_flush_and_emp
             source_span: (0, base_stmt.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         }],
         "net",
         20_800,
@@ -499,12 +503,14 @@ fn issue_39_adversarial_fact_span_binding_non_target_page_audit_and_authenticate
                 source_span: (0, f_page0.len()),
                 aliases: vec![],
                 title: None,
+                ..Default::default()
             },
             RawFact {
                 statement: f_page2.to_string(),
                 source_span: (f2_start, f2_start + f_page2.len()),
                 aliases: vec![],
                 title: None,
+                ..Default::default()
             },
         ],
         "quorum",
@@ -676,30 +682,35 @@ fn issue_40_associative_coprocessor_and_feature_toggles_contract() {
             source_span: (0, f_direct.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
         RawFact {
             statement: f_assoc.to_string(),
             source_span: (off2, off2 + f_assoc.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
         RawFact {
             statement: f_bg1.to_string(),
             source_span: (off3, off3 + f_bg1.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
         RawFact {
             statement: f_bg2.to_string(),
             source_span: (off4, off4 + f_bg2.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
         RawFact {
             statement: f_bg3.to_string(),
             source_span: (off5, off5 + f_bg3.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
     ];
     ingest_raw_facts(&mut store, &mut index, &tok, &raws, "net", 20_800);
@@ -825,6 +836,7 @@ fn issue_40_jsonrpc_stdio_preserves_16_mcp_tools_and_enforces_bound_path_confine
             source_span: (0, stmt.len()),
             aliases: vec![],
             title: Some("cluster".to_string()),
+            ..Default::default()
         }],
         "infra",
         20_800,
@@ -987,6 +999,7 @@ fn issue_40_adversarial_rpc_bitemporal_spanless_symlink_empty_and_4096_cap_guard
             source_span: (0, stmt.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         }],
         "acoustics",
         20_800,
@@ -1157,9 +1170,9 @@ fn issue_41_seven_dimensional_sigma_benchmark_suite_passes_and_is_deterministic(
         );
     }
     assert!(rep1.all_passed);
-    #[cfg(any(windows, debug_assertions))]
+    #[cfg(debug_assertions)]
     let sla_limit_us = 1_000.0;
-    #[cfg(all(not(windows), not(debug_assertions)))]
+    #[cfg(not(debug_assertions))]
     let sla_limit_us = 100.0;
     assert!(
         rep1.bproof_median_verify_us < sla_limit_us,
@@ -1167,13 +1180,19 @@ fn issue_41_seven_dimensional_sigma_benchmark_suite_passes_and_is_deterministic(
         rep1.bproof_median_verify_us
     );
     assert_eq!(rep1.bproof_tamper_rejection_rate, 1.0);
+    // [125-R2-6]: `within_100us_sla` must be strictly truthful (`median_verify_us < 100.0`)
+    // in both debug and release builds, never returning true when median_verify_us >= 100.0.
+    let dim7 = &rep1.dimensions[6];
+    let within_100 = dim7
+        .details
+        .get("within_100us_sla")
+        .and_then(JsonVal::as_bool)
+        .expect("dim7 must report within_100us_sla");
     assert_eq!(
-        rep1.dimensions[6]
-            .details
-            .get("within_100us_sla")
-            .and_then(JsonVal::as_bool),
-        Some(rep1.bproof_median_verify_us < 100.0),
-        "within_100us_sla must truthfully reflect median_verify_us < 100.0"
+        within_100,
+        rep1.bproof_median_verify_us < 100.0,
+        "within_100us_sla ({within_100}) must match median_verify_us < 100.0 ({}us)",
+        rep1.bproof_median_verify_us
     );
 
     // Verify adversarial hardening details in D1, D4, D5, D6:

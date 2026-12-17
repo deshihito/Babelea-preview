@@ -26,7 +26,10 @@ use crate::atomize::span_scope::{
     extract_span_scopes_batch, parse_heading_line_rel, SpanScopeRecord, SPAN_SCOPE_RECORD_BYTES,
     TAG_SPAN_SCOPE,
 };
-use crate::fact::{fnv1a, Day, Fact, FactId, FactKind, RelationKind, TokenId};
+use crate::fact::{
+    fnv1a, CodeEdgeKind, Day, EdgeFilterMask, EdgeNamespace, EpistemicProofEdgeKind, Fact, FactId,
+    FactKind, RelationKind, TokenId, TypedEdgeKind, EDGE_FLAG_IS_TEST_ORIGIN,
+};
 use crate::index::Index;
 use crate::reasoning::PhoneticToken;
 use crate::retrieve::kind_weight;
@@ -67,7 +70,9 @@ const TAG_STRING_POOL: u32 = 11;
 const TAG_FACET_TABLE: u32 = 12;
 const TAG_PHONETIC_INDEX: u32 = 13;
 const TAG_SHARD_BLOOM: u32 = 14;
-const TAG_EXT_SPAN_LEN: u32 = 16;
+// Tags 15..=18 are reserved by TAG_SPAN_SCOPE (15), TAG_PPMI_CSR (16),
+// TAG_CONCEPT_CSR (17), and TAG_CONSTRAINT_ATOMS (18).
+const TAG_EXT_SPAN_LEN: u32 = 19;
 const EXT_SPAN_LEN_RECORD_BYTES: usize = 12;
 const SHARD_BLOOM_BYTES: usize = 8192; // 65,536-bit 2-hash shard Bloom filter
 const MAX_KIND_WEIGHT_F32: f32 = 1.25;
@@ -333,7 +338,11 @@ pub struct BlockSkipEntry {
     pub rel_payload_end: u32,
 }
 
-/// Fixed 24-byte relation edge in `RelationCsr`.
+/// Fixed 24-byte relation edge in `RelationCsr` (`TAG_RELATION_CSR = 10`).
+///
+/// Phase 15 (#117) partitions `rel_kind: u8` into 3 namespaces (`0..=31` Prose,
+/// `32..=95` Code, `96..=159` Epistemic) and repurposes the trailing 2 bytes
+/// (legacy `pad: u16 = 0`) as `edge_flags: u16` while keeping exact 24-byte wire layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactRelationEdge {
@@ -342,7 +351,63 @@ pub struct CompactRelationEdge {
     pub fact_dense_id: u32,
     pub rel_kind: u8,
     pub direction: u8, // 0 = forward (src -> dst), 1 = reverse (dst -> src)
-    pub pad: u16,
+    pub edge_flags: u16,
+}
+
+impl CompactRelationEdge {
+    /// Namespace of `self.rel_kind`.
+    #[inline]
+    pub const fn namespace(&self) -> EdgeNamespace {
+        EdgeNamespace::from_rel_kind(self.rel_kind)
+    }
+
+    /// Decode `self.rel_kind` into a [`TypedEdgeKind`].
+    #[inline]
+    pub const fn typed_kind(&self) -> Option<TypedEdgeKind> {
+        TypedEdgeKind::from_u8(self.rel_kind)
+    }
+
+    /// Decode `self.rel_kind` as a prose [`RelationKind`] if in `0..=31`.
+    #[inline]
+    pub const fn prose_kind(&self) -> Option<RelationKind> {
+        RelationKind::from_u8(self.rel_kind)
+    }
+
+    /// Decode `self.rel_kind` as a [`CodeEdgeKind`] if in `32..=95`.
+    #[inline]
+    pub const fn code_kind(&self) -> Option<CodeEdgeKind> {
+        CodeEdgeKind::from_u8(self.rel_kind)
+    }
+
+    /// Decode `self.rel_kind` as an [`EpistemicProofEdgeKind`] if in `96..=159`.
+    #[inline]
+    pub const fn epistemic_kind(&self) -> Option<EpistemicProofEdgeKind> {
+        EpistemicProofEdgeKind::from_u8(self.rel_kind)
+    }
+
+    /// Whether this edge is a forward edge (`direction == 0`, `src -> dst`).
+    #[inline]
+    pub const fn is_forward(&self) -> bool {
+        self.direction == 0
+    }
+
+    /// Whether this edge is a reverse edge (`direction == 1`, `dst -> src`).
+    #[inline]
+    pub const fn is_reverse(&self) -> bool {
+        self.direction == 1
+    }
+
+    /// Whether `EDGE_FLAG_IS_TEST_ORIGIN` is set on this edge.
+    #[inline]
+    pub const fn is_test_origin(&self) -> bool {
+        (self.edge_flags & EDGE_FLAG_IS_TEST_ORIGIN) != 0
+    }
+
+    /// Returns `true` iff this edge passes the zero-allocation [`EdgeFilterMask`].
+    #[inline]
+    pub const fn matches_filter(&self, mask: &EdgeFilterMask) -> bool {
+        mask.matches_raw(self.rel_kind, self.direction, self.edge_flags)
+    }
 }
 
 // Compile-time size assertions for binary stability.
@@ -877,27 +942,7 @@ fn fact_kind_code(k: FactKind) -> u16 {
     }
 }
 
-fn rel_kind_code(k: RelationKind) -> u8 {
-    match k {
-        RelationKind::LocatedIn => 0,
-        RelationKind::BornIn => 1,
-        RelationKind::DiedIn => 2,
-        RelationKind::HeadquarteredIn => 3,
-        RelationKind::CitizenOf => 4,
-        RelationKind::Capital => 5,
-        RelationKind::CreatedBy => 6,
-        RelationKind::CountryOfOrigin => 7,
-        RelationKind::SubclassOf => 8,
-        RelationKind::PartOf => 9,
-        RelationKind::DependsOn => 10,
-        RelationKind::Requires => 11,
-        RelationKind::Before => 12,
-        RelationKind::Comparative => 13,
-        RelationKind::Unavailable => 14,
-        RelationKind::UniversalIsA => 15,
-        RelationKind::NoIsA => 16,
-    }
-}
+
 
 fn encode_day(d: Option<Day>) -> i32 {
     match d {
@@ -1940,22 +1985,25 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
     alias_csr.extend_from_slice(&alias_payload);
 
     // 6. Build RelationGraph CSR (sorted by src_entity_hash ascending for O(log E) range lookup).
+    // Phase 15 (#117): emit all multi-edge relations (relation + extra_relations + typed_edges)
+    // across all 3 rel_kind namespaces while preserving edge_flags.
     let mut rel_edges: Vec<CompactRelationEdge> = Vec::new();
     for (idx, f) in facts.iter().enumerate() {
         if f.superseded_by.is_some() {
             continue;
         }
-        if let Some(ref rel) = f.relation {
-            let src_h = fnv1a(rel.subject.to_lowercase().as_bytes());
-            let dst_h = fnv1a(rel.object.to_lowercase().as_bytes());
-            let rk = rel_kind_code(rel.kind);
+        for edge in f.all_typed_edges() {
+            let src_h = fnv1a(edge.subject.to_lowercase().as_bytes());
+            let dst_h = fnv1a(edge.object.to_lowercase().as_bytes());
+            let rk = edge.kind.as_u8();
+            let flags = edge.edge_flags;
             rel_edges.push(CompactRelationEdge {
                 src_entity_hash: src_h,
                 dst_entity_hash: dst_h,
                 fact_dense_id: idx as u32,
                 rel_kind: rk,
                 direction: 0,
-                pad: 0,
+                edge_flags: flags,
             });
             rel_edges.push(CompactRelationEdge {
                 src_entity_hash: dst_h,
@@ -1963,11 +2011,21 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
                 fact_dense_id: idx as u32,
                 rel_kind: rk,
                 direction: 1,
-                pad: 0,
+                edge_flags: flags,
             });
         }
     }
-    rel_edges.sort_unstable_by_key(|e| (e.src_entity_hash, e.direction, e.fact_dense_id));
+    rel_edges.sort_unstable_by_key(|e| {
+        (
+            e.src_entity_hash,
+            e.direction,
+            e.fact_dense_id,
+            e.dst_entity_hash,
+            e.rel_kind,
+            e.edge_flags,
+        )
+    });
+    rel_edges.dedup();
     let mut rel_csr = Vec::with_capacity(rel_edges.len() * 24);
     for e in &rel_edges {
         rel_csr.extend_from_slice(&e.src_entity_hash.to_le_bytes());
@@ -1975,7 +2033,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         rel_csr.extend_from_slice(&e.fact_dense_id.to_le_bytes());
         rel_csr.push(e.rel_kind);
         rel_csr.push(e.direction);
-        rel_csr.extend_from_slice(&e.pad.to_le_bytes());
+        rel_csr.extend_from_slice(&e.edge_flags.to_le_bytes());
     }
 
     // 7. Build Facet table section: [count: u32] repeated [(bit: u8, name_len: u16, name_utf8)]
@@ -2875,11 +2933,132 @@ impl Bpack {
                     fact_dense_id: d,
                     rel_kind: sec[off + 20],
                     direction: sec[off + 21],
-                    pad: 0,
+                    edge_flags: read_u16_le(sec, off + 22),
                 });
             }
             idx += 1;
         }
+        out
+    }
+
+    /// Look up compact relation edges incident on `entity_surface` filtered by [`EdgeFilterMask`].
+    pub fn relation_edges_filtered(
+        &self,
+        entity_surface: &str,
+        mask: &EdgeFilterMask,
+    ) -> Vec<CompactRelationEdge> {
+        let key = fnv1a(entity_surface.to_lowercase().as_bytes());
+        self.relation_edges_by_hash_filtered(key, mask)
+    }
+
+    /// Look up compact relation edges incident on `key` filtered by [`EdgeFilterMask`] (`O(log E + deg)`).
+    pub fn relation_edges_by_hash_filtered(
+        &self,
+        key: u64,
+        mask: &EdgeFilterMask,
+    ) -> Vec<CompactRelationEdge> {
+        self.relation_edges_by_hash(key)
+            .into_iter()
+            .filter(|e| e.matches_filter(mask))
+            .collect()
+    }
+
+    /// Return all live (non-superseded, non-tombstoned) edges in `TAG_RELATION_CSR`
+    /// in canonical wire order. Useful for $O(E)$ sorted typed-edge diffing (`epistemic_diff`).
+    pub fn all_relation_edges(&self, tombstone: Option<&Tombstone>) -> Vec<CompactRelationEdge> {
+        let sec = self.section_slice(TAG_RELATION_CSR);
+        let n = sec.len() / 24;
+        let mut out = Vec::with_capacity(n);
+        for idx in 0..n {
+            let off = idx * 24;
+            let d = read_u32_le(sec, off + 16);
+            if tombstone.is_some_and(|t| t.is_dead(d))
+                || self.fact_meta_v2(d).is_none_or(|m| m.is_superseded())
+            {
+                continue;
+            }
+            out.push(CompactRelationEdge {
+                src_entity_hash: read_u64_le(sec, off),
+                dst_entity_hash: read_u64_le(sec, off + 8),
+                fact_dense_id: d,
+                rel_kind: sec[off + 20],
+                direction: sec[off + 21],
+                edge_flags: read_u16_le(sec, off + 22),
+            });
+        }
+        out
+    }
+
+    /// Selective read-time closure traversal over `TAG_RELATION_CSR` governed by [`EdgeFilterMask`]
+    /// with hub-degree decay `1.0 / (2.0 + deg as f32).log2()` (Phase 15, #119).
+    ///
+    /// Returns `(fact_dense_id, score)` pairs sorted by descending score, then ascending `dense_id`.
+    pub fn collect_filtered_relation_neighborhood(
+        &self,
+        seed_hashes: &[u64],
+        mask: &EdgeFilterMask,
+        tombstone: Option<&Tombstone>,
+    ) -> Vec<(u32, f32)> {
+        if seed_hashes.is_empty()
+            || mask.max_hops == 0
+            || self.section_slice(TAG_RELATION_CSR).len() < 24
+        {
+            return Vec::new();
+        }
+        let mut visited_entities: std::collections::BTreeSet<u64> =
+            seed_hashes.iter().copied().collect();
+        let mut frontier: Vec<(u64, f32)> = visited_entities.iter().map(|&h| (h, 1.0f32)).collect();
+        let mut best_scores: HashMap<u32, f32> = HashMap::new();
+
+        for _hop in 0..mask.max_hops {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next_scores: std::collections::BTreeMap<u64, f32> =
+                std::collections::BTreeMap::new();
+            for (eh, base_score) in frontier {
+                let incident = self.relation_edges_by_hash(eh);
+                let deg = incident.len();
+                let decay = mask.decay_for_degree(deg);
+                for edge in incident {
+                    if !edge.matches_filter(mask) {
+                        continue;
+                    }
+                    let d = edge.fact_dense_id;
+                    if tombstone.is_some_and(|t| t.is_dead(d))
+                        || self.fact_meta_v2(d).is_none_or(|m| m.is_superseded())
+                    {
+                        continue;
+                    }
+                    let edge_score = base_score * decay;
+                    best_scores
+                        .entry(d)
+                        .and_modify(|s| {
+                            if edge_score > *s {
+                                *s = edge_score;
+                            }
+                        })
+                        .or_insert(edge_score);
+                    if !visited_entities.contains(&edge.dst_entity_hash) {
+                        let cand = edge_score * 0.85;
+                        next_scores
+                            .entry(edge.dst_entity_hash)
+                            .and_modify(|s| {
+                                if cand > *s {
+                                    *s = cand;
+                                }
+                            })
+                            .or_insert(cand);
+                    }
+                }
+            }
+            for &dst_h in next_scores.keys() {
+                visited_entities.insert(dst_h);
+            }
+            frontier = next_scores.into_iter().collect();
+        }
+        let mut out: Vec<(u32, f32)> = best_scores.into_iter().collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         out
     }
 
@@ -4639,13 +4818,22 @@ fn merge_bpacks_core(
                         fact_dense_id: new_d,
                         rel_kind: sec[off + 20],
                         direction: sec[off + 21],
-                        pad: 0,
+                        edge_flags: read_u16_le(sec, off + 22),
                     });
                 }
             }
         }
     }
-    rel_edges.sort_unstable_by_key(|e| (e.src_entity_hash, e.direction, e.fact_dense_id, e.dst_entity_hash, e.rel_kind));
+    rel_edges.sort_unstable_by_key(|e| {
+        (
+            e.src_entity_hash,
+            e.direction,
+            e.fact_dense_id,
+            e.dst_entity_hash,
+            e.rel_kind,
+            e.edge_flags,
+        )
+    });
     rel_edges.dedup();
     let mut rel_csr = Vec::with_capacity(rel_edges.len() * 24);
     for e in &rel_edges {
@@ -4654,7 +4842,7 @@ fn merge_bpacks_core(
         rel_csr.extend_from_slice(&e.fact_dense_id.to_le_bytes());
         rel_csr.push(e.rel_kind);
         rel_csr.push(e.direction);
-        rel_csr.extend_from_slice(&e.pad.to_le_bytes());
+        rel_csr.extend_from_slice(&e.edge_flags.to_le_bytes());
     }
 
     let phonetic_sec = if phonetic_complete {
@@ -5991,6 +6179,72 @@ impl<F: crate::tokenizer::paged_backing::PageFetcher> PagedBpackEdgeView<F> {
             .iter()
             .any(|&t| shard_bloom_test(&bloom, 1, t as u64)))
     }
+
+    /// On-demand 4KiB paged lookup of all compact relation edges incident on `entity_surface`
+    /// (`wasm32-unknown-unknown` compatible, fetching only pages touched along the binary search).
+    pub fn relation_edges(&self, entity_surface: &str) -> io::Result<Vec<CompactRelationEdge>> {
+        let key = fnv1a(entity_surface.to_lowercase().as_bytes());
+        self.relation_edges_by_hash(key)
+    }
+
+    /// On-demand 4KiB paged binary search over `TAG_RELATION_CSR` for pre-hashed entity `key`,
+    /// preserving all 3 `rel_kind` namespaces and `edge_flags: u16` (Phase 15, #117).
+    pub fn relation_edges_by_hash(&self, key: u64) -> io::Result<Vec<CompactRelationEdge>> {
+        let Some(&(sec_off, sec_len)) = self.sections.get(&TAG_RELATION_CSR) else {
+            return Ok(Vec::new());
+        };
+        let n = sec_len / 24;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let raw = self.backing.read_range(sec_off + mid * 24, 8)?;
+            let k = read_u64_le(&raw, 0);
+            if k < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut out = Vec::new();
+        let mut idx = lo;
+        while idx < n {
+            let raw = self.backing.read_range(sec_off + idx * 24, 24)?;
+            let k = read_u64_le(&raw, 0);
+            if k != key {
+                break;
+            }
+            let d = read_u32_le(&raw, 16);
+            if self.fact_meta_v2(d)?.is_some_and(|m| !m.is_superseded()) {
+                out.push(CompactRelationEdge {
+                    src_entity_hash: k,
+                    dst_entity_hash: read_u64_le(&raw, 8),
+                    fact_dense_id: d,
+                    rel_kind: raw[20],
+                    direction: raw[21],
+                    edge_flags: read_u16_le(&raw, 22),
+                });
+            }
+            idx += 1;
+        }
+        Ok(out)
+    }
+
+    /// On-demand 4KiB paged lookup over `TAG_RELATION_CSR` filtered by [`EdgeFilterMask`].
+    pub fn relation_edges_by_hash_filtered(
+        &self,
+        key: u64,
+        mask: &EdgeFilterMask,
+    ) -> io::Result<Vec<CompactRelationEdge>> {
+        Ok(self
+            .relation_edges_by_hash(key)?
+            .into_iter()
+            .filter(|e| e.matches_filter(mask))
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -6015,6 +6269,7 @@ mod u3_tests {
                 source_span: (0, source.len()),
                 aliases: vec![],
                 title: None,
+                ..Default::default()
             }],
             "spec",
             20000,
@@ -6056,6 +6311,7 @@ mod u3_tests {
                 source_span: (0, 30),
                 aliases: vec![],
                 title: None,
+                ..Default::default()
             }],
             "spec",
             20000,

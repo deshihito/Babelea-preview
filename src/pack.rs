@@ -3119,6 +3119,7 @@ mod tests {
                 source_span: (0, 36),
                 aliases: Vec::new(),
                 title: Some("Blancpain GT Series".to_string()),
+                ..Default::default()
             }],
             "motorsport",
             1,
@@ -3144,18 +3145,21 @@ mod tests {
             source_span: (0, 43),
             aliases: Vec::new(),
             title: None,
+            ..Default::default()
         };
         let jf2 = crate::ingest::RawFact {
             statement: "java.text::BreakIterator locates text boundaries".to_string(),
             source_span: (0, 48),
             aliases: Vec::new(),
             title: None,
+            ..Default::default()
         };
         let jf3 = crate::ingest::RawFact {
             statement: "java.text::DecimalFormat formats decimal numbers".to_string(),
             source_span: (0, 48),
             aliases: Vec::new(),
             title: None,
+            ..Default::default()
         };
         let jids = crate::ingest::ingest_raw_facts(&mut jstore, &mut jindex, &tok, &[jf1, jf2, jf3], "java", 1);
         for (idx, pred) in [

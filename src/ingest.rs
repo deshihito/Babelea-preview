@@ -44,6 +44,7 @@
 use crate::entities::extract_entities_with_spans;
 use crate::fact::{
     fact_id_for_source, Day, Entity, Fact, FactId, FactKind, RelationEdge, RelationKind, SourceRef,
+    TypedRelationEdge,
     TokenId,
 };
 use crate::index::Index;
@@ -53,6 +54,7 @@ use crate::store::Store;
 use crate::tokenizer::Tokenizer;
 
 /// A raw atomic fact at the ingest boundary, still in text form.
+#[derive(Clone, Debug, Default)]
 pub struct RawFact {
     pub statement: String,
     /// Byte span in the source text this fact was atomized from.
@@ -73,6 +75,29 @@ pub struct RawFact {
     /// `ingest_with_title` for prose ingest; `None` for ordinary
     /// atomizer output and typed surfaces.
     pub title: Option<String>,
+    /// Optional explicit primary prose relation edge (Phase 15, #117).
+    /// When `None`, ingest falls back to deterministic frame parsing.
+    pub relation: Option<RelationEdge>,
+    /// Additional prose relation edges emitted by this fact (Phase 15, #117).
+    pub extra_relations: Vec<RelationEdge>,
+    /// Direct 3-namespace typed multigraph edges with `edge_flags` (Phase 15, #117/#118).
+    pub typed_edges: Vec<TypedRelationEdge>,
+}
+
+impl RawFact {
+    /// Construct a plain [`RawFact`] with no pre-attached typed edges.
+    pub fn plain(statement: impl Into<String>, source_span: (usize, usize)) -> Self {
+        Self {
+            statement: statement.into(),
+            source_span,
+            ..Self::default()
+        }
+    }
+
+    /// Iterate over all explicit prose [`RelationEdge`]s attached to this raw fact.
+    pub fn all_relations(&self) -> impl Iterator<Item = &RelationEdge> {
+        self.relation.iter().chain(self.extra_relations.iter())
+    }
 }
 
 /// Splits source text into atomic, self-contained facts.
@@ -860,7 +885,10 @@ pub fn ingest_raw_facts<T: Tokenizer>(
         // Typed relation edge (SPEC §9.2), parsed before
         // supersession because the supersession rule treats
         // relation-typed facts specially (below).
-        let relation = parse_relation(&statement, clause.as_ref(), &predicate_ids);
+        let relation = raw
+            .relation
+            .clone()
+            .or_else(|| parse_relation(&statement, clause.as_ref(), &predicate_ids));
 
         // Auto-supersession candidates among facts already stored:
         // same subject, same predicate signature, same kind, and not
@@ -975,6 +1003,8 @@ pub fn ingest_raw_facts<T: Tokenizer>(
                 title: raw.title.clone(),
             },
             relation,
+            extra_relations: raw.extra_relations.clone(),
+            typed_edges: raw.typed_edges.clone(),
             derived_from: Vec::new(),
             derivation_depth: 0,
         };
