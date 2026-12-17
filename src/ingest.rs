@@ -562,6 +562,26 @@ fn interval_contains_exception(
 /// number of facts removed.
 /// Canonical supersession predicate shared by forward ingest, reverse-order
 /// ingest, and reactivated-fact reconciliation in [`remove_patch`].
+/// Whether two statements are the same kind of multi-valued relation with different objects
+/// (`Ulm is located in Bavaria.`, `Ulm is located in Swabia.`), so that both hold at once. Objects
+/// that differ only in their numbers (`requires Rust 1.85`, `requires Rust 1.90`) are one value.
+pub(crate) fn relations_coexist(a: &str, b: &str) -> bool {
+    let parse = |s: &str| parse_relation(s, parse_validity_clause(s).as_ref(), &[]);
+    let name = |object: &str| -> String {
+        object
+            .chars()
+            .filter(|c| !c.is_ascii_digit() && *c != '.')
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => {
+            a.kind.is_multi_valued() && a.kind == b.kind && name(&a.object) != name(&b.object)
+        }
+        _ => false,
+    }
+}
+
 fn should_supersede_fact(newer: &Fact, older: &Fact, allow_same_day: bool) -> bool {
     if newer.id == older.id
         || newer.subject.is_none()

@@ -17,7 +17,7 @@ use crate::ingest::biba_manifest::{
     BibaResolution, BmanifestV3, BmanifestV3Entry, TrustTier, BMAN_V3_MAGIC,
     TRUST_MASK_VERIFIED_DEFAULT,
 };
-use crate::ingest::{ingest_raw_facts, RawFact};
+use crate::ingest::{ingest_raw_facts, relations_coexist, RawFact};
 use crate::memory::{
     content_stems, merge_bmem_shards, retrieve_and_pack_multi_shard, MappedMemoryPack,
     MemoryConfig, MemoryIndex, MemoryPack, MultiShardMemoryStats,
@@ -2413,6 +2413,7 @@ impl OverlayEngine {
                     && (shared_pred * 2 >= pred_stems.len().min(4))
                     && evaluate_biba_write(TrustTier::L2Verified, self.shards[s_idx].trust_tier)
                         == BibaResolution::Supersede
+                    && !relations_coexist(&base_text, text)
                 {
                     self.tombstone_fact_locked(fact_id)?;
                     superseded.push(fact_id);
@@ -2443,6 +2444,7 @@ impl OverlayEngine {
                     && (shared_pred * 2 >= pred_stems.len().min(4))
                     && evaluate_biba_write(TrustTier::L2Verified, existing_tier)
                         == BibaResolution::Supersede
+                    && !relations_coexist(&dtext, text)
                 {
                     self.tombstone_fact_locked(dfid)?;
                     superseded.push(dfid);
@@ -2632,7 +2634,11 @@ impl OverlayEngine {
                 continue;
             }
             match evaluate_biba_write(incoming_tier, existing_tier) {
-                BibaResolution::Supersede if allow_supersede && !nonassertive_ja => {
+                BibaResolution::Supersede
+                    if allow_supersede
+                        && !nonassertive_ja
+                        && !relations_coexist(&base_text, &effective_text) =>
+                {
                     self.tombstone_fact_locked(fact_id)?;
                     superseded_ids.push(fact_id);
                 }
@@ -2662,7 +2668,11 @@ impl OverlayEngine {
                 continue;
             }
             match evaluate_biba_write(incoming_tier, existing_tier) {
-                BibaResolution::Supersede if allow_supersede && !nonassertive_ja => {
+                BibaResolution::Supersede
+                    if allow_supersede
+                        && !nonassertive_ja
+                        && !relations_coexist(&dtext, &effective_text) =>
+                {
                     self.tombstone_fact_locked(dfid)?;
                     superseded_ids.push(dfid);
                 }
@@ -9142,6 +9152,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn auto_supersede_keeps_relations_that_hold_at_once() {
+        let root = std::env::temp_dir().join(format!("babelea_multi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tok = O200kTokenizer::new();
+        let mut case = 0;
+        // (existing, incoming, replaced)
+        for (old, new, replaced) in [
+            ("Ulm is located in Bavaria.", "Ulm is located in Swabia.", false),
+            ("Ada was born in London.", "Ada was born in England.", false),
+            ("Ulm is part of Bavaria.", "Ulm is part of Germany.", false),
+            ("Gateway depends on Redis.", "Gateway depends on Postgres.", false),
+            ("Gateway requires Rust 1.85.", "Gateway requires Rust 1.90.", true),
+            ("Alice works at Acme Corp.", "Alice works at Globex Corp.", true),
+        ] {
+            for in_delta in [false, true] {
+                for biba in [false, true] {
+                    case += 1;
+                    let dir = root.join(case.to_string());
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let first = if in_delta { "Unrelated filler statement." } else { old };
+                    let base = make_temp_bpack(&dir, &[first]);
+                    let mut eng = OverlayEngine::open(&base, None).unwrap();
+                    if in_delta {
+                        eng.upsert_fact(&tok, old, "p", None, vec![], None).unwrap();
+                    }
+                    let superseded = if biba {
+                        let tier = TrustTier::L2Verified;
+                        eng.upsert_fact_with_biba_policy(&tok, new, "p", None, vec![], tier)
+                            .unwrap()
+                            .superseded_ids
+                    } else {
+                        eng.upsert_fact_auto_supersede(&tok, new, "p", None, vec![]).unwrap().1
+                    };
+                    assert_eq!(
+                        superseded.len(),
+                        usize::from(replaced),
+                        "{old} / {new} (delta {in_delta}, biba {biba})"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn tombstone_fact_reloads_shards_after_sibling_compaction_without_corrupting_btomb() {
