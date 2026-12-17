@@ -149,6 +149,8 @@ pub enum WavDecodeError {
     MissingFmtChunk,
     /// Container ended without a `data` chunk.
     MissingDataChunk,
+    /// Container contains more than one `data` chunk.
+    DuplicateDataChunk,
     /// Container, chunk header, or sample payload is truncated or unaligned.
     Truncated,
     /// Checked integer arithmetic overflowed while parsing bounds or resampling.
@@ -180,6 +182,7 @@ impl fmt::Display for WavDecodeError {
             Self::UnsupportedBitDepth(bits) => write!(f, "unsupported WAV bit depth: {bits}"),
             Self::MissingFmtChunk => write!(f, "missing WAV fmt chunk"),
             Self::MissingDataChunk => write!(f, "missing WAV data chunk"),
+            Self::DuplicateDataChunk => write!(f, "duplicate WAV data chunk"),
             Self::Truncated => write!(f, "truncated WAV container or sample payload"),
             Self::ArithmeticOverflow => write!(f, "arithmetic overflow while parsing WAV bounds"),
             Self::OversizedPayload { requested, max } => {
@@ -284,7 +287,7 @@ fn parse_fmt_chunk(chunk: &[u8]) -> Result<WavHeader, WavDecodeError> {
     let audio_format = read_u16_le(chunk, 0)?;
     let channels = read_u16_le(chunk, 2)?;
     let sample_rate = read_u32_le(chunk, 4)?;
-    let _byte_rate = read_u32_le(chunk, 8)?;
+    let byte_rate = read_u32_le(chunk, 8)?;
     let block_align = read_u16_le(chunk, 12)?;
     let bits_per_sample = read_u16_le(chunk, 14)?;
 
@@ -313,6 +316,13 @@ fn parse_fmt_chunk(chunk: &[u8]) -> Result<WavHeader, WavDecodeError> {
         .checked_mul(format.bytes_per_sample())
         .ok_or(WavDecodeError::ArithmeticOverflow)?;
     if block_align == 0 || block_align != expected_block_align {
+        return Err(WavDecodeError::InvalidFmtChunk);
+    }
+
+    let expected_byte_rate = sample_rate
+        .checked_mul(u32::from(block_align))
+        .ok_or(WavDecodeError::ArithmeticOverflow)?;
+    if byte_rate != expected_byte_rate {
         return Err(WavDecodeError::InvalidFmtChunk);
     }
 
@@ -470,7 +480,10 @@ pub fn decode_wav_with_options(
                 }
                 parsed_fmt = Some(parse_fmt_chunk(payload)?);
             }
-            b"data" if data_slice.is_none() => {
+            b"data" => {
+                if data_slice.is_some() {
+                    return Err(WavDecodeError::DuplicateDataChunk);
+                }
                 data_slice = Some(payload);
             }
             _ => {

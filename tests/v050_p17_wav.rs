@@ -449,3 +449,58 @@ fn wav_end_to_end_to_u24_audio_rvq_tokens_and_bpack_v2_roundtrip() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].dense_id, 0);
 }
+
+#[test]
+fn wav_rejects_duplicate_data_chunks_fail_closed() {
+    let fmt = build_fmt_payload(WAV_FORMAT_PCM, 1, 16_000, 16);
+    let pcm_a = [0x01u8, 0x00, 0x02, 0x00];
+    let pcm_b = [0x03u8, 0x00, 0x04, 0x00];
+
+    // Two non-empty data chunks must be rejected rather than silently ignoring the second.
+    let dup_non_empty = build_riff_wave(&[
+        (*b"fmt ", &fmt),
+        (*b"data", &pcm_a),
+        (*b"data", &pcm_b),
+    ]);
+    assert_eq!(
+        decode_wav(&dup_non_empty),
+        Err(WavDecodeError::DuplicateDataChunk)
+    );
+
+    // Empty first data chunk followed by non-empty second data chunk must also fail closed.
+    let dup_empty_first = build_riff_wave(&[
+        (*b"fmt ", &fmt),
+        (*b"data", &[]),
+        (*b"data", &pcm_b),
+    ]);
+    assert_eq!(
+        decode_wav(&dup_empty_first),
+        Err(WavDecodeError::DuplicateDataChunk)
+    );
+}
+
+#[test]
+fn wav_rejects_mismatched_or_overflowing_byte_rate_fail_closed() {
+    // Valid stereo 16-bit @ 16 kHz has block_align = 4, expected byte_rate = 64_000.
+    let mut bad_byte_rate = build_fmt_payload(WAV_FORMAT_PCM, 2, 16_000, 16);
+    bad_byte_rate[8..12].copy_from_slice(&32_000u32.to_le_bytes()); // mismatched
+    let wav_mismatch = build_riff_wave(&[(*b"fmt ", &bad_byte_rate), (*b"data", &[0u8; 8])]);
+    assert_eq!(
+        decode_wav(&wav_mismatch),
+        Err(WavDecodeError::InvalidFmtChunk)
+    );
+
+    // Overflowing sample_rate * block_align (u32::MAX * 4) must fail closed with ArithmeticOverflow.
+    let mut overflow_fmt = Vec::with_capacity(16);
+    overflow_fmt.extend_from_slice(&WAV_FORMAT_PCM.to_le_bytes());
+    overflow_fmt.extend_from_slice(&2u16.to_le_bytes()); // channels = 2
+    overflow_fmt.extend_from_slice(&u32::MAX.to_le_bytes()); // sample_rate = u32::MAX
+    overflow_fmt.extend_from_slice(&0u32.to_le_bytes()); // byte_rate
+    overflow_fmt.extend_from_slice(&4u16.to_le_bytes()); // block_align = 4
+    overflow_fmt.extend_from_slice(&16u16.to_le_bytes()); // bits_per_sample = 16
+    let wav_overflow = build_riff_wave(&[(*b"fmt ", &overflow_fmt), (*b"data", &[0u8; 8])]);
+    assert_eq!(
+        decode_wav(&wav_overflow),
+        Err(WavDecodeError::ArithmeticOverflow)
+    );
+}
