@@ -43,6 +43,13 @@ pub const MAX_NDJSON_LINE_BYTES: usize = 256 * 1024;
 /// Records exceeding this limit are rejected fail-closed during array parsing.
 pub const MAX_VQ_CODES_PER_RECORD: usize = 8_192;
 
+/// Maximum permitted total tokens in a single `.bpack` [`TokenBlock`] (`u16::MAX` = 65,535).
+///
+/// Interleaved records whose `caption_tokens + vq_tokens` (including framing tokens) exceed
+/// this limit are rejected fail-closed before allocation so `.bpack` compilation never
+/// silently truncates token blocks.
+pub const MAX_BPACK_BLOCK_TOKENS: usize = u16::MAX as usize;
+
 /// Supported external VQ encoder families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VqEncoder {
@@ -160,6 +167,10 @@ pub struct VqNdjsonRecord {
 pub struct VqIngestRecord {
     /// 1-based line number in the source NDJSON stream.
     pub line_number: usize,
+    /// Inclusive byte offset where this NDJSON line starts in the input stream.
+    pub line_start_byte: usize,
+    /// Exclusive byte offset where this NDJSON line ends in the input stream (excluding `\r`/`\n`).
+    pub line_end_byte: usize,
     /// External VQ encoder family.
     pub encoder: VqEncoder,
     /// Media modality.
@@ -203,7 +214,7 @@ impl VqIngestRecord {
             predicate: None,
             source: SourceRef {
                 pack: source_pack.to_string(),
-                span: (self.line_number, self.line_number),
+                span: (self.line_start_byte, self.line_end_byte),
                 title: self.caption.clone(),
             },
             folded_tokens: Vec::new(),
@@ -327,6 +338,16 @@ pub enum VqNdjsonError {
         /// Inclusive maximum valid code value.
         max_code_inclusive: u32,
     },
+    /// Interleaved token block (`caption_tokens + vq_tokens`, including framing tokens)
+    /// exceeded `.bpack`'s `u16::MAX` (65,535) block length cap.
+    BlockTooLong {
+        /// 1-based line number.
+        line: usize,
+        /// Total combined token count.
+        tokens: usize,
+        /// Maximum permitted tokens per `.bpack` block ([`MAX_BPACK_BLOCK_TOKENS`]).
+        max_tokens: usize,
+    },
 }
 
 impl fmt::Display for VqNdjsonError {
@@ -406,6 +427,14 @@ impl fmt::Display for VqNdjsonError {
                 f,
                 "line {line}: codes[{index}] = {code} out of range (must be <= {max_code_inclusive})"
             ),
+            Self::BlockTooLong {
+                line,
+                tokens,
+                max_tokens,
+            } => write!(
+                f,
+                "line {line}: combined token block length {tokens} exceeds .bpack maximum {max_tokens} tokens"
+            ),
         }
     }
 }
@@ -417,6 +446,7 @@ impl Error for VqNdjsonError {}
 // ============================================================================
 
 struct JsonCursor<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
     line: usize,
@@ -426,6 +456,7 @@ impl<'a> JsonCursor<'a> {
     #[inline]
     const fn new(input: &'a str, line: usize) -> Self {
         Self {
+            src: input,
             bytes: input.as_bytes(),
             pos: 0,
             line,
@@ -558,9 +589,7 @@ impl<'a> JsonCursor<'a> {
                     _ => return Err(self.err("invalid JSON escape character")),
                 }
             } else {
-                let rest = core::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| self.err("invalid UTF-8 in JSON string"))?;
-                let ch = rest
+                let ch = self.src[self.pos..]
                     .chars()
                     .next()
                     .ok_or_else(|| self.err("unexpected end of JSON string"))?;
@@ -1028,9 +1057,13 @@ pub fn parse_vq_ndjson_stream(
     tokenizer: &dyn Tokenizer,
 ) -> Result<Vec<VqIngestRecord>, VqNdjsonError> {
     let mut records = Vec::new();
+    let mut byte_offset = 0usize;
     for (idx, raw_line) in input.split('\n').enumerate() {
         let line_number = idx + 1;
+        let line_start_byte = byte_offset;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line_end_byte = line_start_byte + line.len();
+        byte_offset = byte_offset.saturating_add(raw_line.len()).saturating_add(1);
         if line.len() > MAX_NDJSON_LINE_BYTES {
             return Err(VqNdjsonError::LineTooLong {
                 line: line_number,
@@ -1049,12 +1082,23 @@ pub fn parse_vq_ndjson_stream(
             _ => Vec::new(),
         };
 
-        let mut interleaved = Vec::with_capacity(caption_tokens.len() + vq_tokens.len());
+        let total_tokens = caption_tokens.len().saturating_add(vq_tokens.len());
+        if total_tokens > MAX_BPACK_BLOCK_TOKENS {
+            return Err(VqNdjsonError::BlockTooLong {
+                line: line_number,
+                tokens: total_tokens,
+                max_tokens: MAX_BPACK_BLOCK_TOKENS,
+            });
+        }
+
+        let mut interleaved = Vec::with_capacity(total_tokens);
         interleaved.extend_from_slice(&caption_tokens);
         interleaved.extend_from_slice(&vq_tokens);
 
         records.push(VqIngestRecord {
             line_number,
+            line_start_byte,
+            line_end_byte,
             encoder: parsed.encoder,
             modality: parsed.modality,
             plane: parsed.encoder.target_plane(),

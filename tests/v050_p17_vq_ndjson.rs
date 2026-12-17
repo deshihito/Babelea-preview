@@ -5,10 +5,11 @@
 
 use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions};
 use babelea::index::Index;
+use babelea::fact::{TokenBlock, TokenId};
 use babelea::ingest::vq_ndjson::{
     parse_vq_ndjson_line, parse_vq_ndjson_stream, project_vq_record,
     project_vq_record_with_projectors, VqEncoder, VqModality, VqNdjsonError,
-    MAX_NDJSON_LINE_BYTES, MAX_VQ_CODES_PER_RECORD,
+    MAX_BPACK_BLOCK_TOKENS, MAX_NDJSON_LINE_BYTES, MAX_VQ_CODES_PER_RECORD,
 };
 use babelea::store::Store;
 use babelea::tokenizer::acoustic_rvq::{
@@ -487,4 +488,148 @@ fn bpack_v2_compilation_and_cross_modal_wand_retrieval() {
     );
     assert!(!text_hits.is_empty());
     assert_eq!(text_hits[0].fact_id, 1001);
+}
+
+
+/// Deterministic 1-byte-per-token test tokenizer for exact `.bpack` block-cap boundary testing.
+struct ByteLevelTestTokenizer;
+
+impl Tokenizer for ByteLevelTestTokenizer {
+    fn id(&self) -> &str {
+        "test-byte-level:v1"
+    }
+
+    fn encode_fact(&self, text: &str) -> TokenBlock {
+        TokenBlock {
+            tokens: self.encode_text(text),
+        }
+    }
+
+    fn encode_text(&self, text: &str) -> Vec<TokenId> {
+        text.bytes().map(|b| b as TokenId).collect()
+    }
+
+    fn decode(&self, tokens: &[TokenId]) -> String {
+        let bytes: Vec<u8> = tokens.iter().map(|&t| (t & 0xFF) as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn delimiter(&self) -> TokenId {
+        255
+    }
+}
+
+#[test]
+fn regression_135_1_rejects_combined_block_exceeding_u16_max_fail_closed() {
+    let byte_tok = ByteLevelTestTokenizer;
+    // 1 VQ code + 2 framing tokens (EXT_VQ_START / EXT_VQ_END) = 3 vq_tokens.
+    // Exact boundary: 65,532 caption tokens + 3 vq_tokens = 65,535 (u16::MAX) must succeed.
+    let exact_cap = "a".repeat(MAX_BPACK_BLOCK_TOKENS - 3);
+    let ok_line = format!(
+        r#"{{"encoder":"titok","modality":"image","slot_id":0,"caption":"{exact_cap}","codes":[42]}}"#
+    );
+    assert!(ok_line.len() <= MAX_NDJSON_LINE_BYTES);
+    let ok_recs = parse_vq_ndjson_stream(&ok_line, &byte_tok)
+        .expect("exact u16::MAX block length must succeed");
+    assert_eq!(ok_recs.len(), 1);
+    assert_eq!(ok_recs[0].block.tokens.len(), MAX_BPACK_BLOCK_TOKENS);
+
+    // One token over u16::MAX (65,533 caption tokens + 3 vq_tokens = 65,536) on line 2 must fail closed.
+    let over_cap = "a".repeat(MAX_BPACK_BLOCK_TOKENS - 2);
+    let stream = format!(
+        "{}\n{{\"encoder\":\"titok\",\"modality\":\"image\",\"slot_id\":0,\"caption\":\"{over_cap}\",\"codes\":[42]}}\n",
+        r#"{"encoder":"titok","modality":"image","slot_id":0,"codes":[1]}"#,
+    );
+    let err = parse_vq_ndjson_stream(&stream, &byte_tok)
+        .expect_err("combined block > u16::MAX must fail closed");
+    assert_eq!(
+        err,
+        VqNdjsonError::BlockTooLong {
+            line: 2,
+            tokens: MAX_BPACK_BLOCK_TOKENS + 1,
+            max_tokens: MAX_BPACK_BLOCK_TOKENS,
+        }
+    );
+}
+
+#[test]
+fn regression_135_2_long_mixed_ascii_multibyte_escaped_caption_parses_linearly() {
+    let tok = O200kTokenizer::new();
+    // Construct a ~150 KiB caption mixing ASCII, Japanese UTF-8, emoji, and JSON escapes.
+    let unit = r#"sensor-A42: 温度上昇🔥 \"alert\"\n\u3042\uD83D\uDE00 "#;
+    let expected_unit = "sensor-A42: 温度上昇🔥 \"alert\"\nあ😀 ";
+    let repeats = 2_000;
+    let raw_caption = unit.repeat(repeats);
+    let expected_caption = expected_unit.repeat(repeats);
+    let line = format!(
+        r#"{{"encoder":"titok","modality":"image","slot_id":0,"caption":"{raw_caption}","codes":[1,2,3]}}"#
+    );
+    assert!(
+        line.len() > 100_000 && line.len() <= MAX_NDJSON_LINE_BYTES,
+        "fixture len {} must be large yet within MAX_NDJSON_LINE_BYTES",
+        line.len()
+    );
+
+    let start = std::time::Instant::now();
+    let parsed = parse_vq_ndjson_line(&line, 1).expect("long mixed caption must parse cleanly");
+    let elapsed = start.elapsed();
+
+    assert_eq!(parsed.caption.as_deref(), Some(expected_caption.as_str()));
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "linear-time JSON string parser took unexpectedly long: {elapsed:?}"
+    );
+
+    // Also verify end-to-end stream parse with O200kTokenizer stays fast and accurate.
+    let recs = parse_vq_ndjson_stream(&line, &tok).expect("stream parse long mixed caption");
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].caption.as_deref(), Some(expected_caption.as_str()));
+}
+
+#[test]
+fn regression_135_3_fact_provenance_byte_offsets_and_bpack_verbatim_excerpt() {
+    let tok = O200kTokenizer::new();
+    let line1 = r#"{"encoder":"titok","modality":"image","slot_id":1,"caption":"日本語タイトル🔥","codes":[10,20]}"#;
+    let line3 = r#"{"encoder":"vqgan","modality":"video","slot_id":2,"caption":"Second record after blank","codes":[30,40]}"#;
+    let line4 = r#"{"encoder":"encodec","modality":"audio","codebook_idx":0,"caption":"Third record CRLF","codes":[50,60]}"#;
+    let stream = format!("{line1}\n   \n{line3}\r\n{line4}\n");
+
+    let records = parse_vq_ndjson_stream(&stream, &tok).expect("parse NDJSON stream");
+    assert_eq!(records.len(), 3);
+
+    // Verify exact byte offsets match the original NDJSON lines in `stream`.
+    assert_eq!(
+        &stream[records[0].line_start_byte..records[0].line_end_byte],
+        line1
+    );
+    assert_eq!(
+        &stream[records[1].line_start_byte..records[1].line_end_byte],
+        line3
+    );
+    assert_eq!(
+        &stream[records[2].line_start_byte..records[2].line_end_byte],
+        line4
+    );
+
+    // Compile to .bpack v2 and verify Bpack::verbatim_excerpt returns each exact NDJSON line.
+    let mut store = Store::new();
+    let mut index = Index::new();
+    for (i, rec) in records.iter().enumerate() {
+        let fact = rec.to_fact((i as u64) + 500, "p17_ndjson_excerpt", 20_805);
+        assert_eq!(fact.source.span, (rec.line_start_byte, rec.line_end_byte));
+        index.add(&fact);
+        store.insert(fact);
+    }
+
+    let bpack_bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let pack = Bpack::from_bytes(bpack_bytes).expect("open compiled .bpack v2");
+    assert_eq!(pack.num_facts(), 3);
+
+    let expected_lines = [line1, line3, line4];
+    for (dense_id, expected) in expected_lines.iter().enumerate() {
+        let excerpt = pack
+            .verbatim_excerpt(dense_id as u32, &stream)
+            .expect("verbatim_excerpt must return Some for valid NDJSON span");
+        assert_eq!(excerpt, *expected);
+    }
 }
