@@ -2793,12 +2793,14 @@ mod tests {
             source_span: (0, 37),
             title: None,
             aliases: vec![],
+            ..Default::default()
         }];
         let raw_beta = [RawFact {
             statement: "Beta secret launch code is VEGA-42.".into(),
             source_span: (0, 35),
             title: None,
             aliases: vec![],
+            ..Default::default()
         }];
         ingest_raw_facts(&mut store, &mut index, &tok, &raw_alpha, "alpha", 20_000);
         ingest_raw_facts(&mut store, &mut index, &tok, &raw_beta, "beta", 20_000);

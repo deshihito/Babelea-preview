@@ -512,6 +512,7 @@ fn cli_diff_and_merge_respect_pack_tokenizer_cl100k_naive_and_reject_mismatch() 
             title: None,
             aliases: Vec::new(),
             source_span: (0, text.len()),
+            ..Default::default()
         }];
         ingest_raw_facts(&mut store, &mut index, &NaiveTokenizer, &raw, "spec", 20260101);
         write_bpack(path, &store, &index, &NaiveTokenizer, &BuildOptions::default()).unwrap();
@@ -546,6 +547,7 @@ fn cli_diff_and_merge_respect_pack_tokenizer_cl100k_naive_and_reject_mismatch() 
                 title: None,
                 aliases: Vec::new(),
                 source_span: (0, text.len()),
+                ..Default::default()
             }];
             ingest_raw_facts(&mut store, &mut index, &cl100k, &raw, "spec", 20260101);
             write_bpack(path, &store, &index, &cl100k, &BuildOptions::default()).unwrap();
@@ -999,6 +1001,7 @@ fn cli_verify_proof_valid_exits_zero_and_tamper_or_revoked_exits_nonzero() {
         source_span: (0, source_text.len()),
         aliases: Vec::new(),
         title: Some("sla.md".to_string()),
+        ..Default::default()
     }];
     ingest_raw_facts(&mut store, &mut index, &tok, &raws, "sla", 20400);
     let bpack_path = dir.join("sla.bpack");
@@ -1453,6 +1456,7 @@ fn mcp_tools_list_preserves_16_baseline_and_exposes_sigma_tools_via_tools_call()
             source_span: (0, stmt.len()),
             aliases: Vec::new(),
             title: Some("cluster.md".to_string()),
+            ..Default::default()
         }],
         "infra",
         20_800,

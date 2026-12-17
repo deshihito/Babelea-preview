@@ -545,6 +545,57 @@ impl FastWeights {
     }
 }
 
+/// Pack a selective [`crate::fact::EdgeFilterMask`] neighborhood from a [`crate::bpack::Bpack`]
+/// under the strict `config.budget_tokens` budget with hub-degree decay (Phase 15, #119).
+///
+/// Only facts reachable via mask-permitted typed edges within `mask.max_hops` enter the
+/// candidate pool, preventing test-originated or high-degree hub pollution from consuming
+/// production localization token budget.
+pub fn pack_filtered_relation_neighborhood<T: Tokenizer + ?Sized>(
+    bpack: &crate::bpack::Bpack,
+    tokenizer: &T,
+    query: &str,
+    seed_symbols: &[&str],
+    mask: &crate::fact::EdgeFilterMask,
+    config: &ModalPackerConfig,
+) -> ModalPackResult {
+    let seed_hashes: Vec<u64> = seed_symbols
+        .iter()
+        .map(|s| crate::fact::fnv1a(s.to_lowercase().as_bytes()))
+        .collect();
+    let scored = bpack.collect_filtered_relation_neighborhood(&seed_hashes, mask, None);
+    let mut candidates: Vec<ModalCandidate> = Vec::with_capacity(scored.len());
+    for (dense_id, decayed_score) in scored {
+        let Some(meta) = bpack.fact_meta_v2(dense_id) else {
+            continue;
+        };
+        let toks = bpack.fact_tokens(dense_id);
+        let text = tokenizer.decode(&toks);
+        let title = bpack.fact_title(dense_id).unwrap_or_default();
+        candidates.push(ModalCandidate {
+            fact_id: meta.fact_id_hash,
+            relevance: decayed_score as f64,
+            bloom40: meta.content_bloom40(),
+            verbatim_tokens: toks.len().max(1),
+            skeleton_tokens: None,
+            tier: 2,
+            source_id: meta.source_pack_id,
+            subject: title.to_string(),
+            attribute_key: "code_edge".to_string(),
+            value: text.clone(),
+            verbatim_span: text,
+            year_month: String::new(),
+            valid_from_year: None,
+            valid_to_year: None,
+            is_superseded: meta.is_superseded(),
+            supersedes_fact_id: None,
+        });
+    }
+    let modality = classify_query_modality(query);
+    let query_bloom = compute_content_bloom40_mask(query);
+    pack_modal_submodular_with_tokenizer(modality, query_bloom, &candidates, config, tokenizer)
+}
+
 /// Runs query modality classification + 4-term monotone submodular packing verified against
 /// the default [`O200kTokenizer`].
 pub fn pack_for_query(

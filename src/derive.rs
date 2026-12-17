@@ -435,6 +435,8 @@ fn materialize<T: Tokenizer>(
             title: None,
         },
         relation,
+            extra_relations: Vec::new(),
+            typed_edges: Vec::new(),
         derived_from: vec![premises.to_vec()],
         derivation_depth: depth,
     };

@@ -1070,6 +1070,156 @@ impl FederatedMount {
             intrinsic_premise,
         }
     }
+
+    /// Multi-wave cross-shard selective-closure stigmergic pack governed by
+    /// [`crate::fact::EdgeFilterMask`] and hub-degree decay `1.0 / (2.0 + deg as f32).log2()`
+    /// (Phase 15, #119).
+    pub fn pack_stigmergic_with_mask<T: Tokenizer + Sync>(
+        &self,
+        tokenizer: &T,
+        seed_symbols: &[&str],
+        budget_tokens: usize,
+        top_k: usize,
+        max_waves: usize,
+        mask: &crate::fact::EdgeFilterMask,
+    ) -> StigmergicFederatedPack {
+        if seed_symbols.is_empty() || budget_tokens == 0 || top_k == 0 || mask.max_hops == 0 {
+            return StigmergicFederatedPack {
+                passthrough: true,
+                pack: FederatedPack {
+                    hits: Vec::new(),
+                    tokens: Vec::new(),
+                    text: String::new(),
+                    total_tokens: 0,
+                },
+                waves_fired: 0,
+                activated_shards: Vec::new(),
+                blackboard_symbols: Vec::new(),
+                intrinsic_premise: String::new(),
+            };
+        }
+
+        let total_waves = max_waves.min(mask.max_hops as usize).clamp(1, 5);
+        let single_hop_mask = mask.with_max_hops(1);
+        let mut seed_hashes: Vec<u64> = seed_symbols
+            .iter()
+            .map(|s| crate::fact::fnv1a(s.to_lowercase().as_bytes()))
+            .collect();
+        let mut visited_hashes: HashSet<u64> = seed_hashes.iter().copied().collect();
+        let mut seen_fact_ids: HashSet<crate::fact::FactId> = HashSet::new();
+        let mut coalition: Vec<FederatedHit> = Vec::new();
+        let mut activated_shards: Vec<ShardWaveActivation> = Vec::new();
+        let blackboard_symbols: Vec<String> =
+            seed_symbols.iter().map(|s| (*s).to_string()).collect();
+        let mut waves_fired = 0usize;
+
+        for wave in 0..total_waves {
+            if seed_hashes.is_empty() {
+                break;
+            }
+            waves_fired = wave + 1;
+            let mut next_hashes: Vec<u64> = Vec::new();
+            let wave_decay = 0.85_f64.powi(wave as i32);
+
+            for mp in &self.mounts {
+                let hits = mp
+                    .engine
+                    .collect_filtered_relation_hits(&seed_hashes, &single_hop_mask, top_k);
+                let mut best_score = 0.0f64;
+                for h in hits {
+                    if !seen_fact_ids.insert(h.fact_id) {
+                        continue;
+                    }
+                    let toks = mp.engine.hit_tokens(&h);
+                    if toks.is_empty() {
+                        continue;
+                    }
+                    let routed = h.score * wave_decay;
+                    if routed > best_score {
+                        best_score = routed;
+                    }
+                    coalition.push(FederatedHit {
+                        mount_name: mp.name.clone(),
+                        domain: mp.domain,
+                        hit: h,
+                        routed_score: routed,
+                        tokens: toks,
+                    });
+                }
+                if best_score > 0.0 {
+                    activated_shards.push(ShardWaveActivation {
+                        mount_name: mp.name.clone(),
+                        domain: mp.domain,
+                        wave,
+                        top_score: best_score,
+                    });
+                }
+                for sh in mp.engine.shards() {
+                    for &eh in &seed_hashes {
+                        for edge in sh.bpack.relation_edges_by_hash_filtered(eh, &single_hop_mask) {
+                            if !sh.tombstone.is_dead(edge.fact_dense_id)
+                                && visited_hashes.insert(edge.dst_entity_hash)
+                            {
+                                next_hashes.push(edge.dst_entity_hash);
+                            }
+                        }
+                    }
+                }
+            }
+            seed_hashes = next_hashes;
+        }
+
+        coalition.sort_by(|a, b| {
+            b.routed_score
+                .total_cmp(&a.routed_score)
+                .then_with(|| a.hit.fact_id.cmp(&b.hit.fact_id))
+        });
+        coalition.truncate(top_k);
+
+        let delim = tokenizer.delimiter();
+        let mut selected = Vec::new();
+        let mut out_tokens = Vec::new();
+        let mut seen_tokens: HashSet<Vec<TokenId>> = HashSet::new();
+        let mut premise_sents: Vec<String> = Vec::new();
+
+        for fh in coalition {
+            if fh.tokens.is_empty() || !seen_tokens.insert(fh.tokens.clone()) {
+                continue;
+            }
+            let delim_cost = if selected.is_empty() { 0 } else { 1 };
+            if out_tokens.len() + delim_cost + fh.tokens.len() > budget_tokens {
+                continue;
+            }
+            if delim_cost == 1 {
+                out_tokens.push(delim);
+            }
+            out_tokens.extend_from_slice(&fh.tokens);
+            let decoded = tokenizer.decode(&fh.tokens);
+            let clean = crate::reasoning::clean_premise_sentence(&decoded);
+            if !clean.is_empty() && !premise_sents.contains(&clean) {
+                premise_sents.push(clean);
+            }
+            selected.push(fh);
+        }
+
+        let text = tokenizer.decode(&out_tokens);
+        let total_tokens = out_tokens.len();
+        let passthrough = total_tokens == 0;
+        let intrinsic_premise = crate::reasoning::join_premise_sentences(&premise_sents);
+        StigmergicFederatedPack {
+            passthrough,
+            pack: FederatedPack {
+                hits: selected,
+                tokens: out_tokens,
+                text,
+                total_tokens,
+            },
+            waves_fired,
+            activated_shards,
+            blackboard_symbols,
+            intrinsic_premise,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1091,6 +1241,7 @@ mod tests {
                 source_span: (0, s.len()),
                 aliases: Vec::new(),
                 title: None,
+                ..Default::default()
             })
             .collect();
         ingest_raw_facts(&mut store, &mut index, tok, &raws, pack_name, 19800);

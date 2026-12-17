@@ -11,6 +11,7 @@ fn raw(text: &str, title: Option<&str>) -> RawFact {
         source_span: (0, text.len()),
         aliases: vec![],
         title: title.map(str::to_owned),
+        ..Default::default()
     }
 }
 

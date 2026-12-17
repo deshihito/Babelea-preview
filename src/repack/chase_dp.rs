@@ -19,6 +19,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::bpack::CompactRelationEdge;
+pub use crate::fact::{EdgeDirectionFilter, EdgeFilterMask};
 
 /// Hard hop ceiling enforced by Phase 6B CHASE traversal (`max_hops <= 3`).
 pub const MAX_CHASE_HOPS: usize = 3;
@@ -125,6 +126,60 @@ impl ChaseCsrGraph {
                 dst: v,
                 fact_dense_id: edge.fact_dense_id,
                 psi,
+                kind: ChaseEdgeKind::Relation {
+                    rel_kind: edge.rel_kind,
+                },
+            });
+        }
+
+        (Self::from_edges(next_id as usize, &inputs), node_of)
+    }
+
+    /// Builds a [`ChaseCsrGraph`] from `.bpack` [`CompactRelationEdge`] records filtered by
+    /// [`EdgeFilterMask`] with optional hub degree decay `1.0 / (2.0 + deg as f32).log2()`
+    /// (Phase 15, #119).
+    ///
+    /// High-degree hub nodes receive higher effective nonconformity `psi / decay` so selective
+    /// bottleneck DP naturally suppresses hub pollution while excluding disallowed edge kinds
+    /// and flags (`EDGE_FLAG_IS_TEST_ORIGIN`, `TestCovers`, etc.).
+    pub fn from_compact_relation_edges_filtered(
+        rel_edges: &[(CompactRelationEdge, f64)],
+        mask: &EdgeFilterMask,
+    ) -> (Self, HashMap<u64, u32>) {
+        let mut degree_by_src: HashMap<u64, usize> = HashMap::new();
+        for &(edge, _) in rel_edges {
+            *degree_by_src.entry(edge.src_entity_hash).or_insert(0) += 1;
+        }
+        let mut node_of: HashMap<u64, u32> = HashMap::new();
+        let mut next_id = 0u32;
+        let mut inputs = Vec::new();
+
+        for &(edge, psi) in rel_edges {
+            if !edge.matches_filter(mask) {
+                continue;
+            }
+            let u = *node_of.entry(edge.src_entity_hash).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            });
+            let v = *node_of.entry(edge.dst_entity_hash).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            });
+            let deg = degree_by_src.get(&edge.src_entity_hash).copied().unwrap_or(0);
+            let decay = mask.decay_for_degree(deg) as f64;
+            let eff_psi = if mask.hub_degree_decay && decay > 0.0 {
+                psi.max(0.01) / decay
+            } else {
+                psi.max(0.0)
+            };
+            inputs.push(ChaseEdgeInput {
+                src: u,
+                dst: v,
+                fact_dense_id: edge.fact_dense_id,
+                psi: eff_psi,
                 kind: ChaseEdgeKind::Relation {
                     rel_kind: edge.rel_kind,
                 },
@@ -379,6 +434,30 @@ pub fn conformal_pruned_dp_with_hops(
     } else {
         Vec::new()
     }
+}
+
+/// Run selective-closure CHASE bottleneck DP over `.bpack` [`CompactRelationEdge`]s governed
+/// by [`EdgeFilterMask`] and optional split-conformal cutoff `q_quantile` (Phase 15, #119).
+pub fn filtered_bottleneck_dp(
+    seed_entity_hashes: &[u64],
+    rel_edges: &[(CompactRelationEdge, f64)],
+    mask: &EdgeFilterMask,
+    q_quantile: Option<f64>,
+) -> (Vec<ChaseCandidate>, HashMap<u64, u32>) {
+    let (graph, node_of) = ChaseCsrGraph::from_compact_relation_edges_filtered(rel_edges, mask);
+    let seeds: Vec<ChaseSeed> = seed_entity_hashes
+        .iter()
+        .filter_map(|h| node_of.get(h).copied().map(ChaseSeed::exact))
+        .collect();
+    if seeds.is_empty() || mask.max_hops == 0 {
+        return (Vec::new(), node_of);
+    }
+    let hops = (mask.max_hops as usize).min(MAX_CHASE_HOPS);
+    let cands = match q_quantile {
+        Some(q) => conformal_pruned_dp_with_hops(&seeds, &graph, q, hops),
+        None => unpruned_bottleneck_dp_with_hops(&seeds, &graph, hops),
+    };
+    (cands, node_of)
 }
 
 /// Hop-stratified Pareto bottleneck DP kernel.

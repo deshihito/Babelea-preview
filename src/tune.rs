@@ -623,6 +623,7 @@ pub fn build_synthetic_bpack<T: Tokenizer>(tokenizer: &T, num_facts: usize) -> B
                 statement: stmt,
                 aliases: Vec::new(),
                 title: None,
+                ..Default::default()
             }
         })
         .collect();
@@ -806,6 +807,7 @@ mod tests {
             source_span: (0, s.len()),
             aliases: Vec::new(),
             title: None,
+            ..Default::default()
         })
         .collect();
         ingest_raw_facts(&mut store, &mut index, &tok, &raws, "ops", 19800);
@@ -894,6 +896,7 @@ mod tests {
                 source_span: (0, stmt.len()),
                 aliases: Vec::new(),
                 title: None,
+                ..Default::default()
             }],
             "ops",
             19800,
