@@ -104,6 +104,14 @@ const JA_FUNCTION_TOKENS: [&str; 30] = [
 /// single CJK character is a content unit in a way a single Latin
 /// letter is not; script, not length, is the mechanical line.
 pub fn is_content_token<T: Tokenizer>(tokenizer: &T, token: TokenId) -> bool {
+    if crate::tokenizer::ModalityPlane::is_multimodal_content(token) {
+        return true;
+    }
+    if crate::tokenizer::ModalityPlane::is_framing_or_anchor(token)
+        || crate::tokenizer::ModalityPlane::is_sentinel(token)
+    {
+        return false;
+    }
     let text = tokenizer.decode(&[token]);
     let word = text.trim().to_lowercase();
     if FUNCTION_WORDS.contains(&word.as_str()) || JA_FUNCTION_TOKENS.contains(&word.as_str()) {
@@ -600,6 +608,38 @@ pub fn folded_word_tokens_excluding<T: Tokenizer>(
         }
     }
     out
+}
+
+/// Cross-modal / Query-by-Example retrieval over an in-memory [`Index`] and [`Store`],
+/// scoring active facts by surprisal overlap on visual, spatial, acoustic, RVQ, voxel,
+/// shapelet, external VQ, or interleaved text+multimodal query token sequences.
+pub fn retrieve_multimodal_qbe(
+    index: &Index,
+    store: &Store,
+    query_tokens: &[TokenId],
+    plane_filter: Option<crate::tokenizer::ModalityPlane>,
+    k: usize,
+) -> Vec<(FactId, f64)> {
+    use crate::tokenizer::ModalityPlane;
+    if query_tokens.is_empty() || k == 0 {
+        return Vec::new();
+    }
+    let filtered: Vec<TokenId> = match plane_filter {
+        Some(plane) => query_tokens
+            .iter()
+            .copied()
+            .filter(|&t| ModalityPlane::classify(t) == Some(plane))
+            .collect(),
+        None => query_tokens
+            .iter()
+            .copied()
+            .filter(|&t| !ModalityPlane::is_framing_or_anchor(t) && !ModalityPlane::is_sentinel(t))
+            .collect(),
+    };
+    if filtered.is_empty() {
+        return Vec::new();
+    }
+    retrieve(index, store, &filtered, k)
 }
 
 /// Retrieve the top-`k` active facts for a query, deterministically.

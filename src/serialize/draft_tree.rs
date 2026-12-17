@@ -642,10 +642,12 @@ impl CandidateCollector {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sort_and_emit(
         &mut self,
         arena_tokens: &[TokenId],
         cfg: &DraftTreeConfig,
+        projection: Option<&ModalityVocabProjection>,
         out: &mut ContinuationDraftTree,
         first_child: &mut [i16; MAX_TREE_NODES + 1],
         next_sibling: &mut [i16; MAX_TREE_NODES],
@@ -699,6 +701,7 @@ impl CandidateCollector {
                 insert_continuation_path(
                     arena_tokens,
                     cfg,
+                    projection,
                     sp,
                     out,
                     first_child,
@@ -711,10 +714,17 @@ impl CandidateCollector {
             // credit the remaining `total_freq - accounted_freq` occurrences to the root child node.
             let extra_root_support = grp.total_freq.saturating_sub(grp.accounted_freq);
             if extra_root_support > 0 {
+                let expected_root_tok = match projection {
+                    Some(proj) => match proj.to_decoder(grp.first_tok) {
+                        Some(dt) => dt,
+                        None => continue,
+                    },
+                    None => grp.first_tok,
+                };
                 let mut ci = first_child[root_slot];
                 while ci >= 0 {
                     let idx = ci as usize;
-                    if out.nodes[idx].token == grp.first_tok {
+                    if out.nodes[idx].token == expected_root_tok {
                         out.nodes[idx].support_count =
                             out.nodes[idx].support_count.saturating_add(extra_root_support);
                         break;
@@ -752,10 +762,12 @@ fn continuation_slices_equal(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn insert_continuation_path(
     arena_tokens: &[TokenId],
     cfg: &DraftTreeConfig,
+    projection: Option<&ModalityVocabProjection>,
     sp: SubPath,
     out: &mut ContinuationDraftTree,
     first_child: &mut [i16; MAX_TREE_NODES + 1],
@@ -767,10 +779,17 @@ fn insert_continuation_path(
     let start = sp.cont_pos as usize;
     let limit = (start + cfg.max_depth).min(arena_tokens.len());
 
-    for (step, &tok) in arena_tokens[start..limit].iter().enumerate() {
-        if tok == ARENA_SENTINEL {
+    for (step, &raw_tok) in arena_tokens[start..limit].iter().enumerate() {
+        if raw_tok == ARENA_SENTINEL {
             break;
         }
+        let tok = match projection {
+            Some(proj) => match proj.to_decoder(raw_tok) {
+                Some(dt) => dt,
+                None => break,
+            },
+            None => raw_tok,
+        };
         let p_slot = if cur_parent < 0 {
             root_slot
         } else {
@@ -880,6 +899,16 @@ pub fn build_continuation_draft_tree_into(
     raw_cfg: &DraftTreeConfig,
     out: &mut ContinuationDraftTree,
 ) {
+    build_continuation_draft_tree_core(arena, prefix_tokens, raw_cfg, None, out);
+}
+
+fn build_continuation_draft_tree_core(
+    arena: &DraftTreeArena,
+    prefix_tokens: &[TokenId],
+    raw_cfg: &DraftTreeConfig,
+    projection: Option<&ModalityVocabProjection>,
+    out: &mut ContinuationDraftTree,
+) {
     out.clear();
     let cfg = raw_cfg.sanitized();
     let plen = prefix_tokens.len();
@@ -929,6 +958,11 @@ pub fn build_continuation_draft_tree_into(
                 let first_tok = arena.tokens[cont_pos];
                 if first_tok == ARENA_SENTINEL {
                     continue;
+                }
+                if let Some(proj) = projection {
+                    if proj.to_decoder(first_tok).is_none() {
+                        continue;
+                    }
                 }
 
                 let mut m = 4usize;
@@ -991,6 +1025,11 @@ pub fn build_continuation_draft_tree_into(
                 if first_tok == ARENA_SENTINEL {
                     continue;
                 }
+                if let Some(proj) = projection {
+                    if proj.to_decoder(first_tok).is_none() {
+                        continue;
+                    }
+                }
 
                 let mut m = 3usize;
                 while m < max_window && pos >= m {
@@ -1045,6 +1084,11 @@ pub fn build_continuation_draft_tree_into(
             if first_tok == ARENA_SENTINEL {
                 continue;
             }
+            if let Some(proj) = projection {
+                if proj.to_decoder(first_tok).is_none() {
+                    continue;
+                }
+            }
 
             let mut m = 2usize;
             while m < max_window && pos >= m {
@@ -1092,6 +1136,7 @@ pub fn build_continuation_draft_tree_into(
     primary.sort_and_emit(
         &arena.tokens,
         &cfg,
+        projection,
         out,
         &mut first_child,
         &mut next_sibling,
@@ -1102,12 +1147,256 @@ pub fn build_continuation_draft_tree_into(
         fallback.sort_and_emit(
             &arena.tokens,
             &cfg,
+            projection,
             out,
             &mut first_child,
             &mut next_sibling,
             &mut child_count,
         );
     }
+}
+
+/// Maximum number of contiguous O(1) modality projection rules in [`ModalityVocabProjection`].
+pub const MAX_PROJECTION_RULES: usize = 16;
+
+/// One contiguous O(1) bidirectional linear range mapping between Babelea's `u24` modality
+/// token space `[babelea_start, babelea_start + len)` and a native multimodal decoder's VQ
+/// token ID space `[decoder_start, decoder_start + len)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModalityProjectionRule {
+    /// Start of the Babelea `u24` token range (inclusive).
+    pub babelea_start: u32,
+    /// Start of the native multimodal decoder's token range (inclusive).
+    pub decoder_start: u32,
+    /// Number of contiguous token IDs mapped by this rule (`>= 1`).
+    pub len: u32,
+}
+
+impl ModalityProjectionRule {
+    /// Construct a new range mapping rule.
+    #[inline]
+    pub const fn new(babelea_start: u32, decoder_start: u32, len: u32) -> Self {
+        Self {
+            babelea_start,
+            decoder_start,
+            len,
+        }
+    }
+
+    /// True if this rule has non-zero length and neither range overflows `u32`.
+    #[inline]
+    pub const fn is_valid(&self) -> bool {
+        self.len > 0
+            && self.babelea_start.checked_add(self.len).is_some()
+            && self.decoder_start.checked_add(self.len).is_some()
+    }
+
+    #[inline]
+    const fn babelea_end(&self) -> u32 {
+        self.babelea_start + self.len
+    }
+
+    #[inline]
+    const fn decoder_end(&self) -> u32 {
+        self.decoder_start + self.len
+    }
+
+    #[inline]
+    const fn ranges_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+        a_start < b_end && b_start < a_end
+    }
+}
+
+/// Zero-heap-allocation O(1) bidirectional mapping between Babelea's `u24` modality planes
+/// (`0x10_0000..=0xFF_FFFF`) and a native multimodal decoder's VQ token ID ranges.
+///
+/// Tokens `< text_passthrough_limit` map as identity (`id <-> id`) for shared text BPE
+/// vocabularies (e.g., `200_000` for `o200k_base`); tokens `>= text_passthrough_limit` are
+/// projected strictly through validated non-overlapping [`ModalityProjectionRule`] entries,
+/// failing closed (`None`) for unmapped IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModalityVocabProjection {
+    rules: [ModalityProjectionRule; MAX_PROJECTION_RULES],
+    len: u8,
+    text_passthrough_limit: u32,
+}
+
+impl Default for ModalityVocabProjection {
+    fn default() -> Self {
+        Self::new(crate::tokenizer::DENSE_RANK_CAP)
+    }
+}
+
+impl ModalityVocabProjection {
+    /// Create an empty projection table with identity passthrough for text tokens
+    /// `< text_passthrough_limit`.
+    #[inline]
+    pub const fn new(text_passthrough_limit: u32) -> Self {
+        Self {
+            rules: [ModalityProjectionRule {
+                babelea_start: 0,
+                decoder_start: 0,
+                len: 0,
+            }; MAX_PROJECTION_RULES],
+            len: 0,
+            text_passthrough_limit,
+        }
+    }
+
+    /// Identity text BPE passthrough ceiling.
+    #[inline]
+    pub const fn text_passthrough_limit(&self) -> u32 {
+        self.text_passthrough_limit
+    }
+
+    /// Active projection rules slice.
+    #[inline]
+    pub fn rules(&self) -> &[ModalityProjectionRule] {
+        &self.rules[..self.len as usize]
+    }
+
+    /// Append a validated, non-overlapping projection rule. Returns `false` if the table is
+    /// full, the rule is invalid/overflowing, or it overlaps the identity passthrough range
+    /// or any existing rule on either side.
+    pub fn add_rule(&mut self, rule: ModalityProjectionRule) -> bool {
+        if !rule.is_valid() || (self.len as usize) >= MAX_PROJECTION_RULES {
+            return false;
+        }
+        let b_end = rule.babelea_end();
+        let d_end = rule.decoder_end();
+        if rule.babelea_start < self.text_passthrough_limit
+            || rule.decoder_start < self.text_passthrough_limit
+        {
+            return false;
+        }
+        for existing in &self.rules[..self.len as usize] {
+            if ModalityProjectionRule::ranges_overlap(
+                rule.babelea_start,
+                b_end,
+                existing.babelea_start,
+                existing.babelea_end(),
+            ) || ModalityProjectionRule::ranges_overlap(
+                rule.decoder_start,
+                d_end,
+                existing.decoder_start,
+                existing.decoder_end(),
+            ) {
+                return false;
+            }
+        }
+        self.rules[self.len as usize] = rule;
+        self.len += 1;
+        true
+    }
+
+    /// Builder-style helper returning `Some(self)` if `rule` was accepted.
+    pub fn with_rule(mut self, rule: ModalityProjectionRule) -> Option<Self> {
+        if self.add_rule(rule) {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
+    /// O(1) projection from Babelea `u24` token ID to native multimodal decoder token ID.
+    #[inline]
+    pub fn to_decoder(&self, babelea_token: TokenId) -> Option<u32> {
+        if babelea_token < self.text_passthrough_limit {
+            return Some(babelea_token);
+        }
+        let n = self.len as usize;
+        for r in &self.rules[..n] {
+            if babelea_token >= r.babelea_start && babelea_token - r.babelea_start < r.len {
+                return Some(r.decoder_start + (babelea_token - r.babelea_start));
+            }
+        }
+        None
+    }
+
+    /// O(1) inverse projection from native multimodal decoder token ID to Babelea `u24` token ID.
+    #[inline]
+    pub fn from_decoder(&self, decoder_token: u32) -> Option<TokenId> {
+        if decoder_token < self.text_passthrough_limit {
+            return Some(decoder_token);
+        }
+        let n = self.len as usize;
+        for r in &self.rules[..n] {
+            if decoder_token >= r.decoder_start && decoder_token - r.decoder_start < r.len {
+                return Some(r.babelea_start + (decoder_token - r.decoder_start));
+            }
+        }
+        None
+    }
+}
+
+/// Zero-heap-allocation `< 10µs` multimodal speculative continuation draft tree builder
+/// with bidirectional [`ModalityVocabProjection`] between native multimodal decoder token IDs
+/// and Babelea's `u24` modality arena.
+///
+/// Unmapped tokens in the proposed continuation tree are pruned fail-closed along with their
+/// descendants so the caller never receives an out-of-vocabulary decoder token ID.
+pub fn build_projected_continuation_draft_tree_into(
+    arena: &DraftTreeArena,
+    decoder_prefix_tokens: &[u32],
+    projection: &ModalityVocabProjection,
+    cfg: &DraftTreeConfig,
+    out: &mut ContinuationDraftTree,
+) {
+    out.clear();
+    let cfg = cfg.sanitized();
+    if decoder_prefix_tokens.len() < cfg.min_suffix_len {
+        return;
+    }
+
+    // Project trailing suffix from decoder token space -> Babelea u24 space on stack.
+    let take_len = decoder_prefix_tokens.len().min(cfg.max_suffix_len);
+    let tail = &decoder_prefix_tokens[decoder_prefix_tokens.len() - take_len..];
+    let mut babelea_rev = [0u32; MAX_SUFFIX_TOKENS];
+    let mut mapped_count = 0usize;
+    for &dt in tail.iter().rev() {
+        if let Some(bt) = projection.from_decoder(dt) {
+            babelea_rev[mapped_count] = bt;
+            mapped_count += 1;
+        } else {
+            break;
+        }
+    }
+    if mapped_count < cfg.min_suffix_len {
+        return;
+    }
+    let mut babelea_suffix = [0u32; MAX_SUFFIX_TOKENS];
+    for i in 0..mapped_count {
+        babelea_suffix[i] = babelea_rev[mapped_count - 1 - i];
+    }
+
+    // Filter and project candidate tokens via `projection.to_decoder(tok)` BEFORE applying
+    // `max_branch` / `max_nodes` caps so unprojectable branches never crowd out projectable ones.
+    build_continuation_draft_tree_core(
+        arena,
+        &babelea_suffix[..mapped_count],
+        &cfg,
+        Some(projection),
+        out,
+    );
+}
+
+/// Convenience wrapper returning an owned projected [`ContinuationDraftTree`].
+pub fn build_projected_continuation_draft_tree(
+    arena: &DraftTreeArena,
+    decoder_prefix_tokens: &[u32],
+    projection: &ModalityVocabProjection,
+    cfg: &DraftTreeConfig,
+) -> ContinuationDraftTree {
+    let mut out = ContinuationDraftTree::empty();
+    build_projected_continuation_draft_tree_into(
+        arena,
+        decoder_prefix_tokens,
+        projection,
+        cfg,
+        &mut out,
+    );
+    out
 }
 
 #[cfg(test)]

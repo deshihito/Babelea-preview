@@ -1109,6 +1109,25 @@ pub fn project_discontiguous_verbatim<T: Tokenizer>(
     None
 }
 
+/// Zero-copy projection of `.bsrc` raw media spans for facts containing `0xF0_0010` /
+/// `0xF1_0000..=0xFF_FFFE` media anchor tokens, returning `(dense_id, raw_media_bytes)` pairs.
+pub fn project_bsrc_media_spans<'a>(
+    bpack: &crate::bpack::Bpack,
+    bsrc: &'a crate::bpack::BsrcStore,
+    dense_ids: &[u32],
+) -> Vec<(u32, &'a [u8])> {
+    let mut out = Vec::new();
+    for &dense_id in dense_ids {
+        let anchors = bpack.fact_media_anchors(dense_id);
+        if !anchors.is_empty() {
+            if let Some(raw) = bpack.resolve_media_span(dense_id, bsrc) {
+                out.push((dense_id, raw));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,3 +1203,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

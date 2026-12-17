@@ -33,6 +33,7 @@ extern "C" {
 #define BABELEA_ERR_INVALID_UTF8      (-5)
 #define BABELEA_ERR_CAPACITY_EXCEEDED (-6)
 #define BABELEA_ERR_INTERNAL_PANIC    (-7)
+#define BABELEA_ERR_UNMAPPED_TOKEN    (-8)
 
 /* =========================================================================
  * Fixed Buffer Capacities
@@ -42,6 +43,7 @@ extern "C" {
 #define BABELEA_VOCAB_200K_SIZE   ((size_t)200000u)
 #define BABELEA_VOCAB_200K_BYTES  ((size_t)25000u)
 #define BABELEA_MAX_TREE_NODES    ((size_t)128u)
+#define BABELEA_MAX_PROJECTION_RULES ((size_t)16u)
 
 /* =========================================================================
  * Grounded Decoding DFA States
@@ -58,6 +60,13 @@ extern "C" {
 
 typedef struct BabeleaDraftHandle BabeleaDraftHandle;
 typedef struct BabeleaDfaHandle BabeleaDfaHandle;
+typedef struct BabeleaProjectionHandle BabeleaProjectionHandle;
+
+typedef struct BabeleaProjectionRule {
+    uint32_t babelea_start;
+    uint32_t decoder_start;
+    uint32_t len;
+} BabeleaProjectionRule;
 
 typedef struct BabeleaDraftConfig {
     uint32_t min_suffix_len;
@@ -140,6 +149,49 @@ int32_t babelea_dfa_vocab_mask(
     size_t recent_len,
     uint64_t *out_mask_words,
     size_t out_words_len
+);
+
+/* =========================================================================
+ * Phase 16 (v0.5.0): Multimodal Vocabulary Projection & Bounded DFA API
+ * ========================================================================= */
+
+BabeleaProjectionHandle *babelea_projection_handle_new(
+    uint32_t text_passthrough_limit,
+    const BabeleaProjectionRule *rules,
+    size_t rules_len
+);
+void babelea_projection_handle_free(BabeleaProjectionHandle *handle);
+
+int32_t babelea_projection_to_decoder(
+    const BabeleaProjectionHandle *handle,
+    uint32_t babelea_token,
+    uint32_t *out_decoder_token
+);
+int32_t babelea_projection_from_decoder(
+    const BabeleaProjectionHandle *handle,
+    uint32_t decoder_token,
+    uint32_t *out_babelea_token
+);
+
+int32_t babelea_draft_propose_projected(
+    const BabeleaDraftHandle *handle,
+    const BabeleaProjectionHandle *projection,
+    const uint32_t *decoder_prefix_tokens,
+    size_t prefix_len,
+    const BabeleaDraftConfig *cfg,
+    BabeleaDraftNode *out_nodes,
+    size_t out_capacity,
+    size_t *out_written
+);
+
+#define BABELEA_TOKENIZER_O200K   ((uint32_t)0u)
+#define BABELEA_TOKENIZER_CL100K  ((uint32_t)1u)
+
+BabeleaDfaHandle *babelea_dfa_handle_new_bounded(
+    const BabeleaSpanInput *spans,
+    size_t spans_len,
+    uint32_t tokenizer_profile,
+    size_t decoder_vocab_size
 );
 
 #ifdef __cplusplus
