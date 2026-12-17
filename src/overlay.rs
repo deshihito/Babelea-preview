@@ -4873,19 +4873,52 @@ impl OverlayEngine {
         tokenizer: &T,
         out_path: &Path,
     ) -> io::Result<OverlayStats> {
-        let (_, _, opts, _) = self.prepare_zero_retokenize_compaction(tokenizer)?;
-        let delta_tiered_bytes = self.compile_delta_shards_by_tier(tokenizer, &opts)?;
-        let mut delta_tiered_bpacks: Vec<(TrustTier, Bpack)> =
-            Vec::with_capacity(delta_tiered_bytes.len());
-        for (tier, bytes) in delta_tiered_bytes {
-            delta_tiered_bpacks.push((tier, Bpack::from_bytes(bytes)?));
+        let (shard_snaps, prepared_delta_bpack, opts, _) =
+            self.prepare_zero_retokenize_compaction(tokenizer)?;
+
+        let mut delta_tiers_present = std::collections::BTreeSet::new();
+        for f in self.delta_store.active_facts() {
+            let t = self
+                .delta_tiers
+                .get(&f.id)
+                .copied()
+                .unwrap_or(TrustTier::L2Verified);
+            delta_tiers_present.insert(t.as_u8());
+        }
+
+        let mut delta_tiered_bpacks: Vec<(TrustTier, Bpack)> = Vec::new();
+        if delta_tiers_present.len() <= 1 {
+            // Single-tier (or relation-re-derived) delta: reuse the already-compiled
+            // `prepared_delta_bpack` to avoid duplicate BPE decodes and preserve
+            // cross-layer relational derivations.
+            if let Some(dbp) = prepared_delta_bpack {
+                let target_tier = delta_tiers_present
+                    .iter()
+                    .next()
+                    .and_then(|&u| TrustTier::from_u8(u))
+                    .unwrap_or_else(|| {
+                        self.shards
+                            .first()
+                            .map(|s| s.trust_tier)
+                            .unwrap_or(TrustTier::L2Verified)
+                    });
+                delta_tiered_bpacks.push((target_tier, dbp));
+            }
+        } else {
+            let delta_tiered_bytes = self.compile_delta_shards_by_tier(tokenizer, &opts)?;
+            delta_tiered_bpacks.reserve(delta_tiered_bytes.len());
+            for (tier, bytes) in delta_tiered_bytes {
+                delta_tiered_bpacks.push((tier, Bpack::from_bytes(bytes)?));
+            }
         }
 
         // Partition live shards + live delta bpacks strictly by TrustTier so L0 facts never
         // promote to L2 and L3 facts never demote to L2 across compaction.
+        // Use `shard_snaps` tombstones so retracted derived conclusions stay tombstoned.
         let mut active_tiers: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
-        for sh in &self.shards {
-            if sh.live_facts() > 0 {
+        for (sh, (snap_bp, snap_tb)) in self.shards.iter().zip(shard_snaps.iter()) {
+            let live = (snap_bp.num_facts() as usize).saturating_sub(snap_tb.dead_count());
+            if live > 0 {
                 active_tiers.insert(sh.trust_tier.as_u8());
             }
         }
@@ -4921,9 +4954,10 @@ impl OverlayEngine {
             for tier in ordered_tiers {
                 let mut tier_inputs: Vec<(&Bpack, Option<&Tombstone>)> = Vec::new();
                 let mut tier_bloom = 0u64;
-                for sh in &self.shards {
-                    if sh.trust_tier == tier && sh.live_facts() > 0 {
-                        tier_inputs.push((sh.bpack.as_ref(), Some(&sh.tombstone)));
+                for (sh, (snap_bp, snap_tb)) in self.shards.iter().zip(shard_snaps.iter()) {
+                    let live = (snap_bp.num_facts() as usize).saturating_sub(snap_tb.dead_count());
+                    if sh.trust_tier == tier && live > 0 {
+                        tier_inputs.push((snap_bp.as_ref(), Some(snap_tb)));
                         tier_bloom |= sh.origin_domain_bloom;
                     }
                 }

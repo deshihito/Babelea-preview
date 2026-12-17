@@ -503,9 +503,8 @@ fn cli_diff_and_merge_respect_pack_tokenizer_cl100k_naive_and_reject_mismatch() 
     use babelea::tokenizer::{NaiveTokenizer, PluggableBpeTokenizer};
 
     let dir = temp_dir("tokenizer_verify");
-    let cl100k = PluggableBpeTokenizer::cl100k_base().expect("cl100k_base");
 
-    let build_with_tok = |path: &Path, text: &str, use_cl100k: bool| {
+    let build_with_naive = |path: &Path, text: &str| {
         let mut store = Store::new();
         let mut index = Index::new();
         let raw = vec![RawFact {
@@ -514,55 +513,78 @@ fn cli_diff_and_merge_respect_pack_tokenizer_cl100k_naive_and_reject_mismatch() 
             aliases: Vec::new(),
             source_span: (0, text.len()),
         }];
-        if use_cl100k {
-            ingest_raw_facts(&mut store, &mut index, &cl100k, &raw, "spec", 20260101);
-            write_bpack(path, &store, &index, &cl100k, &BuildOptions::default()).unwrap();
-        } else {
-            ingest_raw_facts(&mut store, &mut index, &NaiveTokenizer, &raw, "spec", 20260101);
-            write_bpack(path, &store, &index, &NaiveTokenizer, &BuildOptions::default()).unwrap();
-        }
+        ingest_raw_facts(&mut store, &mut index, &NaiveTokenizer, &raw, "spec", 20260101);
+        write_bpack(path, &store, &index, &NaiveTokenizer, &BuildOptions::default()).unwrap();
     };
 
-    let cl_old = dir.join("cl_old.bpack");
-    let cl_new = dir.join("cl_new.bpack");
     let naive_pack = dir.join("naive.bpack");
-    build_with_tok(&cl_old, "Gateway timeout is 30 seconds.", true);
-    build_with_tok(&cl_new, "Gateway timeout is 45 seconds.", true);
-    build_with_tok(&naive_pack, "Gateway timeout is 45 seconds.", false);
+    let naive_old = dir.join("naive_old.bpack");
+    build_with_naive(&naive_old, "Gateway timeout is 30 seconds.");
+    build_with_naive(&naive_pack, "Gateway timeout is 45 seconds.");
 
-    // cl100k_base diff decodes with cl100k_base (NOT O200k), so decoded text contains "Gateway" and "45".
-    let diff_cl = run_cli(&[
+    // Mismatched tokenizers (O200k vs Naive) must fail with exit 1 under all feature sets.
+    let o200k_pack = export_txt_to_bpack(&dir, "o200k", "Gateway timeout is 30 seconds.\n");
+    let diff_o200k_mismatch = run_cli(&[
         "diff",
-        cl_old.to_str().unwrap(),
-        cl_new.to_str().unwrap(),
-        "--json",
-    ]);
-    assert!(
-        diff_cl.status.success(),
-        "cl100k diff failed: {}",
-        String::from_utf8_lossy(&diff_cl.stderr)
-    );
-    let cl_json = String::from_utf8_lossy(&diff_cl.stdout);
-    assert!(
-        cl_json.contains("Gateway") && cl_json.contains("45"),
-        "cl100k_base diff must decode with cl100k_base, got:\n{cl_json}"
-    );
-
-    // Mismatched tokenizers (cl100k_base vs Naive) must fail with exit 1.
-    let diff_mismatch = run_cli(&[
-        "diff",
-        cl_old.to_str().unwrap(),
+        o200k_pack.to_str().unwrap(),
         naive_pack.to_str().unwrap(),
     ]);
-    assert_eq!(diff_mismatch.status.code(), Some(1));
+    assert_eq!(diff_o200k_mismatch.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&diff_mismatch.stderr).contains("tokenizer mismatch"),
+        String::from_utf8_lossy(&diff_o200k_mismatch.stderr).contains("tokenizer mismatch"),
         "stderr should report tokenizer mismatch"
     );
 
+    // When cl100k_base is available (`--features tiktoken` or installed `.bvocab`), verify
+    // cl100k_base decoding and cl100k_base vs Naive mismatch rejection too.
+    if let Ok(cl100k) = PluggableBpeTokenizer::cl100k_base() {
+        let build_with_cl100k = |path: &Path, text: &str| {
+            let mut store = Store::new();
+            let mut index = Index::new();
+            let raw = vec![RawFact {
+                statement: text.to_string(),
+                title: None,
+                aliases: Vec::new(),
+                source_span: (0, text.len()),
+            }];
+            ingest_raw_facts(&mut store, &mut index, &cl100k, &raw, "spec", 20260101);
+            write_bpack(path, &store, &index, &cl100k, &BuildOptions::default()).unwrap();
+        };
+        let cl_old = dir.join("cl_old.bpack");
+        let cl_new = dir.join("cl_new.bpack");
+        build_with_cl100k(&cl_old, "Gateway timeout is 30 seconds.");
+        build_with_cl100k(&cl_new, "Gateway timeout is 45 seconds.");
+
+        let diff_cl = run_cli(&[
+            "diff",
+            cl_old.to_str().unwrap(),
+            cl_new.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(
+            diff_cl.status.success(),
+            "cl100k diff failed: {}",
+            String::from_utf8_lossy(&diff_cl.stderr)
+        );
+        let cl_json = String::from_utf8_lossy(&diff_cl.stdout);
+        assert!(
+            cl_json.contains("Gateway") && cl_json.contains("45"),
+            "cl100k_base diff must decode with cl100k_base, got:\n{cl_json}"
+        );
+
+        let diff_mismatch = run_cli(&[
+            "diff",
+            cl_old.to_str().unwrap(),
+            naive_pack.to_str().unwrap(),
+        ]);
+        assert_eq!(diff_mismatch.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&diff_mismatch.stderr).contains("tokenizer mismatch"),
+            "stderr should report tokenizer mismatch"
+        );
+    }
+
     // Naive vs Naive uses decode-free path (no `<tok:` placeholders).
-    let naive_old = dir.join("naive_old.bpack");
-    build_with_tok(&naive_old, "Gateway timeout is 30 seconds.", false);
     let diff_naive = run_cli(&[
         "diff",
         naive_old.to_str().unwrap(),

@@ -1990,7 +1990,7 @@ fn run_diff_cmd(old_path: &str, new_path: &str, as_json: bool, allow_disjoint: b
             diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &t)
         }
         CliPackTokenizer::Cl100k(t) => {
-            diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &t)
+            diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, t.as_ref())
         }
         CliPackTokenizer::NoDecode => diff_bpacks(&old_pack, None, &new_pack, None),
     };
@@ -2059,7 +2059,7 @@ fn run_merge_cmd(
             base_in,
             ours_in,
             theirs_in,
-            Some(&t),
+            Some(t.as_ref()),
             &opts,
         ),
         CliPackTokenizer::NoDecode => three_way_merge_epistemic(base_in, ours_in, theirs_in, &opts),
@@ -2115,9 +2115,12 @@ fn run_what_if_cmd(pack_path: &str, change_raw: &str, budget: usize, as_json: bo
             )
         }
         CliPackTokenizer::Cl100k(t) => {
-            let ws =
-                CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(&pack, &t, &change);
-            let r = analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &t);
+            let ws = CounterfactualWorkspace::from_bpack_for_change_with_tokenizer(
+                &pack,
+                t.as_ref(),
+                &change,
+            );
+            let r = analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, t.as_ref());
             (
                 ws.is_relevant_subgraph_truncated(),
                 ws.symbol_count(),
@@ -3763,7 +3766,7 @@ mod tests {
             Some("sess-1"),
             "agent",
             Some(100), // not reached; must still persist when --wal is omitted
-            babelea::ingest::biba_manifest::TrustTier::L0Staging,
+            babelea::ingest::biba_manifest::TrustTier::L2Verified,
         )
         .expect("hook ingest without --wal should succeed");
 
