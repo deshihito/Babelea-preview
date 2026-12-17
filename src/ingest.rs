@@ -2067,6 +2067,7 @@ pub mod ingest_gate;
 pub mod corroborate;
 pub mod ffmpeg_bridge;
 pub mod media_deflate;
+pub mod media_deflate_enc;
 pub mod media_png;
 pub mod media_raster;
 pub mod media_wav;
