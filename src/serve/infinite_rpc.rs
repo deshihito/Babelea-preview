@@ -2,12 +2,14 @@
 //!
 //! Exposes three hardened JSON-RPC 2.0 / MCP handlers:
 //! - `babelea_expand` / `babelea/expand`: isolated sub-task `.bsrc` verbatim span / summary-node
-//!   expansion with strict bound-directory path confinement and `.bproof` 4 KiB page Merkle
-//!   verification.
+//!   expansion with strict bound-directory path confinement, fail-closed byte-range fact coverage,
+//!   bi-temporal & tombstone checks, Biba trust-floor enforcement, and `.bproof` 4 KiB page Merkle
+//!   + span-interval coverage verification.
 //! - `babelea_epoch_compact` / `babelea/epoch_compact`: deterministic 3-tier session epoch
 //!   compaction (`Frozen` / `EpochWarm` / `AppendTail`) backed by
 //!   [`crate::repack::kv_delta::KvMonotonicSessionLedger`], MUC contradiction & bitemporal
-//!   expiration auditing, and fail-closed Biba `L0Staging` non-promotion enforcement.
+//!   expiration auditing, monotonic `[PATCH]` emission on pinned slot supersession, strict caller
+//!   token-budget adherence, and fail-closed Biba `L0Staging` non-promotion enforcement.
 //! - `babelea_draft_graft` / `babelea/draft_graft`: two-stage MTP × Babelea lookahead
 //!   tree-grafting proposer over live verified facts returning topologically ordered draft nodes,
 //!   128-bit causal attention masks, and expected acceptance length.
@@ -32,12 +34,12 @@ use crate::ffi::{
     GRAFT_NODE_ORIGIN_MTP,
 };
 use crate::ingest::biba_manifest::{
-    TrustTier, TRUST_MASK_L0_STAGING, TRUST_MASK_VERIFIED_DEFAULT,
+    BibaConflictTracker, BmanifestV3, TrustTier, TRUST_MASK_ALL, TRUST_MASK_L0_STAGING,
+    TRUST_MASK_VERIFIED_DEFAULT,
 };
-use crate::overlay::OverlayEngine;
-use crate::repack::kv_delta::{
-    KvDeltaCandidate, KvDeltaConfig, KvMonotonicSessionLedger,
-};
+use crate::normalize::canonical_iso_date;
+use crate::overlay::{manifest_path_for, OverlayEngine, OverlaySource};
+use crate::repack::kv_delta::{KvDeltaCandidate, KvDeltaConfig, KvMonotonicSessionLedger};
 use crate::repack::modal_packer::{
     compute_fact_bloom40_mask, ModalCandidate, TypedVerbatimSkeleton,
 };
@@ -46,7 +48,7 @@ use crate::serialize::draft_tree::{
     MIN_SUFFIX_TOKENS,
 };
 use crate::tokenizer::Tokenizer;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -67,6 +69,12 @@ pub const MAX_GRAFT_ARENA_FACTS: usize = 2_048;
 
 /// Maximum explicit candidates passed to `babelea_epoch_compact`.
 pub const MAX_EPOCH_CANDIDATES: usize = 512;
+
+/// Default soft token threshold per L1 compacted summary DAG group (`128`).
+pub const DEFAULT_DAG_TAU_SOFT: usize = 128;
+
+/// Default hard token ceiling per L1 compacted summary DAG group (`512`).
+pub const DEFAULT_DAG_TAU_HARD: usize = 512;
 
 const MAX_INMEM_SESSION_LEDGERS: usize = 64;
 
@@ -131,6 +139,11 @@ pub fn infinite_tool_schemas() -> Vec<JsonVal> {
                     "Optional isolated expansion byte ceiling (default/max 262144).",
                 ),
                 (
+                    "as_of_day",
+                    "integer",
+                    "Optional Unix day anchor for bi-temporal [valid_from, valid_to) gating.",
+                ),
+                (
                     "min_trust_tier",
                     "string",
                     "Optional minimum Biba trust tier required for expansion (L1Corroborated | L2Verified | L3Sovereign).",
@@ -144,6 +157,11 @@ pub fn infinite_tool_schemas() -> Vec<JsonVal> {
                     "bproof_path",
                     "string",
                     "Optional confined .bproof certificate file to verify fail-closed against .bsrc before returning text.",
+                ),
+                (
+                    "bproof_hex",
+                    "string",
+                    "Optional hex-encoded BproofCertificate (alias of certificate_hex) verified fail-closed against .bsrc and the requested span.",
                 ),
                 (
                     "certificate_hex",
@@ -330,7 +348,300 @@ pub fn handle_infinite_rpc_method_in_root<T: Tokenizer>(
 }
 
 // ---------------------------------------------------------------------------
-// Strict workspace-root path confinement (matching Phase 17 media_rpc.rs)
+// Deterministic compacted DAG group builder (shared by CLI & MCP)
+// ---------------------------------------------------------------------------
+
+/// One active non-tombstoned, non-superseded leaf fact inside a [`CompactedDagTable`].
+#[derive(Clone, Debug)]
+pub struct CompactedDagLeaf {
+    /// 0-based dense fact ID inside the source `.bpack`.
+    pub dense_id: u32,
+    /// 64-bit content-derived `FactId`.
+    pub fact_id: FactId,
+    /// Raw token count of the fact (`>= 1`).
+    pub raw_tokens: usize,
+    /// Deterministic typed verbatim skeleton rendered for L1 summary nodes.
+    pub skeleton: TypedVerbatimSkeleton,
+}
+
+/// One L1 compacted summary DAG group (`dag:N`) grouping one or more [`CompactedDagLeaf`] entries.
+#[derive(Clone, Debug)]
+pub struct CompactedDagGroup {
+    /// 0-based DAG group index `N` (`dag:N`).
+    pub group_idx: usize,
+    /// Ordered leaf indices into [`CompactedDagTable::leaves`].
+    pub leaf_indices: Vec<usize>,
+    /// Sum of raw leaf token counts in this group.
+    pub raw_tokens: usize,
+    /// Sum of compacted skeleton token costs in this group.
+    pub compacted_tokens: usize,
+}
+
+/// Deterministic hierarchical summary DAG table constructed from a `.bpack` and optional `.btomb`.
+#[derive(Clone, Debug)]
+pub struct CompactedDagTable {
+    /// Ordered active leaf facts included in the DAG.
+    pub leaves: Vec<CompactedDagLeaf>,
+    /// Ordered L1 summary DAG groups (`dag:0`, `dag:1`, ...).
+    pub groups: Vec<CompactedDagGroup>,
+    /// Total raw tokens across all active leaf facts.
+    pub raw_tokens_total: usize,
+    /// Total compacted skeleton tokens across all L1 groups.
+    pub compacted_tokens_total: usize,
+    /// Effective soft token threshold (`>= 1`).
+    pub tau_soft: usize,
+    /// Effective hard token ceiling (`>= tau_soft`).
+    pub tau_hard: usize,
+}
+
+fn split_subject_value_for_dag_skeleton(
+    statement: &str,
+    fallback_idx: u32,
+) -> (String, String, String) {
+    let trimmed = statement.trim();
+    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        let subj = lhs.trim();
+        let val = rhs.trim();
+        if !subj.is_empty() && !val.is_empty() {
+            return (
+                subj.chars().take(40).collect(),
+                "eq".to_string(),
+                val.chars().take(64).collect(),
+            );
+        }
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once(':') {
+        let subj = lhs.trim();
+        let val = rhs.trim();
+        if !subj.is_empty() && !val.is_empty() {
+            return (
+                subj.chars().take(40).collect(),
+                "prop".to_string(),
+                val.chars().take(64).collect(),
+            );
+        }
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() >= 3 {
+        let subj = words[..2].join(" ");
+        let val = words[2..].join(" ");
+        return (
+            subj.chars().take(40).collect(),
+            "stmt".to_string(),
+            val.chars().take(64).collect(),
+        );
+    }
+    (
+        format!("fact_{fallback_idx}"),
+        "stmt".to_string(),
+        trimmed.chars().take(64).collect(),
+    )
+}
+
+/// Reconstruct the deterministic compacted summary DAG group table (`dag:0..dag:K-1`) over active
+/// non-superseded, non-tombstoned facts in `pack`.
+pub fn build_compacted_dag_table<T: Tokenizer>(
+    pack: &Bpack,
+    tomb_opt: Option<&Tombstone>,
+    bsrc_bytes_opt: Option<&[u8]>,
+    tokenizer: &T,
+    raw_tau_soft: usize,
+    raw_tau_hard: usize,
+) -> CompactedDagTable {
+    let tau_soft = raw_tau_soft.max(1);
+    let tau_hard = raw_tau_hard.max(tau_soft);
+    let mut leaves: Vec<CompactedDagLeaf> = Vec::new();
+    let mut raw_tokens_total = 0usize;
+
+    for d in 0..pack.num_facts() {
+        if pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded()) {
+            continue;
+        }
+        if tomb_opt.is_some_and(|t| t.is_dead(d)) {
+            continue;
+        }
+        let fid = pack.fact_meta_v2(d).map_or(u64::from(d), |m| m.fact_id_hash);
+        let ftoks = pack.fact_tokens(d);
+        let tok_len = ftoks.len().max(1);
+        raw_tokens_total += tok_len;
+
+        let text = bsrc_bytes_opt
+            .and_then(|bsrc_bytes| {
+                let (s, e) = pack.fact_span(d)?;
+                let slice = bsrc_bytes.get(s..e)?;
+                std::str::from_utf8(slice).ok().map(str::to_string)
+            })
+            .unwrap_or_else(|| tokenizer.decode(&ftoks));
+
+        let (subject, attribute_key, value) = split_subject_value_for_dag_skeleton(&text, d);
+        let ym = pack
+            .fact_meta_v2(d)
+            .map(|m| {
+                let iso = canonical_iso_date(i64::from(m.valid_from));
+                iso.get(..7).unwrap_or("2026-12").to_string()
+            })
+            .unwrap_or_else(|| "2026-12".to_string());
+        let modal = ModalCandidate {
+            fact_id: fid,
+            relevance: 1.0,
+            bloom40: compute_fact_bloom40_mask(&text),
+            verbatim_tokens: tok_len,
+            skeleton_tokens: None,
+            tier: 2,
+            source_id: d,
+            subject,
+            attribute_key,
+            value,
+            verbatim_span: text,
+            year_month: ym,
+            valid_from_year: None,
+            valid_to_year: None,
+            is_superseded: false,
+            supersedes_fact_id: None,
+        };
+        let skeleton = TypedVerbatimSkeleton::from_candidate_with_tokenizer(&modal, tokenizer);
+        leaves.push(CompactedDagLeaf {
+            dense_id: d,
+            fact_id: fid,
+            raw_tokens: tok_len,
+            skeleton,
+        });
+    }
+
+    let mut raw_groups: Vec<Vec<usize>> = Vec::new();
+    let mut cur_group: Vec<usize> = Vec::new();
+    let mut cur_tokens = 0usize;
+    for (idx, leaf) in leaves.iter().enumerate() {
+        let next_cost = leaf.skeleton.token_cost.max(1);
+        if !cur_group.is_empty() && (cur_tokens + next_cost > tau_hard || cur_tokens >= tau_soft) {
+            raw_groups.push(std::mem::take(&mut cur_group));
+            cur_tokens = 0;
+        }
+        cur_group.push(idx);
+        cur_tokens += next_cost;
+    }
+    if !cur_group.is_empty() {
+        raw_groups.push(cur_group);
+    }
+
+    let mut groups = Vec::with_capacity(raw_groups.len());
+    let mut compacted_tokens_total = 0usize;
+    for (g_idx, leaf_indices) in raw_groups.into_iter().enumerate() {
+        let mut group_raw = 0usize;
+        let mut group_comp = 0usize;
+        for &li in &leaf_indices {
+            group_raw += leaves[li].raw_tokens;
+            group_comp += leaves[li].skeleton.token_cost;
+        }
+        compacted_tokens_total += group_comp;
+        groups.push(CompactedDagGroup {
+            group_idx: g_idx,
+            leaf_indices,
+            raw_tokens: group_raw,
+            compacted_tokens: group_comp,
+        });
+    }
+
+    CompactedDagTable {
+        leaves,
+        groups,
+        raw_tokens_total,
+        compacted_tokens_total,
+        tau_soft,
+        tau_hard,
+    }
+}
+
+/// Verify fail-closed that `cert`'s certified spans (at or above `required_min_trust_tier`)
+/// cover every requested `(byte_start, byte_end)` interval in `requested_intervals` and satisfy
+/// `cert.header.min_trust_tier >= required_min_trust_tier`.
+pub fn verify_bproof_covers_intervals(
+    cert: &BproofCertificate,
+    requested_intervals: &[(usize, usize)],
+    expected_primary_fact_id: Option<FactId>,
+    required_min_trust_tier: u8,
+) -> Result<(), String> {
+    if cert.header.min_trust_tier < required_min_trust_tier {
+        return Err(format!(
+            "certificate min_trust_tier ({}) is below required floor ({required_min_trust_tier})",
+            cert.header.min_trust_tier
+        ));
+    }
+    if requested_intervals.is_empty() {
+        return Err("no target byte interval to verify against .bproof certificate".to_string());
+    }
+    if cert.spans.is_empty() {
+        return Err("certificate contains zero certified spans".to_string());
+    }
+
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(cert.spans.len());
+    for sp in &cert.spans {
+        if sp.byte_len == 0 {
+            return Err(format!(
+                "certificate contains empty span for fact_id {}",
+                sp.fact_id
+            ));
+        }
+        if sp.trust_tier < required_min_trust_tier {
+            return Err(format!(
+                "certificate span fact_id {} trust_tier ({}) is below required floor ({required_min_trust_tier})",
+                sp.fact_id, sp.trust_tier
+            ));
+        }
+        let s = sp.byte_start as usize;
+        let e = s
+            .checked_add(sp.byte_len as usize)
+            .ok_or_else(|| "certificate span byte offset overflow".to_string())?;
+        intervals.push((s, e));
+    }
+    intervals.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = coalesced.last_mut() {
+            if s <= last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        coalesced.push((s, e));
+    }
+
+    for &(req_s, req_e) in requested_intervals {
+        if req_e <= req_s {
+            return Err(format!("invalid empty requested byte span ({req_s}..{req_e})"));
+        }
+        let covered = coalesced
+            .iter()
+            .any(|&(cs, ce)| cs <= req_s && req_e <= ce);
+        if !covered {
+            return Err(format!(
+                "certificate spans do not cover requested .bsrc byte interval [{req_s}, {req_e}) (fact_span_mismatch)"
+            ));
+        }
+    }
+
+    if let Some(exp_fid) = expected_primary_fact_id.filter(|&id| id != 0) {
+        let &(req_s, req_e) = &requested_intervals[0];
+        let any_matching_fid = cert.spans.iter().any(|sp| {
+            let s = sp.byte_start as usize;
+            let e = s.saturating_add(sp.byte_len as usize);
+            s < req_e && e > req_s && (sp.fact_id == exp_fid || sp.fact_id == 0)
+        });
+        if !any_matching_fid {
+            return Err(format!(
+                "certificate span fact_id does not match requested fact_id {exp_fid} (fact_span_mismatch)"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Strict workspace-root path confinement & Biba pack/tombstone resolution
 // ---------------------------------------------------------------------------
 
 fn contains_traversal_or_nul(raw: &str) -> bool {
@@ -457,6 +768,224 @@ fn resolve_optional_pack_path(
     Ok(None)
 }
 
+struct ConfinedPackContext {
+    pack: Bpack,
+    tombstone: Tombstone,
+    has_any_tombstone: bool,
+    /// `Some(tier)` when `pack_path` is a bound engine shard or listed in a verified `.bmanifest`;
+    /// `None` when `pack_path` is an unauthenticated external `.bpack` lacking a `.bmanifest`.
+    verified_pack_tier: Option<TrustTier>,
+    is_bound_engine_shard: bool,
+}
+
+fn merge_tombstone_into(dst: &mut Tombstone, src: &Tombstone, num_facts: u32) -> bool {
+    let lim = src.num_facts.min(num_facts);
+    let mut any = false;
+    for d in 0..lim {
+        if src.is_dead(d) {
+            dst.mark_dead(d);
+            any = true;
+        }
+    }
+    any
+}
+
+fn open_confined_pack_context(
+    engine: &OverlayEngine,
+    allowed_root: &Path,
+    pack_path: &Path,
+) -> Result<ConfinedPackContext, String> {
+    let root_norm = normalize_for_compare(allowed_root)
+        .ok_or_else(|| "unable to canonicalize allowed root".to_string())?;
+    let pack_norm = normalize_for_compare(pack_path)
+        .ok_or_else(|| "unable to normalize confined .bpack path".to_string())?;
+    reject_symlink_in_chain(&pack_norm, &root_norm, "pack_path")?;
+
+    let pack =
+        open_bpack_auto(&pack_norm).map_err(|e| format!("failed to open confined .bpack: {e}"))?;
+    let num_facts = pack.num_facts();
+    let mut merged_tomb = Tombstone::new(num_facts);
+    let mut has_any_tomb = false;
+
+    // 1. Check whether `pack_norm` matches a bound shard in `engine.shards()`.
+    let mut bound_shard_tier: Option<TrustTier> = None;
+    let mut is_bound_shard = false;
+    for sh in engine.shards() {
+        if let Some(sp) = &sh.bpack_path {
+            if normalize_for_compare(sp).as_deref() == Some(pack_norm.as_path()) {
+                is_bound_shard = true;
+                bound_shard_tier = Some(match bound_shard_tier {
+                    Some(prev) => prev.min(sh.trust_tier),
+                    None => sh.trust_tier,
+                });
+                if merge_tombstone_into(&mut merged_tomb, &sh.tombstone, num_facts) {
+                    has_any_tomb = true;
+                }
+            }
+        }
+    }
+
+    // 2. Discover sidecar `.btomb` files (`<file>.bpack.btomb` and `<stem>.btomb`).
+    let cand1 = PathBuf::from(format!("{}.btomb", pack_norm.display()));
+    let cand2 = pack_norm.with_extension("btomb");
+    for cand in [&cand1, &cand2] {
+        if let Ok(meta) = std::fs::symlink_metadata(cand) {
+            if meta.file_type().is_symlink() {
+                return Err("refusing 'tombstone': symlink paths are forbidden".to_string());
+            }
+            if meta.is_file() {
+                reject_symlink_in_chain(cand, &root_norm, "tombstone")?;
+                let loaded = Tombstone::load_from_path(cand)
+                    .map_err(|e| format!("failed to load tombstone '{}': {e}", cand.display()))?;
+                has_any_tomb = true;
+                let _ = merge_tombstone_into(&mut merged_tomb, &loaded, num_facts);
+            }
+        }
+    }
+
+    // 3. Inspect companion `.bmanifest` (and any sibling `*.bmanifest` in the confined directory)
+    //    to resolve Biba `TrustTier` and manifest-referenced `.btomb` sidecars.
+    let mut manifest_tier: Option<TrustTier> = None;
+    let primary_mpath = manifest_path_for(&pack_norm);
+    let mut candidate_manifests: Vec<(PathBuf, bool)> = Vec::new();
+    if std::fs::symlink_metadata(&primary_mpath).is_ok() {
+        candidate_manifests.push((primary_mpath.clone(), true));
+    }
+    if let Some(parent_dir) = pack_norm.parent() {
+        if let Ok(rd) = std::fs::read_dir(parent_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let is_bman = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bmanifest"));
+                if is_bman && p != primary_mpath {
+                    candidate_manifests.push((p, false));
+                }
+            }
+        }
+    }
+
+    for (mpath, must_parse) in candidate_manifests {
+        let Ok(smeta) = std::fs::symlink_metadata(&mpath) else {
+            continue;
+        };
+        if smeta.file_type().is_symlink() {
+            if must_parse {
+                return Err("refusing '.bmanifest': symlink paths are forbidden".to_string());
+            }
+            continue;
+        }
+        if !smeta.is_file() {
+            continue;
+        }
+        if reject_symlink_in_chain(&mpath, &root_norm, "bmanifest").is_err() {
+            continue;
+        }
+        let Some(m_norm) = normalize_for_compare(&mpath) else {
+            continue;
+        };
+        if !m_norm.starts_with(&root_norm) {
+            continue;
+        }
+        let manifest = match BmanifestV3::load_from_path(&m_norm) {
+            Ok(m) => m,
+            Err(e) => {
+                if must_parse {
+                    return Err(format!(
+                        "failed to verify '.bmanifest' '{}': {e}",
+                        m_norm.display()
+                    ));
+                }
+                continue;
+            }
+        };
+        let Some(mdir) = m_norm.parent() else {
+            continue;
+        };
+        for entry in &manifest.entries {
+            let entry_bpack = mdir.join(&entry.bpack_rel);
+            if normalize_for_compare(&entry_bpack).as_deref() == Some(pack_norm.as_path()) {
+                manifest_tier = Some(match manifest_tier {
+                    Some(prev) => prev.min(entry.trust_tier),
+                    None => entry.trust_tier,
+                });
+                if !entry.btomb_rel.is_empty() {
+                    let tp = mdir.join(&entry.btomb_rel);
+                    if let Ok(tmeta) = std::fs::symlink_metadata(&tp) {
+                        if tmeta.file_type().is_symlink() {
+                            return Err(
+                                "refusing manifest '.btomb': symlink paths are forbidden"
+                                    .to_string(),
+                            );
+                        }
+                        if tmeta.is_file() {
+                            reject_symlink_in_chain(&tp, &root_norm, "tombstone")?;
+                            if let Some(tp_norm) = normalize_for_compare(&tp) {
+                                if tp_norm.starts_with(&root_norm) {
+                                    let loaded = Tombstone::load_from_path(&tp_norm).map_err(|e| {
+                                        format!("failed to load manifest tombstone: {e}")
+                                    })?;
+                                    has_any_tomb = true;
+                                    let _ =
+                                        merge_tombstone_into(&mut merged_tomb, &loaded, num_facts);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let verified_pack_tier = match (bound_shard_tier, manifest_tier) {
+        (Some(bt), Some(mt)) => Some(bt.min(mt)),
+        (Some(bt), None) => Some(bt),
+        (None, Some(mt)) => Some(mt),
+        (None, None) => None,
+    };
+
+    Ok(ConfinedPackContext {
+        pack,
+        tombstone: merged_tomb,
+        has_any_tombstone: has_any_tomb,
+        verified_pack_tier,
+        is_bound_engine_shard: is_bound_shard,
+    })
+}
+
+fn resolve_pack_fact_trust_tier(
+    engine: &OverlayEngine,
+    pack_ctx: &ConfinedPackContext,
+    dense_id: u32,
+    fact_id: FactId,
+) -> TrustTier {
+    if let Some(pack_tier) = pack_ctx.verified_pack_tier {
+        return pack_tier;
+    }
+    // External unbound `.bpack` without a `.bmanifest`:
+    // Only inherit a bound shard's verified tier if `engine` holds the exact same `fact_id`
+    // with a 100% bit-identical token sequence (e.g. a compressed `.bpackz` mirror of the
+    // bound pack); otherwise classify conservatively as `TrustTier::L0Staging` (SEC_0002).
+    if let Some((shard_idx, sh_dense)) = engine.find_shard_location(fact_id) {
+        if let Some(sh) = engine.shards().get(shard_idx) {
+            if sh.bpack.fact_tokens(sh_dense) == pack_ctx.pack.fact_tokens(dense_id) {
+                return sh.trust_tier;
+            }
+        }
+    }
+    TrustTier::L0Staging
+}
+
+fn is_fact_dead_in_engine(engine: &OverlayEngine, fact_id: FactId) -> bool {
+    let known_in_shards = engine
+        .shards()
+        .iter()
+        .any(|sh| sh.bpack.contains_fact_id(fact_id));
+    let known_in_delta = engine.delta_store().get(fact_id).is_some();
+    (known_in_shards || known_in_delta) && !engine.is_fact_alive(fact_id)
+}
+
 fn current_utc_day_safe() -> i64 {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
@@ -468,6 +997,13 @@ fn current_utc_day_safe() -> i64 {
     }
 }
 
+fn parse_as_of_day_arg(args: &JsonVal) -> Result<Option<i64>, String> {
+    if let Some(d) = parse_optional_day_arg(args, "as_of_day")? {
+        return Ok(Some(d));
+    }
+    parse_optional_day_arg(args, "as_of")
+}
+
 fn parse_bool_arg(args: &JsonVal, field: &str, default: bool) -> Result<bool, String> {
     match args.get(field) {
         None | Some(JsonVal::Null) => Ok(default),
@@ -475,6 +1011,44 @@ fn parse_bool_arg(args: &JsonVal, field: &str, default: bool) -> Result<bool, St
             .as_bool()
             .ok_or_else(|| format!("invalid '{field}': expected boolean")),
     }
+}
+
+fn parse_strict_usize_arg(
+    args: &JsonVal,
+    field: &str,
+    default: Option<usize>,
+    min_val: usize,
+    max_val: usize,
+) -> Result<usize, String> {
+    let Some(v) = args.get(field) else {
+        return default.ok_or_else(|| format!("missing required integer '{field}'"));
+    };
+    if matches!(v, JsonVal::Null) {
+        return default.ok_or_else(|| format!("field '{field}' cannot be null"));
+    }
+    let u: u64 = match v {
+        JsonVal::UInt(u) => *u,
+        JsonVal::Num(n) if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= (u64::MAX as f64) => {
+            *n as u64
+        }
+        JsonVal::Str(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid '{field}': expected non-negative integer"))?,
+        _ => {
+            return Err(format!(
+                "invalid '{field}': expected integer in {min_val}..={max_val}"
+            ));
+        }
+    };
+    let val = usize::try_from(u)
+        .map_err(|_| format!("invalid '{field}': {u} exceeds platform usize"))?;
+    if val < min_val || val > max_val {
+        return Err(format!(
+            "invalid '{field}' {val}: must be in {min_val}..={max_val}"
+        ));
+    }
+    Ok(val)
 }
 
 fn parse_trust_tier_val(val: &JsonVal, field: &str) -> Result<TrustTier, String> {
@@ -513,42 +1087,76 @@ fn trust_tier_to_bproof_u8(tier: TrustTier) -> u8 {
     }
 }
 
-fn parse_selector_id(val: &JsonVal, field: &str) -> Result<(Option<u32>, Option<FactId>), String> {
+#[derive(Clone, Debug)]
+enum ParsedExpandSelector {
+    DagGroup(usize),
+    DenseOnly(u32),
+    FactOrDense {
+        dense_hint: Option<u32>,
+        fact_id: FactId,
+    },
+}
+
+fn parse_expand_selector(val: &JsonVal, field: &str) -> Result<ParsedExpandSelector, String> {
     match val {
-        JsonVal::UInt(u) => {
-            let dense = u32::try_from(*u).ok();
-            Ok((dense, Some(*u)))
-        }
+        JsonVal::UInt(u) => Ok(ParsedExpandSelector::FactOrDense {
+            dense_hint: u32::try_from(*u).ok(),
+            fact_id: *u,
+        }),
         JsonVal::Num(n) if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 => {
             let u = *n as u64;
-            Ok((u32::try_from(u).ok(), Some(u)))
+            Ok(ParsedExpandSelector::FactOrDense {
+                dense_hint: u32::try_from(u).ok(),
+                fact_id: u,
+            })
         }
         JsonVal::Str(s) => {
             let t = s.trim();
             if t.is_empty() {
                 return Err(format!("invalid '{field}': selector must be non-empty"));
             }
+            if let Some(rest) = t.strip_prefix("dag:") {
+                let g = rest.trim().parse::<usize>().map_err(|_| {
+                    format!("invalid '{field}' '{t}': expected 'dag:<unsigned_group_index>'")
+                })?;
+                return Ok(ParsedExpandSelector::DagGroup(g));
+            }
             if let Some(rest) = t
                 .strip_prefix("dense:")
-                .or_else(|| t.strip_prefix("dag:"))
                 .or_else(|| t.strip_prefix("node:"))
             {
-                let d = rest.parse::<u32>().map_err(|_| {
+                let d = rest.trim().parse::<u32>().map_err(|_| {
                     format!("invalid '{field}' '{t}': expected unsigned 32-bit node/dense ID")
                 })?;
-                return Ok((Some(d), None));
+                return Ok(ParsedExpandSelector::DenseOnly(d));
             }
             let digits = t
                 .strip_prefix("#s")
                 .or_else(|| t.strip_prefix("@s"))
+                .or_else(|| t.strip_prefix("fact:"))
                 .unwrap_or(t);
-            let id = digits.parse::<u64>().map_err(|_| {
-                format!("invalid '{field}' '{t}': expected integer ID, '#s<id>', '@s<id>', or 'dag:<id>'")
+            let id = digits.trim().parse::<u64>().map_err(|_| {
+                format!(
+                    "invalid '{field}' '{t}': expected integer ID, '#s<id>', '@s<id>', or 'dag:<id>'"
+                )
             })?;
-            Ok((u32::try_from(id).ok(), Some(id)))
+            Ok(ParsedExpandSelector::FactOrDense {
+                dense_hint: u32::try_from(id).ok(),
+                fact_id: id,
+            })
         }
         _ => Err(format!(
             "invalid '{field}': expected integer or string identifier"
+        )),
+    }
+}
+
+fn parse_fact_id_only(val: &JsonVal, field: &str) -> Result<FactId, String> {
+    match parse_expand_selector(val, field)? {
+        ParsedExpandSelector::FactOrDense { fact_id, .. } => Ok(fact_id),
+        ParsedExpandSelector::DenseOnly(d) => Ok(u64::from(d)),
+        ParsedExpandSelector::DagGroup(_) => Err(format!(
+            "invalid '{field}': expected 64-bit FactId, not a 'dag:N' group selector"
         )),
     }
 }
@@ -557,7 +1165,7 @@ fn parse_selector_id(val: &JsonVal, field: &str) -> Result<(Option<u32>, Option<
 // 1. babelea_expand — Isolated sub-task .bsrc span expansion + .bproof verify
 // ---------------------------------------------------------------------------
 
-struct ResolvedExpandTarget {
+struct ResolvedMemberSpan {
     fact_id: FactId,
     dense_id: Option<u32>,
     byte_start: usize,
@@ -565,13 +1173,16 @@ struct ResolvedExpandTarget {
     trust_tier: TrustTier,
 }
 
-fn infer_fact_trust_tier(engine: &OverlayEngine, fact_id: FactId) -> TrustTier {
-    if let Some((shard_idx, _)) = engine.find_shard_location(fact_id) {
-        if let Some(sh) = engine.shards().get(shard_idx) {
-            return sh.trust_tier;
-        }
-    }
-    TrustTier::L2Verified
+struct ResolvedExpansionPlan {
+    primary_fact_id: FactId,
+    primary_dense_id: Option<u32>,
+    summary_node_id: Option<String>,
+    byte_start: usize,
+    byte_len: usize,
+    effective_trust_tier: TrustTier,
+    member_spans: Vec<ResolvedMemberSpan>,
+    /// Exact `.bsrc` byte intervals `[start, end)` read by this expansion.
+    requested_intervals: Vec<(usize, usize)>,
 }
 
 fn load_confined_bsrc_bytes(bsrc_path: &Path) -> Result<(Vec<u8>, bool), String> {
@@ -600,13 +1211,70 @@ fn load_confined_bsrc_bytes(bsrc_path: &Path) -> Result<(Vec<u8>, bool), String>
     Ok((all, is_compressed))
 }
 
-fn resolve_expand_target(
+fn validate_pack_fact_for_expansion(
     engine: &OverlayEngine,
-    pack_opt: Option<&Bpack>,
-    tomb_opt: Option<&Tombstone>,
+    pack_ctx: &ConfinedPackContext,
+    dense_id: u32,
+    as_of_day: Option<i64>,
+    allow_revoked: bool,
+) -> Result<ResolvedMemberSpan, String> {
+    let pack = &pack_ctx.pack;
+    let meta2 = pack.fact_meta_v2(dense_id);
+    let meta1 = pack.fact_meta(dense_id);
+    let fact_id = meta2.map_or(u64::from(dense_id), |m| m.fact_id_hash);
+    let is_superseded = meta2.is_some_and(|m| m.is_superseded());
+    let is_tombstoned = (pack_ctx.has_any_tombstone && pack_ctx.tombstone.is_dead(dense_id))
+        || is_fact_dead_in_engine(engine, fact_id);
+    if (is_superseded || is_tombstoned) && !allow_revoked {
+        return Err(format!(
+            "refusing expansion of revoked/superseded fact_id {fact_id} (dense_id {dense_id})"
+        ));
+    }
+    if let Some(day) = as_of_day {
+        let before_start = meta1
+            .and_then(|m| m.valid_from_day())
+            .is_some_and(|vf| day < vf);
+        let after_end = meta1
+            .and_then(|m| m.valid_to_day())
+            .is_some_and(|vt| day >= vt);
+        if (before_start || after_end) && !allow_revoked {
+            return Err(format!(
+                "refusing expansion of bitemporally expired/inactive fact_id {fact_id} at as_of_day {day}"
+            ));
+        }
+    }
+    let (start, end) = pack.fact_span(dense_id).ok_or_else(|| {
+        format!("fact_id {fact_id} (dense_id {dense_id}) has no reversible .bsrc byte span")
+    })?;
+    let byte_len = end.saturating_sub(start);
+    if byte_len == 0 {
+        return Err(format!(
+            "fact_id {fact_id} (dense_id {dense_id}) has an empty .bsrc byte span"
+        ));
+    }
+    let trust_tier = resolve_pack_fact_trust_tier(engine, pack_ctx, dense_id, fact_id);
+    Ok(ResolvedMemberSpan {
+        fact_id,
+        dense_id: Some(dense_id),
+        byte_start: start,
+        byte_len,
+        trust_tier,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_expansion_plan<T: Tokenizer>(
+    engine: &OverlayEngine,
+    tokenizer: &T,
+    pack_ctx_opt: Option<&ConfinedPackContext>,
+    bsrc_bytes: &[u8],
     args: &JsonVal,
     max_bytes_cap: usize,
-) -> Result<ResolvedExpandTarget, String> {
+    as_of_day_opt: Option<i64>,
+) -> Result<ResolvedExpansionPlan, String> {
+    let allow_revoked = parse_bool_arg(args, "allow_revoked", false)?;
+    let effective_day = as_of_day_opt.unwrap_or_else(current_utc_day_safe);
+
     let has_explicit_offset = args
         .get("byte_offset")
         .or_else(|| args.get("byte_start"))
@@ -617,121 +1285,291 @@ fn resolve_expand_target(
         .is_some_and(|v| !matches!(v, JsonVal::Null));
 
     if has_explicit_offset || has_explicit_len {
-        let start = args
+        let start = if args
             .get("byte_offset")
-            .or_else(|| args.get("byte_start"))
-            .and_then(JsonVal::as_usize)
-            .ok_or_else(|| {
-                "missing or invalid 'byte_offset'/'byte_start' for explicit byte-span expansion"
-                    .to_string()
-            })?;
+            .is_some_and(|v| !matches!(v, JsonVal::Null))
+        {
+            parse_strict_usize_arg(args, "byte_offset", None, 0, bsrc_bytes.len())?
+        } else if args
+            .get("byte_start")
+            .is_some_and(|v| !matches!(v, JsonVal::Null))
+        {
+            parse_strict_usize_arg(args, "byte_start", None, 0, bsrc_bytes.len())?
+        } else {
+            return Err(
+                "missing 'byte_offset' (or 'byte_start') for explicit byte-span expansion"
+                    .to_string(),
+            );
+        };
+
         let byte_len = if let Some(len_v) = args.get("byte_len") {
             if matches!(len_v, JsonVal::Null) {
                 return Err("field 'byte_len' cannot be null".to_string());
             }
-            len_v
-                .as_usize()
-                .ok_or_else(|| "invalid 'byte_len': expected positive integer".to_string())?
+            parse_strict_usize_arg(args, "byte_len", None, 1, max_bytes_cap)?
         } else if let Some(end_v) = args.get("byte_end") {
-            let end = end_v
-                .as_usize()
-                .ok_or_else(|| "invalid 'byte_end': expected integer >= byte_start".to_string())?;
+            if matches!(end_v, JsonVal::Null) {
+                return Err("field 'byte_end' cannot be null".to_string());
+            }
+            let end = parse_strict_usize_arg(args, "byte_end", None, 1, bsrc_bytes.len())?;
             if end <= start {
                 return Err(format!(
                     "invalid span: byte_end ({end}) must be > byte_start ({start})"
                 ));
             }
-            end - start
+            let l = end - start;
+            if l > max_bytes_cap {
+                return Err(format!(
+                    "requested span byte_len {l} exceeds isolated expansion limit of {max_bytes_cap} bytes"
+                ));
+            }
+            l
         } else {
-            return Err("missing 'byte_len' (or 'byte_end') for explicit byte-span expansion".to_string());
+            return Err(
+                "missing 'byte_len' (or 'byte_end') for explicit byte-span expansion".to_string(),
+            );
         };
 
-        if byte_len == 0 {
-            return Err("invalid 'byte_len': span length must be >= 1".to_string());
-        }
-        if byte_len > max_bytes_cap {
+        let req_end = start
+            .checked_add(byte_len)
+            .ok_or_else(|| "span byte offset overflow".to_string())?;
+        if req_end > bsrc_bytes.len() {
             return Err(format!(
-                "requested span byte_len {byte_len} exceeds isolated expansion limit of {max_bytes_cap} bytes"
+                "span ({start}..{req_end}) exceeds .bsrc payload length {}",
+                bsrc_bytes.len()
             ));
         }
 
+        // SEC_0001: Raw byte-range expansion MUST be authorized by covering pack/overlay fact(s).
+        // Never blindly fall back to `TrustTier::L2Verified` when `.bpack` metadata is absent or
+        // no active fact covers `[start, req_end)`.
+        let pack_ctx = pack_ctx_opt.ok_or_else(|| {
+            "refusing raw byte-range .bsrc expansion without authorizing .bpack metadata"
+                .to_string()
+        })?;
+
         let explicit_fid = match args.get("fact_id") {
-            Some(v) if !matches!(v, JsonVal::Null) => {
-                parse_selector_id(v, "fact_id")?.1.unwrap_or(0)
+            Some(v) if !matches!(v, JsonVal::Null) => Some(parse_fact_id_only(v, "fact_id")?),
+            _ => None,
+        };
+
+        let mut covering: Vec<ResolvedMemberSpan> = Vec::new();
+        let mut active_intervals: Vec<(usize, usize)> = Vec::new();
+        for d in 0..pack_ctx.pack.num_facts() {
+            let Some((fs, fe)) = pack_ctx.pack.fact_span(d) else {
+                continue;
+            };
+            if fe <= fs || !(fs < req_end && fe > start) {
+                continue;
             }
-            _ => 0,
-        };
-        let tier = if explicit_fid != 0 {
-            infer_fact_trust_tier(engine, explicit_fid)
+            // Any overlapping fact that is tombstoned, superseded, or bi-temporally expired
+            // immediately fails closed!
+            let validated = validate_pack_fact_for_expansion(
+                engine,
+                pack_ctx,
+                d,
+                Some(effective_day),
+                allow_revoked,
+            )?;
+            active_intervals.push((fs, fe));
+            covering.push(validated);
+        }
+
+        // Also check live delta facts in `engine` if `pack_ctx` is a bound shard and any delta
+        // fact carries an explicit non-empty `source.span` overlapping `[start, req_end)`.
+        if pack_ctx.is_bound_engine_shard {
+            let l0_delta = collect_engine_l0_delta_ids(engine, tokenizer);
+            for df in engine.delta_store().all_facts() {
+                let (fs, fe) = df.source.span;
+                if fe <= fs || !(fs < req_end && fe > start) {
+                    continue;
+                }
+                if df.superseded_by.is_some() && !allow_revoked {
+                    return Err(format!(
+                        "refusing raw byte-range expansion overlapping superseded delta fact_id {}",
+                        df.id
+                    ));
+                }
+                let before_start = df.valid_from.is_some_and(|vf| effective_day < vf);
+                let after_end = df.valid_to.is_some_and(|vt| effective_day >= vt);
+                if (before_start || after_end) && !allow_revoked {
+                    return Err(format!(
+                        "refusing raw byte-range expansion overlapping bitemporally expired delta fact_id {} at as_of_day {effective_day}",
+                        df.id
+                    ));
+                }
+                let txt = tokenizer.decode(&df.block.tokens);
+                let tier = detect_engine_fact_trust_tier(engine, tokenizer, df.id, &txt, &l0_delta);
+                active_intervals.push((fs, fe));
+                covering.push(ResolvedMemberSpan {
+                    fact_id: df.id,
+                    dense_id: None,
+                    byte_start: fs,
+                    byte_len: fe - fs,
+                    trust_tier: tier,
+                });
+            }
+        }
+
+        if covering.is_empty() {
+            return Err(format!(
+                "refusing raw byte-range expansion [{start}, {req_end}): no active .bpack fact covers the requested .bsrc range"
+            ));
+        }
+
+        if let Some(efid) = explicit_fid {
+            if !covering.iter().any(|c| c.fact_id == efid) {
+                return Err(format!(
+                    "explicit fact_id {efid} does not cover requested byte span [{start}, {req_end})"
+                ));
+            }
+        }
+
+        // Verify that every byte in `[start, req_end)` is covered by active covering fact spans
+        // (allowing only inter-fact '\r'/'\n' line delimiters between adjacent active spans so
+        // unindexed prefix/suffix/gap regions in `.bsrc` can never be leaked).
+        active_intervals.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let min_fs = active_intervals[0].0;
+        let max_fe = active_intervals.iter().map(|&(_, e)| e).max().unwrap_or(0);
+        if start < min_fs || req_end > max_fe {
+            return Err(format!(
+                "refusing raw byte-range expansion [{start}, {req_end}): range extends outside covered fact boundaries [{min_fs}, {max_fe})"
+            ));
+        }
+        let mut cursor = start;
+        for &(fs, fe) in &active_intervals {
+            if fe <= cursor {
+                continue;
+            }
+            if fs > cursor {
+                let gap_end = fs.min(req_end);
+                let gap = &bsrc_bytes[cursor..gap_end];
+                if !gap.iter().all(|&b| matches!(b, b'\n' | b'\r')) {
+                    return Err(format!(
+                        "refusing raw byte-range expansion [{start}, {req_end}): uncovered unindexed .bsrc bytes in [{cursor}, {gap_end})"
+                    ));
+                }
+            }
+            if fe >= req_end {
+                cursor = req_end;
+                break;
+            }
+            cursor = cursor.max(fe);
+        }
+        if cursor < req_end {
+            let tail_gap = &bsrc_bytes[cursor..req_end];
+            if !tail_gap.iter().all(|&b| matches!(b, b'\n' | b'\r')) {
+                return Err(format!(
+                    "refusing raw byte-range expansion [{start}, {req_end}): uncovered trailing .bsrc bytes in [{cursor}, {req_end})"
+                ));
+            }
+        }
+
+        // Effective trust tier is the MINIMUM across all covering facts.
+        let effective_tier = covering
+            .iter()
+            .map(|c| c.trust_tier)
+            .min()
+            .unwrap_or(TrustTier::L0Staging);
+        let primary_fid = explicit_fid.unwrap_or(covering[0].fact_id);
+        let primary_dense = if covering.len() == 1 {
+            covering[0].dense_id
         } else {
-            TrustTier::L2Verified
+            None
         };
-        return Ok(ResolvedExpandTarget {
-            fact_id: explicit_fid,
-            dense_id: None,
+
+        return Ok(ResolvedExpansionPlan {
+            primary_fact_id: primary_fid,
+            primary_dense_id: primary_dense,
+            summary_node_id: None,
             byte_start: start,
             byte_len,
-            trust_tier: tier,
+            effective_trust_tier: effective_tier,
+            member_spans: covering,
+            requested_intervals: vec![(start, req_end)],
         });
     }
 
-    let pack = pack_opt.ok_or_else(|| {
+    let pack_ctx = pack_ctx_opt.ok_or_else(|| {
         "missing target span: provide ('byte_offset' + 'byte_len') or bind/specify a '.bpack' with 'fact_id' / 'fact_dense_id' / 'summary_node_id'".to_string()
     })?;
+    let pack = &pack_ctx.pack;
 
-    let dense_id: u32 = if let Some(dv) = args.get("fact_dense_id") {
+    // Resolve selector: `fact_dense_id`, `fact_id`, or `summary_node_id` (including `dag:N`).
+    let mut dag_group_selector: Option<usize> = None;
+    let single_dense_id: Option<u32> = if let Some(dv) = args.get("fact_dense_id") {
         if matches!(dv, JsonVal::Null) {
             return Err("field 'fact_dense_id' cannot be null".to_string());
         }
-        let raw = dv
-            .as_u64()
-            .ok_or_else(|| "invalid 'fact_dense_id': expected unsigned integer".to_string())?;
-        let d = u32::try_from(raw)
-            .map_err(|_| format!("'fact_dense_id' {raw} exceeds u32 bounds"))?;
+        let d_usize =
+            parse_strict_usize_arg(args, "fact_dense_id", None, 0, u32::MAX as usize)?;
+        let d = d_usize as u32;
         if d >= pack.num_facts() {
             return Err(format!(
                 "fact_dense_id {d} out of bounds (pack has {} facts)",
                 pack.num_facts()
             ));
         }
-        d
+        Some(d)
     } else if let Some(fv) = args.get("fact_id") {
         if matches!(fv, JsonVal::Null) {
             return Err("field 'fact_id' cannot be null".to_string());
         }
-        let (dense_cand, fid_cand) = parse_selector_id(fv, "fact_id")?;
-        if let Some(fid) = fid_cand {
-            if let Some(found) = pack.find_dense_id(fid) {
-                found
-            } else if let Some(d) = dense_cand.filter(|&d| d < pack.num_facts()) {
-                d
-            } else {
-                return Err(format!("fact_id {fid} not found in target .bpack"));
+        match parse_expand_selector(fv, "fact_id")? {
+            ParsedExpandSelector::DagGroup(g) => {
+                dag_group_selector = Some(g);
+                None
             }
-        } else if let Some(d) = dense_cand.filter(|&d| d < pack.num_facts()) {
-            d
-        } else {
-            return Err("unable to resolve 'fact_id' in target .bpack".to_string());
+            ParsedExpandSelector::DenseOnly(d) => {
+                if d >= pack.num_facts() {
+                    return Err(format!(
+                        "fact_id dense selector {d} out of bounds (pack has {} facts)",
+                        pack.num_facts()
+                    ));
+                }
+                Some(d)
+            }
+            ParsedExpandSelector::FactOrDense { dense_hint, fact_id } => {
+                if let Some(found) = pack.find_dense_id(fact_id) {
+                    Some(found)
+                } else if let Some(d) = dense_hint.filter(|&d| d < pack.num_facts()) {
+                    Some(d)
+                } else {
+                    return Err(format!("fact_id {fact_id} not found in target .bpack"));
+                }
+            }
         }
     } else if let Some(sv) = args.get("summary_node_id").or_else(|| args.get("node_id")) {
         if matches!(sv, JsonVal::Null) {
             return Err("field 'summary_node_id' cannot be null".to_string());
         }
-        let (dense_cand, fid_cand) = parse_selector_id(sv, "summary_node_id")?;
-        if let Some(fid) = fid_cand {
-            if let Some(found) = pack.find_dense_id(fid) {
-                found
-            } else if let Some(d) = dense_cand.filter(|&d| d < pack.num_facts()) {
-                d
-            } else {
-                return Err(format!(
-                    "summary_node_id {fid} not found in target .bpack"
-                ));
-            }
-        } else if let Some(d) = dense_cand.filter(|&d| d < pack.num_facts()) {
-            d
+        let field_name = if args.get("summary_node_id").is_some() {
+            "summary_node_id"
         } else {
-            return Err("summary_node_id out of bounds for target .bpack".to_string());
+            "node_id"
+        };
+        match parse_expand_selector(sv, field_name)? {
+            ParsedExpandSelector::DagGroup(g) => {
+                dag_group_selector = Some(g);
+                None
+            }
+            ParsedExpandSelector::DenseOnly(d) => {
+                if d >= pack.num_facts() {
+                    return Err("summary_node_id out of bounds for target .bpack".to_string());
+                }
+                Some(d)
+            }
+            ParsedExpandSelector::FactOrDense { dense_hint, fact_id } => {
+                if let Some(found) = pack.find_dense_id(fact_id) {
+                    Some(found)
+                } else if let Some(d) = dense_hint.filter(|&d| d < pack.num_facts()) {
+                    Some(d)
+                } else {
+                    return Err(format!(
+                        "summary_node_id {fact_id} not found in target .bpack"
+                    ));
+                }
+            }
         }
     } else {
         return Err(
@@ -740,40 +1578,145 @@ fn resolve_expand_target(
         );
     };
 
-    let allow_revoked = parse_bool_arg(args, "allow_revoked", false)?;
-    let meta = pack.fact_meta_v2(dense_id);
-    let fact_id = meta.map_or(dense_id as u64, |m| m.fact_id_hash);
-    let is_superseded = meta.is_some_and(|m| m.is_superseded());
-    let is_tombstoned = tomb_opt.is_some_and(|t| t.is_dead(dense_id))
-        || (engine.find_base_dense_id(fact_id).is_some() && !engine.is_fact_alive(fact_id));
-    if (is_superseded || is_tombstoned) && !allow_revoked {
+    // BUG_0001: Reconstruct compacted DAG group table and resolve `dag:N` to ALL member facts.
+    if let Some(group_idx) = dag_group_selector {
+        let tau_soft =
+            parse_strict_usize_arg(args, "tau_soft", Some(DEFAULT_DAG_TAU_SOFT), 1, 1_048_576)?;
+        let tau_hard = parse_strict_usize_arg(
+            args,
+            "tau_hard",
+            Some(DEFAULT_DAG_TAU_HARD.max(tau_soft)),
+            1,
+            1_048_576,
+        )?
+        .max(tau_soft);
+
+        // Combine `.btomb` + any live engine tombstones when building the DAG table.
+        let mut combined_tomb = pack_ctx.tombstone.clone();
+        let mut any_tomb = pack_ctx.has_any_tombstone;
+        for d in 0..pack.num_facts() {
+            let fid = pack.fact_meta_v2(d).map_or(u64::from(d), |m| m.fact_id_hash);
+            if is_fact_dead_in_engine(engine, fid) {
+                combined_tomb.mark_dead(d);
+                any_tomb = true;
+            }
+        }
+        let dag_table = build_compacted_dag_table(
+            pack,
+            if any_tomb { Some(&combined_tomb) } else { None },
+            Some(bsrc_bytes),
+            tokenizer,
+            tau_soft,
+            tau_hard,
+        );
+        let group = dag_table.groups.get(group_idx).ok_or_else(|| {
+            format!(
+                "DAG summary group 'dag:{group_idx}' not found (compacted DAG has {} groups)",
+                dag_table.groups.len()
+            )
+        })?;
+        if group.leaf_indices.is_empty() {
+            return Err(format!("DAG summary group 'dag:{group_idx}' has zero member facts"));
+        }
+
+        let mut members = Vec::with_capacity(group.leaf_indices.len());
+        let mut req_intervals = Vec::with_capacity(group.leaf_indices.len());
+        let mut total_bytes = 0usize;
+        for (mi, &leaf_idx) in group.leaf_indices.iter().enumerate() {
+            let dense_id = dag_table.leaves[leaf_idx].dense_id;
+            let validated = validate_pack_fact_for_expansion(
+                engine,
+                pack_ctx,
+                dense_id,
+                as_of_day_opt,
+                allow_revoked,
+            )?;
+            let end = validated
+                .byte_start
+                .checked_add(validated.byte_len)
+                .ok_or_else(|| "span byte offset overflow".to_string())?;
+            if end > bsrc_bytes.len() {
+                return Err(format!(
+                    "fact_id {} span ({}..{}) exceeds .bsrc payload length {}",
+                    validated.fact_id,
+                    validated.byte_start,
+                    end,
+                    bsrc_bytes.len()
+                ));
+            }
+            total_bytes = total_bytes
+                .saturating_add(validated.byte_len)
+                .saturating_add(usize::from(mi > 0));
+            if total_bytes > max_bytes_cap {
+                return Err(format!(
+                    "DAG group 'dag:{group_idx}' expanded byte length {total_bytes} exceeds isolated limit of {max_bytes_cap} bytes"
+                ));
+            }
+            req_intervals.push((validated.byte_start, end));
+            members.push(validated);
+        }
+
+        let eff_tier = members
+            .iter()
+            .map(|m| m.trust_tier)
+            .min()
+            .unwrap_or(TrustTier::L0Staging);
+        let first_start = members[0].byte_start;
+        let first_fid = members[0].fact_id;
+        let first_dense = if members.len() == 1 {
+            members[0].dense_id
+        } else {
+            None
+        };
+
+        return Ok(ResolvedExpansionPlan {
+            primary_fact_id: first_fid,
+            primary_dense_id: first_dense,
+            summary_node_id: Some(format!("dag:{group_idx}")),
+            byte_start: first_start,
+            byte_len: total_bytes,
+            effective_trust_tier: eff_tier,
+            member_spans: members,
+            requested_intervals: req_intervals,
+        });
+    }
+
+    let dense_id = single_dense_id.ok_or_else(|| "missing target dense_id".to_string())?;
+    let validated = validate_pack_fact_for_expansion(
+        engine,
+        pack_ctx,
+        dense_id,
+        as_of_day_opt,
+        allow_revoked,
+    )?;
+    if validated.byte_len > max_bytes_cap {
         return Err(format!(
-            "refusing expansion of revoked/superseded fact_id {fact_id} (dense_id {dense_id})"
+            "fact_id {} .bsrc span length {} exceeds isolated expansion limit of {max_bytes_cap} bytes",
+            validated.fact_id, validated.byte_len
+        ));
+    }
+    let end = validated
+        .byte_start
+        .checked_add(validated.byte_len)
+        .ok_or_else(|| "span byte offset overflow".to_string())?;
+    if end > bsrc_bytes.len() {
+        return Err(format!(
+            "span ({}..{}) exceeds .bsrc payload length {}",
+            validated.byte_start,
+            end,
+            bsrc_bytes.len()
         ));
     }
 
-    let (start, end) = pack.fact_span(dense_id).ok_or_else(|| {
-        format!("fact_id {fact_id} (dense_id {dense_id}) has no reversible .bsrc byte span")
-    })?;
-    let byte_len = end.saturating_sub(start);
-    if byte_len == 0 {
-        return Err(format!(
-            "fact_id {fact_id} (dense_id {dense_id}) has an empty .bsrc byte span"
-        ));
-    }
-    if byte_len > max_bytes_cap {
-        return Err(format!(
-            "fact_id {fact_id} .bsrc span length {byte_len} exceeds isolated expansion limit of {max_bytes_cap} bytes"
-        ));
-    }
-
-    let trust_tier = infer_fact_trust_tier(engine, fact_id);
-    Ok(ResolvedExpandTarget {
-        fact_id,
-        dense_id: Some(dense_id),
-        byte_start: start,
-        byte_len,
-        trust_tier,
+    Ok(ResolvedExpansionPlan {
+        primary_fact_id: validated.fact_id,
+        primary_dense_id: validated.dense_id,
+        summary_node_id: None,
+        byte_start: validated.byte_start,
+        byte_len: validated.byte_len,
+        effective_trust_tier: validated.trust_tier,
+        requested_intervals: vec![(validated.byte_start, end)],
+        member_spans: vec![validated],
     })
 }
 
@@ -783,20 +1726,13 @@ fn handle_expand_in_root<T: Tokenizer>(
     allowed_root: &Path,
     args: &JsonVal,
 ) -> Result<JsonVal, String> {
-    let max_bytes_cap = match args.get("max_bytes") {
-        None | Some(JsonVal::Null) => MAX_EXPAND_SPAN_BYTES,
-        Some(v) => {
-            let n = v
-                .as_usize()
-                .ok_or_else(|| "invalid 'max_bytes': expected positive integer".to_string())?;
-            if n == 0 || n > MAX_EXPAND_SPAN_BYTES {
-                return Err(format!(
-                    "invalid 'max_bytes' {n}: must be in 1..={MAX_EXPAND_SPAN_BYTES}"
-                ));
-            }
-            n
-        }
-    };
+    let max_bytes_cap = parse_strict_usize_arg(
+        args,
+        "max_bytes",
+        Some(MAX_EXPAND_SPAN_BYTES),
+        1,
+        MAX_EXPAND_SPAN_BYTES,
+    )?;
 
     let pack_path_opt = resolve_optional_pack_path(engine, allowed_root, args)?;
     let bsrc_path = if let Some(bv) = args.get("bsrc_path") {
@@ -847,65 +1783,31 @@ fn handle_expand_in_root<T: Tokenizer>(
         Some(v) => parse_trust_tier_val(v, "min_trust_tier")?,
     };
 
-    let pack_opt = match &pack_path_opt {
-        Some(pp) if pp.is_file() => {
-            Some(open_bpack_auto(pp).map_err(|e| format!("failed to open confined .bpack: {e}"))?)
-        }
+    let as_of_day_opt = parse_as_of_day_arg(args)?;
+
+    let pack_ctx_opt = match &pack_path_opt {
+        Some(pp) if pp.is_file() => Some(open_confined_pack_context(engine, allowed_root, pp)?),
         _ => None,
     };
 
-    let tomb_opt = if let Some(pp) = &pack_path_opt {
-        let cand1 = PathBuf::from(format!("{}.btomb", pp.display()));
-        let cand2 = pp.with_extension("btomb");
-        let root_norm = normalize_for_compare(allowed_root)
-            .ok_or_else(|| "unable to canonicalize allowed root".to_string())?;
-        if cand1.is_file() {
-            reject_symlink_in_chain(&cand1, &root_norm, "tombstone")?;
-            Some(
-                Tombstone::load_from_path(&cand1)
-                    .map_err(|e| format!("failed to load tombstone: {e}"))?,
-            )
-        } else if cand2.is_file() {
-            reject_symlink_in_chain(&cand2, &root_norm, "tombstone")?;
-            Some(
-                Tombstone::load_from_path(&cand2)
-                    .map_err(|e| format!("failed to load tombstone: {e}"))?,
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let (bsrc_bytes, bsrc_compressed) = load_confined_bsrc_bytes(&bsrc_path)?;
 
-    let target = resolve_expand_target(
+    let plan = resolve_expansion_plan(
         engine,
-        pack_opt.as_ref(),
-        tomb_opt.as_ref(),
+        tokenizer,
+        pack_ctx_opt.as_ref(),
+        &bsrc_bytes,
         args,
         max_bytes_cap,
+        as_of_day_opt,
     )?;
 
-    if target.trust_tier < min_trust_tier {
+    if plan.effective_trust_tier < min_trust_tier {
         return Err(format!(
-            "Biba quarantine policy rejected expansion: fact_id {} has trust tier {} below required floor {}",
-            target.fact_id,
-            target.trust_tier.as_str(),
+            "Biba quarantine policy rejected expansion: target fact_id {} has effective trust tier {} below required floor {}",
+            plan.primary_fact_id,
+            plan.effective_trust_tier.as_str(),
             min_trust_tier.as_str()
-        ));
-    }
-
-    let (bsrc_bytes, bsrc_compressed) = load_confined_bsrc_bytes(&bsrc_path)?;
-    let span_end = target
-        .byte_start
-        .checked_add(target.byte_len)
-        .ok_or_else(|| "span byte offset overflow".to_string())?;
-    if span_end > bsrc_bytes.len() {
-        return Err(format!(
-            "span ({}..{}) exceeds .bsrc payload length {}",
-            target.byte_start,
-            span_end,
-            bsrc_bytes.len()
         ));
     }
 
@@ -927,8 +1829,23 @@ fn handle_expand_in_root<T: Tokenizer>(
         }
     }
 
-    let span_slice = &bsrc_bytes[target.byte_start..span_end];
-    let span_sha256 = hash256(span_slice);
+    let excerpt_text = if plan.requested_intervals.len() == 1 {
+        let (s, e) = plan.requested_intervals[0];
+        std::str::from_utf8(&bsrc_bytes[s..e])
+            .map_err(|_| "target .bsrc span is not valid UTF-8 boundary-aligned text".to_string())?
+            .to_string()
+    } else {
+        let mut pieces = Vec::with_capacity(plan.requested_intervals.len());
+        for &(s, e) in &plan.requested_intervals {
+            let piece = std::str::from_utf8(&bsrc_bytes[s..e]).map_err(|_| {
+                "target .bsrc member span is not valid UTF-8 boundary-aligned text".to_string()
+            })?;
+            pieces.push(piece);
+        }
+        pieces.join("\n")
+    };
+
+    let span_sha256 = hash256(excerpt_text.as_bytes());
     if let Some(exp_sha_val) = args.get("expected_span_sha256_hex") {
         if !matches!(exp_sha_val, JsonVal::Null) {
             let exp_str = exp_sha_val
@@ -946,27 +1863,30 @@ fn handle_expand_in_root<T: Tokenizer>(
         }
     }
 
-    let excerpt_text = std::str::from_utf8(span_slice)
-        .map_err(|_| "target .bsrc span is not valid UTF-8 boundary-aligned text".to_string())?
-        .to_string();
-
     let include_bproof = parse_bool_arg(args, "include_bproof", false)?;
-    let has_cert_hex = args
-        .get("certificate_hex")
-        .is_some_and(|v| !matches!(v, JsonVal::Null));
+    let cert_hex_arg = match (args.get("certificate_hex"), args.get("bproof_hex")) {
+        (Some(JsonVal::Null), _) => {
+            return Err("field 'certificate_hex' cannot be null".to_string());
+        }
+        (_, Some(JsonVal::Null)) => {
+            return Err("field 'bproof_hex' cannot be null".to_string());
+        }
+        (Some(v), _) => Some(("certificate_hex", v)),
+        (None, Some(v)) => Some(("bproof_hex", v)),
+        (None, None) => None,
+    };
+    let is_external_proof = explicit_bproof_path.is_some() || cert_hex_arg.is_some();
 
-    let bproof_json = if explicit_bproof_path.is_some() || has_cert_hex || include_bproof {
-        let cert = if let Some(cert_hex_val) = args.get("certificate_hex") {
-            if matches!(cert_hex_val, JsonVal::Null) {
-                return Err("field 'certificate_hex' cannot be null".to_string());
-            }
+    let bproof_json = if is_external_proof || include_bproof {
+        let required_min_tier_u8 = trust_tier_to_bproof_u8(min_trust_tier);
+        let cert = if let Some((field_name, cert_hex_val)) = cert_hex_arg {
             let s = cert_hex_val
                 .as_str()
-                .ok_or_else(|| "field 'certificate_hex' must be a string".to_string())?;
+                .ok_or_else(|| format!("field '{field_name}' must be a string"))?;
             if s.len() > MAX_BPROOF_WIRE_BYTES * 2 {
-                return Err("field 'certificate_hex' exceeds maximum size".to_string());
+                return Err(format!("field '{field_name}' exceeds maximum size"));
             }
-            let raw = hex_decode(s).map_err(|e| format!("invalid 'certificate_hex': {e}"))?;
+            let raw = hex_decode(s).map_err(|e| format!("invalid '{field_name}': {e}"))?;
             BproofCertificate::from_bytes(&raw)
                 .map_err(|e| format!("invalid BproofCertificate: {e}"))?
         } else if let Some(bp) = &explicit_bproof_path {
@@ -975,18 +1895,59 @@ fn handle_expand_in_root<T: Tokenizer>(
             BproofCertificate::from_bytes(&raw)
                 .map_err(|e| format!("invalid .bproof certificate: {e}"))?
         } else {
-            if target.byte_len > usize::from(u16::MAX) {
-                return Err(format!(
-                    "span byte_len {} exceeds BproofCertificate u16::MAX (65535) descriptor limit",
-                    target.byte_len
-                ));
-            }
             let tree = BsrcMerkleTree::build(&bsrc_bytes);
-            let day64 =
-                parse_optional_day_arg(args, "as_of_day")?.unwrap_or_else(current_utc_day_safe);
+            let day64 = as_of_day_opt.unwrap_or_else(current_utc_day_safe);
             let as_of_day = i32::try_from(day64)
                 .map_err(|_| format!("'as_of_day' {day64} exceeds i32 bounds"))?;
-            let span_tier_u8 = trust_tier_to_bproof_u8(target.trust_tier);
+
+            let mut span_inputs = Vec::new();
+            if plan.requested_intervals.len() == 1 && plan.member_spans.len() == 1 {
+                let (s, e) = plan.requested_intervals[0];
+                let blen = e - s;
+                if blen > usize::from(u16::MAX) {
+                    return Err(format!(
+                        "span byte_len {blen} exceeds BproofCertificate u16::MAX (65535) descriptor limit"
+                    ));
+                }
+                span_inputs.push(BproofSpanInput {
+                    fact_id: plan.primary_fact_id,
+                    byte_start: s,
+                    byte_len: blen,
+                    trust_tier: trust_tier_to_bproof_u8(plan.effective_trust_tier),
+                });
+            } else if plan.requested_intervals.len() == 1 {
+                // Multi-fact raw byte range: issue exact span over `[s, e)` at the minimum covering tier.
+                let (s, e) = plan.requested_intervals[0];
+                let blen = e - s;
+                if blen > usize::from(u16::MAX) {
+                    return Err(format!(
+                        "span byte_len {blen} exceeds BproofCertificate u16::MAX (65535) descriptor limit"
+                    ));
+                }
+                span_inputs.push(BproofSpanInput {
+                    fact_id: plan.primary_fact_id,
+                    byte_start: s,
+                    byte_len: blen,
+                    trust_tier: trust_tier_to_bproof_u8(plan.effective_trust_tier),
+                });
+            } else {
+                for m in &plan.member_spans {
+                    if m.byte_len > usize::from(u16::MAX) {
+                        return Err(format!(
+                            "member span byte_len {} exceeds BproofCertificate u16::MAX (65535) descriptor limit",
+                            m.byte_len
+                        ));
+                    }
+                    span_inputs.push(BproofSpanInput {
+                        fact_id: m.fact_id,
+                        byte_start: m.byte_start,
+                        byte_len: m.byte_len,
+                        trust_tier: trust_tier_to_bproof_u8(m.trust_tier),
+                    });
+                }
+            }
+
+            // BUG_0004: Pass `trust_tier_to_bproof_u8(min_trust_tier)` rather than clamping to L1!
             BproofCertificate::issue(
                 &tree,
                 BproofIssueParams {
@@ -994,63 +1955,45 @@ fn handle_expand_in_root<T: Tokenizer>(
                     as_of_day,
                     modality: 0,
                     conformal_alpha_q8: 13,
-                    min_trust_tier: span_tier_u8.min(TRUST_TIER_L1_CORROBORATED),
+                    min_trust_tier: required_min_tier_u8,
                     unsat_checked: true,
                 },
-                &[BproofSpanInput {
-                    fact_id: target.fact_id,
-                    byte_start: target.byte_start,
-                    byte_len: target.byte_len,
-                    trust_tier: span_tier_u8,
-                }],
+                &span_inputs,
             )
             .map_err(|e| format!("failed to issue .bproof certificate: {e}"))?
         };
 
         let mut revoked_ids = Vec::new();
-        if let Some(pack) = &pack_opt {
+        if let Some(pack_ctx) = &pack_ctx_opt {
+            let pack = &pack_ctx.pack;
             for sp in &cert.spans {
-                if let Some(d) = pack.find_dense_id(sp.fact_id) {
-                    let dead = pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded())
-                        || tomb_opt.as_ref().is_some_and(|t| t.is_dead(d));
-                    if dead {
+                if sp.fact_id != 0 {
+                    if let Some(d) = pack.find_dense_id(sp.fact_id) {
+                        let dead = pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded())
+                            || (pack_ctx.has_any_tombstone && pack_ctx.tombstone.is_dead(d))
+                            || is_fact_dead_in_engine(engine, sp.fact_id);
+                        if dead {
+                            revoked_ids.push(sp.fact_id);
+                        }
+                    } else if is_fact_dead_in_engine(engine, sp.fact_id) {
                         revoked_ids.push(sp.fact_id);
                     }
                 }
             }
         }
-        let expected_spans: Vec<(FactId, u32, u16)> =
-            if (explicit_bproof_path.is_some() || has_cert_hex)
-                && target.byte_len <= usize::from(u16::MAX)
-                && u32::try_from(target.byte_start).is_ok()
-                && (target.fact_id != 0 || cert.spans.len() == 1)
-            {
-                let expected_fid = if target.fact_id != 0 {
-                    target.fact_id
-                } else {
-                    cert.spans[0].fact_id
-                };
-                vec![(
-                    expected_fid,
-                    target.byte_start as u32,
-                    target.byte_len as u16,
-                )]
-            } else {
-                Vec::new()
-            };
 
         let verify_ctx = BproofVerifyContext {
             expected_merkle_root: None,
             expected_commitment_digest: None,
             expected_manifest_gen: None,
             required_as_of_day: None,
-            required_min_trust_tier: trust_tier_to_bproof_u8(min_trust_tier),
+            required_min_trust_tier: required_min_tier_u8,
             require_unsat_checked: false,
             max_conformal_alpha_q8: None,
             engine: None,
             revoked_fact_ids: &revoked_ids,
             live_trust_tiers: &[],
-            expected_fact_spans: &expected_spans,
+            expected_fact_spans: &[],
             enforce_bitemporal_window: false,
             full_source_audit: true,
         };
@@ -1064,6 +2007,22 @@ fn handle_expand_in_root<T: Tokenizer>(
                 "refusing .bsrc expansion: offline .bproof verification failed ({code})"
             ));
         }
+
+        // SEC_0003: Always verify that the certificate's certified spans actually cover EVERY
+        // requested `[start, end)` byte interval (whether single-fact, `dag:N`, or raw byte-range
+        // without `fact_id`, across 1-span and multi-span certificates alike!).
+        let expected_fid_check = if has_explicit_fact_id_selector(args) {
+            Some(plan.primary_fact_id)
+        } else {
+            None
+        };
+        verify_bproof_covers_intervals(
+            &cert,
+            &plan.requested_intervals,
+            expected_fid_check,
+            required_min_tier_u8,
+        )
+        .map_err(|e| format!("refusing .bsrc expansion: offline .bproof verification failed ({e})"))?;
 
         let cert_raw = cert.to_bytes();
         obj(vec![
@@ -1085,17 +2044,29 @@ fn handle_expand_in_root<T: Tokenizer>(
     };
 
     let token_count = tokenizer.encode_text(&excerpt_text).len();
+    let member_fact_ids: Vec<JsonVal> = plan
+        .member_spans
+        .iter()
+        .map(|m| JsonVal::Str(m.fact_id.to_string()))
+        .collect();
 
-    Ok(obj(vec![
+    let mut fields = vec![
         ("isolated_subtask", JsonVal::Bool(true)),
-        ("fact_id", JsonVal::Str(target.fact_id.to_string())),
+        ("fact_id", JsonVal::Str(plan.primary_fact_id.to_string())),
+        ("fact_ids", JsonVal::Arr(member_fact_ids)),
+        ("member_count", JsonVal::UInt(plan.member_spans.len() as u64)),
         (
             "fact_dense_id",
-            match target.dense_id {
-                Some(d) => JsonVal::UInt(d as u64),
+            match plan.primary_dense_id {
+                Some(d) => JsonVal::UInt(u64::from(d)),
                 None => JsonVal::Null,
             },
         ),
+    ];
+    if let Some(sn) = plan.summary_node_id {
+        fields.push(("summary_node_id", JsonVal::Str(sn)));
+    }
+    fields.extend([
         (
             "bsrc_file",
             JsonVal::Str(
@@ -1107,12 +2078,12 @@ fn handle_expand_in_root<T: Tokenizer>(
             ),
         ),
         ("bsrc_compressed", JsonVal::Bool(bsrc_compressed)),
-        ("byte_offset", JsonVal::UInt(target.byte_start as u64)),
-        ("byte_len", JsonVal::UInt(target.byte_len as u64)),
+        ("byte_offset", JsonVal::UInt(plan.byte_start as u64)),
+        ("byte_len", JsonVal::UInt(plan.byte_len as u64)),
         ("token_count", JsonVal::UInt(token_count as u64)),
         (
             "trust_tier",
-            JsonVal::Str(target.trust_tier.as_str().to_string()),
+            JsonVal::Str(plan.effective_trust_tier.as_str().to_string()),
         ),
         ("span_sha256_hex", JsonVal::Str(hex_encode_32(&span_sha256))),
         (
@@ -1121,7 +2092,35 @@ fn handle_expand_in_root<T: Tokenizer>(
         ),
         ("text", JsonVal::Str(excerpt_text)),
         ("bproof", bproof_json),
-    ]))
+    ]);
+
+    Ok(obj(fields))
+}
+
+fn has_explicit_fact_id_selector(args: &JsonVal) -> bool {
+    let has_byte_range = args
+        .get("byte_offset")
+        .or_else(|| args.get("byte_start"))
+        .is_some_and(|v| !matches!(v, JsonVal::Null));
+    if has_byte_range {
+        return args
+            .get("fact_id")
+            .is_some_and(|v| !matches!(v, JsonVal::Null));
+    }
+    if args
+        .get("fact_id")
+        .or_else(|| args.get("fact_dense_id"))
+        .is_some_and(|v| !matches!(v, JsonVal::Null))
+    {
+        return true;
+    }
+    if let Some(sv) = args.get("summary_node_id").or_else(|| args.get("node_id")) {
+        if let Some(s) = sv.as_str() {
+            return !s.trim().starts_with("dag:");
+        }
+        return !matches!(sv, JsonVal::Null);
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,38 +2139,121 @@ struct RawEpochItem {
     valid_to_day: Option<i64>,
     is_superseded_or_dead: bool,
     promote_requested: bool,
+    has_query_match: bool,
+    is_live_delta: bool,
+    explicit_supersedes_fact_id: Option<FactId>,
+    explicit_version_serial: Option<u64>,
     relevance: f64,
 }
 
-fn split_statement_subject_value(statement: &str, fallback_idx: usize) -> (String, String, String) {
-    let trimmed = statement.trim().trim_end_matches('.');
+fn is_numeric_or_date_token(tok: &str) -> bool {
+    let trimmed = tok.trim_matches(|c: char| !c.is_alphanumeric());
+    !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit())
+}
+
+fn canonical_epoch_slot_and_value(
+    statement: &str,
+    fallback_idx: usize,
+) -> (String, String, String) {
+    let trimmed = statement.trim().trim_end_matches(['.', '!', '?']);
+    // 1. Key-value / copula assignment forms (`"port is 8080"`, `"max_conn = 100"`, `"port: 8443"`):
+    //    preserve a stable normalized `(subject, attribute_key)` across value updates even when
+    //    `subject` starts lowercase!
     for sep in [" is ", " = ", ": ", " -> ", " has ", " uses "] {
         if let Some((lhs, rhs)) = trimmed.split_once(sep) {
-            let subj = lhs.trim();
+            let subj_norm: String = lhs
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
             let val = rhs.trim();
-            if !subj.is_empty() && !val.is_empty() {
+            if !subj_norm.is_empty() && !val.is_empty() && !is_numeric_or_date_token(&subj_norm) {
                 return (
-                    subj.chars().take(32).collect(),
+                    subj_norm.chars().take(40).collect(),
                     "state".to_string(),
-                    val.chars().take(32).collect(),
+                    val.chars().take(48).collect(),
                 );
             }
         }
     }
+
+    // 2. Entity + predicate signature via `BibaConflictTracker::slot_key_for_statement` (matches
+    //    `OverlayEngine::kv_delta_session_turn_with_ledger_options`), guarding against numeric-only
+    //    first entities so `"timeout runs at 50 ms"` vs `"timeout runs at 90 ms"` share one slot.
+    if let Some((subj, pred)) = BibaConflictTracker::slot_key_for_statement(trimmed) {
+        if !subj.is_empty() && !pred.is_empty() && !is_numeric_or_date_token(&subj) {
+            let val: String = trimmed.chars().take(48).collect();
+            return (
+                subj.chars().take(40).collect(),
+                pred.chars().take(48).collect(),
+                val,
+            );
+        }
+    }
+
+    // 3. Fallback: first non-numeric token as subject + remaining non-numeric frame words as attribute.
     let words: Vec<&str> = trimmed.split_whitespace().collect();
     if words.len() >= 2 {
+        let subj = words[0].to_lowercase();
+        let frame_words: Vec<String> = words[1..]
+            .iter()
+            .filter(|w| !is_numeric_or_date_token(w))
+            .map(|w| {
+                w.trim_matches(|c: char| c.is_ascii_punctuation())
+                    .to_lowercase()
+            })
+            .filter(|w| !w.is_empty())
+            .collect();
+        let attr = if frame_words.is_empty() {
+            "fact".to_string()
+        } else {
+            frame_words.join(" ").chars().take(48).collect()
+        };
         (
-            words[0].chars().take(24).collect(),
-            "fact".to_string(),
-            words[words.len() - 1].chars().take(24).collect(),
+            subj.chars().take(32).collect(),
+            attr,
+            words[words.len() - 1].chars().take(32).collect(),
         )
     } else {
         (
             format!("item_{fallback_idx}"),
             "fact".to_string(),
-            trimmed.chars().take(24).collect(),
+            trimmed.chars().take(32).collect(),
         )
     }
+}
+
+fn collect_engine_l0_delta_ids<T: Tokenizer>(
+    engine: &OverlayEngine,
+    tokenizer: &T,
+) -> HashSet<FactId> {
+    let mut out = HashSet::new();
+    for sh in engine.shards() {
+        if sh.trust_tier <= TrustTier::L0Staging {
+            for d in 0..sh.bpack.num_facts() {
+                if let Some(m) = sh.bpack.fact_meta_v2(d) {
+                    out.insert(m.fact_id_hash);
+                }
+            }
+        }
+    }
+    let search_cap = engine.delta_store().len().saturating_add(32).max(64);
+    let low_mask = TrustTier::ColdArchive.bit_mask() | TRUST_MASK_L0_STAGING;
+    for fact in engine.delta_store().all_facts() {
+        if fact.superseded_by.is_none() {
+            let txt = tokenizer.decode(&fact.block.tokens);
+            if txt.trim().is_empty() {
+                out.insert(fact.id);
+                continue;
+            }
+            let (low_hits, _) =
+                engine.search_with_trust_mask(tokenizer, &txt, &[], None, low_mask, search_cap);
+            if low_hits.iter().any(|h| h.fact_id == fact.id) {
+                out.insert(fact.id);
+            }
+        }
+    }
+    out
 }
 
 fn detect_engine_fact_trust_tier<T: Tokenizer>(
@@ -1190,24 +2272,29 @@ fn detect_engine_fact_trust_tier<T: Tokenizer>(
         }
     }
     if !fact_text.trim().is_empty() {
-        let (l0_hits, _) =
-            engine.search_with_trust_mask(tokenizer, fact_text, &[], None, TRUST_MASK_L0_STAGING, 64);
-        if l0_hits.iter().any(|h| h.fact_id == fact_id) {
-            return TrustTier::L0Staging;
-        }
-        let (ver_hits, _) = engine.search_with_trust_mask(
-            tokenizer,
-            fact_text,
-            &[],
-            None,
-            TRUST_MASK_VERIFIED_DEFAULT,
-            64,
-        );
-        if ver_hits.iter().any(|h| h.fact_id == fact_id) {
-            return TrustTier::L2Verified;
+        let search_cap = engine.delta_store().len().saturating_add(32).max(64);
+        for tier in [
+            TrustTier::ColdArchive,
+            TrustTier::L0Staging,
+            TrustTier::L1Corroborated,
+            TrustTier::L2Verified,
+            TrustTier::L3Axiom,
+        ] {
+            let (hits, _) = engine.search_with_trust_mask(
+                tokenizer,
+                fact_text,
+                &[],
+                None,
+                tier.bit_mask(),
+                search_cap,
+            );
+            if hits.iter().any(|h| h.fact_id == fact_id) {
+                return tier;
+            }
         }
     }
-    TrustTier::L2Verified
+    // Fail closed to `L0Staging` rather than blindly assuming `L2Verified` if unverified!
+    TrustTier::L0Staging
 }
 
 fn handle_epoch_compact<T: Tokenizer>(
@@ -1255,7 +2342,7 @@ fn handle_epoch_compact<T: Tokenizer>(
         None
     };
 
-    let explicit_pack_opt = if let Some(pv) = args.get("pack_path") {
+    let explicit_pack_ctx_opt = if let Some(pv) = args.get("pack_path") {
         if !matches!(pv, JsonVal::Null) {
             let root = allowed_root.ok_or_else(|| {
                 "server is not bound to a workspace root; refusing 'pack_path' filesystem access"
@@ -1265,7 +2352,7 @@ fn handle_epoch_compact<T: Tokenizer>(
                 .as_str()
                 .ok_or_else(|| "field 'pack_path' must be a string".to_string())?;
             let p = resolve_confined_infinite_path(root, raw, "pack_path", "bpack")?;
-            Some(open_bpack_auto(&p).map_err(|e| format!("failed to open confined .bpack: {e}"))?)
+            Some(open_confined_pack_context(engine, root, &p)?)
         } else {
             None
         }
@@ -1292,23 +2379,13 @@ fn handle_epoch_compact<T: Tokenizer>(
         ));
     }
 
-    let turn1_budget = args
-        .get("turn1_prefix_budget")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(250)
-        .clamp(16, 32_768);
-    let epoch_warm_budget = args
-        .get("epoch_warm_budget")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(128)
-        .clamp(8, 32_768);
-    let delta_budget = args
-        .get("delta_budget")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(64)
-        .clamp(8, 16_384);
-    let as_of_day =
-        parse_optional_day_arg(args, "as_of_day")?.unwrap_or_else(current_utc_day_safe);
+    // BUG_0006: Never silently raise small caller budgets (`0..15`) up to `16` or `8`!
+    let turn1_budget =
+        parse_strict_usize_arg(args, "turn1_prefix_budget", Some(250), 0, 32_768)?;
+    let epoch_warm_budget =
+        parse_strict_usize_arg(args, "epoch_warm_budget", Some(128), 0, 32_768)?;
+    let delta_budget = parse_strict_usize_arg(args, "delta_budget", Some(64), 0, 16_384)?;
+    let as_of_day = parse_as_of_day_arg(args)?.unwrap_or_else(current_utc_day_safe);
     let focus_query = args
         .get("query")
         .and_then(JsonVal::as_str)
@@ -1327,42 +2404,41 @@ fn handle_epoch_compact<T: Tokenizer>(
                 ));
             }
             for item in arr {
-                let (_, fid_opt) = parse_selector_id(item, "promote_fact_ids")?;
-                let fid = fid_opt.ok_or_else(|| {
-                    "invalid 'promote_fact_ids' entry: expected 64-bit FactId".to_string()
-                })?;
+                let fid = parse_fact_id_only(item, "promote_fact_ids")?;
                 requested_promotions.insert(fid);
             }
         }
     }
 
-    let mut l0_ids_cache = HashSet::new();
-    for sh in engine.shards() {
-        if sh.trust_tier <= TrustTier::L0Staging {
-            for d in 0..sh.bpack.num_facts() {
-                if let Some(m) = sh.bpack.fact_meta_v2(d) {
-                    l0_ids_cache.insert(m.fact_id_hash);
-                }
-            }
+    // Load `KvMonotonicSessionLedger` BEFORE building candidates so pinned slot revisions &
+    // monotonic version serials (`BUG_0002`) are preserved across turns!
+    let cache_key = session_ledger_cache_key(engine, &session_id);
+    let mut working_ledger = if let Some(lp) = &ledger_path_opt {
+        if lp.is_file() {
+            let raw = std::fs::read(lp)
+                .map_err(|e| format!("failed to read confined .bkvl ledger: {e}"))?;
+            KvMonotonicSessionLedger::decode(&raw)
+                .map_err(|e| format!("invalid .bkvl ledger: {e}"))?
+        } else {
+            KvMonotonicSessionLedger::new()
         }
-    }
+    } else {
+        let guard = in_memory_session_ledgers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&cache_key).cloned().unwrap_or_default()
+    };
+
+    let l0_ids_cache = collect_engine_l0_delta_ids(engine, tokenizer);
     let mut sorted_delta: Vec<_> = engine.delta_store().all_facts().collect();
     sorted_delta.sort_by_key(|f| f.id);
-    for fact in &sorted_delta {
-        if fact.superseded_by.is_none() {
-            let txt = tokenizer.decode(&fact.block.tokens);
-            let (l0_hits, _) =
-                engine.search_with_trust_mask(tokenizer, &txt, &[], None, TRUST_MASK_L0_STAGING, 64);
-            if l0_hits.iter().any(|h| h.fact_id == fact.id) {
-                l0_ids_cache.insert(fact.id);
-            }
-        }
-    }
 
     let mut raw_items: Vec<RawEpochItem> = Vec::new();
+    let mut used_explicit_candidates = false;
 
     if let Some(cands_val) = args.get("candidates") {
         if !matches!(cands_val, JsonVal::Null) {
+            used_explicit_candidates = true;
             let arr = cands_val
                 .as_arr()
                 .ok_or_else(|| "field 'candidates' must be an array".to_string())?;
@@ -1381,9 +2457,7 @@ fn handle_epoch_compact<T: Tokenizer>(
                     .to_string();
                 let fid = match c.get("fact_id") {
                     Some(v) if !matches!(v, JsonVal::Null) => {
-                        parse_selector_id(v, "candidates.fact_id")?
-                            .1
-                            .unwrap_or((idx + 1) as u64)
+                        parse_fact_id_only(v, "candidates.fact_id")?
                     }
                     _ => (idx + 1) as u64,
                 };
@@ -1401,16 +2475,18 @@ fn handle_epoch_compact<T: Tokenizer>(
                         tier.as_str()
                     ));
                 }
-                let (def_s, def_a, def_v) = split_statement_subject_value(&text, idx);
+                let (def_s, def_a, def_v) = canonical_epoch_slot_and_value(&text, idx);
                 let subject = c
                     .get("subject")
                     .and_then(JsonVal::as_str)
-                    .map(str::to_string)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(def_s);
                 let attribute_key = c
                     .get("attribute_key")
                     .and_then(JsonVal::as_str)
-                    .map(str::to_string)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(def_a);
                 let value = c
                     .get("value")
@@ -1420,6 +2496,20 @@ fn handle_epoch_compact<T: Tokenizer>(
                 let valid_from_day = parse_optional_day_arg(c, "valid_from_day")?;
                 let valid_to_day = parse_optional_day_arg(c, "valid_to_day")?;
                 let is_dead = parse_bool_arg(c, "superseded", false)?;
+                let explicit_sup = match c.get("supersedes_fact_id") {
+                    Some(v) if !matches!(v, JsonVal::Null) => {
+                        Some(parse_fact_id_only(v, "candidates.supersedes_fact_id")?)
+                    }
+                    _ => None,
+                };
+                let explicit_ver = match c.get("version_serial") {
+                    Some(v) if !matches!(v, JsonVal::Null) => Some(
+                        v.as_u64()
+                            .ok_or_else(|| "invalid 'candidates.version_serial'".to_string())?
+                            .max(1),
+                    ),
+                    _ => None,
+                };
                 let rel = c
                     .get("relevance")
                     .and_then(JsonVal::as_f64)
@@ -1436,29 +2526,104 @@ fn handle_epoch_compact<T: Tokenizer>(
                     valid_to_day,
                     is_superseded_or_dead: is_dead,
                     promote_requested: promote_req,
+                    has_query_match: true,
+                    is_live_delta: false,
+                    explicit_supersedes_fact_id: explicit_sup,
+                    explicit_version_serial: explicit_ver,
                     relevance: rel,
                 });
             }
         }
     }
 
-    if raw_items.is_empty() {
-        if let Some(pack) = &explicit_pack_opt {
-            for d in 0..pack.num_facts().min(MAX_EPOCH_CANDIDATES as u32) {
+    if !used_explicit_candidates {
+        if let Some(pack_ctx) = &explicit_pack_ctx_opt {
+            // SEC_0002 + BUG_0005: Resolve actual shard/manifest trust tier (defaulting external
+            // unauthenticated packs to `L0Staging`) and score query-matching facts across the
+            // ENTIRE pack before capping to `MAX_EPOCH_CANDIDATES`!
+            let pack = &pack_ctx.pack;
+            let tomb_ref = if pack_ctx.has_any_tombstone {
+                Some(&pack_ctx.tombstone)
+            } else {
+                None
+            };
+            let mut rank_scores: HashMap<FactId, f64> = HashMap::new();
+            if !focus_query.trim().is_empty() {
+                let q_toks = tokenizer.encode_text(&focus_query);
+                if !q_toks.is_empty() {
+                    let (hits, _) = pack.search_block_max_wand(
+                        &q_toks,
+                        None,
+                        tomb_ref,
+                        MAX_EPOCH_CANDIDATES,
+                    );
+                    for h in hits {
+                        rank_scores.insert(h.fact_id, h.score.max(0.1) + 1.0);
+                    }
+                }
+            }
+
+            // Always gather all requested promotions + query matches first, then fill up to cap,
+            // while scanning all facts when small or keeping priority facts on large packs.
+            let nfacts = pack.num_facts();
+            let mut selected_dense: Vec<u32> = Vec::new();
+            let mut seen_dense: HashSet<u32> = HashSet::new();
+
+            for &prom_fid in &requested_promotions {
+                if let Some(d) = pack.find_dense_id(prom_fid) {
+                    if seen_dense.insert(d) {
+                        selected_dense.push(d);
+                    }
+                }
+            }
+            if !rank_scores.is_empty() {
+                let mut scored_dense: Vec<(u32, f64)> = rank_scores
+                    .iter()
+                    .filter_map(|(&fid, &sc)| pack.find_dense_id(fid).map(|d| (d, sc)))
+                    .collect();
+                scored_dense.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                for (d, _) in scored_dense {
+                    if selected_dense.len() >= MAX_EPOCH_CANDIDATES {
+                        break;
+                    }
+                    if seen_dense.insert(d) {
+                        selected_dense.push(d);
+                    }
+                }
+            }
+            for d in 0..nfacts {
+                if selected_dense.len() >= MAX_EPOCH_CANDIDATES {
+                    break;
+                }
+                if seen_dense.insert(d) {
+                    selected_dense.push(d);
+                }
+            }
+
+            for d in selected_dense {
                 let toks = pack.fact_tokens(d);
                 let text = tokenizer.decode(&toks);
                 let meta2 = pack.fact_meta_v2(d);
                 let meta1 = pack.fact_meta(d);
-                let fid = meta2.map_or(d as u64, |m| m.fact_id_hash);
-                let is_dead = meta2.is_some_and(|m| m.is_superseded());
+                let fid = meta2.map_or(u64::from(d), |m| m.fact_id_hash);
+                let is_dead = meta2.is_some_and(|m| m.is_superseded())
+                    || (pack_ctx.has_any_tombstone && pack_ctx.tombstone.is_dead(d))
+                    || is_fact_dead_in_engine(engine, fid);
                 let vf = meta1.and_then(|m| m.valid_from_day());
                 let vt = meta1.and_then(|m| m.valid_to_day());
-                let (s, a, v) = split_statement_subject_value(&text, d as usize);
+                let tier = resolve_pack_fact_trust_tier(engine, pack_ctx, d, fid);
+                let (s, a, v) = canonical_epoch_slot_and_value(&text, d as usize);
+                let q_match = rank_scores.contains_key(&fid);
+                let rel = rank_scores.get(&fid).copied().unwrap_or(1.0);
                 raw_items.push(RawEpochItem {
                     fact_id: fid,
                     dense_id: d,
                     text,
-                    trust_tier: TrustTier::L2Verified,
+                    trust_tier: tier,
                     subject: s,
                     attribute_key: a,
                     value: v,
@@ -1466,56 +2631,35 @@ fn handle_epoch_compact<T: Tokenizer>(
                     valid_to_day: vt,
                     is_superseded_or_dead: is_dead,
                     promote_requested: requested_promotions.contains(&fid),
-                    relevance: 1.0,
+                    has_query_match: q_match,
+                    is_live_delta: false,
+                    explicit_supersedes_fact_id: None,
+                    explicit_version_serial: None,
+                    relevance: rel,
                 });
             }
         } else {
-            let mut rank_scores: BTreeMap<FactId, f64> = BTreeMap::new();
+            // BUG_0005: Score query-matching facts across ALL shards + live delta FIRST, and
+            // collect live delta facts + query-matching facts + requested promotions BEFORE
+            // backfilling remaining base-pack facts up to `MAX_EPOCH_CANDIDATES`!
+            let mut rank_scores: HashMap<FactId, f64> = HashMap::new();
             if !focus_query.trim().is_empty() {
-                let (hits, _) = engine.search(tokenizer, &focus_query, &[], None, 64);
+                let (hits, _) = engine.search_with_trust_mask(
+                    tokenizer,
+                    &focus_query,
+                    &[],
+                    None,
+                    TRUST_MASK_ALL,
+                    MAX_EPOCH_CANDIDATES,
+                );
                 for h in hits {
                     rank_scores.insert(h.fact_id, h.score.max(0.1) + 1.0);
                 }
             }
+
             let mut seq_dense = 0u32;
-            for sh in engine.shards() {
-                let tier = sh.trust_tier;
-                for d in 0..sh.bpack.num_facts() {
-                    if raw_items.len() >= MAX_EPOCH_CANDIDATES {
-                        break;
-                    }
-                    let toks = sh.bpack.fact_tokens(d);
-                    let text = tokenizer.decode(&toks);
-                    let meta2 = sh.bpack.fact_meta_v2(d);
-                    let meta1 = sh.bpack.fact_meta(d);
-                    let fid = meta2.map_or(d as u64, |m| m.fact_id_hash);
-                    let is_dead =
-                        sh.tombstone.is_dead(d) || meta2.is_some_and(|m| m.is_superseded());
-                    let vf = meta1.and_then(|m| m.valid_from_day());
-                    let vt = meta1.and_then(|m| m.valid_to_day());
-                    let (s, a, v) = split_statement_subject_value(&text, seq_dense as usize);
-                    let rel = rank_scores.get(&fid).copied().unwrap_or(1.0);
-                    raw_items.push(RawEpochItem {
-                        fact_id: fid,
-                        dense_id: seq_dense,
-                        text,
-                        trust_tier: tier,
-                        subject: s,
-                        attribute_key: a,
-                        value: v,
-                        valid_from_day: vf,
-                        valid_to_day: vt,
-                        is_superseded_or_dead: is_dead,
-                        promote_requested: requested_promotions.contains(&fid),
-                        relevance: rel,
-                    });
-                    seq_dense += 1;
-                }
-            }
+            let mut delta_items: Vec<RawEpochItem> = Vec::with_capacity(sorted_delta.len());
             for fact in &sorted_delta {
-                if raw_items.len() >= MAX_EPOCH_CANDIDATES {
-                    break;
-                }
                 let text = tokenizer.decode(&fact.block.tokens);
                 let tier = detect_engine_fact_trust_tier(
                     engine,
@@ -1525,9 +2669,10 @@ fn handle_epoch_compact<T: Tokenizer>(
                     &l0_ids_cache,
                 );
                 let is_dead = fact.superseded_by.is_some();
-                let (s, a, v) = split_statement_subject_value(&text, seq_dense as usize);
-                let rel = rank_scores.get(&fact.id).copied().unwrap_or(1.0);
-                raw_items.push(RawEpochItem {
+                let (s, a, v) = canonical_epoch_slot_and_value(&text, seq_dense as usize);
+                let q_match = rank_scores.contains_key(&fact.id);
+                let rel = rank_scores.get(&fact.id).copied().unwrap_or(1.25);
+                delta_items.push(RawEpochItem {
                     fact_id: fact.id,
                     dense_id: seq_dense,
                     text,
@@ -1539,10 +2684,118 @@ fn handle_epoch_compact<T: Tokenizer>(
                     valid_to_day: fact.valid_to,
                     is_superseded_or_dead: is_dead,
                     promote_requested: requested_promotions.contains(&fact.id),
+                    has_query_match: q_match,
+                    is_live_delta: true,
+                    explicit_supersedes_fact_id: fact.supersedes,
+                    explicit_version_serial: None,
                     relevance: rel,
                 });
-                seq_dense += 1;
+                seq_dense = seq_dense.saturating_add(1);
             }
+
+            // Identify priority shard entries `(shard_idx, dense_id)` (`requested_promotions` +
+            // `rank_scores` hits + pinned-prefix facts) across the entire shard stack first so
+            // large base packs (>512 facts) never starve hits at high dense IDs!
+            let mut chosen_shard_locs: Vec<(usize, u32)> = Vec::new();
+            let mut seen_shard_locs: HashSet<(usize, u32)> = HashSet::new();
+
+            for &prom_fid in &requested_promotions {
+                for (s_idx, sh) in engine.shards().iter().enumerate() {
+                    if let Some(d) = sh.bpack.find_dense_id(prom_fid) {
+                        if seen_shard_locs.insert((s_idx, d)) {
+                            chosen_shard_locs.push((s_idx, d));
+                        }
+                    }
+                }
+            }
+            for &pinned_fid in &working_ledger.pinned_fact_ids {
+                for (s_idx, sh) in engine.shards().iter().enumerate() {
+                    if let Some(d) = sh.bpack.find_dense_id(pinned_fid) {
+                        if seen_shard_locs.insert((s_idx, d)) {
+                            chosen_shard_locs.push((s_idx, d));
+                        }
+                    }
+                }
+            }
+            if !rank_scores.is_empty() {
+                let mut scored_locs: Vec<(usize, u32, f64)> = Vec::new();
+                for (&fid, &sc) in &rank_scores {
+                    for (s_idx, sh) in engine.shards().iter().enumerate() {
+                        if let Some(d) = sh.bpack.find_dense_id(fid) {
+                            scored_locs.push((s_idx, d, sc));
+                        }
+                    }
+                }
+                scored_locs.sort_by(|a, b| {
+                    b.2.partial_cmp(&a.2)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                for (s_idx, d, _) in scored_locs {
+                    if delta_items.len() + chosen_shard_locs.len() >= MAX_EPOCH_CANDIDATES * 2 {
+                        break;
+                    }
+                    if seen_shard_locs.insert((s_idx, d)) {
+                        chosen_shard_locs.push((s_idx, d));
+                    }
+                }
+            }
+
+            // Backfill remaining shard facts sequentially until the working pool reaches capacity,
+            // reserving room for all live `delta_items`!
+            let shard_budget = MAX_EPOCH_CANDIDATES
+                .saturating_sub(delta_items.len())
+                .max(chosen_shard_locs.len());
+            'shard_fill: for (s_idx, sh) in engine.shards().iter().enumerate() {
+                for d in 0..sh.bpack.num_facts() {
+                    if chosen_shard_locs.len() >= shard_budget {
+                        break 'shard_fill;
+                    }
+                    if seen_shard_locs.insert((s_idx, d)) {
+                        chosen_shard_locs.push((s_idx, d));
+                    }
+                }
+            }
+
+            for (s_idx, d) in chosen_shard_locs {
+                let sh = &engine.shards()[s_idx];
+                let tier = sh.trust_tier;
+                let toks = sh.bpack.fact_tokens(d);
+                let text = tokenizer.decode(&toks);
+                let meta2 = sh.bpack.fact_meta_v2(d);
+                let meta1 = sh.bpack.fact_meta(d);
+                let fid = meta2.map_or(u64::from(d), |m| m.fact_id_hash);
+                let is_dead = sh.tombstone.is_dead(d)
+                    || meta2.is_some_and(|m| m.is_superseded())
+                    || !engine.is_fact_alive(fid);
+                let vf = meta1.and_then(|m| m.valid_from_day());
+                let vt = meta1.and_then(|m| m.valid_to_day());
+                let (s, a, v) = canonical_epoch_slot_and_value(&text, seq_dense as usize);
+                let q_match = rank_scores.contains_key(&fid);
+                let rel = rank_scores.get(&fid).copied().unwrap_or(1.0);
+                raw_items.push(RawEpochItem {
+                    fact_id: fid,
+                    dense_id: seq_dense,
+                    text,
+                    trust_tier: tier,
+                    subject: s,
+                    attribute_key: a,
+                    value: v,
+                    valid_from_day: vf,
+                    valid_to_day: vt,
+                    is_superseded_or_dead: is_dead,
+                    promote_requested: requested_promotions.contains(&fid),
+                    has_query_match: q_match,
+                    is_live_delta: false,
+                    explicit_supersedes_fact_id: None,
+                    explicit_version_serial: None,
+                    relevance: rel,
+                });
+                seq_dense = seq_dense.saturating_add(1);
+            }
+
+            raw_items.extend(delta_items);
         }
     }
 
@@ -1567,6 +2820,44 @@ fn handle_epoch_compact<T: Tokenizer>(
             Some(_) => {}
         }
     }
+
+    // Track which `FactId`s are currently alive in this epoch so pinned facts that were replaced,
+    // tombstoned, or superseded trigger `[PATCH #s_old->#s_new]` delta frames (`BUG_0002`).
+    let live_active_fact_ids: HashSet<FactId> = raw_items
+        .iter()
+        .filter(|it| {
+            if it.is_superseded_or_dead || it.trust_tier <= TrustTier::L0Staging {
+                return false;
+            }
+            let before_start = it.valid_from_day.is_some_and(|vf| as_of_day < vf);
+            let after_end = it.valid_to_day.is_some_and(|vt| as_of_day >= vt);
+            !(before_start || after_end)
+        })
+        .map(|it| it.fact_id)
+        .collect();
+
+    // Prioritize promotions, slot replacements of dead pinned facts, query-matching facts, and
+    // live delta facts ahead of unscored base-pack filler before MUC & candidate capping.
+    raw_items.sort_by(|a, b| {
+        let a_patches_slot = working_ledger
+            .slot_active_revision_for(&a.subject, &a.attribute_key)
+            .is_some_and(|(old_id, _)| old_id != a.fact_id && !live_active_fact_ids.contains(&old_id));
+        let b_patches_slot = working_ledger
+            .slot_active_revision_for(&b.subject, &b.attribute_key)
+            .is_some_and(|(old_id, _)| old_id != b.fact_id && !live_active_fact_ids.contains(&old_id));
+
+        b.promote_requested
+            .cmp(&a.promote_requested)
+            .then_with(|| b_patches_slot.cmp(&a_patches_slot))
+            .then_with(|| b.has_query_match.cmp(&a.has_query_match))
+            .then_with(|| b.is_live_delta.cmp(&a.is_live_delta))
+            .then_with(|| {
+                b.relevance
+                    .partial_cmp(&a.relevance)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.dense_id.cmp(&b.dense_id))
+    });
 
     let mut superseded_or_tombstoned_count = 0usize;
     let mut bitemporal_expired_count = 0usize;
@@ -1600,6 +2891,9 @@ fn handle_epoch_compact<T: Tokenizer>(
             quarantined_l0_fact_ids.push(JsonVal::Str(item.fact_id.to_string()));
             continue;
         }
+        if verified_candidates.len() >= MAX_EPOCH_CANDIDATES {
+            continue;
+        }
 
         let atoms = compile_constraint_atoms(item.dense_id, &item.text);
         if !atoms.is_empty() {
@@ -1631,6 +2925,28 @@ fn handle_epoch_compact<T: Tokenizer>(
         } else {
             item.relevance
         };
+
+        // BUG_0002: Resolve `supersedes_fact_id` and monotonic `version_serial` against
+        // `working_ledger` (matching `OverlayEngine::kv_delta_session_turn_with_ledger_options`)
+        // so replacing a pinned Turn-1 fact emits `[PATCH #s_old->#s_new]` without mutating prefix!
+        let mut supersedes_fact_id = item.explicit_supersedes_fact_id;
+        let mut version_serial = item.explicit_version_serial.unwrap_or(1);
+        if let Some((old_id, old_serial)) =
+            working_ledger.slot_active_revision_for(&item.subject, &item.attribute_key)
+        {
+            if old_id != item.fact_id && !live_active_fact_ids.contains(&old_id) {
+                if supersedes_fact_id.is_none() {
+                    supersedes_fact_id = Some(old_id);
+                }
+                version_serial = version_serial.max(old_serial.saturating_add(1));
+            }
+        }
+        if let Some(old_id) = supersedes_fact_id {
+            if let Some((old_ser, _)) = working_ledger.emitted_record(old_id) {
+                version_serial = version_serial.max(old_ser.saturating_add(1));
+            }
+        }
+
         let modal = ModalCandidate {
             fact_id: item.fact_id,
             relevance: eff_rel,
@@ -1647,30 +2963,13 @@ fn handle_epoch_compact<T: Tokenizer>(
             valid_from_year: None,
             valid_to_year: None,
             is_superseded: false,
-            supersedes_fact_id: None,
+            supersedes_fact_id,
         };
-        verified_candidates.push(KvDeltaCandidate::from_modal(&modal, 1));
+        verified_candidates.push(KvDeltaCandidate::from_modal(&modal, version_serial));
         verified_modals.push(modal);
     }
 
-    let cache_key = session_ledger_cache_key(engine, &session_id);
-    let mut working_ledger = if let Some(lp) = &ledger_path_opt {
-        if lp.is_file() {
-            let raw = std::fs::read(lp)
-                .map_err(|e| format!("failed to read confined .bkvl ledger: {e}"))?;
-            KvMonotonicSessionLedger::decode(&raw)
-                .map_err(|e| format!("invalid .bkvl ledger: {e}"))?
-        } else {
-            KvMonotonicSessionLedger::new()
-        }
-    } else {
-        let guard = in_memory_session_ledgers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.get(&cache_key).cloned().unwrap_or_default()
-    };
     let ledger: &mut KvMonotonicSessionLedger = &mut working_ledger;
-
     let pre_prefix_snapshot = ledger.pinned_prefix_bytes.clone();
     let had_prior_prefix = ledger.turn_count > 0;
 
@@ -1680,34 +2979,41 @@ fn handle_epoch_compact<T: Tokenizer>(
         ..KvDeltaConfig::default()
     };
 
-    let (prefix_byte_identical, tail_delta_text, tail_delta_tokens, suppressed_dup_tokens) =
-        if action == "status" {
-            (
-                true,
-                String::new(),
-                0usize,
-                ledger.total_suppressed_duplicate_tokens,
-            )
+    let (
+        prefix_byte_identical,
+        tail_delta_text,
+        tail_delta_tokens,
+        patch_count,
+        suppressed_dup_tokens,
+    ) = if action == "status" {
+        (
+            true,
+            String::new(),
+            0usize,
+            0usize,
+            ledger.total_suppressed_duplicate_tokens,
+        )
+    } else {
+        let q = if focus_query.trim().is_empty() {
+            "epoch summary"
         } else {
-            let q = if focus_query.trim().is_empty() {
-                "epoch summary"
-            } else {
-                focus_query.as_str()
-            };
-            let frame =
-                ledger.advance_turn_with_tokenizer(q, &verified_candidates, &kv_cfg, tokenizer);
-            let byte_identical = if had_prior_prefix {
-                frame.prefix_byte_identical && ledger.pinned_prefix_bytes == pre_prefix_snapshot
-            } else {
-                frame.prefix_byte_identical
-            };
-            (
-                byte_identical,
-                frame.tail_delta_payload,
-                frame.delta_tokens,
-                ledger.total_suppressed_duplicate_tokens,
-            )
+            focus_query.as_str()
         };
+        let frame =
+            ledger.advance_turn_with_tokenizer(q, &verified_candidates, &kv_cfg, tokenizer);
+        let byte_identical = if had_prior_prefix {
+            frame.prefix_byte_identical && ledger.pinned_prefix_bytes == pre_prefix_snapshot
+        } else {
+            frame.prefix_byte_identical
+        };
+        (
+            byte_identical,
+            frame.tail_delta_payload,
+            frame.delta_tokens,
+            frame.patches.len(),
+            ledger.total_suppressed_duplicate_tokens,
+        )
+    };
 
     if action != "status" {
         if let Some(lp) = &ledger_path_opt {
@@ -1733,18 +3039,30 @@ fn handle_epoch_compact<T: Tokenizer>(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.fact_id.cmp(&b.fact_id))
     });
-    let mut warm_lines: Vec<String> = Vec::new();
+    let mut epoch_warm_text = String::new();
     let mut warm_tokens = 0usize;
-    for m in &verified_modals {
-        let sk = TypedVerbatimSkeleton::from_candidate_with_tokenizer(m, tokenizer);
-        let sep_cost = usize::from(!warm_lines.is_empty());
-        if warm_tokens + sep_cost + sk.token_cost > epoch_warm_budget {
-            continue;
+    if epoch_warm_budget > 0 {
+        for m in &verified_modals {
+            let sk = TypedVerbatimSkeleton::from_candidate_with_tokenizer(m, tokenizer);
+            let sep_cost = usize::from(!epoch_warm_text.is_empty());
+            let next_est = warm_tokens + sep_cost + sk.token_cost;
+            if next_est > epoch_warm_budget {
+                continue;
+            }
+            let cand_text = if epoch_warm_text.is_empty() {
+                sk.rendered.clone()
+            } else {
+                format!("{epoch_warm_text}\n{}", sk.rendered)
+            };
+            let real_toks = tokenizer.encode_text(&cand_text).len();
+            let eff_toks = next_est.max(real_toks);
+            if eff_toks > epoch_warm_budget {
+                continue;
+            }
+            epoch_warm_text = cand_text;
+            warm_tokens = eff_toks;
         }
-        warm_tokens += sep_cost + sk.token_cost;
-        warm_lines.push(sk.rendered);
     }
-    let epoch_warm_text = warm_lines.join("\n");
 
     let frozen_sha256 = hash256(&ledger.pinned_prefix_bytes);
     let retention_ratio = ledger.prefix_retention_ratio();
@@ -1779,6 +3097,7 @@ fn handle_epoch_compact<T: Tokenizer>(
         ("epoch_warm_tokens", JsonVal::UInt(warm_tokens as u64)),
         ("append_tail_text", JsonVal::Str(tail_delta_text)),
         ("append_tail_tokens", JsonVal::UInt(tail_delta_tokens as u64)),
+        ("patch_count", JsonVal::UInt(patch_count as u64)),
         (
             "compacted_fact_count",
             JsonVal::UInt(verified_candidates.len() as u64),
@@ -1963,7 +3282,32 @@ fn handle_draft_graft<T: Tokenizer>(
     allowed_root: Option<&Path>,
     args: &JsonVal,
 ) -> Result<JsonVal, String> {
-    let explicit_pack_opt = if let Some(pv) = args.get("pack_path") {
+    if args
+        .get("extra_fact_tokens")
+        .is_some_and(|v| !matches!(v, JsonVal::Null))
+    {
+        return Err(
+            "Biba policy violation: unverified 'extra_fact_tokens' injection into speculative draft arena is forbidden"
+                .to_string(),
+        );
+    }
+
+    let min_trust_tier = match args.get("min_trust_tier") {
+        None | Some(JsonVal::Null) => TrustTier::L1Corroborated,
+        Some(v) => {
+            let t = parse_trust_tier_val(v, "min_trust_tier")?;
+            if t <= TrustTier::L0Staging {
+                return Err(format!(
+                    "Biba policy violation: 'min_trust_tier' ({}) for speculative draft grafting must be >= L1Corroborated",
+                    t.as_str()
+                ));
+            }
+            t
+        }
+    };
+    let as_of_day = parse_as_of_day_arg(args)?.unwrap_or_else(current_utc_day_safe);
+
+    let explicit_pack_ctx_opt = if let Some(pv) = args.get("pack_path") {
         if !matches!(pv, JsonVal::Null) {
             let root = allowed_root.ok_or_else(|| {
                 "server is not bound to a workspace root; refusing 'pack_path' filesystem access"
@@ -1973,7 +3317,7 @@ fn handle_draft_graft<T: Tokenizer>(
                 .as_str()
                 .ok_or_else(|| "field 'pack_path' must be a string".to_string())?;
             let p = resolve_confined_infinite_path(root, raw, "pack_path", "bpack")?;
-            Some(open_bpack_auto(&p).map_err(|e| format!("failed to open confined .bpack: {e}"))?)
+            Some(open_confined_pack_context(engine, root, &p)?)
         } else {
             None
         }
@@ -2007,31 +3351,36 @@ fn handle_draft_graft<T: Tokenizer>(
         Some(v) => parse_mtp_branches_json(v, tokenizer)?,
     };
 
-    let min_suffix = args
-        .get("min_suffix_len")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(MIN_SUFFIX_TOKENS)
-        .clamp(MIN_SUFFIX_TOKENS, MAX_SUFFIX_TOKENS);
-    let max_suffix = args
-        .get("max_suffix_len")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(MAX_SUFFIX_TOKENS)
-        .clamp(min_suffix, MAX_SUFFIX_TOKENS);
-    let max_depth = args
-        .get("max_depth")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(MAX_DRAFT_DEPTH)
-        .clamp(1, MAX_DRAFT_DEPTH);
-    let max_branch = args
-        .get("max_branch")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(MAX_DRAFT_BRANCH)
-        .clamp(1, MAX_DRAFT_BRANCH);
-    let max_nodes = args
-        .get("max_nodes")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(64)
-        .clamp(1, BABELEA_MAX_TREE_NODES);
+    let min_suffix = parse_strict_usize_arg(
+        args,
+        "min_suffix_len",
+        Some(MIN_SUFFIX_TOKENS),
+        MIN_SUFFIX_TOKENS,
+        MAX_SUFFIX_TOKENS,
+    )?;
+    let max_suffix = parse_strict_usize_arg(
+        args,
+        "max_suffix_len",
+        Some(MAX_SUFFIX_TOKENS),
+        min_suffix,
+        MAX_SUFFIX_TOKENS,
+    )?;
+    let max_depth =
+        parse_strict_usize_arg(args, "max_depth", Some(MAX_DRAFT_DEPTH), 1, MAX_DRAFT_DEPTH)?;
+    let max_branch = parse_strict_usize_arg(
+        args,
+        "max_branch",
+        Some(MAX_DRAFT_BRANCH),
+        1,
+        MAX_DRAFT_BRANCH,
+    )?;
+    let max_nodes = parse_strict_usize_arg(
+        args,
+        "max_nodes",
+        Some(64),
+        1,
+        BABELEA_MAX_TREE_NODES,
+    )?;
 
     let cfg = DraftTreeConfig::default()
         .with_suffix_window(min_suffix, max_suffix)
@@ -2040,44 +3389,114 @@ fn handle_draft_graft<T: Tokenizer>(
         .with_max_nodes(max_nodes);
 
     let mut arena = DraftTreeArena::with_capacity(64, 2048);
-    if let Some(extra_val) = args.get("extra_fact_tokens") {
-        if let Some(arr) = extra_val.as_arr() {
-            for seq_val in arr.iter().take(MAX_GRAFT_ARENA_FACTS) {
-                let seq = parse_u32_array_bounded(seq_val, "extra_fact_tokens[]", 4096)?;
-                arena.push_fact_tokens(&seq);
-            }
-        }
-    }
 
-    if let Some(pack) = &explicit_pack_opt {
-        let mut dense_ids = Vec::new();
-        for d in 0..pack.num_facts() {
-            if dense_ids.len() >= MAX_GRAFT_ARENA_FACTS {
+    // SEC_0002: Enforce verified Biba trust tier (`>= min_trust_tier`, NEVER `L0Staging`),
+    // `.btomb` tombstones, and bi-temporal validity even when `pack_path` is client-supplied!
+    if let Some(pack_ctx) = &explicit_pack_ctx_opt {
+        let pack = &pack_ctx.pack;
+        let tomb_ref = if pack_ctx.has_any_tombstone {
+            Some(&pack_ctx.tombstone)
+        } else {
+            None
+        };
+        let candidate_dense_ids: Vec<u32> = if let Some(q) = args
+            .get("query")
+            .and_then(JsonVal::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let q_toks = tokenizer.encode_text(q);
+            let (hits, _) = pack.search_block_max_wand(&q_toks, None, tomb_ref, 64);
+            hits.into_iter().map(|h| h.dense_id).collect()
+        } else {
+            (0..pack.num_facts()).collect()
+        };
+
+        let mut verified_dense_ids = Vec::new();
+        for d in candidate_dense_ids {
+            if verified_dense_ids.len() >= MAX_GRAFT_ARENA_FACTS {
                 break;
             }
-            if pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded()) {
+            let meta2 = pack.fact_meta_v2(d);
+            let meta1 = pack.fact_meta(d);
+            if meta2.is_some_and(|m| m.is_superseded()) {
                 continue;
             }
-            dense_ids.push(d);
+            if pack_ctx.has_any_tombstone && pack_ctx.tombstone.is_dead(d) {
+                continue;
+            }
+            let fid = meta2.map_or(u64::from(d), |m| m.fact_id_hash);
+            if is_fact_dead_in_engine(engine, fid) {
+                continue;
+            }
+            let before_start = meta1
+                .and_then(|m| m.valid_from_day())
+                .is_some_and(|vf| as_of_day < vf);
+            let after_end = meta1
+                .and_then(|m| m.valid_to_day())
+                .is_some_and(|vt| as_of_day >= vt);
+            if before_start || after_end {
+                continue;
+            }
+            let tier = resolve_pack_fact_trust_tier(engine, pack_ctx, d, fid);
+            if tier < min_trust_tier || tier <= TrustTier::L0Staging {
+                continue;
+            }
+            verified_dense_ids.push(d);
         }
-        arena.extend_from_bpack(pack, &dense_ids);
+        arena.extend_from_bpack(pack, &verified_dense_ids);
     } else if let Some(q) = args
         .get("query")
         .and_then(JsonVal::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let mut allowed_mask = TRUST_MASK_VERIFIED_DEFAULT;
+        if min_trust_tier > TrustTier::L1Corroborated {
+            allowed_mask &= !TrustTier::L1Corroborated.bit_mask();
+        }
+        if min_trust_tier > TrustTier::L2Verified {
+            allowed_mask &= !TrustTier::L2Verified.bit_mask();
+        }
         let (hits, _) = engine.search_with_trust_mask(
             tokenizer,
             q,
             &[],
             None,
-            TRUST_MASK_VERIFIED_DEFAULT,
+            allowed_mask,
             64,
         );
         for h in &hits {
             if arena.num_facts() >= MAX_GRAFT_ARENA_FACTS {
                 break;
+            }
+            let bitemporal_active = match h.source {
+                OverlaySource::Base { dense_id } => engine
+                    .shards()
+                    .first()
+                    .and_then(|sh| sh.bpack.fact_meta(dense_id))
+                    .is_none_or(|m| {
+                        !m.valid_from_day().is_some_and(|vf| as_of_day < vf)
+                            && !m.valid_to_day().is_some_and(|vt| as_of_day >= vt)
+                    }),
+                OverlaySource::Shard {
+                    shard_idx,
+                    dense_id,
+                } => engine
+                    .shards()
+                    .get(shard_idx as usize)
+                    .and_then(|sh| sh.bpack.fact_meta(dense_id))
+                    .is_none_or(|m| {
+                        !m.valid_from_day().is_some_and(|vf| as_of_day < vf)
+                            && !m.valid_to_day().is_some_and(|vt| as_of_day >= vt)
+                    }),
+                OverlaySource::Delta => engine.delta_store().get(h.fact_id).is_none_or(|f| {
+                    !f.valid_from.is_some_and(|vf| as_of_day < vf)
+                        && !f.valid_to.is_some_and(|vt| as_of_day >= vt)
+                }),
+            };
+            if !bitemporal_active {
+                continue;
             }
             let toks = engine.hit_tokens(h);
             if !toks.is_empty() {
@@ -2086,7 +3505,7 @@ fn handle_draft_graft<T: Tokenizer>(
         }
     } else {
         for sh in engine.shards() {
-            if sh.trust_tier <= TrustTier::L0Staging {
+            if sh.trust_tier <= TrustTier::L0Staging || sh.trust_tier < min_trust_tier {
                 continue;
             }
             let mut dense_ids = Vec::new();
@@ -2099,10 +3518,21 @@ fn handle_draft_graft<T: Tokenizer>(
                 {
                     continue;
                 }
+                let meta1 = sh.bpack.fact_meta(d);
+                let before_start = meta1
+                    .and_then(|m| m.valid_from_day())
+                    .is_some_and(|vf| as_of_day < vf);
+                let after_end = meta1
+                    .and_then(|m| m.valid_to_day())
+                    .is_some_and(|vt| as_of_day >= vt);
+                if before_start || after_end {
+                    continue;
+                }
                 dense_ids.push(d);
             }
             arena.extend_from_bpack(sh.bpack.as_ref(), &dense_ids);
         }
+        let l0_delta = collect_engine_l0_delta_ids(engine, tokenizer);
         let mut active_delta: Vec<_> = engine.delta_store().active_facts().collect();
         active_delta.sort_by_key(|f| f.id);
         for fact in active_delta {
@@ -2112,16 +3542,14 @@ fn handle_draft_graft<T: Tokenizer>(
             if fact.superseded_by.is_some() {
                 continue;
             }
+            let before_start = fact.valid_from.is_some_and(|vf| as_of_day < vf);
+            let after_end = fact.valid_to.is_some_and(|vt| as_of_day >= vt);
+            if before_start || after_end {
+                continue;
+            }
             let txt = tokenizer.decode(&fact.block.tokens);
-            let (l0_hits, _) = engine.search_with_trust_mask(
-                tokenizer,
-                &txt,
-                &[],
-                None,
-                TRUST_MASK_L0_STAGING,
-                32,
-            );
-            if l0_hits.iter().any(|h| h.fact_id == fact.id) {
+            let tier = detect_engine_fact_trust_tier(engine, tokenizer, fact.id, &txt, &l0_delta);
+            if tier <= TrustTier::L0Staging || tier < min_trust_tier {
                 continue;
             }
             arena.push_fact_tokens(&fact.block.tokens);
@@ -2161,9 +3589,12 @@ fn handle_draft_graft<T: Tokenizer>(
             ("index", JsonVal::UInt(idx as u64)),
             ("token", JsonVal::UInt(n.token as u64)),
             ("parent", JsonVal::Num(n.parent as f64)),
-            ("depth", JsonVal::UInt(n.depth as u64)),
-            ("support_count", JsonVal::UInt(n.support_count as u64)),
-            ("source_fact_ord", JsonVal::UInt(n.source_fact_ord as u64)),
+            ("depth", JsonVal::UInt(u64::from(n.depth))),
+            ("support_count", JsonVal::UInt(u64::from(n.support_count))),
+            (
+                "source_fact_ord",
+                JsonVal::UInt(u64::from(n.source_fact_ord)),
+            ),
             ("origin", JsonVal::Str(origin_str.to_string())),
             (
                 "causal_mask_lo_hex",

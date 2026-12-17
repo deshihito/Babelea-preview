@@ -555,29 +555,101 @@ pub fn build_mtp_grafted_draft_tree_into(
         max_branch
     };
 
+    let mut stage1_arena_roots = [0u32; MAX_DRAFT_BRANCH];
+    let mut stage1_arena_root_len = 0usize;
+    for snode in scratch.nodes() {
+        if snode.parent < 0 {
+            let already = stage1_arena_roots[..stage1_arena_root_len].contains(&snode.token);
+            if !already && stage1_arena_root_len < stage1_root_limit {
+                stage1_arena_roots[stage1_arena_root_len] = snode.token;
+                stage1_arena_root_len += 1;
+            }
+        }
+    }
+
+    let mut distinct_mtp_roots = [0u32; BABELEA_MAX_MTP_BRANCHES];
+    let mut distinct_mtp_root_count = 0usize;
+    for &(branch, _) in top_mtp.iter().take(top_len) {
+        let rtok = branch.tokens[0];
+        if stage1_arena_roots[..stage1_arena_root_len].contains(&rtok) {
+            continue;
+        }
+        if !distinct_mtp_roots[..distinct_mtp_root_count].contains(&rtok) {
+            distinct_mtp_roots[distinct_mtp_root_count] = rtok;
+            distinct_mtp_root_count += 1;
+        }
+    }
+
+    let avail_root_slots = max_branch.saturating_sub(stage1_arena_root_len);
+    let reserved_mtp_root_count = distinct_mtp_root_count
+        .min(avail_root_slots)
+        .min(max_nodes.saturating_sub(stage1_arena_root_len));
+    let stage1_node_cap = max_nodes.saturating_sub(reserved_mtp_root_count);
+
+    builder.max_nodes = stage1_node_cap;
     let mut stage1_map = [-1i16; BABELEA_MAX_TREE_NODES];
-    for (si, snode) in scratch.nodes().iter().enumerate() {
-        let target_parent = if snode.parent < 0 {
-            -1
-        } else {
+    if stage1_node_cap >= scratch.len() {
+        for (si, snode) in scratch.nodes().iter().enumerate() {
+            let target_parent = if snode.parent < 0 {
+                -1
+            } else {
+                let mp = stage1_map[snode.parent as usize];
+                if mp < 0 {
+                    continue;
+                }
+                mp
+            };
+            if let Some(ins) = builder.insert_or_merge_child(
+                target_parent,
+                snode.token,
+                snode.depth,
+                snode.support_count,
+                snode.source_fact_ord,
+                GRAFT_NODE_ORIGIN_ARENA,
+                stage1_root_limit,
+            ) {
+                stage1_map[si] = ins as i16;
+            }
+        }
+    } else {
+        for (si, snode) in scratch.nodes().iter().enumerate() {
+            if snode.parent >= 0 {
+                continue;
+            }
+            if let Some(ins) = builder.insert_or_merge_child(
+                -1,
+                snode.token,
+                snode.depth,
+                snode.support_count,
+                snode.source_fact_ord,
+                GRAFT_NODE_ORIGIN_ARENA,
+                stage1_root_limit,
+            ) {
+                stage1_map[si] = ins as i16;
+            }
+        }
+        for (si, snode) in scratch.nodes().iter().enumerate() {
+            if snode.parent < 0 || stage1_map[si] >= 0 {
+                continue;
+            }
             let mp = stage1_map[snode.parent as usize];
             if mp < 0 {
                 continue;
             }
-            mp
-        };
-        if let Some(ins) = builder.insert_or_merge_child(
-            target_parent,
-            snode.token,
-            snode.depth,
-            snode.support_count,
-            snode.source_fact_ord,
-            GRAFT_NODE_ORIGIN_ARENA,
-            stage1_root_limit,
-        ) {
-            stage1_map[si] = ins as i16;
+            if let Some(ins) = builder.insert_or_merge_child(
+                mp,
+                snode.token,
+                snode.depth,
+                snode.support_count,
+                snode.source_fact_ord,
+                GRAFT_NODE_ORIGIN_ARENA,
+                stage1_root_limit,
+            ) {
+                stage1_map[si] = ins as i16;
+            }
         }
     }
+    builder.max_nodes = max_nodes;
 
     let mut branch_anchors =
         [[-1i16; BABELEA_MTP_BRANCH_MAX_TOKENS]; BABELEA_MAX_MTP_BRANCHES];
@@ -609,8 +681,8 @@ pub fn build_mtp_grafted_draft_tree_into(
         }
     }
 
-    if stage1_root_limit < max_branch
-        && (builder.child_count[BABELEA_MAX_TREE_NODES] as usize) < max_branch
+    if builder.out.len() < max_nodes
+        && (stage1_root_limit < max_branch || stage1_node_cap < scratch.len())
     {
         for (si, snode) in scratch.nodes().iter().enumerate() {
             if stage1_map[si] >= 0 {
@@ -1016,7 +1088,7 @@ pub unsafe extern "C" fn babelea_draft_propose(
         let rust_cfg = if cfg.is_null() {
             DraftTreeConfig::default()
         } else {
-            DraftTreeConfig::from(unsafe { *cfg })
+            DraftTreeConfig::from(unsafe { cfg.read_unaligned() })
         };
 
         let mut tree = ContinuationDraftTree::empty();
@@ -1489,7 +1561,7 @@ pub unsafe extern "C" fn babelea_draft_propose_projected(
         let rust_cfg = if cfg.is_null() {
             DraftTreeConfig::default()
         } else {
-            DraftTreeConfig::from(unsafe { *cfg })
+            DraftTreeConfig::from(unsafe { cfg.read_unaligned() })
         };
 
         let mut tree = ContinuationDraftTree::empty();
