@@ -214,9 +214,9 @@ impl WebQuarantinePipeline {
 
             // Always record corroboration witness before duplicate suppression so a second
             // independent domain can promote an existing L0Staging claim to L1Corroborated.
-            let corr = self
-                .corroboration
-                .observe_claim_prehashed(&stmt, domain_hash32, doc_simhash64);
+            let corr =
+                self.corroboration
+                    .observe_claim_prehashed(&stmt, domain_hash32, doc_simhash64);
 
             let effective_tier = compute_effective_web_tier(
                 corr.tier,
