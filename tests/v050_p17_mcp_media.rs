@@ -989,3 +989,207 @@ fn regression_137_9_sec_pcm_encode_dos_bounds_enforced() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for PR #137 Round-2 Devin Review findings (R2.1 - R2.3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn regression_137_r2_1_delete_and_reingest_does_not_collide_or_overwrite_existing_fact() {
+    let dir = temp_test_dir("reg_137_r2_1");
+    let tok = O200kTokenizer::new();
+    let bpack_path = dir.join("r2_fid.bpack");
+    let btomb_path = dir.join("r2_fid.btomb");
+    write_bpack(
+        &bpack_path,
+        &Store::new(),
+        &Index::new(),
+        &tok,
+        &BuildOptions::default(),
+    )
+    .unwrap();
+    let mut engine = OverlayEngine::open(&bpack_path, Some(&btomb_path)).unwrap();
+
+    // 1. Ingest media A and media B.
+    let ingest_a = parse_json(
+        r#"{"modality":"vq_tokens","caption":"media A","tokens":[101,102,103],"store_bsrc":false}"#,
+    )
+    .unwrap();
+    let res_a = handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &ingest_a)
+        .expect("ingest A");
+    let fid_a: u64 = res_a
+        .get("fact_id")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(res_a.get("num_facts").and_then(JsonVal::as_u64), Some(1));
+
+    let ingest_b = parse_json(
+        r#"{"modality":"vq_tokens","caption":"media B","tokens":[201,202,203],"store_bsrc":false}"#,
+    )
+    .unwrap();
+    let res_b = handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &ingest_b)
+        .expect("ingest B");
+    let fid_b: u64 = res_b
+        .get("fact_id")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(fid_b > fid_a, "fact IDs must be strictly monotonic");
+    assert_eq!(res_b.get("num_facts").and_then(JsonVal::as_u64), Some(2));
+
+    // 2. Delete (tombstone) media A so surviving pack count drops back to 1.
+    assert!(engine.tombstone_fact(fid_a).unwrap());
+    engine.save_tombstone(&btomb_path).unwrap();
+
+    // 3. Re-ingest identical payload/caption to media B: must NOT collide with fid_b or overwrite it!
+    let res_c = handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &ingest_b)
+        .expect("re-ingest after deletion");
+    let fid_c: u64 = res_c
+        .get("fact_id")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        fid_c > fid_b,
+        "new fact ID ({fid_c}) must be strictly greater than surviving fact ID ({fid_b})"
+    );
+    assert_eq!(
+        res_c.get("num_facts").and_then(JsonVal::as_u64),
+        Some(2),
+        "re-ingest must add a new fact rather than overwriting surviving media B"
+    );
+
+    // Verify both fid_b and fid_c exist in the resulting .bpack.
+    let pack = Bpack::open(&bpack_path).unwrap();
+    assert!(pack.contains_fact_id(fid_b), "surviving fid_b must remain intact");
+    assert!(pack.contains_fact_id(fid_c), "newly ingested fid_c must exist");
+
+    // 4. Delete the highest fact (fid_c) and ingest media D: must not reuse tombstoned fid_c either.
+    assert!(engine.tombstone_fact(fid_c).unwrap());
+    engine.save_tombstone(&btomb_path).unwrap();
+    let ingest_d = parse_json(
+        r#"{"modality":"vq_tokens","caption":"media D","tokens":[301,302,303],"store_bsrc":false}"#,
+    )
+    .unwrap();
+    let res_d = handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &ingest_d)
+        .expect("ingest D after deleting highest ID");
+    let fid_d: u64 = res_d
+        .get("fact_id")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        fid_d > fid_c,
+        "new fact ID ({fid_d}) must exceed recently tombstoned highest ID ({fid_c})"
+    );
+    assert_eq!(res_d.get("num_facts").and_then(JsonVal::as_u64), Some(2));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_137_r2_2_symlink_bfmi_rejects_before_mutating_bpack_or_bsrc() {
+    let dir = temp_test_dir("reg_137_r2_2");
+    let outside = temp_test_dir("reg_137_r2_2_out");
+    let tok = O200kTokenizer::new();
+    let (mut engine, pack_path) = create_bound_engine(&dir, "sym_bfmi.bpack");
+    let bpack_before = std::fs::read(&pack_path).unwrap();
+
+    // Place a symlink at sibling sym_bfmi.bfmi pointing outside allowed_root.
+    let outside_bfmi = outside.join("escape.bfmi");
+    let sym_bfmi = dir.join("sym_bfmi.bfmi");
+    std::os::unix::fs::symlink(&outside_bfmi, &sym_bfmi).unwrap();
+
+    // Both build_bfmi=true and build_bfmi=false must reject BEFORE mutating .bpack or .bsrc.
+    for build_bfmi in [true, false] {
+        let req = parse_json(&format!(
+            r#"{{"modality":"vq_tokens","caption":"should fail cleanly","tokens":[11,22,33],"store_bsrc":true,"build_bfmi":{build_bfmi}}}"#
+        ))
+        .unwrap();
+        let err = handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &req)
+            .expect_err("symlink .bfmi must be rejected");
+        assert!(
+            err.contains("symlink"),
+            "expected symlink error for build_bfmi={build_bfmi}, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&pack_path).unwrap(),
+            bpack_before,
+            ".bpack must remain completely unmutated when .bfmi path validation fails"
+        );
+        assert!(
+            !dir.join("sym_bfmi.bsrc").exists(),
+            ".bsrc must not be written when .bfmi path validation fails"
+        );
+        assert!(
+            !outside_bfmi.exists(),
+            "symlink target outside allowed root must never be created"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn regression_137_r2_3_pcm_exact_frame_count_when_hop_exceeds_frame_len() {
+    let dir = temp_test_dir("reg_137_r2_3");
+    let tok = O200kTokenizer::new();
+    let (mut engine, _pack) = create_empty_bound_engine(&dir, "pcm_hop.bpack");
+
+    // 1. Small hop > frame case: frame_samples=16, hop_samples=32, 32 samples -> exactly 1 frame (3 tokens).
+    let small_32 = vec![0u8; 32 * 2];
+    let small_b64 = encode_base64(&small_32);
+    let req_small = parse_json(&format!(
+        r#"{{"modality":"audio_pcm","payload_base64":"{small_b64}","frame_samples":16,"hop_samples":32}}"#
+    ))
+    .unwrap();
+    let res_small =
+        handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &req_small)
+            .expect("32 samples with frame=16, hop=32 must succeed");
+    assert_eq!(
+        res_small.get("num_tokens").and_then(JsonVal::as_u64),
+        Some(3),
+        "AUDIO_START + 1 frame + AUDIO_END = 3 tokens"
+    );
+
+    // 2. Boundary case: frame_samples=16, hop_samples=32, MAX_PCM_FRAMES * 32 samples.
+    // encode_pcm_stream emits exactly MAX_PCM_FRAMES frames (MAX_PCM_FRAMES + 2 tokens).
+    // Previous formula (n - frame).div_ceil(hop) + 1 over-counted this as MAX_PCM_FRAMES + 1 and rejected it!
+    let exact_max_bytes = vec![0u8; MAX_PCM_FRAMES * 32 * 2];
+    let exact_max_b64 = encode_base64(&exact_max_bytes);
+    let req_exact = parse_json(&format!(
+        r#"{{"modality":"audio_pcm","payload_base64":"{exact_max_b64}","frame_samples":16,"hop_samples":32}}"#
+    ))
+    .unwrap();
+    let res_exact =
+        handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &req_exact)
+            .expect("exact MAX_PCM_FRAMES with hop_samples > frame_samples must be accepted");
+    assert_eq!(
+        res_exact.get("num_tokens").and_then(JsonVal::as_u64),
+        Some((MAX_PCM_FRAMES + 2) as u64),
+        "AUDIO_START + MAX_PCM_FRAMES frames + AUDIO_END"
+    );
+
+    // 3. One sample past the boundary: MAX_PCM_FRAMES * 32 + 1 samples -> MAX_PCM_FRAMES + 1 frames -> rejected!
+    let over_max_bytes = vec![0u8; (MAX_PCM_FRAMES * 32 + 1) * 2];
+    let over_max_b64 = encode_base64(&over_max_bytes);
+    let req_over = parse_json(&format!(
+        r#"{{"modality":"audio_pcm","payload_base64":"{over_max_b64}","frame_samples":16,"hop_samples":32}}"#
+    ))
+    .unwrap();
+    let err = handle_media_rpc_method(&mut engine, &tok, "babelea_ingest_media", &req_over)
+        .expect_err("MAX_PCM_FRAMES + 1 frames with hop_samples > frame_samples must be rejected");
+    assert!(
+        err.contains("frame count"),
+        "expected frame count limit error, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

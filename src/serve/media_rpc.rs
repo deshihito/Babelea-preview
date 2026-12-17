@@ -833,11 +833,7 @@ fn encode_modality_payload(modality: &str, args: &JsonVal) -> Result<EncodedModa
                 }
                 (s, raw)
             };
-            let estimated_frames = if samples.len() <= frame_len {
-                1
-            } else {
-                (samples.len() - frame_len).div_ceil(hop_len) + 1
-            };
+            let estimated_frames = exact_pcm_frame_count(samples.len(), frame_len, hop_len);
             if estimated_frames > MAX_PCM_FRAMES {
                 return Err(format!(
                     "audio_pcm generated frame count {estimated_frames} exceeds maximum limit of {MAX_PCM_FRAMES}"
@@ -959,14 +955,30 @@ fn collect_modality_tags(tokens: &[TokenId]) -> Vec<JsonVal> {
     out
 }
 
+/// Compute the exact number of PCM frames produced by [`encode_pcm_stream`].
+fn exact_pcm_frame_count(num_samples: usize, frame_len: usize, hop_len: usize) -> usize {
+    if num_samples == 0 {
+        return 0;
+    }
+    let flen = frame_len.max(1);
+    let hop = hop_len.max(1);
+    if num_samples <= flen {
+        1
+    } else if hop > flen {
+        num_samples.div_ceil(hop)
+    } else {
+        (num_samples - flen).div_ceil(hop) + 1
+    }
+}
+
 fn deterministic_media_fact_id(
-    existing_facts: u32,
+    nonce: u64,
     modality: &str,
     caption: &str,
     tokens: &[TokenId],
 ) -> FactId {
     let mut buf = Vec::with_capacity(16 + modality.len() + caption.len() + tokens.len() * 4);
-    buf.extend_from_slice(&existing_facts.to_le_bytes());
+    buf.extend_from_slice(&nonce.to_le_bytes());
     buf.extend_from_slice(modality.as_bytes());
     buf.push(0);
     buf.extend_from_slice(caption.as_bytes());
@@ -982,6 +994,74 @@ fn deterministic_media_fact_id(
         1
     } else {
         raw
+    }
+}
+
+fn max_fact_id_in_bpack(pack: &Bpack) -> FactId {
+    let mut max_id = 0u64;
+    for d in 0..pack.num_facts() {
+        if let Some(meta) = pack.fact_meta_v2(d) {
+            if meta.fact_id_hash > max_id {
+                max_id = meta.fact_id_hash;
+            }
+        }
+    }
+    max_id
+}
+
+fn max_fact_id_in_engine(engine: &OverlayEngine) -> FactId {
+    let mut max_id = 0u64;
+    for sh in engine.shards() {
+        max_id = max_id.max(max_fact_id_in_bpack(&sh.bpack));
+    }
+    for fact in engine.delta_store().all_facts() {
+        max_id = max_id.max(fact.id);
+    }
+    max_id
+}
+
+fn fact_id_exists(candidate: FactId, existing_pack: Option<&Bpack>, engine: &OverlayEngine) -> bool {
+    if let Some(pack) = existing_pack {
+        if pack.contains_fact_id(candidate) {
+            return true;
+        }
+    }
+    for sh in engine.shards() {
+        if sh.bpack.contains_fact_id(candidate) {
+            return true;
+        }
+    }
+    engine.delta_store().get(candidate).is_some()
+}
+
+/// Allocate a strictly monotonic, collision-free `FactId` greater than every
+/// existing fact ID in the pack, overlay shards, delta store, and pre-compaction
+/// tombstoned facts (with a deterministic hash fallback only if `max_id == u64::MAX`).
+fn allocate_media_fact_id(
+    pre_compact_max_id: FactId,
+    existing_pack: Option<&Bpack>,
+    engine: &OverlayEngine,
+    modality: &str,
+    caption: &str,
+    tokens: &[TokenId],
+) -> FactId {
+    let mut max_id = pre_compact_max_id.max(max_fact_id_in_engine(engine));
+    if let Some(pack) = existing_pack {
+        max_id = max_id.max(max_fact_id_in_bpack(pack));
+    }
+    if let Some(next_id) = max_id.checked_add(1) {
+        let candidate = next_id.max(1);
+        if !fact_id_exists(candidate, existing_pack, engine) {
+            return candidate;
+        }
+    }
+    let mut nonce = 0u64;
+    loop {
+        let candidate = deterministic_media_fact_id(nonce, modality, caption, tokens);
+        if !fact_id_exists(candidate, existing_pack, engine) {
+            return candidate;
+        }
+        nonce = nonce.wrapping_add(1);
     }
 }
 
@@ -1031,6 +1111,24 @@ fn handle_ingest_media<T: Tokenizer>(
     let store_bsrc = parse_bool_field(args, "store_bsrc", explicit_bsrc_provided)?;
     let build_bfmi = parse_bool_field(args, "build_bfmi", false)?;
 
+    // Validate the sibling .bfmi path (confinement + symlink rejection) and scalar args
+    // BEFORE compacting the overlay or mutating .bsrc / .bpack on disk.
+    let bfmi_path = pack_path.with_extension("bfmi");
+    let raw_bfmi = bfmi_path.to_string_lossy();
+    let confined_bfmi =
+        resolve_confined_media_path(allowed_root, &raw_bfmi, "bfmi_path", "bfmi")?;
+
+    let day64 = parse_optional_day_arg(args, "as_of_day")?.unwrap_or_else(current_utc_day);
+    let recorded_at =
+        i32::try_from(day64).map_err(|_| format!("'as_of_day' {day64} exceeds i32 bounds"))?;
+    let explicit_fact_id = match args.get("fact_id") {
+        None | Some(JsonVal::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "invalid 'fact_id': expected unsigned 64-bit integer".to_string())?,
+        ),
+    };
+
     // Synchronize OverlayEngine and flush any WAL-less in-memory delta facts, memory turns,
     // or pending tombstones into the bound .bpack before merging the new media shard so
     // neither in-memory facts are lost nor tombstone bitmaps become misaligned.
@@ -1041,6 +1139,7 @@ fn handle_ingest_media<T: Tokenizer>(
     engine
         .sync_external_changes(tokenizer)
         .map_err(|e| format!("failed to synchronize overlay state before media ingest: {e}"))?;
+    let pre_compact_max_id = max_fact_id_in_engine(engine);
     let pre_stats = engine.stats();
     if pre_stats.delta_facts > 0
         || pre_stats.base_dead > 0
@@ -1090,18 +1189,16 @@ fn handle_ingest_media<T: Tokenizer>(
         ((0, 0), None)
     };
 
-    let day64 = parse_optional_day_arg(args, "as_of_day")?.unwrap_or_else(current_utc_day);
-    let recorded_at =
-        i32::try_from(day64).map_err(|_| format!("'as_of_day' {day64} exceeds i32 bounds"))?;
-
-    let fact_id = match args.get("fact_id") {
-        None | Some(JsonVal::Null) => {
-            deterministic_media_fact_id(existing_facts, modality, caption, &fact_tokens)
-        }
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| "invalid 'fact_id': expected unsigned 64-bit integer".to_string())?,
-    };
+    let fact_id = explicit_fact_id.unwrap_or_else(|| {
+        allocate_media_fact_id(
+            pre_compact_max_id,
+            existing_pack.as_ref(),
+            engine,
+            modality,
+            caption,
+            &fact_tokens,
+        )
+    });
     let num_ingested_tokens = fact_tokens.len();
 
     let fact = Fact {
@@ -1170,10 +1267,6 @@ fn handle_ingest_media<T: Tokenizer>(
         .sync_external_changes(tokenizer)
         .map_err(|e| format!("failed to reload overlay engine after media ingest: {e}"))?;
 
-    let bfmi_path = pack_path.with_extension("bfmi");
-    let raw_bfmi = bfmi_path.to_string_lossy();
-    let confined_bfmi =
-        resolve_confined_media_path(allowed_root, &raw_bfmi, "bfmi_path", "bfmi")?;
     if build_bfmi {
         let bfmi_bytes = BfmiIndex::compile_from_bpack_u24_arena(&final_pack);
         write_atomic_bytes(&confined_bfmi, &bfmi_bytes)
