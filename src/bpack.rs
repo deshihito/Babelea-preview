@@ -35,7 +35,7 @@ use crate::reasoning::PhoneticToken;
 use crate::retrieve::kind_weight;
 use crate::store::Store;
 use crate::tokenizer::Tokenizer;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -1621,23 +1621,32 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         fact_id_to_dense.insert(f.id, idx as u32);
     }
 
-    // 2. Assign 32-bit source pack IDs and facet bits (0..64).
-    let mut pack_names: Vec<String> = facts.iter().map(|f| f.source.pack.clone()).collect();
-    pack_names.sort();
-    pack_names.dedup();
-    let mut pack_to_id: HashMap<String, u32> = HashMap::with_capacity(pack_names.len());
-    let mut pack_to_facet_bit: HashMap<String, u8> = HashMap::with_capacity(pack_names.len());
-    let mut facet_table_entries: Vec<(u8, String)> = Vec::with_capacity(pack_names.len());
-    for (idx, name) in pack_names.iter().enumerate() {
-        pack_to_id.insert(name.clone(), idx as u32);
+    // 2. Assign 32-bit source pack IDs, facet bits (0..64), and encode Facet table section.
+    let mut unique_packs: HashSet<&str> = HashSet::new();
+    for f in &facts {
+        unique_packs.insert(f.source.pack.as_str());
+    }
+    let mut pack_names: Vec<&str> = unique_packs.into_iter().collect();
+    pack_names.sort_unstable();
+    let num_packs = pack_names.len();
+    let mut pack_to_id: HashMap<&str, u32> = HashMap::with_capacity(num_packs);
+    let mut pack_facet_bits: Vec<u8> = Vec::with_capacity(num_packs);
+    let mut facet_table = Vec::new();
+    facet_table.extend_from_slice(&(num_packs as u32).to_le_bytes());
+    for (idx, &name) in pack_names.iter().enumerate() {
+        pack_to_id.insert(name, idx as u32);
         let bit = opts
             .pack_facets
             .get(name)
             .copied()
             .unwrap_or((idx % 64) as u8);
-        pack_to_facet_bit.insert(name.clone(), bit);
-        facet_table_entries.push((bit, name.clone()));
+        pack_facet_bits.push(bit);
+        let nb = truncate_utf8_bytes(name, u16::MAX as usize);
+        facet_table.push(bit);
+        facet_table.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        facet_table.extend_from_slice(nb);
     }
+    drop(pack_names);
 
     // Determine whether all tokens fit in packed u24 (3 bytes/token).
     let use_u24 = is_v2
@@ -1658,7 +1667,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
 
     // Pre-decode v2 fact token blocks once so content_bloom40, PhoneticIndex, and TAG_SPAN_SCOPE
     // share the decoded text with zero extra BPE decode calls.
-    let decoded_v2_stmts: Vec<String> = if is_v2 {
+    let mut decoded_v2_stmts: Vec<String> = if is_v2 {
         facts
             .iter()
             .map(|f| {
@@ -1673,8 +1682,8 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         Vec::new()
     };
 
-    let scope_records: Vec<SpanScopeRecord> = if is_v2 {
-        if let Some(src) = source_text {
+    let span_scope_section: Vec<u8> = if is_v2 {
+        let scope_records: Vec<SpanScopeRecord> = if let Some(src) = source_text {
             let spans: Vec<(usize, usize)> = facts.iter().map(|f| f.source.span).collect();
             let subj_hints: Vec<Option<&str>> =
                 facts.iter().map(|f| f.subject.as_deref()).collect();
@@ -1696,11 +1705,10 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         } else {
             // Infer per-pack `.bsrc` heading spans when all non-empty direct spans in a pack form
             // a single disjoint coordinate space (as produced by `SentenceAtomizer` / `babelea export`).
-            let num_packs = pack_names.len();
             let mut pack_direct_spans: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_packs];
             let mut pack_headings: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_packs];
             for (idx, f) in facts.iter().enumerate() {
-                let Some(&pid) = pack_to_id.get(&f.source.pack) else {
+                let Some(&pid) = pack_to_id.get(f.source.pack.as_str()) else {
                     continue;
                 };
                 let p = pid as usize;
@@ -1736,7 +1744,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
                 .iter()
                 .enumerate()
                 .map(|(idx, f)| {
-                    let pid = pack_to_id.get(&f.source.pack).copied().unwrap_or(0) as usize;
+                    let pid = pack_to_id.get(f.source.pack.as_str()).copied().unwrap_or(0) as usize;
                     let headings = valid_pack_headings
                         .get(pid)
                         .and_then(|opt| opt.as_deref());
@@ -1748,7 +1756,8 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
                     )
                 })
                 .collect()
-        }
+        };
+        encode_scope_section(&scope_records)
     } else {
         Vec::new()
     };
@@ -1794,15 +1803,18 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
             flags |= FLAG_SUPERSEDED;
         }
 
-        let facet_bit = *pack_to_facet_bit.get(&f.source.pack).unwrap_or(&0);
+        let source_pack_id = *pack_to_id.get(f.source.pack.as_str()).unwrap_or(&0);
+        let facet_bit = pack_facet_bits
+            .get(source_pack_id as usize)
+            .copied()
+            .unwrap_or(0);
         let facet_mask = 1u64 << (facet_bit & 63);
-        let source_pack_id = *pack_to_id.get(&f.source.pack).unwrap_or(&0);
 
         if is_v2 {
             let content_bloom40 = if !f.block.tokens.is_empty() {
-                let decoded = &decoded_v2_stmts[dense_idx];
+                let decoded = std::mem::take(&mut decoded_v2_stmts[dense_idx]);
                 if f.superseded_by.is_none() {
-                    for pt in crate::reasoning::extract_phonetic_tokens(decoded) {
+                    for pt in crate::reasoning::extract_phonetic_tokens(&decoded) {
                         if pt.is_katakana {
                             kata_phon_map.entry(pt.skeleton).or_default().push(dense_id);
                         } else {
@@ -1810,7 +1822,8 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
                         }
                     }
                 }
-                let mut bmask = crate::reasoning::compute_fact_content_bloom40(decoded);
+                let mut bmask = crate::reasoning::compute_fact_content_bloom40(&decoded);
+                drop(decoded);
                 for ent in &f.entities {
                     for seq in &ent.alias_token_seqs {
                         if !seq.is_empty() {
@@ -1876,48 +1889,64 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
             encode_fact_meta_v1(&meta_v1, &mut fact_metas);
         }
     }
+    drop(decoded_v2_stmts);
+    drop(pack_to_id);
+    drop(pack_facet_bits);
 
     if use_u24 && !token_arena.is_empty() {
         // 1 trailing zero byte allows branchless 4-byte little-endian reads on the last u24 token.
         token_arena.push(0);
     }
 
-    // 4. Build Block-Max postings for Token, Word, and Entity channels.
-    let mut tok_postings: HashMap<u64, Vec<u32>> = HashMap::new();
-    for (&tok, ids) in &index.postings {
-        let mut dense: Vec<u32> = ids
+    // 4. Encode one channel at a time so the dense posting lists do not
+    // coexist with one another or with the final assembled buffer.
+    let dense_ids = |ids: &[FactId]| {
+        let mut dense: Vec<_> = ids
             .iter()
             .filter_map(|id| fact_id_to_dense.get(id).copied())
             .collect();
         dense.sort_unstable();
         dense.dedup();
+        dense
+    };
+    let build_channel = if is_v2 {
+        build_block_max_channel_v2
+    } else {
+        build_block_max_channel_v1
+    };
+    let mut tok_postings = HashMap::new();
+    for (&tok, ids) in &index.postings {
+        let dense = dense_ids(ids);
         if !dense.is_empty() {
             tok_postings.insert(tok as u64, dense);
         }
     }
-    let (tok_dict, tok_post) = if is_v2 {
-        build_block_max_channel_v2(&tok_postings, index.doc_count, &fact_kind_weights)
+    let (shard_bloom, phonetic_section) = if is_v2 {
+        (
+            build_shard_bloom_from_maps(
+                tok_postings.keys().copied(),
+                kata_phon_map.keys(),
+                ascii_phon_map.keys(),
+            ),
+            encode_phonetic_section(&kata_phon_map, &ascii_phon_map),
+        )
     } else {
-        build_block_max_channel_v1(&tok_postings, index.doc_count, &fact_kind_weights)
+        (Vec::new(), Vec::new())
     };
+    drop(kata_phon_map);
+    drop(ascii_phon_map);
+    let (tok_dict, tok_post) = build_channel(&tok_postings, index.doc_count, &fact_kind_weights);
+    drop(tok_postings);
 
-    let mut word_postings: HashMap<u64, Vec<u32>> = HashMap::new();
+    let mut word_postings = HashMap::new();
     for (&wh, ids) in &index.word_postings {
-        let mut dense: Vec<u32> = ids
-            .iter()
-            .filter_map(|id| fact_id_to_dense.get(id).copied())
-            .collect();
-        dense.sort_unstable();
-        dense.dedup();
+        let dense = dense_ids(ids);
         if !dense.is_empty() {
             word_postings.insert(wh, dense);
         }
     }
-    let (word_dict, word_post) = if is_v2 {
-        build_block_max_channel_v2(&word_postings, index.doc_count, &fact_kind_weights)
-    } else {
-        build_block_max_channel_v1(&word_postings, index.doc_count, &fact_kind_weights)
-    };
+    let (word_dict, word_post) = build_channel(&word_postings, index.doc_count, &fact_kind_weights);
+    drop(word_postings);
 
     let mut ent_postings: HashMap<u64, Vec<u32>> = HashMap::new();
     for (surf, ids) in &index.entity_postings {
@@ -1929,16 +1958,15 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
             }
         }
     }
+    drop(fact_id_to_dense);
     for v in ent_postings.values_mut() {
         v.sort_unstable();
         v.dedup();
     }
     let num_entities = ent_postings.len() as u32;
-    let (ent_dict, ent_post) = if is_v2 {
-        build_block_max_channel_v2(&ent_postings, index.doc_count, &fact_kind_weights)
-    } else {
-        build_block_max_channel_v1(&ent_postings, index.doc_count, &fact_kind_weights)
-    };
+    let (ent_dict, ent_post) = build_channel(&ent_postings, index.doc_count, &fact_kind_weights);
+    drop(ent_postings);
+    drop(fact_kind_weights);
 
     // 5. Build Alias & Predicate CSR:
     let mut alias_offsets: Vec<u64> = Vec::with_capacity(facts.len() + 1);
@@ -1983,6 +2011,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         }
     }
     alias_csr.extend_from_slice(&alias_payload);
+    drop(alias_payload);
 
     // 6. Build RelationGraph CSR (sorted by src_entity_hash ascending for O(log E) range lookup).
     // Phase 15 (#117): emit all multi-edge relations (relation + extra_relations + typed_edges)
@@ -2015,6 +2044,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
             });
         }
     }
+    drop(facts);
     rel_edges.sort_unstable_by_key(|e| {
         (
             e.src_entity_hash,
@@ -2027,7 +2057,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
     });
     rel_edges.dedup();
     let mut rel_csr = Vec::with_capacity(rel_edges.len() * 24);
-    for e in &rel_edges {
+    for e in rel_edges {
         rel_csr.extend_from_slice(&e.src_entity_hash.to_le_bytes());
         rel_csr.extend_from_slice(&e.dst_entity_hash.to_le_bytes());
         rel_csr.extend_from_slice(&e.fact_dense_id.to_le_bytes());
@@ -2036,17 +2066,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         rel_csr.extend_from_slice(&e.edge_flags.to_le_bytes());
     }
 
-    // 7. Build Facet table section: [count: u32] repeated [(bit: u8, name_len: u16, name_utf8)]
-    let mut facet_table = Vec::new();
-    facet_table.extend_from_slice(&(facet_table_entries.len() as u32).to_le_bytes());
-    for (bit, name) in &facet_table_entries {
-        let nb = truncate_utf8_bytes(name, u16::MAX as usize);
-        facet_table.push(*bit);
-        facet_table.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-        facet_table.extend_from_slice(nb);
-    }
-
-    // 8. Assemble file with 64-byte section alignment.
+    // 7. Assemble file with 64-byte section alignment (Facet table already encoded in step 2).
     let mut sections_data: Vec<(u32, Vec<u8>)> = vec![
         (TAG_FACT_META, fact_metas),
         (TAG_TOKEN_ARENA, token_arena),
@@ -2062,17 +2082,9 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         (TAG_FACET_TABLE, facet_table),
     ];
     if is_v2 {
-        let shard_bloom = build_shard_bloom_from_maps(
-            tok_postings.keys().copied(),
-            kata_phon_map.keys(),
-            ascii_phon_map.keys(),
-        );
-        sections_data.push((
-            TAG_PHONETIC_INDEX,
-            encode_phonetic_section(&kata_phon_map, &ascii_phon_map),
-        ));
+        sections_data.push((TAG_PHONETIC_INDEX, phonetic_section));
         sections_data.push((TAG_SHARD_BLOOM, shard_bloom));
-        sections_data.push((TAG_SPAN_SCOPE, encode_scope_section(&scope_records)));
+        sections_data.push((TAG_SPAN_SCOPE, span_scope_section));
         if !ext_span_lens.is_empty() {
             sections_data.push((TAG_EXT_SPAN_LEN, encode_ext_span_len_section(&ext_span_lens)));
         }
@@ -2081,7 +2093,12 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
     let num_sections = sections_data.len() as u32;
     let dir_bytes_len = sections_data.len() * 24;
     let dir_end = 64 + dir_bytes_len;
-    let mut out = vec![0u8; dir_end];
+
+    let total_out_len = sections_data.iter().fold(dir_end, |len, (_, data)| {
+        len.next_multiple_of(SECTION_ALIGN) + data.len()
+    });
+    let mut out = Vec::with_capacity(total_out_len);
+    out.resize(dir_end, 0);
     pad_to_align(&mut out, SECTION_ALIGN);
 
     let mut dir_entries: Vec<SectionEntry> = Vec::with_capacity(sections_data.len());

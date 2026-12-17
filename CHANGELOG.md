@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- Web ingestion reuses page fingerprints, and MCP session turns share search results across the regular and KV delta responses.
+- `babelea sync` reuses source bytes and batches file updates. Pack compilation releases intermediate buffers earlier to reduce peak memory.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

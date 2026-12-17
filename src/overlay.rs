@@ -2941,6 +2941,100 @@ impl OverlayEngine {
                 to_remove.push(fact.id);
             }
         }
+        self.replace_source_locked(
+            tokenizer,
+            file_path,
+            pack,
+            to_remove,
+            new_facts.iter().cloned(),
+        )
+    }
+
+    /// Refresh distinct source files in order, using each path as both pack
+    /// name and title. Supplied titles must match the path. An empty
+    /// replacement deletes the file. As with sequential refreshes, a
+    /// failure can leave earlier files applied. The loader must not reenter
+    /// the store because it runs under the store lock for large batches.
+    pub fn refresh_source_files<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        paths: &[&str],
+        mut load: impl FnMut(&str) -> io::Result<Vec<RawFact>>,
+    ) -> io::Result<()> {
+        // The precomputed removal lists are valid only if an earlier file
+        // cannot insert facts under a later file's title.
+        let mut load = |path: &str| {
+            let raws = load(path)?;
+            if raws
+                .iter()
+                .any(|r| r.title.as_deref().is_some_and(|t| t != path))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("source title does not match {path}"),
+                ));
+            }
+            Ok(raws)
+        };
+        let mut by_title: HashMap<&str, Vec<FactId>> =
+            paths.iter().map(|&path| (path, Vec::new())).collect();
+        if by_title.len() != paths.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "duplicate source path",
+            ));
+        }
+        // Scan directly for small edits or when an automatic flush could
+        // change shard membership between files.
+        if paths.len() < 4 || self.auto_compact.is_some() {
+            for &path in paths {
+                self.refresh_file_raw_facts(tokenizer, path, path, &load(path)?)?;
+            }
+            return Ok(());
+        }
+
+        let _lock = StoreLockGuard::acquire(self.lock_anchor_path().as_deref())?;
+        self.sync_external_changes_locked(tokenizer)?;
+        // Index only requested titles, after replaying sibling writes. The
+        // index cannot outlive the lock, so it never needs invalidation.
+        for sh in &self.shards {
+            for d in 0..sh.bpack.num_facts() {
+                if sh.tombstone.is_dead(d) {
+                    continue;
+                }
+                if let Some(ids) = sh.bpack.fact_title(d).and_then(|t| by_title.get_mut(t)) {
+                    if let Some(meta) = sh.bpack.fact_meta(d) {
+                        ids.push(meta.fact_id_hash);
+                    }
+                }
+            }
+        }
+        for fact in self.delta_store.all_facts() {
+            if let Some(ids) = fact
+                .source
+                .title
+                .as_deref()
+                .and_then(|t| by_title.get_mut(t))
+            {
+                ids.push(fact.id);
+            }
+        }
+        for &path in paths {
+            let raws = load(path)?;
+            let old = by_title.remove(path).unwrap();
+            self.replace_source_locked(tokenizer, path, path, old, raws)?;
+        }
+        Ok(())
+    }
+
+    fn replace_source_locked<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        file_path: &str,
+        pack: &str,
+        to_remove: Vec<FactId>,
+        new_facts: impl IntoIterator<Item = RawFact>,
+    ) -> io::Result<(usize, usize)> {
         let mut removed = 0usize;
         for fid in to_remove {
             if self.tombstone_fact_locked(fid)? {
@@ -2948,13 +3042,11 @@ impl OverlayEngine {
             }
         }
         let mut inserted = 0usize;
-        for raw in new_facts {
-            let mut owned = raw.clone();
-            if owned.title.is_none() {
-                owned.title = Some(file_path.to_string());
-            }
-            let ids = self.upsert_raw_fact_locked(tokenizer, owned, pack, None)?;
-            inserted += ids.len();
+        for mut raw in new_facts {
+            raw.title.get_or_insert_with(|| file_path.to_owned());
+            inserted += self
+                .upsert_raw_fact_locked(tokenizer, raw, pack, None)?
+                .len();
         }
         Ok((removed, inserted))
     }
@@ -3167,8 +3259,15 @@ impl OverlayEngine {
 
     /// Decode one hit's text via `tokenizer`.
     pub fn hit_text<T: Tokenizer>(&self, tokenizer: &T, hit: &OverlayHit) -> String {
-        let toks = self.hit_tokens(hit);
-        tokenizer.decode(&toks)
+        if hit.source == OverlaySource::Delta {
+            let tokens = self
+                .delta_store
+                .get(hit.fact_id)
+                .map(|fact| fact.block.tokens.as_slice())
+                .unwrap_or_default();
+            return tokenizer.decode(tokens);
+        }
+        tokenizer.decode(&self.hit_tokens(hit))
     }
 
     /// Merged deterministic search across permitted `.bpack` shards (filtered by
@@ -3493,10 +3592,7 @@ impl OverlayEngine {
                             continue;
                         }
                     }
-                    let text = tokenizer.decode(&fact.block.tokens);
-                    let f_phon = crate::reasoning::extract_phonetic_tokens(&text);
-                    let xhits =
-                        crate::reasoning::count_cross_script_phonetic_hits(&q_phon, &f_phon);
+                    let xhits = self.delta_store.phonetic_hits(tokenizer, fact, &q_phon);
                     if xhits > 0 {
                         let add_sc = (xhits as f64) * base_idf * phon_mult;
                         merged
@@ -6254,6 +6350,36 @@ impl OverlayEngine {
         top_k: usize,
         opts: &KvDeltaQueryOptions<'_>,
     ) -> OverlayKvDeltaTurnResult {
+        self.kv_delta_turn_with_search(
+            tokenizer,
+            ledger,
+            session_id,
+            query,
+            turn1_prefix_budget,
+            delta_budget,
+            opts,
+            || {
+                if opts.multihop {
+                    self.search_multihop(tokenizer, query, opts.anchors, facet_mask, top_k.max(16))
+                } else {
+                    self.search(tokenizer, query, opts.anchors, facet_mask, top_k.max(16))
+                }
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn kv_delta_turn_with_search<T: Tokenizer>(
+        &self,
+        tokenizer: &T,
+        ledger: &mut crate::repack::kv_delta::KvMonotonicSessionLedger,
+        session_id: &str,
+        query: &str,
+        turn1_prefix_budget: usize,
+        delta_budget: usize,
+        opts: &KvDeltaQueryOptions<'_>,
+        search: impl FnOnce() -> (Vec<OverlayHit>, OverlaySearchStats),
+    ) -> OverlayKvDeltaTurnResult {
         use crate::repack::kv_delta::{KvDeltaCandidate, KvDeltaConfig};
         use crate::repack::modal_packer::compute_content_bloom40_mask;
 
@@ -6285,11 +6411,7 @@ impl OverlayEngine {
             };
         }
 
-        let (raw_hits_unfiltered, stats) = if opts.multihop {
-            self.search_multihop(tokenizer, query, opts.anchors, facet_mask, top_k.max(16))
-        } else {
-            self.search(tokenizer, query, opts.anchors, facet_mask, top_k.max(16))
-        };
+        let (raw_hits_unfiltered, stats) = search();
         let raw_hits = if opts.dedup {
             let dedup_budget = turn1_prefix_budget
                 .max(delta_budget)
@@ -6564,22 +6686,33 @@ impl OverlayEngine {
         top_k: usize,
         opts: &KvDeltaQueryOptions<'_>,
     ) -> OverlayKvDeltaTurnResult {
+        self.with_session_ledger(session_id, |engine, ledger| {
+            engine.kv_delta_session_turn_with_ledger_options(
+                tokenizer,
+                ledger,
+                session_id,
+                query,
+                turn1_prefix_budget,
+                delta_budget,
+                facet_mask,
+                top_k,
+                opts,
+            )
+        })
+    }
+
+    fn with_session_ledger(
+        &mut self,
+        session_id: &str,
+        run: impl FnOnce(
+            &Self,
+            &mut crate::repack::kv_delta::KvMonotonicSessionLedger,
+        ) -> OverlayKvDeltaTurnResult,
+    ) -> OverlayKvDeltaTurnResult {
         self.ensure_session_capacity(session_id);
-        let mut ledger = {
-            let sess = self.sessions.entry(session_id.to_string()).or_default();
-            std::mem::take(&mut sess.kv_ledger)
-        };
-        let res = self.kv_delta_session_turn_with_ledger_options(
-            tokenizer,
-            &mut ledger,
-            session_id,
-            query,
-            turn1_prefix_budget,
-            delta_budget,
-            facet_mask,
-            top_k,
-            opts,
-        );
+        let sess = self.sessions.entry(session_id.to_string()).or_default();
+        let mut ledger = std::mem::take(&mut sess.kv_ledger);
+        let res = run(self, &mut ledger);
         if let Some(sess) = self.sessions.get_mut(session_id) {
             sess.kv_ledger = ledger;
         }
@@ -6599,6 +6732,31 @@ impl OverlayEngine {
         resident_ratio: f64,
         top_k: usize,
     ) -> OverlaySessionTurnResult {
+        self.session_turn_with_optional_delta(
+            tokenizer,
+            session_id,
+            query,
+            budget_tokens,
+            resident_ratio,
+            top_k,
+            None,
+        )
+        .0
+    }
+
+    /// Both session views use the same unfiltered multihop search. Keep their
+    /// packing and reasoning separate: their resident prefixes can differ.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn session_turn_with_optional_delta<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        session_id: &str,
+        query: &str,
+        budget_tokens: usize,
+        resident_ratio: f64,
+        top_k: usize,
+        delta_budget: Option<usize>,
+    ) -> (OverlaySessionTurnResult, Option<OverlayKvDeltaTurnResult>) {
         let t0 = Instant::now();
         let delim = tokenizer.delimiter();
         let ratio = resident_ratio.clamp(0.10, 0.85);
@@ -6845,7 +7003,7 @@ impl OverlayEngine {
             None
         };
 
-        OverlaySessionTurnResult {
+        let turn = OverlaySessionTurnResult {
             session_id: session_id.to_string(),
             passthrough,
             premise: final_premise,
@@ -6857,7 +7015,22 @@ impl OverlayEngine {
             prefix_reused,
             best_synthesis,
             elapsed_us: t0.elapsed().as_micros(),
-        }
+        };
+        let delta = delta_budget.map(|budget| {
+            self.with_session_ledger(session_id, |engine, ledger| {
+                engine.kv_delta_turn_with_search(
+                    tokenizer,
+                    ledger,
+                    session_id,
+                    query,
+                    budget_tokens,
+                    budget,
+                    &KvDeltaQueryOptions::default(),
+                    || (raw_hits, stats),
+                )
+            })
+        });
+        (turn, delta)
     }
 
     /// L3 Sub-Conscious Stream / Thought Delta Repack:
@@ -7523,6 +7696,57 @@ mod tests {
         let p = dir.join("base.bpack");
         write_bpack(&p, &store, &index, &tok, &BuildOptions::default()).unwrap();
         p
+    }
+
+    #[test]
+    fn source_batch_indexes_sibling_wal_writes_and_replays_deletes() {
+        let dir = std::env::temp_dir().join(format!(
+            "babelea_batch_wal_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok = O200kTokenizer::new();
+        let bp = make_temp_bpack(&dir, &[]);
+        let wal = dir.join("base.bwal");
+        let open = || OverlayEngine::open_with_wal(&bp, None, Some(&wal), &tok).unwrap();
+        let mut reader = open();
+        let mut writer = open();
+        let add = |engine: &mut OverlayEngine, name: &str| {
+            engine
+                .upsert_fact(&tok, name, name, Some(name), vec![], None)
+                .unwrap()[0]
+        };
+        let old = add(&mut writer, "deleted");
+        let keep = add(&mut writer, "untouched");
+        let paths = ["added", "deleted", "empty", "missing"];
+        reader
+            .refresh_source_files(&tok, &paths, |path| {
+                if path != "added" {
+                    return Ok(vec![]);
+                }
+                Ok(vec![RawFact {
+                    statement: "Current data.".into(),
+                    source_span: (0, 13),
+                    aliases: vec![],
+                    title: None,
+                    ..Default::default()
+                }])
+            })
+            .unwrap();
+
+        for engine in [reader, open()] {
+            assert!(!engine.is_fact_alive(old));
+            assert!(engine.is_fact_alive(keep));
+            assert!(engine
+                .delta_store
+                .all_facts()
+                .any(|f| f.source.title.as_deref() == Some("added")));
+        }
+        drop(writer);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
