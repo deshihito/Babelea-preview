@@ -736,8 +736,9 @@ pub fn extract_epistemic_muc_trace(
         .iter()
         .min_by_key(|&&(u, fid)| (trace.depth_of[u], fid, trace.hash_of[u]))
     {
-        // Strictly minimal unsatisfiable core: only the shortest-depth contradiction
-        // witness edge and its single BFS premise derivation chain back to the failing seed.
+        // Start from the shortest-depth BFS contradiction witness chain, then run an
+        // inclusion-minimality deletion pass so redundant facts (e.g. shortcut edges when
+        // another candidate fact already provides an alternate multi-edge derivation) are dropped.
         core_fact_ids.push(contra_fid);
         let mut cur = witness_u;
         let mut steps = 0usize;
@@ -747,6 +748,34 @@ pub fn extract_epistemic_muc_trace(
             steps += 1;
             if steps > trace.parent_of.len() {
                 break;
+            }
+        }
+        core_fact_ids.sort_unstable();
+        core_fact_ids.dedup();
+
+        if core_fact_ids.len() > 1 {
+            let candidate_edges: Vec<crate::bpack::CompactRelationEdge> = edges
+                .iter()
+                .copied()
+                .filter(|e| core_fact_ids.binary_search(&e.fact_dense_id).is_ok())
+                .collect();
+            let trial_ids = core_fact_ids.clone();
+            for cand_fid in trial_ids {
+                let reduced_edges: Vec<crate::bpack::CompactRelationEdge> = candidate_edges
+                    .iter()
+                    .copied()
+                    .filter(|e| {
+                        e.fact_dense_id != cand_fid
+                            && core_fact_ids.binary_search(&e.fact_dense_id).is_ok()
+                    })
+                    .collect();
+                let reduced_closure = crate::code::unsat_engine::compute_epistemic_taint_closure(
+                    &reduced_edges,
+                    failing_premises,
+                );
+                if !reduced_closure.contradiction_fact_ids.is_empty() {
+                    core_fact_ids.retain(|&id| id != cand_fid);
+                }
             }
         }
     } else {

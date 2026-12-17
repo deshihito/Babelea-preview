@@ -1558,3 +1558,375 @@ pub fn build_net(cfg: network::Config) -> NetClient {
         "build_net signature must resolve network::Config as verified: {type_refs:?}"
     );
 }
+
+// ============================================================================
+// PR #125 Devin Round-2 Regression Tests ([125-R2-1] .. [125-R2-5])
+// ============================================================================
+
+#[test]
+fn devin_125_r2_1_wal_v3_replay_restores_over_256_aliases_and_over_4096_typed_edges() {
+    let tok = O200kTokenizer::default();
+    let dir = std::env::temp_dir().join(format!(
+        "babelea_devin_125_r2_1_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bpack_path = dir.join("large_v3.bpack");
+    let tomb_path = dir.join("large_v3.btomb");
+    let wal_path = dir.join("large_v3.bwal");
+
+    let initial_bytes = compile_raws(
+        &tok,
+        "code",
+        &[RawFact {
+            statement: "seed fact.".to_string(),
+            source_span: (0, 10),
+            title: Some("seed.rs".to_string()),
+            ..Default::default()
+        }],
+    );
+    std::fs::write(&bpack_path, &initial_bytes).unwrap();
+
+    let aliases: Vec<(String, String)> = (0..260)
+        .map(|i| (format!("Entity{i}"), format!("alias_{i}")))
+        .collect();
+    let typed_edges: Vec<TypedRelationEdge> = (0..4_097)
+        .map(|i| {
+            TypedRelationEdge::code(
+                CodeEdgeKind::Calls,
+                "dispatcher",
+                format!("handler_{i}"),
+                EDGE_FLAG_IS_DIRECT_CALL | EDGE_FLAG_VERIFIED,
+            )
+        })
+        .collect();
+
+    {
+        let mut engine =
+            OverlayEngine::open_with_wal(&bpack_path, Some(&tomb_path), Some(&wal_path), &tok)
+                .unwrap();
+        let big_fact = RawFact {
+            statement: "dispatcher fans out to 4097 handlers.".to_string(),
+            source_span: (0, 37),
+            aliases: aliases.clone(),
+            title: Some("dispatch.rs".to_string()),
+            typed_edges: typed_edges.clone(),
+            ..Default::default()
+        };
+        let (_, inserted) = engine
+            .refresh_file_raw_facts(&tok, "dispatch.rs", "code", &[big_fact])
+            .unwrap();
+        assert_eq!(inserted, 1);
+    }
+
+    // Reopen from WAL V3 and compact to verify all 4,097 typed edges survive intact
+    // (no 256-alias offset shift and no 4,096-edge truncation).
+    let mut reopened =
+        OverlayEngine::open_with_wal(&bpack_path, Some(&tomb_path), Some(&wal_path), &tok).unwrap();
+    reopened.compact_to_path(&tok, &bpack_path).unwrap();
+    let compacted = Bpack::from_bytes(std::fs::read(&bpack_path).unwrap()).unwrap();
+    let forward_calls: Vec<CompactRelationEdge> = compacted
+        .all_relation_edges(None)
+        .into_iter()
+        .filter(|e| e.is_forward() && e.rel_kind == CodeEdgeKind::Calls.as_u8())
+        .collect();
+    assert_eq!(
+        forward_calls.len(),
+        4_097,
+        "WAL V3 replay must restore all 4,097 typed edges without alias shift or 4096 cap"
+    );
+    let last_target_hash = fnv1a(b"handler_4096");
+    assert!(
+        forward_calls.iter().any(|e| e.dst_entity_hash == last_target_hash),
+        "4097th typed edge (handler_4096) must be present after WAL V3 replay"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn devin_125_r2_2_rust_super_and_crate_typeref_anchored_scope_resolution() {
+    let files = vec![(
+        "src/lib.rs".to_string(),
+        r#"
+pub mod cache {
+    pub struct Config {
+        pub ttl: u64,
+    }
+}
+
+pub mod app {
+    pub mod cache {
+        pub struct Config {
+            pub local_flag: bool,
+        }
+    }
+
+    pub struct Service {
+        pub parent_cfg: super::cache::Config,
+        pub local_cfg: self::cache::Config,
+        pub root_cfg: crate::cache::Config,
+        pub missing_cfg: super::nonexistent::Config,
+    }
+
+    impl Service {
+        pub fn rebuild(&self, cfg: super::cache::Config) -> crate::cache::Config {
+            cfg
+        }
+    }
+}
+"#
+        .to_string(),
+    )];
+
+    let out = atomize_rust(&files, CodeFactOptions::default());
+    let type_refs: Vec<(&str, &str, u16)> = out
+        .raws
+        .iter()
+        .flat_map(|r| r.typed_edges.iter())
+        .filter(|e| e.kind == TypedEdgeKind::Code(CodeEdgeKind::TypeRef))
+        .map(|e| (e.subject.as_str(), e.object.as_str(), e.edge_flags))
+        .collect();
+
+    // `super::cache::Config` in `lib::app::Service` resolves to `lib::cache::Config` (verified).
+    assert!(
+        type_refs.iter().any(|&(s, o, f)| {
+            s == "lib::app::Service" && o == "lib::cache::Config" && (f & EDGE_FLAG_VERIFIED) != 0
+        }),
+        "super::cache::Config must resolve to lib::cache::Config: {type_refs:?}"
+    );
+    // `self::cache::Config` in `lib::app::Service` resolves to `lib::app::cache::Config` (verified).
+    assert!(
+        type_refs.iter().any(|&(s, o, f)| {
+            s == "lib::app::Service"
+                && o == "lib::app::cache::Config"
+                && (f & EDGE_FLAG_VERIFIED) != 0
+        }),
+        "self::cache::Config must resolve to lib::app::cache::Config: {type_refs:?}"
+    );
+    // Method `Service::rebuild` tracks declaring module `lib::app` separately from owner `Service`.
+    assert!(
+        type_refs.iter().any(|&(s, o, f)| {
+            s == "Service::rebuild" && o == "lib::cache::Config" && (f & EDGE_FLAG_VERIFIED) != 0
+        }),
+        "Service::rebuild super::cache::Config must resolve to lib::cache::Config: {type_refs:?}"
+    );
+    assert!(
+        !type_refs.iter().any(|&(s, o, _)| {
+            s == "Service::rebuild" && o == "lib::app::cache::Config"
+        }),
+        "Service::rebuild super::cache::Config must NOT resolve to lib::app::cache::Config: {type_refs:?}"
+    );
+    // Unresolvable anchored path `super::nonexistent::Config` must NOT be marked VERIFIED.
+    assert!(
+        !type_refs.iter().any(|&(s, o, f)| {
+            s == "lib::app::Service"
+                && o.contains("nonexistent")
+                && (f & EDGE_FLAG_VERIFIED) != 0
+        }),
+        "unresolvable super::nonexistent::Config must not be marked EDGE_FLAG_VERIFIED: {type_refs:?}"
+    );
+}
+
+#[test]
+fn devin_125_r2_3_go_and_python_method_call_chain_continuity_and_ambiguity_guard() {
+    // Go: Run -> Worker.Process -> saveRecord (continuous multi-hop chain)
+    let go_src = r#"
+package worker
+
+func saveRecord(id string) error { return nil }
+
+func (w *Worker) Process(id string) error {
+    return saveRecord(id)
+}
+
+func Run(w *Worker) error {
+    return w.Process("42")
+}
+
+func (a *Alpha) Handle() {}
+func (b *Beta) Handle() {}
+
+func AmbiguousCaller(x interface{ Handle() }) {
+    x.Handle()
+}
+"#;
+    let go_raws = atomize_go(&[("worker.go".to_string(), go_src.to_string())]);
+    let go_calls: Vec<(&str, &str)> = go_raws
+        .iter()
+        .flat_map(|r| r.typed_edges.iter())
+        .filter(|e| e.kind == TypedEdgeKind::Code(CodeEdgeKind::Calls))
+        .map(|e| (e.subject.as_str(), e.object.as_str()))
+        .collect();
+
+    assert!(
+        go_calls.contains(&("Run", "Worker.Process")),
+        "Go Run must call qualified Worker.Process: {go_calls:?}"
+    );
+    assert!(
+        go_calls.contains(&("Worker.Process", "saveRecord")),
+        "Go Worker.Process must call saveRecord: {go_calls:?}"
+    );
+    assert!(
+        !go_calls
+            .iter()
+            .any(|&(s, o)| s == "AmbiguousCaller" && (o == "Alpha.Handle" || o == "Beta.Handle")),
+        "Ambiguous Go method call must not emit a wrong qualified edge: {go_calls:?}"
+    );
+
+    // Python: run -> Worker.process -> save_record AND Worker.start -> self.process() -> Worker.process
+    let py_src = r#"
+def save_record(item):
+    return item
+
+class Worker:
+    def process(self, item):
+        return save_record(item)
+
+    def start(self, item):
+        return self.process(item)
+
+def run(worker, item):
+    return worker.process(item)
+
+class Alpha:
+    def handle(self):
+        return 1
+
+class Beta:
+    def handle(self):
+        return 2
+
+def dispatch(obj):
+    return obj.handle()
+"#;
+    let py_raws = atomize_python(&[("worker.py".to_string(), py_src.to_string())]);
+    let py_calls: Vec<(&str, &str)> = py_raws
+        .iter()
+        .flat_map(|r| r.typed_edges.iter())
+        .filter(|e| e.kind == TypedEdgeKind::Code(CodeEdgeKind::Calls))
+        .map(|e| (e.subject.as_str(), e.object.as_str()))
+        .collect();
+
+    assert!(
+        py_calls.contains(&("run", "Worker.process")),
+        "Python run must call qualified Worker.process: {py_calls:?}"
+    );
+    assert!(
+        py_calls.contains(&("Worker.start", "Worker.process")),
+        "Python self.process() must resolve to Worker.process: {py_calls:?}"
+    );
+    assert!(
+        py_calls.contains(&("Worker.process", "save_record")),
+        "Python Worker.process must call save_record: {py_calls:?}"
+    );
+    assert!(
+        !py_calls
+            .iter()
+            .any(|&(s, o)| s == "dispatch" && (o == "Alpha.handle" || o == "Beta.handle")),
+        "Ambiguous Python method call must not emit a wrong qualified edge: {py_calls:?}"
+    );
+}
+
+#[test]
+fn devin_125_r2_4_go_generic_receiver_pair_kv_parsed_cleanly() {
+    let go_src = r#"
+package pair
+
+func helper() {}
+
+func (p *Pair[K, V]) Swap() {
+    helper()
+}
+"#;
+    let go_raws = atomize_go(&[("pair.go".to_string(), go_src.to_string())]);
+    let stmts: Vec<&str> = go_raws.iter().map(|r| r.statement.as_str()).collect();
+    assert!(
+        stmts.iter().any(|s| s.contains("Go func Pair.Swap")),
+        "Go generic receiver (p *Pair[K, V]) Swap() must parse as Pair.Swap: {stmts:?}"
+    );
+    assert!(
+        !stmts.iter().any(|s| s.contains("V].Swap")),
+        "Go generic receiver must NOT parse as V].Swap: {stmts:?}"
+    );
+    let go_calls: Vec<(&str, &str)> = go_raws
+        .iter()
+        .flat_map(|r| r.typed_edges.iter())
+        .filter(|e| e.kind == TypedEdgeKind::Code(CodeEdgeKind::Calls))
+        .map(|e| (e.subject.as_str(), e.object.as_str()))
+        .collect();
+    assert!(
+        go_calls.contains(&("Pair.Swap", "helper")),
+        "Pair.Swap -> helper edge must use Pair.Swap: {go_calls:?}"
+    );
+}
+
+#[test]
+fn devin_125_r2_5_epistemic_muc_inclusion_minimality_with_multi_edge_facts() {
+    let root = fnv1a(b"root");
+    let a = fnv1a(b"node_a");
+    let b = fnv1a(b"node_b");
+    let d = fnv1a(b"node_d");
+    let x = fnv1a(b"node_x");
+
+    let req = EpistemicProofEdgeKind::RequiresPremise.as_u8();
+    let contra = EpistemicProofEdgeKind::Contradicts.as_u8();
+
+    // Fact 1 emits a 3-hop chain Root -> A -> B -> D (RequiresPremise: dependent -> premise).
+    // Fact 2 emits a 1-hop shortcut A -> D so BFS shortest path is Root -(1)-> A -(2)-> D.
+    // Fact 3 asserts Contradicts(D, X).
+    // Since Fact 1 alone already reaches D from Root, Fact 2 is redundant and must be dropped!
+    let edges = vec![
+        CompactRelationEdge {
+            src_entity_hash: a,
+            dst_entity_hash: root,
+            fact_dense_id: 1,
+            rel_kind: req,
+            direction: 0,
+            edge_flags: EDGE_FLAG_VERIFIED,
+        },
+        CompactRelationEdge {
+            src_entity_hash: b,
+            dst_entity_hash: a,
+            fact_dense_id: 1,
+            rel_kind: req,
+            direction: 0,
+            edge_flags: EDGE_FLAG_VERIFIED,
+        },
+        CompactRelationEdge {
+            src_entity_hash: d,
+            dst_entity_hash: b,
+            fact_dense_id: 1,
+            rel_kind: req,
+            direction: 0,
+            edge_flags: EDGE_FLAG_VERIFIED,
+        },
+        CompactRelationEdge {
+            src_entity_hash: d,
+            dst_entity_hash: a,
+            fact_dense_id: 2,
+            rel_kind: req,
+            direction: 0,
+            edge_flags: EDGE_FLAG_VERIFIED,
+        },
+        CompactRelationEdge {
+            src_entity_hash: d,
+            dst_entity_hash: x,
+            fact_dense_id: 3,
+            rel_kind: contra,
+            direction: 0,
+            edge_flags: EDGE_FLAG_VERIFIED,
+        },
+    ];
+
+    let trace = extract_epistemic_muc_trace(&edges, &[root]);
+    assert_eq!(
+        trace.core_fact_ids,
+        vec![1, 3],
+        "inclusion-minimality deletion pass must drop redundant shortcut Fact 2"
+    );
+}

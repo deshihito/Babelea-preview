@@ -126,6 +126,8 @@ struct Item {
     body: Option<(usize, usize)>,
     /// Enclosing impl type / trait name, for methods.
     owner: Option<String>,
+    /// Declaring module path (e.g. `lib::app`), distinct from `owner` type.
+    declaring_mod: String,
 }
 
 struct FileScan {
@@ -133,7 +135,7 @@ struct FileScan {
     imports: Vec<String>,
     implements: Vec<(String, String)>, // (type qualified, trait name)
     extends: Vec<(String, String)>,    // (trait qualified, super name)
-    fields: Vec<(String, String, String)>, // (struct qualified, field, type text)
+    fields: Vec<(String, String, String, String)>, // (struct qualified, field, type text, declaring_mod)
     variants: Vec<(String, String)>,   // (enum qualified, variant)
     module_doc: Option<String>,
 }
@@ -618,13 +620,16 @@ fn scan_file(file: &str, src: &str) -> FileScan {
             })
             .collect::<Vec<_>>()
             .join("::");
+        let declaring_mod = if mod_prefix.is_empty() {
+            module.clone()
+        } else {
+            format!("{module}::{mod_prefix}")
+        };
         let qualify = |name: &str| -> String {
             if let Some(o) = &owner {
                 format!("{o}::{name}")
-            } else if mod_prefix.is_empty() {
-                format!("{module}::{name}")
             } else {
-                format!("{module}::{mod_prefix}::{name}")
+                format!("{declaring_mod}::{name}")
             }
         };
 
@@ -727,7 +732,12 @@ fn scan_file(file: &str, src: &str) -> FileScan {
                     if kw == "struct" {
                         if let Some((bs, be)) = body {
                             for (fname, ftype) in struct_fields(&code[bs..be]) {
-                                scan.fields.push((qualified.clone(), fname, ftype));
+                                scan.fields.push((
+                                    qualified.clone(),
+                                    fname,
+                                    ftype,
+                                    declaring_mod.clone(),
+                                ));
                             }
                         }
                     }
@@ -752,6 +762,7 @@ fn scan_file(file: &str, src: &str) -> FileScan {
                         span: (start, item_end),
                         body,
                         owner: owner.clone(),
+                        declaring_mod: declaring_mod.clone(),
                     });
                     if kw == "trait" && has_body {
                         depth += 1;
@@ -1666,54 +1677,100 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
         }
     };
     let resolve_rust_type_ref =
-        |tref: &str, cur_qualified: &str, file_imports: &[String]| -> Option<(String, u16)> {
-            let cur_mod = cur_qualified
-                .rsplit_once("::")
-                .map(|(m, _)| m)
-                .unwrap_or("");
+        |tref: &str, declaring_mod: &str, file_imports: &[String]| -> Option<(String, u16)> {
+            let resolve_crate_rooted = |rest: &str| -> Option<String> {
+                if rest.is_empty() {
+                    return None;
+                }
+                if by_qualified.contains_key(rest) {
+                    return Some(rest.to_string());
+                }
+                let root_prefix = declaring_mod.split("::").next().unwrap_or("");
+                if matches!(root_prefix, "lib" | "main") {
+                    let rooted = format!("{root_prefix}::{rest}");
+                    if by_qualified.contains_key(&rooted) {
+                        return Some(rooted);
+                    }
+                }
+                for root in ["lib", "main"] {
+                    if root != root_prefix {
+                        let rooted = format!("{root}::{rest}");
+                        if by_qualified.contains_key(&rooted) {
+                            return Some(rooted);
+                        }
+                    }
+                }
+                None
+            };
+
             if tref.contains("::") {
                 if let Some(rest) = tref.strip_prefix("self::") {
-                    let cand = if cur_mod.is_empty() {
+                    let cand = if declaring_mod.is_empty() {
                         rest.to_string()
                     } else {
-                        format!("{cur_mod}::{rest}")
+                        format!("{declaring_mod}::{rest}")
                     };
                     if by_qualified.contains_key(&cand) {
                         return Some((cand, EDGE_FLAG_VERIFIED));
                     }
+                    return Some((tref.to_string(), 0));
                 }
-                let segs: Vec<&str> = tref
-                    .split("::")
-                    .filter(|seg| !seg.is_empty() && !matches!(*seg, "crate" | "self" | "super"))
-                    .collect();
-                for take in (2..=segs.len()).rev() {
-                    let cand = segs[segs.len() - take..].join("::");
-                    if by_qualified.contains_key(&cand) {
-                        return Some((cand, EDGE_FLAG_VERIFIED));
+                if tref.starts_with("super::") {
+                    let mut super_count = 0usize;
+                    let mut rest = tref;
+                    while let Some(r) = rest.strip_prefix("super::") {
+                        super_count += 1;
+                        rest = r;
                     }
-                    if !cur_mod.is_empty() {
-                        let nested = format!("{cur_mod}::{cand}");
-                        if by_qualified.contains_key(&nested) {
-                            return Some((nested, EDGE_FLAG_VERIFIED));
+                    let mod_segs: Vec<&str> = declaring_mod
+                        .split("::")
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if super_count <= mod_segs.len() && !rest.is_empty() {
+                        let parent = &mod_segs[..mod_segs.len() - super_count];
+                        if parent.is_empty() {
+                            if let Some(cand) = resolve_crate_rooted(rest) {
+                                return Some((cand, EDGE_FLAG_VERIFIED));
+                            }
+                        } else {
+                            let cand = format!("{}::{rest}", parent.join("::"));
+                            if by_qualified.contains_key(&cand) {
+                                return Some((cand, EDGE_FLAG_VERIFIED));
+                            }
                         }
                     }
+                    return Some((tref.to_string(), 0));
                 }
-                if segs.len() == 1 && by_qualified.contains_key(segs[0]) {
-                    return Some((segs[0].to_string(), EDGE_FLAG_VERIFIED));
+                if let Some(rest) = tref.strip_prefix("crate::") {
+                    if let Some(cand) = resolve_crate_rooted(rest) {
+                        return Some((cand, EDGE_FLAG_VERIFIED));
+                    }
+                    return Some((rest.to_string(), 0));
                 }
-                let cleaned = tref.strip_prefix("crate::").unwrap_or(tref).to_string();
-                return Some((cleaned, 0));
+                // Non-anchored relative/qualified path (e.g. `cache::Config` or `network::Config`).
+                if !declaring_mod.is_empty() {
+                    let local = format!("{declaring_mod}::{tref}");
+                    if by_qualified.contains_key(&local) {
+                        return Some((local, EDGE_FLAG_VERIFIED));
+                    }
+                }
+                if by_qualified.contains_key(tref) {
+                    return Some((tref.to_string(), EDGE_FLAG_VERIFIED));
+                }
+                return Some((tref.to_string(), 0));
             }
-            if !cur_mod.is_empty() {
-                let same_mod = format!("{cur_mod}::{tref}");
+            if !declaring_mod.is_empty() {
+                let same_mod = format!("{declaring_mod}::{tref}");
                 if by_qualified.contains_key(&same_mod) {
                     return Some((same_mod, EDGE_FLAG_VERIFIED));
                 }
             }
             for imp in file_imports {
                 let shown = imp.strip_prefix("crate::").unwrap_or(imp);
-                if shown.rsplit("::").next() == Some(tref) && by_qualified.contains_key(shown) {
-                    return Some((shown.to_string(), EDGE_FLAG_VERIFIED));
+                if shown.rsplit("::").next() == Some(tref) {
+                    if let Some(cand) = resolve_crate_rooted(shown) {
+                        return Some((cand, EDGE_FLAG_VERIFIED));
+                    }
                 }
             }
             match type_by_name.get(tref) {
@@ -1860,7 +1917,7 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 )],
             );
         }
-        for (st, field, ty) in &scan.fields {
+        for (st, field, ty, decl_mod) in &scan.fields {
             let subj = by_qualified.get(st).map(|&idx| &symbols[idx]);
             let stmt = format!("{st} has field {field} of type {ty}.");
             let mut field_edges = vec![TypedRelationEdge::code(
@@ -1871,7 +1928,7 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
             )];
             for tref in extract_rust_type_refs(ty) {
                 if let Some((resolved_tref, verified_flag)) =
-                    resolve_rust_type_ref(&tref, st, &scan.imports)
+                    resolve_rust_type_ref(&tref, decl_mod, &scan.imports)
                 {
                     if resolved_tref != *st {
                         field_edges.push(TypedRelationEdge::code(
@@ -1962,7 +2019,7 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                     let tail = tref.rsplit("::").next().unwrap_or(tref.as_str());
                     if tail != s.name {
                         if let Some((resolved_tref, verified_flag)) =
-                            resolve_rust_type_ref(&tref, &s.qualified, &scan.imports)
+                            resolve_rust_type_ref(&tref, &item.declaring_mod, &scan.imports)
                         {
                             if resolved_tref != s.qualified {
                                 sig_edges.push(TypedRelationEdge::code(
@@ -2331,9 +2388,28 @@ fn strip_c_like_comments_and_strings(
 pub fn atomize_python(files: &[(String, String)]) -> Vec<RawFact> {
     let mut known_fns: HashSet<String> = HashSet::new();
     for (_, src) in files {
+        let mut cur_cls: Option<(usize, String)> = None;
         for line in strip_python_comments_and_strings(src) {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed
+            if trimmed.is_empty() {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if let Some((c_indent, _)) = &cur_cls {
+                if indent <= *c_indent && !trimmed.starts_with('@') {
+                    cur_cls = None;
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("class ") {
+                let cls = rest
+                    .split(|c: char| c == '(' || c == ':' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !cls.is_empty() {
+                    cur_cls = Some((indent, cls.to_string()));
+                }
+            } else if let Some(rest) = trimmed
                 .strip_prefix("async def ")
                 .or_else(|| trimmed.strip_prefix("def "))
             {
@@ -2343,7 +2419,14 @@ pub fn atomize_python(files: &[(String, String)]) -> Vec<RawFact> {
                     .unwrap_or("")
                     .trim();
                 if name.len() >= 2 && !is_ambiguous_short_call_name(name) {
-                    known_fns.insert(name.to_string());
+                    match &cur_cls {
+                        Some((_, cls)) => {
+                            known_fns.insert(format!("{cls}.{name}"));
+                        }
+                        None => {
+                            known_fns.insert(name.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -2658,9 +2741,16 @@ pub fn atomize_go(files: &[(String, String)]) -> Vec<RawFact> {
     let mut known_fns: HashSet<String> = HashSet::new();
     for (_, src) in files {
         for line in strip_c_like_comments_and_strings(src, true, false) {
-            if let Some(name) = extract_go_func_name(line.trim()) {
+            if let Some((recv_ty, name)) = extract_go_func_signature(line.trim()) {
                 if name.len() >= 2 && !is_ambiguous_short_call_name(&name) {
-                    known_fns.insert(name);
+                    match recv_ty {
+                        Some(r) => {
+                            known_fns.insert(format!("{r}.{name}"));
+                        }
+                        None => {
+                            known_fns.insert(name);
+                        }
+                    }
                 }
             }
         }
@@ -2917,9 +3007,29 @@ fn extract_call_edges_with_lines(
     }
 
     let mut targets: std::collections::HashSet<String> = known_symbols.clone();
+    let mut free_fns: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut methods_by_bare: HashMap<String, Vec<String>> = HashMap::new();
+    let mut register_method = |bare: &str, qual: &str| {
+        let entry = methods_by_bare.entry(bare.to_string()).or_default();
+        if !entry.iter().any(|q| q == qual) {
+            entry.push(qual.to_string());
+        }
+    };
+    for sym in known_symbols {
+        if let Some((_, bare)) = sym.split_once('.') {
+            register_method(bare, sym);
+        } else {
+            free_fns.insert(sym.clone());
+        }
+    }
     for (qual, bare, _) in &local_defs {
         targets.insert(bare.clone());
         targets.insert(qual.clone());
+        if qual.contains('.') {
+            register_method(bare, qual);
+        } else {
+            free_fns.insert(bare.clone());
+        }
     }
 
     let mut edges: std::collections::BTreeSet<(usize, CallEdge)> = std::collections::BTreeSet::new();
@@ -3100,6 +3210,12 @@ fn extract_call_edges_with_lines(
             parts.join("\n")
         };
 
+        let caller_owner = caller.split_once('.').map(|(o, _)| o);
+        let go_recv_var: Option<String> = if is_go && caller_owner.is_some() {
+            extract_go_receiver_var(lines[*start_line].trim())
+        } else {
+            None
+        };
         let bytes = body.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -3114,20 +3230,82 @@ fn extract_call_edges_with_lines(
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if j < bytes.len()
-                    && bytes[j] == b'('
-                    && ident != caller
-                    && ident != bare_caller
-                    && targets.contains(ident)
-                {
-                    edges.insert((
-                        *start_line,
-                        CallEdge {
-                            caller: caller.clone(),
-                            callee: ident.to_string(),
-                            file: file.to_string(),
-                        },
-                    ));
+                if j < bytes.len() && bytes[j] == b'(' {
+                    if is_py || is_go {
+                        // Check for preceding `<receiver>.` qualifier (e.g. `self.foo()`, `Class.foo()`, `w.Process()`).
+                        let mut k = start;
+                        while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+                            k -= 1;
+                        }
+                        let dot_recv: Option<&str> = if k > 0 && bytes[k - 1] == b'.' {
+                            let mut r_end = k - 1;
+                            while r_end > 0 && bytes[r_end - 1].is_ascii_whitespace() {
+                                r_end -= 1;
+                            }
+                            let mut r_start = r_end;
+                            while r_start > 0
+                                && (bytes[r_start - 1].is_ascii_alphanumeric()
+                                    || bytes[r_start - 1] == b'_')
+                            {
+                                r_start -= 1;
+                            }
+                            Some(&body[r_start..r_end])
+                        } else {
+                            None
+                        };
+
+                        let resolved_callee: Option<String> = if let Some(recv) = dot_recv {
+                            if is_py && matches!(recv, "self" | "cls") {
+                                caller_owner.and_then(|owner| {
+                                    let q = format!("{owner}.{ident}");
+                                    targets.contains(&q).then_some(q)
+                                })
+                            } else if is_go
+                                && go_recv_var.as_deref() == Some(recv)
+                                && caller_owner.is_some()
+                            {
+                                caller_owner.and_then(|owner| {
+                                    let q = format!("{owner}.{ident}");
+                                    targets.contains(&q).then_some(q)
+                                })
+                            } else if !recv.is_empty() && targets.contains(&format!("{recv}.{ident}"))
+                            {
+                                Some(format!("{recv}.{ident}"))
+                            } else {
+                                match methods_by_bare.get(ident) {
+                                    Some(v) if v.len() == 1 => Some(v[0].clone()),
+                                    Some(_) => None, // Ambiguous across multiple classes/receivers
+                                    None => free_fns.contains(ident).then(|| ident.to_string()),
+                                }
+                            }
+                        } else if free_fns.contains(ident) {
+                            Some(ident.to_string())
+                        } else {
+                            None
+                        };
+
+                        if let Some(callee) = resolved_callee {
+                            if callee != *caller {
+                                edges.insert((
+                                    *start_line,
+                                    CallEdge {
+                                        caller: caller.clone(),
+                                        callee,
+                                        file: file.to_string(),
+                                    },
+                                ));
+                            }
+                        }
+                    } else if ident != caller && ident != bare_caller && targets.contains(ident) {
+                        edges.insert((
+                            *start_line,
+                            CallEdge {
+                                caller: caller.clone(),
+                                callee: ident.to_string(),
+                                file: file.to_string(),
+                            },
+                        ));
+                    }
                 }
             } else {
                 i += 1;
@@ -3152,12 +3330,10 @@ fn extract_go_func_signature(line: &str) -> Option<(Option<String>, String)> {
     let (recv_ty, after_recv) = if rest.starts_with('(') {
         let close = rest.find(')')?;
         let recv_inner = rest[1..close].trim();
-        let ty_token = recv_inner.split_whitespace().last().unwrap_or("");
+        let recv_base = recv_inner.split('[').next().unwrap_or("");
+        let ty_token = recv_base.split_whitespace().last().unwrap_or("");
         let ty_clean = ty_token
             .trim_start_matches('*')
-            .split('[')
-            .next()
-            .unwrap_or("")
             .rsplit('.')
             .next()
             .unwrap_or("")
@@ -3182,8 +3358,23 @@ fn extract_go_func_signature(line: &str) -> Option<(Option<String>, String)> {
     }
 }
 
-fn extract_go_func_name(line: &str) -> Option<String> {
-    extract_go_func_signature(line).map(|(_, name)| name)
+fn extract_go_receiver_var(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("func ")?.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close = rest.find(')')?;
+    let recv_inner = rest[1..close].trim();
+    let recv_base = recv_inner.split('[').next().unwrap_or("");
+    let mut parts = recv_base.split_whitespace();
+    let first = parts.next()?;
+    // Only return receiver var when both `<var> <Type>` are present.
+    parts.next()?;
+    let ident: String = first
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.is_empty() { None } else { Some(ident) }
 }
 
 /// Convert [`CallEdge`]s into atomic [`RawFact`]s using Babelea's `DependsOn` frame

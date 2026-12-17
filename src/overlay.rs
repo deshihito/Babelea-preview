@@ -2757,68 +2757,73 @@ impl OverlayEngine {
 
             match tag {
                 WAL_TAG_UPSERT | WAL_TAG_UPSERT_V2 | WAL_TAG_UPSERT_V3 => {
-                    let mut p = 0usize;
-                    let replayed_tier = if tag == WAL_TAG_UPSERT_V2 || tag == WAL_TAG_UPSERT_V3 {
-                        read_u8(payload, &mut p)
-                            .and_then(TrustTier::from_u8)
-                            .unwrap_or(TrustTier::L2Verified)
-                    } else {
-                        TrustTier::L2Verified
-                    };
-                    if let (Some(day), Some(pack), Some(has_title)) = (
-                        read_i64(payload, &mut p),
-                        read_str(payload, &mut p),
-                        read_u8(payload, &mut p),
-                    ) {
+                    const MIN_ALIAS_BYTES: usize = 8; // 2 x u32 length prefixes
+                    const MIN_REL_EDGE_BYTES: usize = 10; // u8 kind + 2 x u32 + u8 has_label
+                    const MIN_TYPED_EDGE_BYTES: usize = 12; // u8 kind + 2 x u32 + u8 has_label + u16 flags
+
+                    let parsed = (|| -> Option<(TrustTier, i64, String, RawFact)> {
+                        let mut p = 0usize;
+                        let replayed_tier = if tag == WAL_TAG_UPSERT_V2 || tag == WAL_TAG_UPSERT_V3 {
+                            TrustTier::from_u8(read_u8(payload, &mut p)?)
+                                .unwrap_or(TrustTier::L2Verified)
+                        } else {
+                            TrustTier::L2Verified
+                        };
+                        let day = read_i64(payload, &mut p)?;
+                        let pack = read_str(payload, &mut p)?;
+                        let has_title = read_u8(payload, &mut p)?;
                         let title = if has_title != 0 {
-                            read_str(payload, &mut p)
+                            Some(read_str(payload, &mut p)?)
                         } else {
                             None
                         };
-                        if let Some(text) = read_str(payload, &mut p) {
-                            let mut aliases = Vec::new();
-                            if p + 4 <= payload.len() {
-                                if let Some(na) = read_u32(payload, &mut p) {
-                                    for _ in 0..(na as usize).min(256) {
-                                        if let (Some(s), Some(a)) =
-                                            (read_str(payload, &mut p), read_str(payload, &mut p))
-                                        {
-                                            aliases.push((s, a));
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                }
+                        let text = read_str(payload, &mut p)?;
+                        let mut aliases = Vec::new();
+                        if tag == WAL_TAG_UPSERT_V3 || p < payload.len() {
+                            let na = read_u32(payload, &mut p)? as usize;
+                            let rem = payload.len().saturating_sub(p);
+                            if na > rem / MIN_ALIAS_BYTES {
+                                return None;
                             }
-                            let mut relation = None;
-                            let mut extra_relations = Vec::new();
-                            let mut typed_edges = Vec::new();
-                            if tag == WAL_TAG_UPSERT_V3 {
-                                if let Some(has_rel) = read_u8(payload, &mut p) {
-                                    if has_rel != 0 {
-                                        relation = read_wal_relation_edge(payload, &mut p);
-                                    }
-                                }
-                                if let Some(ne) = read_u32(payload, &mut p) {
-                                    for _ in 0..(ne as usize).min(4096) {
-                                        if let Some(re) = read_wal_relation_edge(payload, &mut p) {
-                                            extra_relations.push(re);
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                }
-                                if let Some(nt) = read_u32(payload, &mut p) {
-                                    for _ in 0..(nt as usize).min(4096) {
-                                        if let Some(te) = read_wal_typed_edge(payload, &mut p) {
-                                            typed_edges.push(te);
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                }
+                            aliases.reserve(na);
+                            for _ in 0..na {
+                                let s = read_str(payload, &mut p)?;
+                                let a = read_str(payload, &mut p)?;
+                                aliases.push((s, a));
                             }
-                            let raw = RawFact {
+                        }
+                        let mut relation = None;
+                        let mut extra_relations = Vec::new();
+                        let mut typed_edges = Vec::new();
+                        if tag == WAL_TAG_UPSERT_V3 {
+                            let has_rel = read_u8(payload, &mut p)?;
+                            if has_rel != 0 {
+                                relation = Some(read_wal_relation_edge(payload, &mut p)?);
+                            }
+                            let ne = read_u32(payload, &mut p)? as usize;
+                            let rem = payload.len().saturating_sub(p);
+                            if ne > rem / MIN_REL_EDGE_BYTES {
+                                return None;
+                            }
+                            extra_relations.reserve(ne);
+                            for _ in 0..ne {
+                                extra_relations.push(read_wal_relation_edge(payload, &mut p)?);
+                            }
+                            let nt = read_u32(payload, &mut p)? as usize;
+                            let rem = payload.len().saturating_sub(p);
+                            if nt > rem / MIN_TYPED_EDGE_BYTES {
+                                return None;
+                            }
+                            typed_edges.reserve(nt);
+                            for _ in 0..nt {
+                                typed_edges.push(read_wal_typed_edge(payload, &mut p)?);
+                            }
+                        }
+                        Some((
+                            replayed_tier,
+                            day,
+                            pack,
+                            RawFact {
                                 statement: text,
                                 source_span: (0, 0),
                                 aliases,
@@ -2826,19 +2831,22 @@ impl OverlayEngine {
                                 relation,
                                 extra_relations,
                                 typed_edges,
-                            };
-                            let ids = self.upsert_raw_fact_internal_with_tier(
-                                tokenizer,
-                                raw,
-                                &pack,
-                                day,
-                                replayed_tier,
-                            );
-                            if let Some(pending) = self.pending_compaction.as_mut() {
-                                for &id in &ids {
-                                    pending.frozen_delta_ids.remove(&id);
-                                    pending.concurrent_tombstones.remove(&id);
-                                }
+                            },
+                        ))
+                    })();
+
+                    if let Some((replayed_tier, day, pack, raw)) = parsed {
+                        let ids = self.upsert_raw_fact_internal_with_tier(
+                            tokenizer,
+                            raw,
+                            &pack,
+                            day,
+                            replayed_tier,
+                        );
+                        if let Some(pending) = self.pending_compaction.as_mut() {
+                            for &id in &ids {
+                                pending.frozen_delta_ids.remove(&id);
+                                pending.concurrent_tombstones.remove(&id);
                             }
                         }
                     }

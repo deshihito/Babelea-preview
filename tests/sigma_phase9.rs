@@ -1180,6 +1180,20 @@ fn issue_41_seven_dimensional_sigma_benchmark_suite_passes_and_is_deterministic(
         rep1.bproof_median_verify_us
     );
     assert_eq!(rep1.bproof_tamper_rejection_rate, 1.0);
+    // [125-R2-6]: `within_100us_sla` must be strictly truthful (`median_verify_us < 100.0`)
+    // in both debug and release builds, never returning true when median_verify_us >= 100.0.
+    let dim7 = &rep1.dimensions[6];
+    let within_100 = dim7
+        .details
+        .get("within_100us_sla")
+        .and_then(JsonVal::as_bool)
+        .expect("dim7 must report within_100us_sla");
+    assert_eq!(
+        within_100,
+        rep1.bproof_median_verify_us < 100.0,
+        "within_100us_sla ({within_100}) must match median_verify_us < 100.0 ({}us)",
+        rep1.bproof_median_verify_us
+    );
 
     // Verify adversarial hardening details in D1, D4, D5, D6:
     assert_eq!(
