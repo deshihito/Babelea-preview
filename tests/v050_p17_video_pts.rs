@@ -12,8 +12,9 @@ use babelea::index::Index;
 use babelea::store::Store;
 use babelea::tokenizer::acoustic_rvq::{encode_pcm_frame, pack_rvq_default};
 use babelea::tokenizer::multimodal::{
-    encode_bsrc_media_anchor, encode_luma_patch_8x8, encode_rgb_patch_8x8, ModalityPlane,
-    AUDIO_END, AUDIO_START, BBOX_ANCHOR, BSRC_MEDIA_REF, EXT_VQ_END, EXT_VQ_START, IMG_END,
+    decode_bsrc_media_anchor, encode_bsrc_media_anchor, encode_luma_patch_8x8,
+    encode_rgb_patch_8x8, ModalityPlane, AUDIO_END, AUDIO_START, BBOX_ANCHOR,
+    BSRC_MEDIA_ANCHOR_BASE, BSRC_MEDIA_REF, EXT_VQ_END, EXT_VQ_START, IMG_END,
     IMG_ROW, IMG_START, MODALITY_SENTINEL, SERIES_END, SERIES_START, U24_TOKEN_MAX, VOXEL_END,
     VOXEL_START,
 };
@@ -121,12 +122,31 @@ fn video_framing_and_pts_have_zero_collision_with_multimodal_framing() {
         assert!(!video_framing.contains(&existing));
     }
 
-    // PTS subrange covers exactly 0xF2_0000..=0xF3_FFFF (131,072 IDs) and does not collide with
-    // the primary 64K .bsrc media anchor block (0xF1_0000..=0xF1_FFFF).
-    assert_eq!(PTS_SUBRANGE_BASE, 0x00F2_0000);
-    assert_eq!(PTS_SUBRANGE_END, 0x00F3_FFFF);
-    assert_eq!(PTS_SUBRANGE_CAPACITY, 131_072);
-    for idx in [0u32, 1, 1024, 65_535] {
+    // PTS subrange covers exactly 0xF0_1000..=0xF0_EFFF (57,344 IDs), strictly below
+    // video motion (0xF0_F000..=0xF0_FFFF) and .bsrc media anchors (0xF1_0000..=0xFF_FFFE).
+    assert_eq!(PTS_SUBRANGE_BASE, 0x00F0_1000);
+    assert_eq!(PTS_SUBRANGE_END, 0x00F0_EFFF);
+    assert_eq!(PTS_SUBRANGE_CAPACITY, 57_344);
+    assert_eq!(PTS_FINE_100MS_BASE, 0x00F0_1000);
+    assert_eq!(PTS_FINE_100MS_END, 0x00F0_AFFF);
+    assert_eq!(PTS_COARSE_1S_BASE, 0x00F0_B000);
+    assert_eq!(PTS_COARSE_1S_END, 0x00F0_CFFF);
+    assert_eq!(PTS_COARSE_10S_BASE, 0x00F0_D000);
+    assert_eq!(PTS_COARSE_10S_END, 0x00F0_EFFF);
+    const {
+        assert!(PTS_SUBRANGE_END < 0x00F0_F000);
+        assert!(PTS_SUBRANGE_END < BSRC_MEDIA_ANCHOR_BASE);
+    }
+
+    // Exhaustive check: zero video framing or PTS token ever decodes as a .bsrc media anchor.
+    for tok in VIDEO_FRAMING_BASE..=VIDEO_FRAMING_END {
+        assert_eq!(decode_bsrc_media_anchor(tok), None);
+    }
+    for tok in PTS_SUBRANGE_BASE..=PTS_SUBRANGE_END {
+        assert_eq!(decode_bsrc_media_anchor(tok), None);
+        assert!(is_pts_token(tok));
+    }
+    for idx in [0u32, 1, 1024, 65_535, 0x0001_0000, 0x0002_FFFF] {
         let anchor = encode_bsrc_media_anchor(idx).unwrap();
         assert!(!is_video_framing_token(anchor));
         assert!(!is_pts_token(anchor));
@@ -168,7 +188,7 @@ fn pts_encode_decode_reversibility_monotonicity_and_boundaries() {
         59_999,
         60_000,
         3_600_000,
-        7_200_500,
+        4_000_500,
         PTS_MAX_MS - 100,
         PTS_MAX_MS,
     ];
@@ -222,9 +242,31 @@ fn pts_encode_decode_reversibility_monotonicity_and_boundaries() {
     assert!(encode_pts_coarse_1s(1_000) > encode_pts_coarse_1s(999));
     assert!(encode_pts_coarse_10s(10_000) > encode_pts_coarse_10s(9_999));
 
-    // Saturation above PTS_MAX_MS clamps deterministically to the last valid bucket.
-    assert_eq!(encode_pts_ms(PTS_MAX_MS + 1), encode_pts_ms(PTS_MAX_MS));
-    assert_eq!(encode_pts_ms(u64::MAX), encode_pts_ms(PTS_MAX_MS));
+    // Coarse tiers extend beyond fine 100ms span (2.27h for 1s, 22.75h for 10s).
+    let d_2h = decode_pts_token(encode_pts_coarse_1s(7_200_500)).unwrap();
+    assert_eq!(d_2h.granularity, PtsGranularity::Coarse1s);
+    assert!(d_2h.contains_ms(7_200_500));
+    let d_20h = decode_pts_token(encode_pts_coarse_10s(72_000_000)).unwrap();
+    assert_eq!(d_20h.granularity, PtsGranularity::Coarse10s);
+    assert!(d_20h.contains_ms(72_000_000));
+
+    // Saturation above each tier's maximum clamps deterministically to the last valid bucket.
+    assert_eq!(
+        encode_pts_fine_100ms(PTS_MAX_MS + 1),
+        encode_pts_fine_100ms(PTS_MAX_MS)
+    );
+    assert_eq!(
+        encode_pts_fine_100ms(u64::MAX),
+        encode_pts_fine_100ms(PTS_MAX_MS)
+    );
+    assert_eq!(
+        encode_pts_coarse_1s(8_192_000),
+        encode_pts_coarse_1s(8_191_999)
+    );
+    assert_eq!(
+        encode_pts_coarse_10s(81_920_000),
+        encode_pts_coarse_10s(81_919_999)
+    );
     assert_eq!(
         decode_pts_token(encode_pts_fine_100ms(u64::MAX))
             .unwrap()
@@ -244,12 +286,18 @@ fn pts_encode_decode_reversibility_monotonicity_and_boundaries() {
         PTS_COARSE_10S_COUNT - 1
     );
 
-    // Non-PTS tokens and inter-tier gaps return None.
+    // Adjacent tier boundaries are tightly packed with zero overlap; out-of-range tokens return None.
     assert_eq!(decode_pts_token(0), None);
     assert_eq!(decode_pts_token(VIDEO_START), None);
     assert_eq!(decode_pts_token(PTS_SUBRANGE_BASE - 1), None);
-    assert_eq!(decode_pts_token(PTS_FINE_100MS_END + 1), None);
-    assert_eq!(decode_pts_token(PTS_COARSE_1S_END + 1), None);
+    assert_eq!(
+        decode_pts_token(PTS_FINE_100MS_END + 1).unwrap().granularity,
+        PtsGranularity::Coarse1s
+    );
+    assert_eq!(
+        decode_pts_token(PTS_COARSE_1S_END + 1).unwrap().granularity,
+        PtsGranularity::Coarse10s
+    );
     assert_eq!(decode_pts_token(PTS_COARSE_10S_END + 1), None);
     assert_eq!(decode_pts_token(MODALITY_SENTINEL), None);
 }
@@ -541,4 +589,97 @@ fn interleaved_video_audio_text_bpack_v2_wand_and_bfmi_time_range_retrieval() {
     assert!(bfmi
         .locate_u24_subsequence(&[VIDEO_FRAME_TS, m10, m1, mf], 10)
         .is_empty());
+}
+
+#[test]
+fn pts_and_video_framing_never_collide_with_bsrc_media_anchors_in_bpack_v2() {
+    let tok = O200kTokenizer::new();
+    let vis = encode_rgb_patch_8x8(&[[120, 180, 60]; 64]);
+    let (aud, _) = encode_pcm_frame(&[800, -800, 750, -750, 800, -800, 750, -750], None);
+
+    // Build a video segment with framing + 3-tier PTS + caption + visual + audio (no .bsrc anchors).
+    let video_seg = build_video_segment_tokens(
+        &tok.encode_text("Regression check for PTS and bsrc anchor isolation"),
+        12_300,
+        true,
+        &[vis],
+        &[aud],
+    );
+
+    // Every emitted framing or PTS token must return None from decode_bsrc_media_anchor.
+    for &t in &video_seg {
+        if is_video_framing_token(t) || is_pts_token(t) {
+            assert_eq!(
+                decode_bsrc_media_anchor(t),
+                None,
+                "video framing/PTS token 0x{t:06X} collided with .bsrc media anchor range"
+            );
+        }
+    }
+
+    // Build a second fact containing genuine .bsrc media anchors, including 0xF2_0000 (index 0x1_0000)
+    // which previously overlapped the old PTS range.
+    let anchor_0 = encode_bsrc_media_anchor(0).unwrap();
+    let anchor_42 = encode_bsrc_media_anchor(42).unwrap();
+    let anchor_old_pts = encode_bsrc_media_anchor(0x0001_0000).unwrap();
+    assert_eq!(anchor_old_pts, 0x00F2_0000);
+    assert!(!is_pts_token(anchor_old_pts));
+    assert!(!is_video_framing_token(anchor_old_pts));
+
+    let mut media_fact_tokens = tok.encode_text("Raw media asset with bsrc anchors");
+    media_fact_tokens.extend_from_slice(&[anchor_0, anchor_42, anchor_old_pts]);
+
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let f_video = make_video_fact(201, video_seg.clone());
+    let f_media = make_video_fact(202, media_fact_tokens.clone());
+    index.add(&f_video);
+    index.add(&f_media);
+    store.insert(f_video);
+    store.insert(f_media);
+
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let pack = Bpack::from_bytes(bytes).expect("open regression .bpack v2");
+    assert!(pack.is_u24_arena());
+    assert_eq!(pack.num_facts(), 2);
+
+    let video_dense = (0..pack.num_facts())
+        .find(|&d| pack.fact_tokens(d) == video_seg.as_slice())
+        .expect("locate video segment in .bpack");
+    let media_dense = (0..pack.num_facts())
+        .find(|&d| pack.fact_tokens(d) == media_fact_tokens.as_slice())
+        .expect("locate media anchor fact in .bpack");
+
+    // bpack.fact_media_anchors must report ZERO anchors for the video segment (no false positives
+    // from PTS or framing tokens), and all 3 genuine anchors for the media fact.
+    assert!(
+        pack.fact_media_anchors(video_dense).is_empty(),
+        "fact_media_anchors falsely matched PTS or video framing tokens as .bsrc anchors"
+    );
+    let anchors = pack.fact_media_anchors(media_dense);
+    let anchor_indices: Vec<Option<u32>> = anchors.iter().map(|a| a.media_index).collect();
+    assert_eq!(anchor_indices, vec![Some(0), Some(42), Some(0x0001_0000)]);
+
+    // PTS WAND queries must retrieve ONLY the video segment and never collide with .bsrc anchors.
+    let q_pts = pts_range_query_tokens(12_000, 12_999);
+    let (hits, _) = pack.search_cross_modal_wand(
+        &q_pts,
+        Some(ModalityPlane::FramingMediaAnchor),
+        None,
+        None,
+        10,
+    );
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].dense_id, video_dense);
+
+    let q_pts_tiered = pts_range_query_tokens_tiered(10_000, 19_999);
+    let (hits_tiered, _) = pack.search_cross_modal_wand(
+        &q_pts_tiered,
+        Some(ModalityPlane::FramingMediaAnchor),
+        None,
+        None,
+        10,
+    );
+    assert_eq!(hits_tiered.len(), 1);
+    assert_eq!(hits_tiered[0].dense_id, video_dense);
 }

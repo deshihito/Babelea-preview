@@ -12,10 +12,12 @@
 //!   - [`VIDEO_SCENE_CUT`] (`0xF0_0103`)
 //!   - [`VIDEO_TRACK_AUDIO`] (`0xF0_0104`)
 //!   - [`VIDEO_KEYFRAME`] (`0xF0_0105`)
-//! - `0xF2_0000..=0xF3_FFFF` (131,072 IDs): Quantized PTS (Presentation Timestamp) bucket tokens
-//!   - `0xF2_0000..=0xF3_CCEF` (118,000 IDs): Fine 100 ms buckets (`0..11,800 s`, ~3.28 hours)
-//!   - `0xF3_CD00..=0xF3_FB17` (11,800 IDs): Coarse 1-second buckets (`0..11,800 s`)
-//!   - `0xF3_FB20..=0xF3_FFBB` (1,180 IDs): Coarse 10-second buckets (`0..11,800 s`)
+//! - `0xF0_1000..=0xF0_EFFF` (57,344 IDs): Quantized PTS (Presentation Timestamp) bucket tokens
+//!   (strictly disjoint from `.bsrc` media anchors `0xF1_0000..=0xFF_FFFE` and video motion
+//!   tokens `0xF0_F000..=0xF0_FFFF`)
+//!   - `0xF0_1000..=0xF0_AFFF` (40,960 IDs): Fine 100 ms buckets (`0..4,096.0 s`, ~68.26 min)
+//!   - `0xF0_B000..=0xF0_CFFF` (8,192 IDs): Coarse 1-second buckets (`0..8,192 s`, ~2.27 hours)
+//!   - `0xF0_D000..=0xF0_EFFF` (8,192 IDs): Super-coarse 10-second buckets (`0..81,920 s`, ~22.75 hours)
 //!
 //! All tokens reside in `u24` (`<= 0xFF_FFFE`) and store natively in 3B/token `.bpack` v2 arenas
 //! and `.bfmi` BWT indices without touching any existing `multimodal.rs` framing constants.
@@ -49,14 +51,14 @@ pub const VIDEO_TRACK_AUDIO: TokenId = 0x00F0_0104;
 pub const VIDEO_KEYFRAME: TokenId = 0x00F0_0105;
 
 // ============================================================================
-// Quantized PTS Bucket Subrange (`0xF2_0000..=0xF3_FFFF`, 131,072 IDs)
+// Quantized PTS Bucket Subrange (`0xF0_1000..=0xF0_EFFF`, 57,344 IDs)
 // ============================================================================
 
-/// Base `TokenId` of the dedicated quantized PTS subrange (`0xF2_0000..=0xF3_FFFF`).
-pub const PTS_SUBRANGE_BASE: TokenId = 0x00F2_0000;
-/// Inclusive upper bound of the dedicated quantized PTS subrange (`0xF2_0000..=0xF3_FFFF`).
-pub const PTS_SUBRANGE_END: TokenId = 0x00F3_FFFF;
-/// Total capacity of the quantized PTS subrange (`131,072` IDs).
+/// Base `TokenId` of the dedicated quantized PTS subrange (`0xF0_1000..=0xF0_EFFF`).
+pub const PTS_SUBRANGE_BASE: TokenId = 0x00F0_1000;
+/// Inclusive upper bound of the dedicated quantized PTS subrange (`0xF0_1000..=0xF0_EFFF`).
+pub const PTS_SUBRANGE_END: TokenId = 0x00F0_EFFF;
+/// Total capacity of the quantized PTS subrange (`57,344` IDs).
 pub const PTS_SUBRANGE_CAPACITY: u32 = PTS_SUBRANGE_END - PTS_SUBRANGE_BASE + 1;
 
 /// Milliseconds per fine PTS bucket (`100` ms).
@@ -66,49 +68,56 @@ pub const PTS_COARSE_1S_STEP_MS: u64 = 1_000;
 /// Milliseconds per coarse 10-second PTS bucket (`10,000` ms).
 pub const PTS_COARSE_10S_STEP_MS: u64 = 10_000;
 
-/// Number of fine 100 ms buckets (`118,000` buckets = `11,800` seconds = 3h 16m 40s).
-pub const PTS_FINE_100MS_COUNT: u32 = 118_000;
-/// Base `TokenId` for fine 100 ms PTS buckets (`0xF2_0000..=0xF3_CCEF`).
-pub const PTS_FINE_100MS_BASE: TokenId = 0x00F2_0000;
-/// Inclusive upper bound for fine 100 ms PTS buckets (`0xF3_CCEF`).
+/// Number of fine 100 ms buckets (`40,960` buckets = `4,096.0` seconds = 68.26 min).
+pub const PTS_FINE_100MS_COUNT: u32 = 40_960;
+/// Base `TokenId` for fine 100 ms PTS buckets (`0xF0_1000..=0xF0_AFFF`).
+pub const PTS_FINE_100MS_BASE: TokenId = 0x00F0_1000;
+/// Inclusive upper bound for fine 100 ms PTS buckets (`0xF0_AFFF`).
 pub const PTS_FINE_100MS_END: TokenId = PTS_FINE_100MS_BASE + PTS_FINE_100MS_COUNT - 1;
 
-/// Number of coarse 1-second buckets (`11,800` buckets = `11,800` seconds).
-pub const PTS_COARSE_1S_COUNT: u32 = 11_800;
-/// Base `TokenId` for coarse 1-second PTS buckets (`0xF3_CD00..=0xF3_FB17`).
-pub const PTS_COARSE_1S_BASE: TokenId = 0x00F3_CD00;
-/// Inclusive upper bound for coarse 1-second PTS buckets (`0xF3_FB17`).
+/// Number of coarse 1-second buckets (`8,192` buckets = `8,192` seconds = 2.27 hours).
+pub const PTS_COARSE_1S_COUNT: u32 = 8_192;
+/// Base `TokenId` for coarse 1-second PTS buckets (`0xF0_B000..=0xF0_CFFF`).
+pub const PTS_COARSE_1S_BASE: TokenId = 0x00F0_B000;
+/// Inclusive upper bound for coarse 1-second PTS buckets (`0xF0_CFFF`).
 pub const PTS_COARSE_1S_END: TokenId = PTS_COARSE_1S_BASE + PTS_COARSE_1S_COUNT - 1;
 
-/// Number of coarse 10-second buckets (`1,180` buckets = `11,800` seconds).
-pub const PTS_COARSE_10S_COUNT: u32 = 1_180;
-/// Base `TokenId` for coarse 10-second PTS buckets (`0xF3_FB20..=0xF3_FFBB`).
-pub const PTS_COARSE_10S_BASE: TokenId = 0x00F3_FB20;
-/// Inclusive upper bound for coarse 10-second PTS buckets (`0xF3_FFBB`).
+/// Number of super-coarse 10-second buckets (`8,192` buckets = `81,920` seconds = 22.75 hours).
+pub const PTS_COARSE_10S_COUNT: u32 = 8_192;
+/// Base `TokenId` for super-coarse 10-second PTS buckets (`0xF0_D000..=0xF0_EFFF`).
+pub const PTS_COARSE_10S_BASE: TokenId = 0x00F0_D000;
+/// Inclusive upper bound for super-coarse 10-second PTS buckets (`0xF0_EFFF`).
 pub const PTS_COARSE_10S_END: TokenId = PTS_COARSE_10S_BASE + PTS_COARSE_10S_COUNT - 1;
 
-/// Maximum representable PTS in milliseconds before clamping (`11,799,999` ms).
+/// Maximum representable fine 100 ms PTS in milliseconds before clamping (`4,095,999` ms).
 pub const PTS_MAX_MS: u64 = (PTS_FINE_100MS_COUNT as u64) * PTS_FINE_STEP_MS - 1;
 
-// Compile-time invariants guaranteeing non-overlapping subranges within `0xF2_0000..=0xF3_FFFF`.
+// Compile-time invariants guaranteeing non-overlapping subranges within `0xF0_1000..=0xF0_EFFF`
+// and strict disjointness from video framing (`0xF0_0100..=0xF0_01FF`), video motion
+// (`0xF0_F000..=0xF0_FFFF`), and `.bsrc` media anchors (`0xF1_0000..=0xFF_FFFE`).
 const _: () = {
-    assert!(PTS_FINE_100MS_BASE >= PTS_SUBRANGE_BASE);
-    assert!(PTS_FINE_100MS_END < PTS_COARSE_1S_BASE);
-    assert!(PTS_COARSE_1S_END < PTS_COARSE_10S_BASE);
-    assert!(PTS_COARSE_10S_END <= PTS_SUBRANGE_END);
-    assert!(PTS_FINE_100MS_COUNT == PTS_COARSE_1S_COUNT * 10);
-    assert!(PTS_COARSE_1S_COUNT == PTS_COARSE_10S_COUNT * 10);
+    assert!(PTS_SUBRANGE_BASE > VIDEO_FRAMING_END);
+    assert!(PTS_FINE_100MS_BASE == PTS_SUBRANGE_BASE);
+    assert!(PTS_FINE_100MS_END == 0x00F0_AFFF);
+    assert!(PTS_COARSE_1S_BASE == 0x00F0_B000);
+    assert!(PTS_COARSE_1S_END == 0x00F0_CFFF);
+    assert!(PTS_COARSE_10S_BASE == 0x00F0_D000);
+    assert!(PTS_COARSE_10S_END == PTS_SUBRANGE_END);
+    assert!(PTS_SUBRANGE_END < 0x00F0_F000);
+    assert!(PTS_SUBRANGE_END < crate::tokenizer::multimodal::BSRC_MEDIA_ANCHOR_BASE);
+    assert!(PTS_COARSE_1S_COUNT * 10 >= PTS_FINE_100MS_COUNT);
+    assert!(PTS_COARSE_10S_COUNT * 10 >= PTS_COARSE_1S_COUNT);
 };
 
 /// Granularity tier of a quantized PTS bucket token.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PtsGranularity {
-    /// Fine 100 ms bucket (`0xF2_0000..=0xF3_CCEF`).
+    /// Fine 100 ms bucket (`0xF0_1000..=0xF0_AFFF`).
     Fine100ms = 0,
-    /// Coarse 1-second bucket (`0xF3_CD00..=0xF3_FB17`).
+    /// Coarse 1-second bucket (`0xF0_B000..=0xF0_CFFF`).
     Coarse1s = 1,
-    /// Coarse 10-second bucket (`0xF3_FB20..=0xF3_FFBB`).
+    /// Super-coarse 10-second bucket (`0xF0_D000..=0xF0_EFFF`).
     Coarse10s = 2,
 }
 
@@ -177,7 +186,7 @@ pub const fn is_pts_token(tok: TokenId) -> bool {
     decode_pts_token(tok).is_some()
 }
 
-/// Encode `pts_ms` into a fine 100 ms bucket token (`0xF2_0000..=0xF3_CCEF`).
+/// Encode `pts_ms` into a fine 100 ms bucket token (`0xF0_1000..=0xF0_AFFF`).
 ///
 /// Timestamps above [`PTS_MAX_MS`] saturate deterministically to the final bucket.
 #[inline]
@@ -192,9 +201,9 @@ pub const fn encode_pts_fine_100ms(pts_ms: u64) -> TokenId {
     PTS_FINE_100MS_BASE + (clamped as TokenId)
 }
 
-/// Encode `pts_ms` into a coarse 1-second bucket token (`0xF3_CD00..=0xF3_FB17`).
+/// Encode `pts_ms` into a coarse 1-second bucket token (`0xF0_B000..=0xF0_CFFF`).
 ///
-/// Timestamps above [`PTS_MAX_MS`] saturate deterministically to the final bucket.
+/// Timestamps above `8,191,999` ms saturate deterministically to the final bucket.
 #[inline]
 pub const fn encode_pts_coarse_1s(pts_ms: u64) -> TokenId {
     let bucket = pts_ms / PTS_COARSE_1S_STEP_MS;
@@ -207,9 +216,9 @@ pub const fn encode_pts_coarse_1s(pts_ms: u64) -> TokenId {
     PTS_COARSE_1S_BASE + (clamped as TokenId)
 }
 
-/// Encode `pts_ms` into a coarse 10-second bucket token (`0xF3_FB20..=0xF3_FFBB`).
+/// Encode `pts_ms` into a super-coarse 10-second bucket token (`0xF0_D000..=0xF0_EFFF`).
 ///
-/// Timestamps above [`PTS_MAX_MS`] saturate deterministically to the final bucket.
+/// Timestamps above `81,919,999` ms saturate deterministically to the final bucket.
 #[inline]
 pub const fn encode_pts_coarse_10s(pts_ms: u64) -> TokenId {
     let bucket = pts_ms / PTS_COARSE_10S_STEP_MS;
