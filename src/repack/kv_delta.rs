@@ -872,7 +872,7 @@ impl KvMonotonicSessionLedger {
             // otherwise try compact-skeleton patch, verifying the joined payload against `tokenizer`!
             let mut committed: Option<(String, usize, usize, String, EmittedTier, u64)> = None;
 
-            if full_line_charge <= 42 {
+            if full_line_charge <= 42 || (full_line.len() <= 200 && full_line_charge <= delta_budget) {
                 if let Some((next_payload, next_total, line_cost)) = try_append_verified_line(
                     &verified_payload,
                     used_declared_tokens,

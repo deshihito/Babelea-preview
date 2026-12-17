@@ -1,0 +1,43 @@
+[package]
+name = "babelea-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+babelea = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "bvocab_parse"
+path = "fuzz_targets/bvocab_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bproof_parse"
+path = "fuzz_targets/bproof_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "span_scope_parse"
+path = "fuzz_targets/span_scope_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "concept_csr_parse"
+path = "fuzz_targets/concept_csr_parse.rs"
+test = false
+doc = false
+bench = false

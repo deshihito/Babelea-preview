@@ -200,7 +200,7 @@ fn mcp_jsonrpc_serve_stdio_end_to_end() {
         .and_then(|r| r.get("tools"))
         .and_then(|t| t.as_arr())
         .unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 21);
 
     let r3 = parse_json(lines[2]).unwrap();
     let q_text = r3

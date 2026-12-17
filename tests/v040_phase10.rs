@@ -324,6 +324,211 @@ fn bvocab_file_exact_parity_with_tiktoken_o200k_and_cl100k() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ============================================================================
+// Issue #78: Deterministic arbitrary-bytes / malformed-header / integer-overflow
+// panic-freedom fuzz tests for .bvocab, .bproof, TAG_SPAN_SCOPE, TAG_CONCEPT_CSR
+// ============================================================================
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn fill_bytes(&mut self, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let v = self.next_u64().to_le_bytes();
+            let take = (len - out.len()).min(8);
+            out.extend_from_slice(&v[..take]);
+        }
+        out
+    }
+}
+
+fn restamp_bvocab_crc(buf: &mut [u8]) {
+    if buf.len() >= 64 {
+        let h = babelea::fact::fnv1a(&buf[0..48]);
+        let p = babelea::fact::fnv1a(&buf[64..]);
+        buf[48..56].copy_from_slice(&h.to_le_bytes());
+        buf[56..64].copy_from_slice(&p.to_le_bytes());
+    }
+}
+
+#[test]
+fn fuzz_bvocab_parse_panic_and_overflow_freedom() {
+    use babelea::tokenizer::bvocab::{BvocabCodec, BvocabView, BVOCAB_MAGIC};
+
+    let mut rng = XorShift64(0xB0C4_B001_2026_1216);
+
+    // 1. Empty, short, and arbitrary pseudo-random buffers.
+    for len in [0usize, 1, 7, 8, 16, 32, 63, 64, 65, 128, 512, 2048] {
+        for _ in 0..32 {
+            let data = rng.fill_bytes(len);
+            let _ = BvocabView::from_bytes(&data);
+            let _ = BvocabCodec::from_bvocab_bytes(&data);
+        }
+    }
+
+    // 2. Valid magic + valid FNV-1a checksums with extreme / overflow header fields.
+    let extreme_u32s = [0u32, 1, 2, 255, 256, 65_535, 1_048_576, u32::MAX / 2, u32::MAX];
+    for &num_pieces in &extreme_u32s {
+        for &num_merges in &[0u32, 1, u32::MAX / 4, u32::MAX] {
+            let mut hdr = vec![0u8; 128];
+            hdr[0..8].copy_from_slice(&BVOCAB_MAGIC);
+            hdr[8..12].copy_from_slice(&1u32.to_le_bytes()); // version = 1
+            hdr[12..16].copy_from_slice(&0u32.to_le_bytes()); // flags = O200k
+            hdr[16..20].copy_from_slice(&O200K_DELIMITER.to_le_bytes());
+            hdr[20..24].copy_from_slice(&num_pieces.to_le_bytes());
+            hdr[24..28].copy_from_slice(&num_merges.to_le_bytes());
+            hdr[28..30].copy_from_slice(&u16::MAX.to_le_bytes()); // extreme id_len
+            hdr[30..32].copy_from_slice(&u16::MAX.to_le_bytes()); // extreme delim_text_len
+            hdr[32..36].copy_from_slice(&u32::MAX.to_le_bytes()); // extreme dense_rank_limit
+            hdr[36..40].copy_from_slice(&u32::MAX.to_le_bytes()); // extreme piece_blob_len
+            restamp_bvocab_crc(&mut hdr);
+            assert!(BvocabView::from_bytes(&hdr).is_err());
+            assert!(BvocabCodec::from_bvocab_bytes(&hdr).is_err());
+        }
+    }
+
+    // 3. Bit-flip mutations of a valid .bvocab image with restamped CRCs.
+    let valid = build_mini_bvocab_codec("fuzz-seed:1").to_bvocab_bytes();
+    for step in 0..256 {
+        let mut mutated = valid.clone();
+        let flips = (rng.next_u64() as usize % 6) + 1;
+        for _ in 0..flips {
+            let pos = (rng.next_u64() as usize) % mutated.len();
+            mutated[pos] ^= 1u8 << ((rng.next_u64() % 8) as u8);
+        }
+        if step % 2 == 0 {
+            restamp_bvocab_crc(&mut mutated);
+        }
+        if let Ok(view) = BvocabView::from_bytes(&mutated) {
+            let ids = view.encode_text("Babelea fuzz");
+            let _ = view.decode_tokens(&ids);
+        }
+        let _ = BvocabCodec::from_bvocab_bytes(&mutated);
+    }
+}
+
+#[test]
+fn fuzz_bproof_parse_panic_and_overflow_freedom() {
+    use babelea::serve::bproof::{
+        BproofCertificate, BproofHeader, BproofSpanDescriptor, BPROOF_HEADER_BYTES, BPROOF_MAGIC,
+    };
+
+    let mut rng = XorShift64(0xB9AF_0002_2026_1216);
+
+    // 1. Arbitrary pseudo-random byte slices across all length boundaries.
+    for len in [0usize, 1, 8, 15, 16, 32, 63, 64, 65, 80, 128, 512, 2048] {
+        for _ in 0..48 {
+            let data = rng.fill_bytes(len);
+            let _ = BproofHeader::from_bytes(&data);
+            let _ = BproofSpanDescriptor::from_bytes(&data);
+            if let Ok(cert) = BproofCertificate::from_bytes(&data) {
+                let _ = cert.to_bytes();
+            }
+        }
+    }
+
+    // 2. Valid BPRF magic with extreme span_count / sibling_count / reserved / u16::MAX / u32::MAX.
+    for &span_count in &[0u16, 1, 64, 4096, u16::MAX] {
+        for &sibling_count in &[0u16, 1, 64, 4096, u16::MAX] {
+            let mut buf = vec![0u8; BPROOF_HEADER_BYTES + 64];
+            buf[0..8].copy_from_slice(&BPROOF_MAGIC);
+            // Populate extreme values across header fields after magic.
+            buf[8..10].copy_from_slice(&span_count.to_le_bytes());
+            buf[10..12].copy_from_slice(&sibling_count.to_le_bytes());
+            buf[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+            let _ = BproofHeader::from_bytes(&buf);
+            let _ = BproofCertificate::from_bytes(&buf);
+
+            // Also test exact header-only slice with high counts.
+            let _ = BproofCertificate::from_bytes(&buf[..BPROOF_HEADER_BYTES]);
+        }
+    }
+}
+
+#[test]
+fn fuzz_span_scope_parse_panic_and_overflow_freedom() {
+    use babelea::atomize::span_scope::{
+        decode_scope_record_at, decode_scope_section, encode_scope_section,
+    };
+
+    let mut rng = XorShift64(0x5A09_0003_2026_1216);
+
+    // 1. Misaligned & aligned arbitrary byte slices.
+    for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 48, 63, 64, 256, 1024] {
+        for _ in 0..48 {
+            let data = rng.fill_bytes(len);
+            if len % 16 != 0 {
+                assert!(decode_scope_section(&data).is_err());
+            } else {
+                let records = decode_scope_section(&data).expect("16B aligned section parses");
+                assert_eq!(records.len(), len / 16);
+                let reencoded = encode_scope_section(&records);
+                assert_eq!(reencoded.len(), len);
+            }
+            let _ = decode_scope_record_at(&data, 0);
+            let _ = decode_scope_record_at(&data, (len / 16) as u32);
+            let _ = decode_scope_record_at(&data, u32::MAX);
+            let _ = decode_scope_record_at(&data, u32::MAX / 16);
+        }
+    }
+}
+
+#[test]
+fn fuzz_concept_csr_parse_panic_and_overflow_freedom() {
+    use babelea::reasoning::concept_csr::{ConceptCsrIndex, ConceptPivotFst};
+
+    let mut rng = XorShift64(0xC0CE_0004_2026_1216);
+
+    // 1. Arbitrary byte slices against both ConceptPivotFst and ConceptCsrIndex.
+    for len in [0usize, 1, 4, 8, 16, 24, 32, 64, 128, 512, 2048] {
+        for _ in 0..48 {
+            let data = rng.fill_bytes(len);
+            let _ = ConceptPivotFst::from_bytes(&data);
+            let _ = ConceptCsrIndex::from_bytes(&data);
+        }
+    }
+
+    // 2. Valid serialized ConceptPivotFst & ConceptCsrIndex with systematic bit flips & truncations.
+    let fst = ConceptPivotFst::builtin();
+    let fst_bytes = fst.to_bytes();
+    for cut in [0usize, 4, 8, 16, 32, fst_bytes.len() / 2, fst_bytes.len().saturating_sub(1)] {
+        assert!(ConceptPivotFst::from_bytes(&fst_bytes[..cut]).is_err());
+    }
+    for _ in 0..128 {
+        let mut mutated = fst_bytes.clone();
+        let pos = (rng.next_u64() as usize) % mutated.len();
+        mutated[pos] ^= 1u8 << ((rng.next_u64() % 8) as u8);
+        if let Ok(parsed) = ConceptPivotFst::from_bytes(&mutated) {
+            let _ = parsed.lookup_exact("cache");
+        }
+    }
+
+    let mut idx = ConceptCsrIndex::new();
+    idx.add_fact(1, "Babelea zero-dep phase 10 concept csr fuzz seed.", 0, 12, &fst);
+    let idx_bytes = idx.to_bytes();
+    for cut in [0usize, 4, 8, 16, 32, idx_bytes.len() / 2, idx_bytes.len().saturating_sub(1)] {
+        assert!(ConceptCsrIndex::from_bytes(&idx_bytes[..cut]).is_err());
+    }
+    for _ in 0..128 {
+        let mut mutated = idx_bytes.clone();
+        let pos = (rng.next_u64() as usize) % mutated.len();
+        mutated[pos] ^= 1u8 << ((rng.next_u64() % 8) as u8);
+        if let Ok(parsed) = ConceptCsrIndex::from_bytes(&mutated) {
+            let _ = parsed.num_facts();
+        }
+    }
+}
+
 #[test]
 fn cli_query_and_sync_fail_closed_on_tokenizer_mismatch_preserving_sidecars() {
     let dir = temp_test_dir("cli_tok_mismatch");

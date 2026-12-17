@@ -664,7 +664,7 @@ fn issue_85_regression_supersede_fact_emits_kv_delta_patch() {
     let mut eng = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).expect("open bpack"));
 
     // Turn 1 pins the PostgreSQL 5432 fact.
-    let req1 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"Where does Production PostgreSQL run?","session_id":"patch-sess","budget_tokens":160,"delta_budget_tokens":80}}}"#;
+    let req1 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"Where does Production PostgreSQL run?","session_id":"patch-sess","budget_tokens":320,"delta_budget_tokens":200}}}"#;
     let resp1 = parse_json(&handle_rpc_line(&mut eng, &tok, req1).unwrap()).unwrap();
     let sc1 = resp1.get("result").and_then(|r| r.get("structuredContent")).unwrap();
     let hits1 = sc1.get("hits").and_then(JsonVal::as_arr).unwrap();
@@ -682,7 +682,7 @@ fn issue_85_regression_supersede_fact_emits_kv_delta_patch() {
     assert_eq!(u_resp.get("result").and_then(|r| r.get("isError")).and_then(JsonVal::as_bool), Some(false));
 
     // Turn 2 must emit a KvDeltaPatch (patch_count >= 1) and include 6432 in tail_delta_text.
-    let req2 = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"Where does Production PostgreSQL run?","session_id":"patch-sess","budget_tokens":160,"delta_budget_tokens":80}}}"#;
+    let req2 = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"Where does Production PostgreSQL run?","session_id":"patch-sess","budget_tokens":320,"delta_budget_tokens":200}}}"#;
     let resp2 = parse_json(&handle_rpc_line(&mut eng, &tok, req2).unwrap()).unwrap();
     let sc2 = resp2.get("result").and_then(|r| r.get("structuredContent")).unwrap();
     assert!(

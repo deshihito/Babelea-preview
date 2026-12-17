@@ -787,6 +787,8 @@ fn cli_help_version_and_claude_code_hook_json() {
             bp.to_str().unwrap(),
             "--wal",
             wal.to_str().unwrap(),
+            "--trust-tier",
+            "L2Verified",
         ])
         .stdin(std::process::Stdio::piped())
         .spawn()

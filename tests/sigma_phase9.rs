@@ -864,8 +864,8 @@ fn issue_40_jsonrpc_stdio_preserves_16_mcp_tools_and_enforces_bound_path_confine
         .expect("tools/list must return tools array");
     assert_eq!(
         listed_tools.len(),
-        20,
-        "tools/list must preserve all 16 baseline MCP tools plus the 4 Sigma tools"
+        21,
+        "tools/list must preserve all 16 baseline MCP tools plus 4 Sigma tools and babelea_web_search"
     );
     let listed_names: Vec<&str> = listed_tools
         .iter()
