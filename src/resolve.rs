@@ -340,6 +340,37 @@ fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> 
     None
 }
 
+/// True when the absolute date at `start..end` is part of a longer number: a serial
+/// (`03-2026-12-09`), a path (`2026/12/09/15`) or a version (`Release 2.9 Dec 2026`).
+/// Two joined dates are a range, and `N.` at the start of a line is a list marker.
+fn is_number_fragment(text: &str, start: usize, end: usize, prev_end: Option<usize>) -> bool {
+    let bytes = text.as_bytes();
+    let matched = &bytes[start..end];
+    let sep = matched.get(4).copied().filter(|b| matches!(b, b'-' | b'/'));
+    let month_name_first_or_second = matched[0].is_ascii_alphabetic()
+        || matched.iter().position(|b| *b == b' ').is_some_and(|i| i <= 2);
+    if sep.is_none() && !month_name_first_or_second {
+        return false;
+    }
+    let digit_at = |i: usize| bytes.get(i).is_some_and(|b| b.is_ascii_digit());
+    if digit_at(end + 1) {
+        if bytes[end] == b'.' {
+            return true;
+        }
+        if Some(bytes[end]) == sep && match_absolute_at(text, end + 1).is_none() {
+            return true;
+        }
+    }
+    if start < 2 || !digit_at(start - 2) {
+        return false;
+    }
+    if bytes[start - 1] == b'.' {
+        let line = &text[text[..start].rfind('\n').map_or(0, |i| i + 1)..start - 1];
+        return !line.trim_start().bytes().all(|b| b.is_ascii_digit());
+    }
+    Some(bytes[start - 1]) == sep && prev_end != Some(start - 1)
+}
+
 /// Find all date expressions in `text`, resolved against `base`.
 /// Matches are non-overlapping and in text order.
 pub fn find_dates(text: &str, base: Day) -> Vec<DateMatch> {
@@ -350,7 +381,10 @@ pub fn find_dates(text: &str, base: Day) -> Vec<DateMatch> {
             pos += 1;
             continue;
         }
-        if let Some((day, end)) = match_absolute_at(text, pos) {
+        let prev_end = out.last().map(|m: &DateMatch| m.end);
+        if let Some((day, end)) = match_absolute_at(text, pos)
+            .filter(|&(_, end)| !is_number_fragment(text, pos, end, prev_end))
+        {
             out.push(DateMatch {
                 start: pos,
                 end,
@@ -516,5 +550,37 @@ mod tests {
         let matches = find_dates(&big, base);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].day, base - 1);
+    }
+
+    #[test]
+    fn digits_joined_to_a_date_make_it_an_identifier() {
+        let base = days_from_civil(2026, 12, 9);
+        for text in [
+            "serial 03-2026-12-09",
+            "serial 2026-12-09-01",
+            "serial 550e8400-2026-12-09-446",
+            "path 10/2026/12/09",
+            "path 2026/12/09/15",
+            "version 2026/12/09.5",
+            "version 1.2026-12-09",
+            "Release 2.9 Dec 2026",
+            "build Dec 9, 2026.5",
+        ] {
+            assert_eq!(find_dates(text, base), [], "{text}");
+            assert_eq!(crate::normalize::normalize_text(text, base), text);
+        }
+        for (text, n) in [
+            ("2026-12-01..2026-12-09", 2),
+            ("2026-12-01-2026-12-09", 2),
+            ("2026/12/01/2026/12/09", 2),
+            ("2026/12/09-10", 1),
+            ("5-9 Dec 2026", 1),
+            ("Shipped on 2026-12-09.", 1),
+            ("Shipped on Dec 9, 2026. Done", 1),
+            ("1.2026-12-09 release\n 2.9 Dec 2026 review", 2),
+            ("1.2026年12月9日に開催", 1),
+        ] {
+            assert_eq!(find_dates(text, base).len(), n, "{text}");
+        }
     }
 }
