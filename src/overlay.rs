@@ -3087,12 +3087,7 @@ impl OverlayEngine {
                                 sh.tombstone.mark_dead(dense_id);
                             }
                         }
-                        if let Some(fact) = self.delta_store.remove(fid) {
-                            self.delta_index.remove(&fact);
-                            self.delta_facets.remove(&fid);
-                            self.delta_tiers.remove(&fid);
-                        }
-                        self.remove_delta_upsert_id(fid);
+                        self.remove_delta_fact(fid);
                         if let Some(pending) = self.pending_compaction.as_mut() {
                             pending.concurrent_tombstones.insert(fid);
                         }
@@ -3423,13 +3418,7 @@ impl OverlayEngine {
                 }
             }
         }
-        if let Some(fact) = self.delta_store.remove(fact_id) {
-            self.delta_index.remove(&fact);
-            self.delta_facets.remove(&fact_id);
-            self.delta_tiers.remove(&fact_id);
-            self.remove_delta_upsert_id(fact_id);
-            touched = true;
-        }
+        touched |= self.remove_delta_fact(fact_id);
         if touched {
             if let Some(pending) = self.pending_compaction.as_mut() {
                 pending.concurrent_tombstones.insert(fact_id);
@@ -3443,6 +3432,42 @@ impl OverlayEngine {
             }
         }
         Ok(touched)
+    }
+
+    /// Remove a live fact and the conclusions that have no premises left without it.
+    /// Returns whether the fact was live.
+    fn remove_delta_fact(&mut self, fact_id: FactId) -> bool {
+        self.remove_delta_upsert_id(fact_id);
+        let Some(fact) = self.delta_store.remove(fact_id) else {
+            return false;
+        };
+        self.delta_index.remove(&fact);
+        let mut removed = vec![fact_id];
+        if fact.relation.is_some() {
+            let conclusions: Vec<FactId> = self
+                .delta_store
+                .all_facts()
+                .filter(|f| !f.derived_from.is_empty())
+                .map(|f| f.id)
+                .collect();
+            crate::derive::retract_derived(
+                &mut self.delta_store,
+                &mut self.delta_index,
+                &HashSet::from([fact_id]),
+            );
+            removed.extend(
+                conclusions.into_iter().filter(|&id| self.delta_store.get(id).is_none()),
+            );
+        }
+        for id in removed {
+            self.delta_facets.remove(&id);
+            self.delta_tiers.remove(&id);
+            // A compaction in flight may already have packed the fact.
+            if let Some(pending) = self.pending_compaction.as_mut() {
+                pending.concurrent_tombstones.insert(id);
+            }
+        }
+        true
     }
 
     fn remove_delta_upsert_id(&mut self, fact_id: FactId) {
@@ -9384,6 +9409,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn deleting_a_live_premise_removes_its_conclusions() {
+        let dir = std::env::temp_dir().join(format!("babelea_retract_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok = O200kTokenizer::new();
+        let base = make_temp_bpack(&dir, &["Redis listens on port 6379."]);
+        let wal = dir.join("base.bwal");
+        let open = || OverlayEngine::open_with_wal(&base, None, Some(&wal), &tok).unwrap();
+        let texts = |eng: &OverlayEngine| -> Vec<String> {
+            let mut texts: Vec<String> = eng
+                .search(&tok, "Lyon Rhone France Occitania", &[], None, 10)
+                .0
+                .iter()
+                .map(|h| eng.hit_text(&tok, h))
+                .collect();
+            texts.sort();
+            texts
+        };
+        let mut eng = open();
+        let upsert = |eng: &mut OverlayEngine, text: &str| {
+            eng.upsert_fact(&tok, text, "geo", None, vec![], None).unwrap()[0]
+        };
+        let rhone = upsert(&mut eng, "Lyon is located in Rhone.");
+        upsert(&mut eng, "Rhone is located in France.");
+        let occitania = upsert(&mut eng, "Lyon is located in Occitania.");
+        upsert(&mut eng, "Occitania is located in France.");
+        assert!(texts(&eng).contains(&"Lyon is located in France.".to_string()));
+
+        // The other premise path still supports the conclusion.
+        eng.tombstone_fact(rhone).unwrap();
+        assert!(texts(&eng).contains(&"Lyon is located in France.".to_string()));
+
+        eng.tombstone_fact(occitania).unwrap();
+        let left = ["Occitania is located in France.", "Rhone is located in France."];
+        assert_eq!(texts(&eng), left);
+        drop(eng);
+        let mut eng = open();
+        assert_eq!(texts(&eng), left);
+        eng.flush_delta_shard(&tok).unwrap();
+        assert_eq!(texts(&eng), left);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn premise_deleted_during_compaction_removes_its_conclusions() {
+        let dir = std::env::temp_dir().join(format!("babelea_retract_c_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok = O200kTokenizer::new();
+        let base = make_temp_bpack(&dir, &["Redis listens on port 6379."]);
+        let mut eng = OverlayEngine::open(&base, None).unwrap();
+        let mut ids = Vec::new();
+        for text in ["Lyon is located in Rhone.", "Rhone is located in France."] {
+            ids.extend(eng.upsert_fact(&tok, text, "geo", None, vec![], None).unwrap());
+        }
+        eng.start_async_compaction(std::sync::Arc::new(O200kTokenizer::new()), base).unwrap();
+        eng.tombstone_fact(ids[0]).unwrap();
+        eng.wait_compaction().unwrap();
+        let (hits, _) = eng.search(&tok, "Lyon Rhone France", &[], None, 10);
+        let texts: Vec<String> = hits.iter().map(|h| eng.hit_text(&tok, h)).collect();
+        assert_eq!(texts, ["Rhone is located in France."]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn anchor_changed_creates_clean_tombstone_without_applying_stale_dense_ids() {
