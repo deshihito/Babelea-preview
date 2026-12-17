@@ -7,9 +7,9 @@ use crate::index::Index;
 use crate::ingest::biba_manifest::TrustTier;
 use crate::ingest::{ingest_raw_facts, RawFact};
 use crate::serve::bproof::{
-    hash256, hex_encode_32, verify_bproof_offline, BproofCertificate, BproofError,
-    BproofIssueParams, BproofSpanInput, BproofVerifyContext, BproofVerifyReport, BsrcMerkleTree,
-    TRUST_TIER_L0_UNTRUSTED, TRUST_TIER_L1_CORROBORATED,
+    compute_bsrc_merkle_root, hash256, hex_decode_32, hex_encode_32, verify_bproof_offline,
+    BproofCertificate, BproofError, BproofIssueParams, BproofSpanInput, BproofVerifyContext,
+    BproofVerifyReport, BsrcMerkleTree, TRUST_TIER_L0_UNTRUSTED, TRUST_TIER_L1_CORROBORATED,
 };
 use crate::serve::{parse_json, JsonVal};
 use crate::store::Store;
@@ -197,6 +197,7 @@ struct CacheMetaFile {
     ttl_secs: u64,
     promoted_l1_count: usize,
     quarantined_injection_count: usize,
+    bsrc_merkle_root_hex: Option<String>,
     unresponsive_engines: Vec<RustXngUnresponsiveEngine>,
     claims: Vec<CachedClaimRecord>,
 }
@@ -314,16 +315,45 @@ pub fn verify_packed_bproof(
     let Some(ref cert) = result.bproof else {
         return Err(WebCacheError::Bproof(BproofError::EmptySpanBatch));
     };
+    let Some(ref expected_root_hex) = result.bsrc_merkle_root_hex else {
+        return Err(WebCacheError::Metadata(
+            "missing expected bsrc_merkle_root_hex for packed Bproof verification".to_string(),
+        ));
+    };
+    let expected_root = hex_decode_32(expected_root_hex)?;
+    if !result.bproof_path.as_os_str().is_empty() {
+        reject_symlink(&result.bproof_path)?;
+        let disk_bytes = fs::read(&result.bproof_path)?;
+        if disk_bytes != cert.to_bytes() {
+            return Err(WebCacheError::Metadata(
+                "persisted .bproof file bytes do not match in-memory certificate".to_string(),
+            ));
+        }
+    }
     let bsrc = BsrcStore::open(&result.bsrc_path)?;
+    for sp in &result.packed_spans {
+        let Some(end) = sp.bsrc_byte_start.checked_add(sp.bsrc_byte_len) else {
+            return Err(WebCacheError::Metadata(
+                "packed span byte range overflow".to_string(),
+            ));
+        };
+        let expected_entry = format!("[URL: {}]\n{}", sp.url, sp.statement);
+        let expected_capped = truncate_utf8_bytes(&expected_entry, u16::MAX as usize);
+        if bsrc.excerpt((sp.bsrc_byte_start, end)) != Some(expected_capped) {
+            return Err(WebCacheError::Metadata(format!(
+                "packed span for fact {} does not match .bsrc payload",
+                sp.fact_id
+            )));
+        }
+    }
     let expected_spans: Vec<(FactId, u32, u16)> = result
         .packed_spans
         .iter()
         .map(|sp| (sp.fact_id, sp.bsrc_byte_start as u32, sp.bsrc_byte_len as u16))
         .collect();
-    let commitment = cert.commitment_digest();
     let ctx = BproofVerifyContext {
-        expected_merkle_root: Some(cert.header.bsrc_merkle_root),
-        expected_commitment_digest: Some(commitment),
+        expected_merkle_root: Some(expected_root),
+        expected_commitment_digest: None,
         expected_fact_spans: &expected_spans,
         required_min_trust_tier: TRUST_TIER_L0_UNTRUSTED,
         full_source_audit: true,
@@ -488,7 +518,9 @@ impl WebCachePacker {
                             if let (Ok(bpack), Ok(bsrc)) =
                                 (Bpack::open(&bpack_path), BsrcStore::open(&bsrc_path))
                             {
-                                if bpack.verify_tokenizer(tokenizer) {
+                                if bpack.verify_tokenizer(tokenizer)
+                                    && validate_cached_bsrc_binding(&meta, &bsrc)
+                                {
                                     return self.build_packed_output(
                                         &key,
                                         &gen_id,
@@ -585,12 +617,14 @@ impl WebCachePacker {
         BsrcStore::write(&bsrc_path, &source_text)?;
         restrict_file_permissions(&bsrc_path)?;
 
+        let source_root_hex = hex_encode_32(&compute_bsrc_merkle_root(source_text.as_bytes()));
         let meta = CacheMetaFile {
             query: req.query.clone(),
             created_epoch_secs: now_epoch_secs,
             ttl_secs: self.config.ttl_secs,
             promoted_l1_count: report.promoted_l1_count,
             quarantined_injection_count: report.quarantined_injection_count,
+            bsrc_merkle_root_hex: Some(source_root_hex),
             unresponsive_engines: resp.unresponsive_engines,
             claims: cached_claims,
         };
@@ -893,6 +927,29 @@ fn build_bsrc_and_raw_facts(
     (source_text, records, raw_facts)
 }
 
+fn validate_cached_bsrc_binding(meta: &CacheMetaFile, bsrc: &BsrcStore) -> bool {
+    let full = bsrc.as_str();
+    if let Some(ref expected_hex) = meta.bsrc_merkle_root_hex {
+        let Ok(expected_root) = hex_decode_32(expected_hex) else {
+            return false;
+        };
+        if compute_bsrc_merkle_root(full.as_bytes()) != expected_root {
+            return false;
+        }
+    }
+    for claim in &meta.claims {
+        let Some(end) = claim.bsrc_byte_start.checked_add(claim.bsrc_byte_len) else {
+            return false;
+        };
+        let expected_entry = format!("[URL: {}]\n{}", claim.url, claim.statement);
+        let expected_capped = truncate_utf8_bytes(&expected_entry, u16::MAX as usize);
+        if bsrc.excerpt((claim.bsrc_byte_start, end)) != Some(expected_capped) {
+            return false;
+        }
+    }
+    true
+}
+
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -1060,6 +1117,12 @@ fn save_cache_meta(dir: &Path, path: &Path, meta: &CacheMetaFile) -> io::Result<
         "quarantined_injection_count".to_string(),
         JsonVal::UInt(meta.quarantined_injection_count as u64),
     );
+    if let Some(ref root_hex) = meta.bsrc_merkle_root_hex {
+        root.insert(
+            "bsrc_merkle_root_hex".to_string(),
+            JsonVal::Str(root_hex.clone()),
+        );
+    }
 
     let unresp_arr: Vec<JsonVal> = meta
         .unresponsive_engines
@@ -1133,6 +1196,10 @@ fn load_cache_meta(path: &Path) -> Result<CacheMetaFile, WebCacheError> {
         .get("quarantined_injection_count")
         .and_then(JsonVal::as_usize)
         .unwrap_or(0);
+    let bsrc_merkle_root_hex = val
+        .get("bsrc_merkle_root_hex")
+        .and_then(JsonVal::as_str)
+        .map(str::to_string);
 
     let mut unresponsive_engines = Vec::new();
     if let Some(arr) = val.get("unresponsive_engines").and_then(JsonVal::as_arr) {
@@ -1207,6 +1274,7 @@ fn load_cache_meta(path: &Path) -> Result<CacheMetaFile, WebCacheError> {
         ttl_secs,
         promoted_l1_count,
         quarantined_injection_count,
+        bsrc_merkle_root_hex,
         unresponsive_engines,
         claims,
     })

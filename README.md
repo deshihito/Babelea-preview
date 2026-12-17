@@ -39,7 +39,7 @@ cargo install --git https://github.com/deshihito/Babelea-preview   # CLI / MCP s
 cargo add babelea --git https://github.com/deshihito/Babelea-preview   # Rust library
 ```
 
-Rust 1.85 or later. Installation builds from source.
+Rust 1.85 or later. The default build has zero external crate dependencies and falls back to a built-in tokenizer codec unless an external `o200k_base.bvocab` file is supplied (`$BABELEA_BVOCAB_PATH`) or `--features tiktoken` is enabled for exact OpenAI `o200k_base` BPE IDs.
 For the stable release, use the mainline: `cargo install babelea`
 
 ## How to use it
@@ -101,14 +101,18 @@ assert!(pack.total_tokens <= 500);
 
 ## Benchmarks
 
+Project-reported **evidence-turn / session recall** at a 500-token `o200k_base` budget (`examples/mem_retrieval_bench.rs`; external TSV datasets not bundled in this repository; measures gold evidence coverage in the packed context rather than end-to-end LLM QA accuracy):
+
 | Benchmark | TURN | MEAN | SESSION |
 |---|---:|---:|---:|
 | LoCoMo (1,978 questions) | 88.1% | 91.6% | 96.4% |
 | LongMemEval-S (479 questions) | 96.9% | 97.9% | 98.2% |
 
+For an in-repo reproducible synthetic check, run `babelea sigma-bench`.
+
 ## Status
 
-Babelea v0.2.0 base + Preview (phase 5–9 / Sigma). This is a preview implementation ahead of mainline adoption, and its specification may change.
+Babelea v0.4.0 base + Preview (phase 5–9 / Sigma, Phase 15–17 multimodal). This is a preview implementation ahead of mainline adoption, and its specification may change.
 
 ## Docs
 

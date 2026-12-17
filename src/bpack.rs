@@ -1803,10 +1803,13 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
                 let decoded = &decoded_v2_stmts[dense_idx];
                 if f.superseded_by.is_none() {
                     for pt in crate::reasoning::extract_phonetic_tokens(decoded) {
-                        if pt.is_katakana {
-                            kata_phon_map.entry(pt.skeleton).or_default().push(dense_id);
+                        let list = if pt.is_katakana {
+                            kata_phon_map.entry(pt.skeleton).or_default()
                         } else {
-                            ascii_phon_map.entry(pt.skeleton).or_default().push(dense_id);
+                            ascii_phon_map.entry(pt.skeleton).or_default()
+                        };
+                        if list.last() != Some(&dense_id) {
+                            list.push(dense_id);
                         }
                     }
                 }
@@ -2255,13 +2258,35 @@ impl Bpack {
             let len = usize::try_from(raw_len).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("section {tag} length overflow"))
             })?;
-            if off.checked_add(len).is_none_or(|end| end > buf.len()) {
+            if off < dir_end || off.checked_add(len).is_none_or(|end| end > buf.len()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("section {tag} out of bounds"),
                 ));
             }
-            sections.insert(tag, (off, len));
+            if sections.insert(tag, (off, len)).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate section tag {tag}"),
+                ));
+            }
+        }
+
+        if let Some(&(_off, len)) = sections.get(&TAG_FACT_META) {
+            let meta_stride = if header.version >= BPACK_VERSION { 64 } else { 56 };
+            let expected_len = (header.num_facts as usize)
+                .checked_mul(meta_stride)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "TAG_FACT_META length overflow")
+                })?;
+            if len != expected_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "TAG_FACT_META length {len} != num_facts * {meta_stride} ({expected_len})"
+                    ),
+                ));
+            }
         }
 
         if let Some(&(_off, len)) = sections.get(&TAG_SPAN_SCOPE) {
@@ -5756,15 +5781,23 @@ impl BsrcStore {
         std::str::from_utf8(self.raw_bytes()).unwrap_or("")
     }
 
-    /// Slice a bounds- and char-boundary-checked verbatim excerpt.
+    /// Slice a bounds- and char-boundary-checked verbatim excerpt in $O(\text{span})$ time.
     pub fn excerpt(&self, span: (usize, usize)) -> Option<&str> {
-        let (s, e) = span;
-        let full = self.as_str();
-        if s < e && e <= full.len() && full.is_char_boundary(s) && full.is_char_boundary(e) {
-            Some(&full[s..e])
-        } else {
-            None
+        if self.is_binary_media() {
+            return None;
         }
+        let (s, e) = span;
+        if s >= e || e > self.text_len {
+            return None;
+        }
+        let slice = self.backing.as_slice();
+        let end = BSRC_HEADER_LEN.checked_add(self.text_len)?;
+        let payload = slice.get(BSRC_HEADER_LEN..end)?;
+        // Reject `e` landing on a UTF-8 continuation byte; `from_utf8` checks `s` and the slice itself.
+        if e < payload.len() && (payload[e] & 0xC0) == 0x80 {
+            return None;
+        }
+        std::str::from_utf8(payload.get(s..e)?).ok()
     }
 }
 
@@ -5974,13 +6007,18 @@ impl<F: crate::tokenizer::paged_backing::PageFetcher> PagedBpackEdgeView<F> {
                     format!("section {tag} length overflow"),
                 )
             })?;
-            if off.checked_add(len).is_none_or(|end| end > total_len) {
+            if off < dir_end || off.checked_add(len).is_none_or(|end| end > total_len) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("section {tag} out of bounds"),
                 ));
             }
-            sections.insert(tag, (off, len));
+            if sections.insert(tag, (off, len)).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate section tag {tag}"),
+                ));
+            }
         }
 
         Ok(Self {
@@ -6393,5 +6431,108 @@ mod u3_tests {
         assert_eq!(backing.as_slice(), b"BPACK-TEST");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bsrc_excerpt_handles_utf8_boundaries_and_rejects_mid_char() {
+        let source = "alpha 東京 beta";
+        let payload = source.as_bytes();
+        let crc = fnv1a(payload);
+        let mut wire = Vec::with_capacity(BSRC_HEADER_LEN + payload.len());
+        wire.extend_from_slice(&BSRC_MAGIC);
+        wire.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        wire.extend_from_slice(&crc.to_le_bytes());
+        wire.extend_from_slice(payload);
+        let bsrc = BsrcStore::from_bytes(wire).unwrap();
+
+        let tokyo_start = source.find("東京").unwrap();
+        let tokyo_end = tokyo_start + "東京".len();
+        assert_eq!(bsrc.excerpt((tokyo_start, tokyo_end)), Some("東京"));
+        assert_eq!(bsrc.excerpt((tokyo_start + 1, tokyo_end)), None);
+        assert_eq!(bsrc.excerpt((tokyo_start, tokyo_start + 2)), None);
+        assert_eq!(bsrc.excerpt((0, source.len() + 1)), None);
+    }
+
+    #[test]
+    fn compile_deduplicates_repeated_phonetic_tokens_per_fact() {
+        let tok = O200kTokenizer::new();
+        let mut store = Store::new();
+        let mut index = Index::new();
+        crate::ingest::ingest_raw_facts(
+            &mut store,
+            &mut index,
+            &tok,
+            &[crate::ingest::RawFact {
+                statement: "キャッシュ キャッシュ キャッシュは高速です。".to_string(),
+                source_span: (0, 60),
+                aliases: vec![],
+                title: None,
+                ..Default::default()
+            }],
+            "ops",
+            20000,
+        );
+        let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+        let pack = Bpack::from_bytes(bytes).unwrap();
+        let phon = pack.section_slice(TAG_PHONETIC_INDEX);
+        assert!(phon.len() >= 16);
+        let kata_len = read_u64_le(phon, 0) as usize;
+        let kata_sub = ParsedPhoneticSub::parse(&phon[16..16 + kata_len]).unwrap();
+        assert!(kata_sub.num_skels >= 1);
+        for i in 0..kata_sub.num_skels {
+            let df = read_u32_le(kata_sub.skel_entries, i * 24 + 4);
+            assert_eq!(df, 1, "repeated phonetic token in one fact must emit df=1");
+        }
+    }
+
+    #[test]
+    fn bpack_rejects_directory_overlap_duplicate_tag_and_fact_meta_mismatch() {
+        let tok = O200kTokenizer::new();
+        let mut store = Store::new();
+        let mut index = Index::new();
+        crate::ingest::ingest_raw_facts(
+            &mut store,
+            &mut index,
+            &tok,
+            &[crate::ingest::RawFact {
+                statement: "Primary cluster runs in Tokyo.".to_string(),
+                source_span: (0, 30),
+                aliases: vec![],
+                title: None,
+                ..Default::default()
+            }],
+            "ops",
+            20000,
+        );
+        let base_bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+        let num_sec = read_u32_le(&base_bytes, 32) as usize;
+        let dir_end = 64 + num_sec * 24;
+
+        // 1. Overlapping header/directory offset (`off < dir_end`)
+        let mut overlap = base_bytes.clone();
+        overlap[64 + 8..64 + 16].copy_from_slice(&32u64.to_le_bytes());
+        let hdr_crc = compute_v2_header_checksum(&overlap, dir_end);
+        let pay_crc = compute_v2_payload_checksum(&overlap, dir_end);
+        overlap[48..56].copy_from_slice(&hdr_crc.to_le_bytes());
+        overlap[56..64].copy_from_slice(&pay_crc.to_le_bytes());
+        assert!(Bpack::from_bytes(overlap).is_err());
+
+        // 2. Duplicate section tag
+        let mut dup = base_bytes.clone();
+        dup[64 + 24..64 + 28].copy_from_slice(&TAG_FACT_META.to_le_bytes());
+        let hdr_crc = compute_v2_header_checksum(&dup, dir_end);
+        let pay_crc = compute_v2_payload_checksum(&dup, dir_end);
+        dup[48..56].copy_from_slice(&hdr_crc.to_le_bytes());
+        dup[56..64].copy_from_slice(&pay_crc.to_le_bytes());
+        assert!(Bpack::from_bytes(dup).is_err());
+
+        // 3. TAG_FACT_META length mismatch
+        let mut bad_meta = base_bytes;
+        bad_meta[64 + 16..64 + 24].copy_from_slice(&63u64.to_le_bytes());
+        let hdr_crc = compute_v2_header_checksum(&bad_meta, dir_end);
+        let pay_crc = compute_v2_payload_checksum(&bad_meta, dir_end);
+        bad_meta[48..56].copy_from_slice(&hdr_crc.to_le_bytes());
+        bad_meta[56..64].copy_from_slice(&pay_crc.to_le_bytes());
+        assert!(Bpack::from_bytes(bad_meta).is_err());
     }
 }

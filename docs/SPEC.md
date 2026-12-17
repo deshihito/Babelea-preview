@@ -1,13 +1,13 @@
 # Babelea Architecture & Specification
 
-**Babelea** is a deterministic token-space knowledge and cognitive memory layer written in Rust 2021 (`0` neural weights, `0` LLM calls inside the engine, sole crate dependency `tiktoken-rs`).
+**Babelea** is a deterministic token-space knowledge and cognitive memory layer written in Rust 2021 (`0` neural weights, `0` LLM calls inside the engine, `0` external crate dependencies in the default build, optional `tiktoken-rs` via `--features tiktoken`).
 
 Babelea shifts fact atomization, calendar date resolution, entity typing, contradiction supersession, and relational closure from query time to **write time**, then serves exact-budget, KV-cache-preserving unlabeled memory state at sub-millisecond latency.
 
 ## 1. Design Principles
 
 1. **Write-Time Resolution**: Ambiguity, relative dates (`yesterday`, `昨日`, `last week`), numeric grouping, bi-temporal validity intervals, and contradiction supersession are resolved deterministically during ingestion.
-2. **Token-Space Exactness**: Facts are stored directly as pre-encoded BPE `TokenBlock` instances (`o200k_base` or `PluggableBpeTokenizer` `.tiktoken` / `cl100k_base`), so every packed context strictly satisfies `total_tokens <= budget_tokens` without character-ratio heuristics.
+2. **Token-Space Exactness**: Facts are stored directly as pre-encoded BPE `TokenBlock` instances (`o200k_base` via `.bvocab` or `--features tiktoken`, `PluggableBpeTokenizer` `.tiktoken` / `cl100k_base`, or the built-in zero-dep fallback codec when no `.bvocab` is present), so every packed context strictly satisfies `total_tokens <= budget_tokens` without character-ratio heuristics.
 3. **Intrinsic Pre-Existing Memory (`L1 + L2 + L3`)**: Matched knowledge is rendered as unlabeled declarative world-state prose (`EpistemicMode::Intrinsic`) rather than quoted RAG snippets, while unmatched queries cleanly pass through (`passthrough: true`, `0` injected tokens, `abstain: false`) so the language model behaves 100% normally.
 4. **Replaceable Reader Models**: Because multi-hop entity chaining, cross-script phonological bridging, date/sum arithmetic, and `U4` missing-attribute detection execute deterministically before generation, off-the-shelf reader models operate reliably without retrieval RL.
 
@@ -53,7 +53,7 @@ Babelea shifts fact atomization, calendar date resolution, entity typing, contra
 - **`.bmem` v3 `mmap` Shards (`MappedMemoryPack`, with `.bmem` v2 read compatibility)**: Provides $O(1)$ header-and-directory FNV-1a verification on `mmap` open, fixed-width 48-byte `TurnMetaV3` random access, pre-encoded 3-byte `u24` BPE `TokenArena` excerpts (`0` candidate-turn BPE re-encodings at query time), 64-Kbit 2-hash stem-and-phonetic Shard Bloom pruning, and zero-re-stem K-way binary merge (`merge_bmem_shards`).
 - **Zero-WAL-Bloat LSM Integration (`OverlayEngine`)**: `flush_memory_shard`, `set_auto_flush_memory`, `flush_delta_shard`, `compact_to_path`, and `start_async_compaction` flush live `L0` turns into `L1`/`L2+` `.bmem` v3 `mmap` shards tracked by `.bmanifest` (`BMAN v2`), shrinking `.bwal` back to its 8-byte header after flush while querying shards sparsely via `retrieve_and_pack_multi_shard`.
 
-Evaluated under `o200k_base` at an exact **500-token budget** (`max_excerpt_tokens = 8`, `0` neural weights, `0` hardcoded domain thesaurus):
+Evaluated as evidence-turn / session recall (`examples/mem_retrieval_bench.rs`, external TSV datasets not bundled) under `o200k_base` at an exact **500-token budget** (`max_excerpt_tokens = 8`, `0` neural weights, `0` domain thesaurus inside `MemoryIndex`, while `src/reasoning/concept_csr.rs` provides an optional built-in synset table):
 
 | Benchmark | Questions | TURN | MEAN | SESSION |
 |---|---:|---:|---:|---:|
@@ -62,7 +62,17 @@ Evaluated under `o200k_base` at an exact **500-token budget** (`max_excerpt_toke
 
 ## 7. MCP / JSON-RPC 2.0 Server (`babelea serve`)
 
-`babelea serve` runs a zero-dependency newline-delimited JSON-RPC 2.0 / MCP (`protocolVersion: "2024-11-05"`) server on stdio. `babelea serve` provides 16 tools:
-`babelea_query`, `babelea_reason`, `babelea_session_turn`, `babelea_preconscious`, `babelea_stigmergy`, `babelea_repack`, `babelea_upsert`, `babelea_tombstone`, `babelea_compact`, `babelea_memory_append`, `babelea_memory_pack`, `babelea_hybrid_pack`, `babelea_neveremem_ingest`, `babelea_neveremem_inject`, `babelea_neveremem_decay`, and `babelea_stats`.
+`babelea serve` runs a zero-dependency newline-delimited JSON-RPC 2.0 / MCP (`protocolVersion: "2024-11-05"`) server on stdio. `babelea serve` provides 21 tools:
+- **Core & Memory (17 tools in `src/serve.rs`)**: `babelea_query`, `babelea_reason`, `babelea_repack`, `babelea_upsert`, `babelea_tombstone`, `babelea_compact`, `babelea_memory_append`, `babelea_memory_pack`, `babelea_hybrid_pack`, `babelea_neveremem_ingest`, `babelea_neveremem_inject`, `babelea_neveremem_decay`, `babelea_session_turn`, `babelea_preconscious`, `babelea_stigmergy`, `babelea_stats`, and `babelea_web_search`.
+- **Babelea Σ (4 tools in `src/serve/sigma_rpc.rs`)**: `babelea_issue_proof`, `babelea_verify_proof`, `babelea_sigma_capabilities`, and `babelea_sigma_bench`.
 
 Since `v0.1.1`, all 64-bit `fact_id` values in MCP tool responses (including `fact_id`, `fact_ids`, and `superseded_ids`) are serialized as decimal strings to avoid IEEE-754 53-bit precision loss in JavaScript/V8 clients, while request parameters accept either unsigned 64-bit JSON integers or decimal strings.
+
+## 8. Babelea Σ & v0.4.0 Subsystems
+
+- **Zero-Dep `.bvocab` & SIMD (`src/tokenizer/bvocab.rs`, `src/tokenizer/paged_backing.rs`, `src/tokenizer/simd_kernels.rs`)**: Pure-Rust `.bvocab` v1 BPE codec discovered via `$BABELEA_BVOCAB_PATH` or standard user/executable directories, `PagedCacheBacking` (`< 300 KB` `wasm32` budget), and AVX2 / NEON / WASM32 `simd128` bit-parallel kernels.
+- **Epistemic Diff / Merge & Counterfactual MUC (`src/federated/`, `src/code/`)**: `babelea diff` / `babelea merge` token-space epistemic diff and 3-way merge (`DISPUTED_BY`), plus `babelea what-if` / `unsat_engine` / `muc_trace` bounded (`<= 256` atoms) Allen-interval + Bellman-Ford difference-logic contradiction analysis.
+- **Biba Integrity Lattice & `kv_delta` (`src/ingest/biba_manifest.rs`, `src/repack/kv_delta.rs`)**: `BMAN v3` 5-tier Biba lattice (`ColdArchive`, `L0Staging`/`L0Untrusted`, `L1Corroborated`, `L2Verified`, `L3Axiom`/`L3Sovereign`), `IngestGate` directive quarantine (applied by default to `babelea_upsert` without `supersede_fact_id`), and monotonic Turn-1 KV-prefix pinning with Tail Δ-Frame delivery.
+- **`.bproof` Integrity Certificates (`src/serve/bproof.rs`)**: Pure-Rust FIPS 180-4 SHA-256 and 4 KiB-page binary Merkle inclusion proofs (`BPRF\x00\x01\x00\x00`) with `(fact_id, span)` and envelope hash commitments. Note: `.bproof` v1 certificates provide SHA-256 Merkle integrity commitments only and do not yet carry asymmetric digital signatures (such as Ed25519); verify against an externally pinned `expected_merkle_root` / `expected_commitment_digest` or live engine state.
+- **Localhost RustXNG Web Bridge (`src/web/`)**: Loopback-only HTTP client (`127.0.0.1:29483` default), non-redirecting fetch, heuristic prompt-injection quarantine, and `.bpack`/`.bsrc`/`.bproof` TTL cache (`babelea web-search`, `babelea web-sync`, `babelea_web_search`).
+- **C-ABI FFI & WASM32 (`src/ffi.rs`, `include/babelea.h`)**: Zero-allocation C11 interface for speculative continuation draft trees (`babelea_draft_propose`) and 25 KB `o200k` vocabulary bitmask DFAs (`babelea_dfa_vocab_mask`), alongside `wasm32-unknown-unknown` builds.

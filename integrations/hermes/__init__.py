@@ -9,9 +9,9 @@ memory lifecycle hooks directly onto Babelea's cognitive memory engine:
   injects unlabeled pre-existing memory prose (`EpistemicMode::Intrinsic` /
   `KnownUnknownBoundary`) when matched, and returns `""` (`RecallStatus = None`)
   whenever `passthrough: true` so unrelated prompts run with 100% normal LLM behavior.
-- `sync_turn(user, assistant)` -> non-blocking `spawn_context_thread` writing episodic
-  turns (`babelea_memory_append`) and distilled facts (`babelea_neveremem_ingest`)
-  with zero helper-LLM or embedding API calls.
+- `sync_turn(user, assistant)` -> serialized background worker writing episodic
+  turns (`babelea_memory_append`) and delta facts (`babelea_upsert`) with zero
+  helper-LLM or embedding API calls.
 - `on_pre_compress(messages)` -> idempotent Pre-Compress Checkpoint API v2
   (`pre_compress_checkpoint_api_version = 2`) ensuring zero fact loss on compaction.
 - `on_memory_write(...)` -> mirrors built-in `MEMORY.md` / `USER.md` writes with
