@@ -598,3 +598,62 @@ fn regression_150_3_open_bpack_auto_rejects_unknown_magic_and_oversized_sparse_f
         "short file must return InvalidMagic, got {:?}", res_tiny.err()
     );
 }
+
+#[test]
+fn soa_transpose_and_delta_bit_exact_roundtrip_all_strides() {
+    use babelea::bpack_compress::{
+        soa_transpose, soa_transpose_delta, soa_untranspose, soa_untranspose_delta,
+    };
+
+    for &stride in &[2usize, 3, 4, 8, 12, 16, 24, 64] {
+        for &len in &[0usize, 1, stride - 1, stride, stride + 1, stride * 17 + 3] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(i / stride)) & 0xff) as u8)
+                .collect();
+            let t = soa_transpose(&data, stride);
+            let rt = soa_untranspose(&t, stride).expect("untranspose must succeed");
+            assert_eq!(rt, data, "transpose mismatch for stride={stride} len={len}");
+
+            let d = soa_transpose_delta(&data, stride);
+            let rd = soa_untranspose_delta(&d, stride).expect("untranspose_delta must succeed");
+            assert_eq!(rd, data, "delta transpose mismatch for stride={stride} len={len}");
+        }
+    }
+
+    // Fail-closed on invalid strides
+    assert!(soa_untranspose(&[1, 2, 3], 0).is_err());
+    assert!(soa_untranspose(&[1, 2, 3], 1).is_err());
+    assert!(soa_untranspose(&[1, 2, 3], 65).is_err());
+    assert!(soa_untranspose_delta(&[1, 2, 3], 0).is_err());
+    assert!(soa_untranspose_delta(&[1, 2, 3], 65).is_err());
+}
+
+#[test]
+fn soa_codecs_fail_closed_on_invalid_stride_and_empty_payload() {
+    use babelea::bpack_compress::{CODEC_SOA_DELTA_DEFLATE, CODEC_SOA_TRANSPOSE_DEFLATE};
+
+    let (store, index, tok) = build_realistic_corpus();
+    let raw_v2 = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let (compressed, _) = compress_bpack_bytes_with_report(&raw_v2).expect("compress ok");
+    let roundtrip = decompress_bpack_bytes(&compressed).expect("roundtrip ok");
+    assert_eq!(roundtrip, raw_v2);
+
+    // Craft an entry with codec=2 and invalid stride byte (0) + updated CRCs
+    for &bad_codec in &[CODEC_SOA_TRANSPOSE_DEFLATE, CODEC_SOA_DELTA_DEFLATE] {
+        let bad = craft_bpackz_with_entries(64, &[(1, bad_codec, 0, 64, &[0u8, 0x03, 0x00])]);
+        assert!(
+            decompress_bpack_bytes(&bad).is_err(),
+            "stride=0 must be rejected fail-closed for codec={bad_codec}"
+        );
+        let bad_hi = craft_bpackz_with_entries(64, &[(1, bad_codec, 0, 64, &[65u8, 0x03, 0x00])]);
+        assert!(
+            decompress_bpack_bytes(&bad_hi).is_err(),
+            "stride=65 must be rejected fail-closed for codec={bad_codec}"
+        );
+        let bad_empty = craft_bpackz_with_entries(64, &[(1, bad_codec, 0, 64, &[])]);
+        assert!(
+            decompress_bpack_bytes(&bad_empty).is_err(),
+            "empty payload must be rejected fail-closed for codec={bad_codec}"
+        );
+    }
+}
