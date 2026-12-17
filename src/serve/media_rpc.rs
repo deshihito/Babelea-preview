@@ -1045,20 +1045,11 @@ fn allocate_media_fact_id(
     caption: &str,
     tokens: &[TokenId],
 ) -> FactId {
-    let mut max_id = pre_compact_max_id.max(max_fact_id_in_engine(engine));
-    if let Some(pack) = existing_pack {
-        max_id = max_id.max(max_fact_id_in_bpack(pack));
-    }
-    if let Some(next_id) = max_id.checked_add(1) {
-        let candidate = next_id.max(1);
-        if !fact_id_exists(candidate, existing_pack, engine) {
-            return candidate;
-        }
-    }
+    let _ = pre_compact_max_id;
     let mut nonce = 0u64;
     loop {
         let candidate = deterministic_media_fact_id(nonce, modality, caption, tokens);
-        if !fact_id_exists(candidate, existing_pack, engine) {
+        if candidate != 0 && !fact_id_exists(candidate, existing_pack, engine) {
             return candidate;
         }
         nonce = nonce.wrapping_add(1);
