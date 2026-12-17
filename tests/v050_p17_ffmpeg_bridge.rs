@@ -367,17 +367,20 @@ fn test_argument_injection_and_protocol_guards() {
         .build_video_rgb24_args(Path::new("clips/demo.mp4"))
         .expect("valid video args");
     assert!(v_args.contains(&String::from("-nostdin")));
+    assert!(v_args.contains(&String::from("-xerror")));
     assert!(v_args.windows(2).any(|w| w == ["-protocol_whitelist", "file"]));
     assert!(v_args.windows(2).any(|w| w == ["-i", "./clips/demo.mp4"]));
+    assert!(v_args.windows(2).any(|w| w == ["-vsync", "0"]));
     assert!(v_args.windows(2).any(|w| w == ["-f", "rawvideo"]));
     assert!(v_args.windows(2).any(|w| w == ["-pix_fmt", "rgb24"]));
     assert!(v_args.windows(2).any(|w| w == ["-s", "32x24"]));
-    assert!(v_args.windows(2).any(|w| w == ["-frames:v", "12"]));
+    assert!(v_args.windows(2).any(|w| w == ["-frames:v", "13"]));
     assert_eq!(v_args.last().map(String::as_str), Some("pipe:1"));
 
     let a_args = bridge
         .build_audio_pcm_args(Path::new("clips/demo.wav"))
         .expect("valid audio args");
+    assert!(a_args.contains(&String::from("-xerror")));
     assert!(a_args.windows(2).any(|w| w == ["-protocol_whitelist", "file"]));
     assert!(a_args.windows(2).any(|w| w == ["-i", "./clips/demo.wav"]));
     assert!(a_args.windows(2).any(|w| w == ["-f", "s16le"]));
@@ -467,4 +470,113 @@ fn test_missing_binary_spawn_fails_closed_without_ffmpeg() {
         matches!(err, FfmpegBridgeError::Io(_)),
         "expected Io error for missing binary, got {err}"
     );
+}
+
+
+#[test]
+fn test_video_args_max_frames_overflow_omits_frames_cap_and_sets_vsync_xerror() {
+    let bridge = FfmpegBridge::new(MediaPipeConfig {
+        max_frames: usize::MAX,
+        frame_width: 16,
+        frame_height: 16,
+        ..MediaPipeConfig::default()
+    })
+    .expect("valid bridge");
+
+    let v_args = bridge
+        .build_video_rgb24_args(Path::new("clips/vfr.mp4"))
+        .expect("valid video args");
+    assert!(v_args.contains(&String::from("-xerror")));
+    assert!(v_args.windows(2).any(|w| w == ["-vsync", "0"]));
+    assert!(
+        !v_args.contains(&String::from("-frames:v")),
+        "-frames:v must be omitted when max_frames.checked_add(1) overflows"
+    );
+
+    let a_args = bridge
+        .build_audio_pcm_args(Path::new("clips/corrupt.wav"))
+        .expect("valid audio args");
+    assert!(a_args.contains(&String::from("-xerror")));
+}
+
+#[test]
+fn test_pcm_oversized_frame_samples_does_not_over_allocate_beyond_max_bytes() {
+    // 512M samples would require 1 GiB raw_buf + 1 GiB sample_buf if uncapped by max_bytes.
+    let cfg = MediaPipeConfig {
+        max_frames: 4,
+        max_bytes: 64,
+        pcm_frame_samples: 512 * 1024 * 1024,
+        ..MediaPipeConfig::default()
+    };
+
+    // 32 samples = 64 bytes fits exactly within max_bytes.
+    let samples = vec![500i16; 32];
+    let raw = make_pcm_s16le_bytes(&samples);
+    let batch =
+        read_raw_pcm_s16le_from_reader(&mut Cursor::new(&raw), &cfg).expect("capped pcm read");
+    assert_eq!(batch.frames_processed, 1);
+    assert_eq!(batch.bytes_read, 64);
+    assert!(batch.is_l0_quarantined());
+
+    // 33 samples = 66 bytes exceeds max_bytes=64 and must fail closed without OOM.
+    let over_samples = vec![500i16; 33];
+    let over_raw = make_pcm_s16le_bytes(&over_samples);
+    let err = read_raw_pcm_s16le_from_reader(&mut Cursor::new(&over_raw), &cfg)
+        .expect_err("must reject bytes exceeding max_bytes");
+    assert!(matches!(
+        err,
+        FfmpegBridgeError::ByteLimitExceeded { max_bytes: 64, .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_concurrent_stderr_drain_prevents_pipe_deadlock_and_bounds_retained_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir("stderr_drain");
+    let script_path = dir.join("fake_ffmpeg_loud_stderr.sh");
+    // Emit >128 KiB to stderr (exceeding typical 64 KiB OS pipe buffers) while emitting
+    // 1 valid 8x8 RGB24 frame (192 bytes) to stdout, then exit with code 2 to verify
+    // bounded stderr retention and non-deadlocking completion.
+    let script = r#"#!/bin/sh
+python3 -c '
+import sys
+sys.stderr.buffer.write(b"E" * 131072)
+sys.stderr.buffer.flush()
+sys.stdout.buffer.write(b"\x10\x20\x30" * 64)
+sys.stdout.buffer.flush()
+sys.exit(2)
+'
+"#;
+    std::fs::write(&script_path, script).expect("write fake ffmpeg script");
+    let mut perms = std::fs::metadata(&script_path)
+        .expect("script metadata")
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).expect("chmod +x fake ffmpeg script");
+
+    let bridge = FfmpegBridge::new(MediaPipeConfig {
+        max_frames: 2,
+        max_bytes: 1024,
+        frame_width: 8,
+        frame_height: 8,
+        ffmpeg_binary: script_path.to_str().expect("utf8 script path").to_string(),
+        ..MediaPipeConfig::default()
+    })
+    .expect("valid bridge");
+
+    let err = bridge
+        .spawn_and_read_frames(Path::new("dummy.mp4"))
+        .expect_err("non-zero child exit must return ProcessFailed");
+    match err {
+        FfmpegBridgeError::ProcessFailed { code, stderr } => {
+            assert_eq!(code, Some(2));
+            assert_eq!(stderr.len(), 4096, "retained stderr must be capped at 4 KiB");
+            assert!(stderr.bytes().all(|b| b == b'E'));
+        }
+        other => panic!("expected ProcessFailed, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

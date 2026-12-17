@@ -490,8 +490,9 @@ pub fn read_raw_pcm_s16le_from_reader<R: Read>(
 ) -> Result<QuarantinedMediaBatch, FfmpegBridgeError> {
     config.validate()?;
     let frame_bytes = config.pcm_frame_bytes()?;
-    let mut raw_buf = vec![0u8; frame_bytes];
-    let mut sample_buf: Vec<i16> = Vec::with_capacity(config.pcm_frame_samples);
+    let buffer_bytes = frame_bytes.min(config.max_bytes);
+    let mut raw_buf = vec![0u8; buffer_bytes];
+    let mut sample_buf: Vec<i16> = Vec::with_capacity(buffer_bytes / 2);
     let mut tokens: Vec<TokenId> = Vec::new();
     tokens.push(AUDIO_START);
 
@@ -776,11 +777,12 @@ impl FfmpegBridge {
     /// `allowed_root` is set) symlink escapes.
     pub fn build_video_rgb24_args(&self, input_path: &Path) -> Result<Vec<String>, FfmpegBridgeError> {
         let safe_input = self.validate_input_path(input_path)?;
-        Ok(vec![
+        let mut args = vec![
             String::from("-nostdin"),
             String::from("-hide_banner"),
             String::from("-loglevel"),
             String::from("error"),
+            String::from("-xerror"),
             String::from("-protocol_whitelist"),
             String::from("file"),
             String::from("-i"),
@@ -788,16 +790,21 @@ impl FfmpegBridge {
             String::from("-an"),
             String::from("-sn"),
             String::from("-dn"),
+            String::from("-vsync"),
+            String::from("0"),
             String::from("-f"),
             String::from("rawvideo"),
             String::from("-pix_fmt"),
             String::from("rgb24"),
             String::from("-s"),
             format!("{}x{}", self.config.frame_width, self.config.frame_height),
-            String::from("-frames:v"),
-            self.config.max_frames.to_string(),
-            String::from("pipe:1"),
-        ])
+        ];
+        if let Some(probe_cap) = self.config.max_frames.checked_add(1) {
+            args.push(String::from("-frames:v"));
+            args.push(probe_cap.to_string());
+        }
+        args.push(String::from("pipe:1"));
+        Ok(args)
     }
 
     /// Build hardened `ffmpeg` CLI arguments to decode `input_path` into bounded mono
@@ -812,6 +819,7 @@ impl FfmpegBridge {
             String::from("-hide_banner"),
             String::from("-loglevel"),
             String::from("error"),
+            String::from("-xerror"),
             String::from("-protocol_whitelist"),
             String::from("file"),
             String::from("-i"),
@@ -887,8 +895,13 @@ impl FfmpegBridge {
             .spawn()?;
 
         let mut stdout = child.stdout.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
             io::Error::new(io::ErrorKind::BrokenPipe, "child stdout pipe unavailable")
         })?;
+
+        let stderr_pipe = child.stderr.take();
+        let stderr_handle = std::thread::spawn(move || drain_bounded_stderr(stderr_pipe));
 
         let read_result = match kind {
             MediaStreamKind::VideoRgb24 => read_raw_rgb24_frames_from_reader(&mut stdout, &self.config),
@@ -900,8 +913,8 @@ impl FfmpegBridge {
         match read_result {
             Ok(batch) => {
                 let status = child.wait()?;
+                let stderr = stderr_handle.join().unwrap_or_default();
                 if !status.success() {
-                    let stderr = read_bounded_stderr(child.stderr.take());
                     return Err(FfmpegBridgeError::ProcessFailed {
                         code: status.code(),
                         stderr,
@@ -913,6 +926,7 @@ impl FfmpegBridge {
                 // Fail-closed: ensure the child process is terminated and reaped on cap breach.
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stderr_handle.join();
                 Err(err)
             }
         }
@@ -920,11 +934,25 @@ impl FfmpegBridge {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_bounded_stderr(stderr_pipe: Option<std::process::ChildStderr>) -> String {
+fn drain_bounded_stderr(stderr_pipe: Option<std::process::ChildStderr>) -> String {
     let Some(mut pipe) = stderr_pipe else {
         return String::new();
     };
-    let mut buf = vec![0u8; MAX_STDERR_BYTES];
-    let n = read_exact_or_eof(&mut pipe, &mut buf).unwrap_or(0);
-    String::from_utf8_lossy(&buf[..n]).trim().to_string()
+    let mut retained = Vec::new();
+    let mut scratch = [0u8; 1024];
+    loop {
+        match pipe.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = MAX_STDERR_BYTES.saturating_sub(retained.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    retained.extend_from_slice(&scratch[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&retained).trim().to_string()
 }
