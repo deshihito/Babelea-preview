@@ -1314,6 +1314,7 @@ pub mod multimodal;
 pub mod paged_backing;
 pub mod simd_kernels;
 pub mod spatial_morton;
+pub mod video_pts;
 
 pub use bvocab::DENSE_RANK_CAP;
 pub use multimodal::{ModalityPlane, ModalityTokenCodec};
