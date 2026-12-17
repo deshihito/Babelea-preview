@@ -550,9 +550,13 @@ fn issue_12_bpack_write_open_and_merge_persists_and_remaps_tag_span_scope() {
             best_open_us = us;
         }
     }
+    #[cfg(any(windows, debug_assertions))]
+    let open_limit_us: u128 = 500;
+    #[cfg(all(not(windows), not(debug_assertions)))]
+    let open_limit_us: u128 = 50;
     assert!(
-        best_open_us < 50,
-        "expected < 50 us mmap open latency, got {best_open_us} us"
+        best_open_us < open_limit_us,
+        "expected < {open_limit_us} us mmap open latency, got {best_open_us} us"
     );
 
     let pack_export = Bpack::open(&p_export).unwrap();

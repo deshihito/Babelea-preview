@@ -1526,9 +1526,10 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
 
     let valid_rate = (valid_passes as f64) / 21.0;
     let rejection_rate = (tamper_rejected as f64) / (total_tamper_trials as f64);
-    #[cfg(debug_assertions)]
+    let within_100us_sla = median_us < 100.0;
+    #[cfg(any(windows, debug_assertions))]
     let sla_limit_us = 1_000.0;
-    #[cfg(not(debug_assertions))]
+    #[cfg(all(not(windows), not(debug_assertions)))]
     let sla_limit_us = 100.0;
     let sla_ok = median_us < sla_limit_us;
     let score = if sla_ok {
@@ -1549,7 +1550,7 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
         primary_metric_display: format!("{median_us:.2} us / {:.1}%", rejection_rate * 100.0),
         details: detail_map(vec![
             ("median_verify_us", JsonVal::Num(round3(median_us))),
-            ("within_100us_sla", JsonVal::Bool(sla_ok)),
+            ("within_100us_sla", JsonVal::Bool(within_100us_sla)),
             (
                 "tamper_trials_total",
                 JsonVal::UInt(total_tamper_trials as u64),

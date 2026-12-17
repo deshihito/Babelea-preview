@@ -932,6 +932,68 @@ fn devin_126_4_bvocab_separates_sparse_text_ranks_from_multimodal_decoding() {
 }
 
 #[test]
+fn devin_126_r2_1_sparse_bvocab_in_text_plane_decodes_multimodal_tags() {
+    use babelea::fact::fnv1a;
+    use babelea::tokenizer::BvocabTokenizer;
+
+    // Build a 256-entry vocabulary (ranks 0..=255, delimiter 199_999) and re-encode its
+    // decode table section using the sparse `sparse_rank_pairs` format (`dense_rank_limit = 0`).
+    let entries: Vec<(Vec<u8>, u32)> = (0u8..=255).map(|b| (vec![b], b as u32)).collect();
+    let dense_codec = BvocabCodec::try_from_rank_entries(&entries, O200K_DELIMITER).unwrap();
+    let dense_bin = dense_codec.to_bvocab_bytes();
+
+    // Since num_merges == 0 and dense_rank_limit == 256, the dense decode table is the final
+    // 256 * 4 bytes of the payload. Replace it with sorted sparse `(rank, sorted_idx)` pairs.
+    let mut sparse_bin = dense_bin[..dense_bin.len() - 256 * 4].to_vec();
+    for r in 0u32..256 {
+        sparse_bin.extend_from_slice(&r.to_le_bytes());
+        sparse_bin.extend_from_slice(&r.to_le_bytes());
+    }
+    // Set dense_rank_limit = 0 in header[32..36] and refresh header/payload FNV-1a checksums.
+    sparse_bin[32..36].copy_from_slice(&0u32.to_le_bytes());
+    let header_crc = fnv1a(&sparse_bin[0..48]);
+    let payload_crc = fnv1a(&sparse_bin[64..]);
+    sparse_bin[48..56].copy_from_slice(&header_crc.to_le_bytes());
+    sparse_bin[56..64].copy_from_slice(&payload_crc.to_le_bytes());
+
+    // Zero-copy BvocabView must recognize compatibility in O(1) and decode 5_000_000 as an audio tag.
+    let view = BvocabView::from_bytes(&sparse_bin).unwrap();
+    assert_eq!(view.dense_rank_limit(), 0);
+    assert!(view.is_u24_multimodal_compatible());
+    let view_tag = view.decode_tokens(&[5_000_000]);
+    assert!(
+        view_tag.starts_with("<|aud:") && !view_tag.is_empty(),
+        "expected structured audio inspection tag from sparse BvocabView, got {view_tag:?}"
+    );
+    let mut stack_buf = [0u8; 64];
+    assert_eq!(
+        view.decode_token_zero_alloc(5_000_000, &mut stack_buf),
+        Some(view_tag.as_bytes())
+    );
+    let view_mm = BvocabView::from_bytes_multimodal(&sparse_bin).unwrap();
+    assert_eq!(
+        view_mm.decode_tokens_multimodal(&[5_000_000]).unwrap(),
+        view_tag
+    );
+
+    // Owned BvocabTokenizer (and underlying BvocabCodec) must behave identically.
+    let owned_tok = BvocabTokenizer::from_bytes(&sparse_bin).unwrap();
+    assert_eq!(owned_tok.codec().dense_table_len(), 0);
+    assert!(owned_tok.codec().is_u24_multimodal_compatible());
+    let owned_tag = owned_tok.decode(&[5_000_000]);
+    assert!(
+        owned_tag.starts_with("<|aud:") && !owned_tag.is_empty(),
+        "expected structured audio inspection tag from sparse BvocabTokenizer, got {owned_tag:?}"
+    );
+    assert_eq!(owned_tag, view_tag);
+    let owned_mm = BvocabCodec::from_bvocab_bytes_multimodal(&sparse_bin).unwrap();
+    assert_eq!(
+        owned_mm.decode_tokens_multimodal(&[5_000_000]).unwrap(),
+        view_tag
+    );
+}
+
+#[test]
 fn devin_126_5_bsrm_utf8_svg_never_retokenized_as_prose() {
     let tok = O200kTokenizer::new();
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>"#;

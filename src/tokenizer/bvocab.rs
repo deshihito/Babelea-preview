@@ -712,12 +712,22 @@ impl BvocabCodec {
         Ok(())
     }
 
-    /// Returns `true` iff this vocabulary strictly occupies the dense Text BPE plane
-    /// (`< 0x10_0000`) and is safe for interleaved `u24` multimodal decoding without
-    /// legacy sparse-rank collisions (e.g., a sparse text rank at `5_000_000`).
+    /// Returns `true` iff this vocabulary's delimiter and maximum ordinary rank strictly
+    /// occupy the Text BPE plane (`< 0x10_0000`) and it is safe for interleaved `u24`
+    /// multimodal decoding without legacy high-rank collisions (e.g., a text rank at
+    /// `5_000_000`). Works in O(1) for both dense and sparse decode tables.
     #[inline]
     pub fn is_u24_multimodal_compatible(&self) -> bool {
-        !self.dense_rank_to_sorted.is_empty() && self.delimiter < DENSE_RANK_CAP
+        if self.delimiter >= DENSE_RANK_CAP {
+            return false;
+        }
+        if !self.dense_rank_to_sorted.is_empty() {
+            self.dense_rank_to_sorted.len() <= DENSE_RANK_CAP as usize
+        } else {
+            self.sparse_rank_to_sorted
+                .last()
+                .is_some_and(|&(max_rank, _)| max_rank < DENSE_RANK_CAP)
+        }
     }
 
     /// Construct a multimodal-compatible [`BvocabCodec`] enforcing strict text-plane
@@ -1542,12 +1552,24 @@ impl<'a> BvocabView<'a> {
         Ok(())
     }
 
-    /// Returns `true` iff this zero-copy view strictly occupies the dense Text BPE plane
-    /// (`< 0x10_0000`) and is safe for interleaved `u24` multimodal decoding without
-    /// legacy sparse-rank collisions.
+    /// Returns `true` iff this zero-copy view's delimiter and maximum ordinary rank strictly
+    /// occupy the Text BPE plane (`< 0x10_0000`) and it is safe for interleaved `u24`
+    /// multimodal decoding without legacy high-rank collisions. Works in O(1) for both
+    /// dense and sparse decode tables by checking the last entry of validated sorted
+    /// `sparse_rank_pairs`.
     #[inline]
     pub fn is_u24_multimodal_compatible(&self) -> bool {
-        self.dense_rank_limit > 0 && self.delimiter < DENSE_RANK_CAP
+        if self.delimiter >= DENSE_RANK_CAP {
+            return false;
+        }
+        if self.dense_rank_limit > 0 {
+            self.dense_rank_limit <= DENSE_RANK_CAP as usize
+        } else if self.num_pieces > 0 {
+            let max_rank = read_u32_le(self.decode_index_bytes, (self.num_pieces - 1) * 8);
+            max_rank < DENSE_RANK_CAP
+        } else {
+            false
+        }
     }
 
     /// Parse a `.bvocab` byte slice in strict multimodal mode, rejecting any vocabulary

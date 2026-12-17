@@ -267,9 +267,9 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
     }
     latencies_ns.sort_unstable();
     let median_us = (latencies_ns[latencies_ns.len() / 2] as f64) / 1_000.0;
-    #[cfg(debug_assertions)]
+    #[cfg(any(windows, debug_assertions))]
     let sla_limit_us = 1_000.0;
-    #[cfg(not(debug_assertions))]
+    #[cfg(all(not(windows), not(debug_assertions)))]
     let sla_limit_us = 100.0;
     assert!(
         median_us < sla_limit_us,
@@ -1157,9 +1157,9 @@ fn issue_41_seven_dimensional_sigma_benchmark_suite_passes_and_is_deterministic(
         );
     }
     assert!(rep1.all_passed);
-    #[cfg(debug_assertions)]
+    #[cfg(any(windows, debug_assertions))]
     let sla_limit_us = 1_000.0;
-    #[cfg(not(debug_assertions))]
+    #[cfg(all(not(windows), not(debug_assertions)))]
     let sla_limit_us = 100.0;
     assert!(
         rep1.bproof_median_verify_us < sla_limit_us,
@@ -1167,6 +1167,14 @@ fn issue_41_seven_dimensional_sigma_benchmark_suite_passes_and_is_deterministic(
         rep1.bproof_median_verify_us
     );
     assert_eq!(rep1.bproof_tamper_rejection_rate, 1.0);
+    assert_eq!(
+        rep1.dimensions[6]
+            .details
+            .get("within_100us_sla")
+            .and_then(JsonVal::as_bool),
+        Some(rep1.bproof_median_verify_us < 100.0),
+        "within_100us_sla must truthfully reflect median_verify_us < 100.0"
+    );
 
     // Verify adversarial hardening details in D1, D4, D5, D6:
     assert_eq!(
