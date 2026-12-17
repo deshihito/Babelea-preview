@@ -1,0 +1,699 @@
+//! Phase 20 — Swarm Worker 02 Integration & Adversarial Test Suite (`Issue #155`):
+//! Zero-LLM Lossless Hierarchical Summary DAG (`TAG_SUMMARY_DAG = 21`),
+//! 3-level deterministic `tau_soft` / `tau_hard` convergence, `.bsrc` SHA-256
+//! 8-byte reversible span commitments, and isolated sub-task expansion.
+
+use babelea::atomize::lossless_dag::{
+    decode_summary_dag_section, encode_summary_dag_section, expand_dag_node_from_bsrc,
+    expand_dag_node_isolated, extract_zero_llm_skeleton, sha256_prefix8, DagConfig, DagError,
+    DagSpanCommitment, EscalationLevel, LosslessSpanPtr, LosslessSummaryDag, SUMMARY_DAG_MAGIC,
+    SUMMARY_DAG_VERSION, TAG_SUMMARY_DAG,
+};
+use babelea::atomize::span_scope::SpanScopeRecord;
+use babelea::atomize::SentenceAtomizer;
+use babelea::bpack::BsrcStore;
+use babelea::ingest::Atomizer;
+use babelea::serve::bproof::hash256;
+use babelea::soa_compress::crc32_ieee;
+use babelea::tokenizer::{NaiveTokenizer, O200kTokenizer, Tokenizer};
+
+fn resign_wire_crc32(payload: &mut [u8]) {
+    assert!(payload.len() >= 44);
+    let body_end = payload.len() - 4;
+    let crc = crc32_ieee(&payload[..body_end]);
+    payload[body_end..].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn test_01_tag_constant_and_sha256_commitment_vectors() {
+    assert_eq!(TAG_SUMMARY_DAG, 21);
+    assert_eq!(SUMMARY_DAG_MAGIC, *b"SDAG");
+    assert_eq!(SUMMARY_DAG_VERSION, 1);
+
+    assert_eq!(
+        sha256_prefix8(b""),
+        [0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14]
+    );
+    assert_eq!(
+        sha256_prefix8(b"abc"),
+        [0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea]
+    );
+
+    let bsrc = b"header\nverbatim payload slice\ntrailer";
+    let ptr: LosslessSpanPtr =
+        DagSpanCommitment::from_bsrc_slice(0, bsrc, 7, 22, 10, 4).expect("valid span");
+    assert_eq!(ptr.byte_end(), Some(29));
+    assert_eq!(ptr.token_end(), Some(14));
+    assert_eq!(ptr.verify(0, bsrc).unwrap(), b"verbatim payload slice");
+
+    assert!(matches!(
+        DagSpanCommitment::from_bsrc_slice(1, bsrc, 7, 100, 0, 1),
+        Err(DagError::SpanOutOfBounds { node_id: 1, .. })
+    ));
+    assert!(matches!(
+        DagSpanCommitment::from_bsrc_slice(2, bsrc, u64::MAX, 4, 0, 1),
+        Err(DagError::SpanOutOfBounds { node_id: 2, .. })
+    ));
+    assert!(matches!(
+        DagSpanCommitment::from_bsrc_slice(3, bsrc, 0, 4, u32::MAX, 2),
+        Err(DagError::OverflowGuard(_))
+    ));
+}
+
+#[test]
+fn test_02_100k_plus_tokens_multisession_deterministic_convergence_under_tau_hard() {
+    let tok = O200kTokenizer::new();
+    let tau_soft = 320usize;
+    let tau_hard = 480usize;
+    let cfg = DagConfig::new(tau_soft, tau_hard)
+        .unwrap()
+        .with_rollup_fanout(4)
+        .unwrap();
+    let mut dag = LosslessSummaryDag::with_config(cfg).unwrap();
+
+    let mut bsrc_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
+    let mut leaf_ids = Vec::new();
+    let mut expected_turns = Vec::new();
+
+    let mut turn_idx = 0usize;
+    while (dag.total_ingested_tokens() as usize) < 105_000 {
+        let session_id = turn_idx / 40;
+        let turn = if turn_idx % 40 == 0 {
+            format!(
+                "## Session {session_id} Architecture Review\npub fn reconcile_shard_{session_id}(epoch: u64) -> Result<u32, ShardErr>\nUnless emergency_freeze_{session_id} is active, replication_factor must never drop below min_replicas = {} prior to 2027-09-15. Background chatter about sprint scheduling and coffee break notes for team alpha.",
+                3 + (session_id % 5)
+            )
+        } else if turn_idx % 3 == 0 {
+            format!(
+                "第{}条 運用制約: サービス node_pool_{} は max_latency_ms = {} を厳守し、メンテナンス時間帯を除き直書きを禁止する。今日の天気は快晴で散歩日和でした。",
+                (turn_idx % 19) + 1,
+                turn_idx % 64,
+                25 + (turn_idx % 150)
+            )
+        } else {
+            format!(
+                "Turn {turn_idx}: worker_group_{} updated batch_window_ms = {} and cache_quota_mb = {}; override retry_limit = {} when upstream_status != 200. Routine status ping from monitoring daemon.",
+                turn_idx % 32,
+                100 + (turn_idx % 400),
+                512 + (turn_idx % 1024),
+                (turn_idx % 7) + 1
+            )
+        };
+
+        let leaf_id = dag.append_turn(&mut bsrc_buf, &turn, &tok).unwrap();
+        leaf_ids.push(leaf_id);
+        expected_turns.push(turn);
+
+        if turn_idx % 128 == 0 {
+            assert!(
+                dag.active_view_tokens(&tok) <= tau_hard,
+                "turn {turn_idx} exceeded tau_hard: {} > {tau_hard}",
+                dag.active_view_tokens(&tok)
+            );
+        }
+        turn_idx += 1;
+    }
+
+    let total_chars = std::str::from_utf8(&bsrc_buf).unwrap().chars().count();
+    assert!(
+        total_chars >= 150_000 && bsrc_buf.len() >= 200_000,
+        "expected > 100k+ chars, got {total_chars} chars ({} bytes)",
+        bsrc_buf.len()
+    );
+    assert!(
+        dag.total_ingested_tokens() >= 105_000,
+        "expected >= 105k tokens, got {}",
+        dag.total_ingested_tokens()
+    );
+
+    let final_active_tokens = dag.active_view_tokens(&tok);
+    assert!(
+        final_active_tokens <= tau_hard,
+        "final active tokens {final_active_tokens} exceeded tau_hard {tau_hard}"
+    );
+    assert!(
+        dag.max_depth() >= 4,
+        "expected deep multi-resolution hierarchy (>= 4 levels), got {}",
+        dag.max_depth()
+    );
+    assert!(dag.stats().compactions_triggered > 100);
+
+    for &sample_idx in &[0usize, expected_turns.len() / 3, expected_turns.len() - 1] {
+        let lid = leaf_ids[sample_idx];
+        let exp = expand_dag_node_isolated(&dag, lid, &bsrc_buf, 8192).unwrap();
+        assert_eq!(exp.slices.len(), 1);
+        assert_eq!(exp.slices[0].as_str().unwrap(), expected_turns[sample_idx]);
+    }
+
+    let top_root = dag.active_root_ids()[0];
+    let root_exp = expand_dag_node_isolated(&dag, top_root, &bsrc_buf, bsrc_buf.len()).unwrap();
+    assert!(!root_exp.slices.is_empty());
+    for (idx, sl) in root_exp.slices.iter().enumerate() {
+        assert_eq!(sl.as_str().unwrap(), expected_turns[idx]);
+    }
+}
+
+#[test]
+fn test_03_three_level_escalation_full_skeleton_to_compact_signature_to_deterministic_slice() {
+    let tok = NaiveTokenizer;
+
+    // 1. Level 1 (`FullSkeleton`) convergence regime
+    {
+        let mut dag_l1 = LosslessSummaryDag::new(60, 90).unwrap();
+        let mut bsrc = Vec::new();
+        for i in 0..5 {
+            let turn = format!(
+                "## Module {i}\nService engine_{i} sets worker_threads = {}. Casual chat mentions afternoon tea and sunny weather outside the office building today.",
+                4 + i
+            );
+            dag_l1.append_turn(&mut bsrc, &turn, &tok).unwrap();
+        }
+        assert!(dag_l1.stats().level1_nodes_created >= 1);
+        assert_eq!(dag_l1.stats().level2_escalations, 0);
+        assert_eq!(dag_l1.stats().level3_escalations, 0);
+        assert!(dag_l1.active_view_tokens(&tok) <= 90);
+        assert!(dag_l1
+            .nodes()
+            .iter()
+            .any(|n| n.escalation == Some(EscalationLevel::FullSkeleton)));
+    }
+
+    // 2. Level 2 (`CompactSignature`) escalation regime
+    {
+        let mut dag_l2 = LosslessSummaryDag::new(18, 36).unwrap();
+        let mut bsrc = Vec::new();
+        for i in 0..8 {
+            let turn = format!(
+                "## Policy Gate {i}\nUnless maintenance_window is active on cluster_alpha, gateway_router must never forward unauthenticated traffic above threshold_rps = {} prior to midnight rollover.",
+                100 + i
+            );
+            dag_l2.append_turn(&mut bsrc, &turn, &tok).unwrap();
+        }
+        assert!(dag_l2.stats().level1_nodes_created >= 1);
+        assert!(
+            dag_l2.stats().level2_escalations >= 1,
+            "expected Level-2 CompactSignature escalation, stats: {:?}",
+            dag_l2.stats()
+        );
+        assert_eq!(
+            dag_l2.stats().level3_escalations,
+            0,
+            "Level-2 signature should have converged without Level-3 slicing"
+        );
+        assert!(dag_l2.active_view_tokens(&tok) <= 36);
+        let top_id = dag_l2.active_root_ids()[0];
+        assert_eq!(
+            dag_l2.node(top_id).unwrap().escalation,
+            Some(EscalationLevel::CompactSignature)
+        );
+    }
+
+    // 3. Level 3 (`DeterministicSlice`) escalation regime
+    {
+        let mut dag_l3 = LosslessSummaryDag::new(10, 14).unwrap();
+        let mut bsrc = Vec::new();
+        for i in 0..10 {
+            let nums: Vec<String> = (0..8)
+                .map(|k| format!("p_{i}_{k}={}", 1000 + i * 100 + k))
+                .collect();
+            let turn = format!(
+                "Constraint batch {i}: must override {} unless bypass_flag.",
+                nums.join(" ")
+            );
+            dag_l3.append_turn(&mut bsrc, &turn, &tok).unwrap();
+            assert!(dag_l3.active_view_tokens(&tok) <= 14);
+        }
+        assert!(dag_l3.stats().level1_nodes_created >= 1);
+        assert!(dag_l3.stats().level2_escalations >= 1);
+        assert!(
+            dag_l3.stats().level3_escalations >= 1,
+            "expected Level-3 DeterministicSlice escalation, stats: {:?}",
+            dag_l3.stats()
+        );
+        let top_id = dag_l3.active_root_ids()[0];
+        assert_eq!(
+            dag_l3.node(top_id).unwrap().escalation,
+            Some(EscalationLevel::DeterministicSlice)
+        );
+        assert!(dag_l3.active_view_tokens(&tok) <= 14);
+
+        let exp = expand_dag_node_isolated(&dag_l3, top_id, &bsrc, bsrc.len()).unwrap();
+        assert_eq!(exp.slices.len(), 10);
+        assert_eq!(exp.envelope_bytes, bsrc.as_slice());
+    }
+}
+
+#[test]
+fn test_04_main_context_isolation_no_flooding_and_opaque_handles() {
+    let tok = O200kTokenizer::new();
+    let mut dag = LosslessSummaryDag::new(96, 140).unwrap();
+    let mut bsrc = Vec::new();
+
+    for i in 0..20 {
+        let clean_turn = format!(
+            "## Spec Section {i}\nMust enforce `hmac_window_sec` = {}. Unrelated conversational monologue discussing weekend hiking trails and bakery pastries.",
+            30 + i
+        );
+        dag.append_turn(&mut bsrc, &clean_turn, &tok).unwrap();
+    }
+
+    let rendered = dag.render_active_context();
+    assert!(!rendered.is_empty());
+    assert!(tok.encode_text(&rendered).len() <= 140);
+
+    for line in rendered.lines() {
+        assert!(
+            line.starts_with("[DAG#"),
+            "every active context line must start with an opaque [DAG#N] handle: {line}"
+        );
+        assert!(
+            !line.contains("bakery pastries"),
+            "filler narrative must not flood active summary view: {line}"
+        );
+    }
+}
+
+#[test]
+fn test_05_bit_exact_bsrc_drilldown_across_all_dag_depths_and_bsrc_store() {
+    let tok = O200kTokenizer::new();
+    let doc = "\
+## Storage Engine v0.6.0
+pub fn flush_wal_segment(seg_id: u64) -> io::Result<()>
+Unless `read_only_replica` is set, `wal_sync_interval_ms` must never exceed 50 ms prior to 2027-03-01.
+## 第2章 キャッシュ制御
+キャッシュ層 `L2BlockCache` は `max_arena_mb` = 2048 を上限とし、緊急縮退モードを除きエビクションを停止してはならない。
+Release v0.6.0 overrides legacy `v0.5.9` checksum framing with 8-byte SHA-256 commitments 🦀.
+All background compaction threads must yield within 2.5 ms when p99 latency > 12.0 ms.
+";
+
+    let raw_facts = SentenceAtomizer.atomize(doc);
+    let spans: Vec<(usize, usize)> = raw_facts.iter().map(|f| f.source_span).collect();
+    assert!(spans.len() >= 5);
+
+    let tmp_dir = std::env::temp_dir();
+    let bsrc_path = tmp_dir.join(format!("babelea_sw02_test05_{}.bsrc", std::process::id()));
+    BsrcStore::write(&bsrc_path, doc).unwrap();
+    let bsrc_store = BsrcStore::open(&bsrc_path).unwrap();
+
+    let cfg = DagConfig::new(48, 72)
+        .unwrap()
+        .with_rollup_fanout(2)
+        .unwrap();
+    let mut dag = LosslessSummaryDag::with_config(cfg).unwrap();
+    let leaf_ids = dag.ingest_bsrc_store(&bsrc_store, &spans, &tok).unwrap();
+    assert_eq!(leaf_ids.len(), spans.len());
+    assert!(dag.max_depth() >= 2);
+    assert!(dag.active_view_tokens(&tok) <= 72);
+
+    for node in dag.nodes() {
+        let exp = expand_dag_node_from_bsrc(&dag, node.node_id, &bsrc_store, doc.len()).unwrap();
+        assert!(!exp.slices.is_empty());
+        for sl in &exp.slices {
+            let span_idx = leaf_ids
+                .iter()
+                .position(|&id| id == sl.leaf_node_id)
+                .expect("leaf_node_id must exist in leaf_ids");
+            let (orig_s, orig_e) = spans[span_idx];
+            assert_eq!(sl.bsrc_offset, orig_s as u64);
+            assert_eq!(sl.byte_len, (orig_e - orig_s) as u32);
+            assert_eq!(sl.as_str().unwrap(), &doc[orig_s..orig_e]);
+        }
+        let env_start = exp.envelope_bsrc_offset as usize;
+        let env_end = env_start + exp.envelope_byte_len as usize;
+        assert_eq!(exp.envelope_str().unwrap(), &doc[env_start..env_end]);
+    }
+
+    let _ = std::fs::remove_file(&bsrc_path);
+}
+
+#[test]
+fn test_06_single_bit_bsrc_tamper_fails_closed_at_leaf_intermediate_and_root() {
+    let tok = NaiveTokenizer;
+    let cfg = DagConfig::new(16, 28)
+        .unwrap()
+        .with_rollup_fanout(2)
+        .unwrap();
+    let mut dag = LosslessSummaryDag::with_config(cfg).unwrap();
+    let mut bsrc = Vec::new();
+
+    for i in 0..8 {
+        let turn = format!(
+            "Turn {i}: cryptographic commitment guard_{i} = {} (厳守・改ざん検知).",
+            1000 + i
+        );
+        dag.append_turn(&mut bsrc, &turn, &tok).unwrap();
+    }
+    assert!(dag.max_depth() >= 2);
+    let root_id = dag.active_root_ids()[0];
+
+    assert!(expand_dag_node_isolated(&dag, root_id, &bsrc, bsrc.len()).is_ok());
+
+    let probe_offsets = [
+        0usize,
+        5,
+        bsrc.iter().position(|&b| b == b'\n').unwrap(),
+        bsrc.len() / 2,
+        bsrc.len() - 1,
+    ];
+    for &byte_idx in &probe_offsets {
+        for bit in 0..8u8 {
+            let mut corrupted = bsrc.clone();
+            corrupted[byte_idx] ^= 1u8 << bit;
+            let res = expand_dag_node_isolated(&dag, root_id, &corrupted, corrupted.len());
+            assert!(
+                matches!(res, Err(DagError::CommitmentMismatch { .. })),
+                "failed to detect 1-bit flip at byte {byte_idx} bit {bit}: {res:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_07_max_expand_bytes_cap_and_out_of_bounds_fail_closed() {
+    let tok = NaiveTokenizer;
+    let cfg = DagConfig::new(14, 24)
+        .unwrap()
+        .with_rollup_fanout(2)
+        .unwrap();
+    let mut dag = LosslessSummaryDag::with_config(cfg).unwrap();
+    let mut bsrc = Vec::new();
+    let mut exact_leaf_sum = 0usize;
+
+    for i in 0..4 {
+        let turn = format!("Turn {i}: enforce memory_cap_kb = {}.", 256 * (i + 1));
+        exact_leaf_sum += turn.len();
+        dag.append_turn(&mut bsrc, &turn, &tok).unwrap();
+    }
+
+    let root_id = dag.active_root_ids()[0];
+    let baseline = expand_dag_node_isolated(&dag, root_id, &bsrc, usize::MAX).unwrap();
+    let covered_bytes = baseline.total_slice_bytes;
+    assert!(covered_bytes > 0 && covered_bytes <= exact_leaf_sum);
+
+    let ok_exact = expand_dag_node_isolated(&dag, root_id, &bsrc, covered_bytes).unwrap();
+    assert_eq!(ok_exact.total_slice_bytes, covered_bytes);
+
+    let err_cap = expand_dag_node_isolated(&dag, root_id, &bsrc, covered_bytes - 1).unwrap_err();
+    assert_eq!(
+        err_cap,
+        DagError::MaxExpandBytesExceeded {
+            node_id: root_id,
+            requested_bytes: covered_bytes,
+            max_expand_bytes: covered_bytes - 1,
+        }
+    );
+
+    assert!(matches!(
+        expand_dag_node_isolated(&dag, root_id, &bsrc, 0),
+        Err(DagError::MaxExpandBytesExceeded { .. })
+    ));
+
+    let truncated_bsrc = &bsrc[..bsrc.len() / 2];
+    assert!(matches!(
+        expand_dag_node_isolated(&dag, root_id, truncated_bsrc, usize::MAX),
+        Err(DagError::SpanOutOfBounds { .. })
+    ));
+
+    assert_eq!(
+        expand_dag_node_isolated(&dag, 999_999, &bsrc, usize::MAX),
+        Err(DagError::UnknownNodeId(999_999))
+    );
+}
+
+#[test]
+fn test_08_wire_codec_roundtrip_and_crc32_corruption_rejection() {
+    let tok = O200kTokenizer::new();
+    let mut dag = LosslessSummaryDag::new(64, 96).unwrap();
+    let mut bsrc = Vec::new();
+
+    for i in 0..18 {
+        let turn = format!(
+            "## Wire Epoch {i}\nUnless fallback_active, `shard_epoch_{i}` must keep quorum_votes >= {} prior to 2027-12-31.",
+            3 + (i % 4)
+        );
+        dag.append_turn(&mut bsrc, &turn, &tok).unwrap();
+    }
+
+    let wire = encode_summary_dag_section(&dag).unwrap();
+    assert_eq!(&wire[0..4], &SUMMARY_DAG_MAGIC);
+    assert_eq!(wire[4], SUMMARY_DAG_VERSION);
+    assert_eq!(
+        u32::from_le_bytes(wire[8..12].try_into().unwrap()),
+        TAG_SUMMARY_DAG
+    );
+
+    let decoded = decode_summary_dag_section(&wire).unwrap();
+    assert_eq!(decoded, dag);
+    assert_eq!(decoded.render_active_context(), dag.render_active_context());
+
+    let root_id = decoded.active_root_ids()[0];
+    let exp_orig = expand_dag_node_isolated(&dag, root_id, &bsrc, bsrc.len()).unwrap();
+    let exp_dec = expand_dag_node_isolated(&decoded, root_id, &bsrc, bsrc.len()).unwrap();
+    assert_eq!(exp_dec, exp_orig);
+
+    let mut bad_magic = wire.clone();
+    bad_magic[0] = b'X';
+    assert_eq!(
+        decode_summary_dag_section(&bad_magic),
+        Err(DagError::InvalidMagic)
+    );
+
+    let mut bad_ver = wire.clone();
+    bad_ver[4] = 99;
+    assert_eq!(
+        decode_summary_dag_section(&bad_ver),
+        Err(DagError::UnsupportedVersion(99))
+    );
+
+    for pos in [5usize, 14, 28, wire.len() / 2, wire.len() - 5, wire.len() - 1] {
+        let mut flipped = wire.clone();
+        flipped[pos] ^= 0x01;
+        assert!(
+            matches!(
+                decode_summary_dag_section(&flipped),
+                Err(DagError::Crc32Mismatch { .. })
+            ),
+            "expected Crc32Mismatch at byte {pos}"
+        );
+    }
+}
+
+#[test]
+fn test_09_adversarial_cyclic_and_non_topological_wire_payload_rejection() {
+    let tok = NaiveTokenizer;
+    let mut dag = LosslessSummaryDag::new(3, 12).unwrap();
+    let mut bsrc = Vec::new();
+    dag.append_turn(&mut bsrc, "alpha beta gamma delta epsilon", &tok)
+        .unwrap();
+    assert!(dag.nodes().len() >= 2);
+
+    let clean_wire = encode_summary_dag_section(&dag).unwrap();
+    assert!(decode_summary_dag_section(&clean_wire).is_ok());
+
+    let node0_summary_len = dag.node(0).unwrap().summary_text.len();
+    let node0_wire_len = 64 + node0_summary_len;
+    let node1_start = 44 + node0_wire_len;
+    assert_eq!(
+        u32::from_le_bytes(clean_wire[node1_start..node1_start + 4].try_into().unwrap()),
+        1
+    );
+    let node1_child_count_off = node1_start + 56;
+    assert_eq!(
+        u32::from_le_bytes(
+            clean_wire[node1_child_count_off..node1_child_count_off + 4]
+                .try_into()
+                .unwrap()
+        ),
+        1
+    );
+    let node1_child0_off = node1_child_count_off + 4;
+
+    let mut self_loop = clean_wire.clone();
+    self_loop[node1_child0_off..node1_child0_off + 4].copy_from_slice(&1u32.to_le_bytes());
+    resign_wire_crc32(&mut self_loop);
+    assert_eq!(
+        decode_summary_dag_section(&self_loop),
+        Err(DagError::TopologicalViolation {
+            parent_id: 1,
+            child_id: 1,
+        })
+    );
+
+    let mut forward_edge = clean_wire.clone();
+    forward_edge[node1_child0_off..node1_child0_off + 4].copy_from_slice(&5u32.to_le_bytes());
+    resign_wire_crc32(&mut forward_edge);
+    assert_eq!(
+        decode_summary_dag_section(&forward_edge),
+        Err(DagError::TopologicalViolation {
+            parent_id: 1,
+            child_id: 5,
+        })
+    );
+
+    let mut dup_child = Vec::new();
+    dup_child.extend_from_slice(&clean_wire[..node1_child_count_off]);
+    dup_child.extend_from_slice(&2u32.to_le_bytes());
+    dup_child.extend_from_slice(&0u32.to_le_bytes());
+    dup_child.extend_from_slice(&0u32.to_le_bytes());
+    dup_child.extend_from_slice(&clean_wire[node1_child0_off + 4..]);
+    resign_wire_crc32(&mut dup_child);
+    assert_eq!(
+        decode_summary_dag_section(&dup_child),
+        Err(DagError::DuplicateChildEdge {
+            parent_id: 1,
+            child_id: 0,
+        })
+    );
+}
+
+#[test]
+fn test_10_adversarial_overflow_bomb_and_truncated_wire_rejection() {
+    assert!(matches!(
+        decode_summary_dag_section(&[0u8; 12]),
+        Err(DagError::TruncatedWire { .. })
+    ));
+
+    let empty_dag = LosslessSummaryDag::new(16, 32).unwrap();
+    let empty_wire = encode_summary_dag_section(&empty_dag).unwrap();
+    assert_eq!(decode_summary_dag_section(&empty_wire).unwrap(), empty_dag);
+
+    let mut huge_nodes = empty_wire.clone();
+    huge_nodes[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+    resign_wire_crc32(&mut huge_nodes);
+    assert!(matches!(
+        decode_summary_dag_section(&huge_nodes),
+        Err(DagError::OverflowGuard(_))
+    ));
+
+    let mut fake_50k = empty_wire.clone();
+    fake_50k[20..24].copy_from_slice(&50_000u32.to_le_bytes());
+    fake_50k[24..28].copy_from_slice(&1u32.to_le_bytes());
+    resign_wire_crc32(&mut fake_50k);
+    assert!(matches!(
+        decode_summary_dag_section(&fake_50k),
+        Err(DagError::TruncatedWire { .. })
+    ));
+
+    let tok = NaiveTokenizer;
+    let mut single = LosslessSummaryDag::new(32, 64).unwrap();
+    let mut bsrc = Vec::new();
+    single.append_turn(&mut bsrc, "hello world", &tok).unwrap();
+    let mut comm_overflow = encode_summary_dag_section(&single).unwrap();
+    comm_overflow[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+    comm_overflow[64..68].copy_from_slice(&16u32.to_le_bytes());
+    resign_wire_crc32(&mut comm_overflow);
+    assert!(matches!(
+        decode_summary_dag_section(&comm_overflow),
+        Err(DagError::OverflowGuard(_))
+    ));
+
+    let mut wrong_tag = empty_wire.clone();
+    wrong_tag[8..12].copy_from_slice(&15u32.to_le_bytes());
+    resign_wire_crc32(&mut wrong_tag);
+    assert!(matches!(
+        decode_summary_dag_section(&wrong_tag),
+        Err(DagError::InvalidHeader(_))
+    ));
+
+    let mut with_trailing = Vec::from(&empty_wire[..empty_wire.len() - 4]);
+    with_trailing.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x00, 0x00]);
+    resign_wire_crc32(&mut with_trailing);
+    assert_eq!(
+        decode_summary_dag_section(&with_trailing),
+        Err(DagError::TrailingBytes(3))
+    );
+}
+
+#[test]
+fn test_11_cross_run_and_streaming_vs_batch_byte_determinism() {
+    let tok = O200kTokenizer::new();
+    let mut raw_doc = String::new();
+    let mut spans = Vec::new();
+
+    for i in 0..80 {
+        if i % 10 == 0 {
+            raw_doc.push_str(&format!("## Deterministic Milestone {}\n", i / 10));
+        }
+        let s = raw_doc.len();
+        raw_doc.push_str(&format!(
+            "Turn {i}: `consensus_node_{}` sets `heartbeat_ms` = {} and must not drop below quorum = {} 厳守.",
+            i % 9,
+            150 + i * 5,
+            3 + (i % 3)
+        ));
+        let e = raw_doc.len();
+        raw_doc.push('\n');
+        spans.push((s, e));
+    }
+    let bsrc_bytes = raw_doc.as_bytes();
+
+    let mut dag_run1 = LosslessSummaryDag::new(110, 160).unwrap();
+    for &sp in &spans {
+        dag_run1.ingest_span(bsrc_bytes, sp, &tok).unwrap();
+    }
+    let wire1 = encode_summary_dag_section(&dag_run1).unwrap();
+
+    let mut dag_run2 = LosslessSummaryDag::new(110, 160).unwrap();
+    for &sp in &spans {
+        dag_run2.ingest_span(bsrc_bytes, sp, &tok).unwrap();
+    }
+    let wire2 = encode_summary_dag_section(&dag_run2).unwrap();
+
+    let mut dag_batch = LosslessSummaryDag::new(110, 160).unwrap();
+    dag_batch
+        .ingest_spans_batch(bsrc_bytes, &spans, &tok)
+        .unwrap();
+    let wire_batch = encode_summary_dag_section(&dag_batch).unwrap();
+
+    assert_eq!(wire1, wire2);
+    assert_eq!(wire1, wire_batch);
+    assert_eq!(hash256(&wire1), hash256(&wire_batch));
+}
+
+#[test]
+fn test_12_multilingual_cjk_utf8_boundary_safety_under_extreme_level3_slicing() {
+    let tok_bpe = O200kTokenizer::new();
+    let tok_naive = NaiveTokenizer;
+
+    let tricky_utf8 = "## 第99章 マルチバイト境界検証 🧪\n「超長大識別子_αβγ_検証エンジン」は 2027-12-31 以前のプロトコル v0.5.0 を使用してはならない 🦀🔥。訂正: max_shards=128, min_quorum=7, timeout_ms=450, retry_cap=3, burst_limit=9999.";
+    let scope = SpanScopeRecord::default();
+
+    for budget in 1..=24 {
+        let sliced_bpe = extract_zero_llm_skeleton(
+            tricky_utf8,
+            Some("第99章 マルチバイト境界検証 🧪"),
+            Some(&scope),
+            EscalationLevel::DeterministicSlice,
+            budget,
+            &tok_bpe,
+        );
+        assert!(
+            tok_bpe.encode_text(&sliced_bpe).len() <= budget,
+            "BPE slice exceeded budget {budget}: {}",
+            tok_bpe.encode_text(&sliced_bpe).len()
+        );
+
+        let sliced_naive = extract_zero_llm_skeleton(
+            tricky_utf8,
+            None,
+            Some(&scope),
+            EscalationLevel::DeterministicSlice,
+            budget,
+            &tok_naive,
+        );
+        assert!(tok_naive.encode_text(&sliced_naive).len() <= budget);
+    }
+
+    let mut dag = LosslessSummaryDag::new(8, 12).unwrap();
+    let mut bsrc = Vec::new();
+    for _ in 0..6 {
+        dag.append_turn(&mut bsrc, tricky_utf8, &tok_bpe).unwrap();
+        assert!(dag.active_view_tokens(&tok_bpe) <= 12);
+    }
+    let root_id = dag.active_root_ids()[0];
+    let exp = expand_dag_node_isolated(&dag, root_id, &bsrc, bsrc.len()).unwrap();
+    assert_eq!(exp.slices.len(), 6);
+    for sl in &exp.slices {
+        assert_eq!(sl.as_str().unwrap(), tricky_utf8);
+    }
+}
