@@ -20,7 +20,7 @@ use crate::tokenizer::acoustic_rvq::encode_pcm_stream;
 /// Maximum number of mono audio frames accepted by default (`4,800,000` frames:
 /// 5 minutes at 16 kHz or 100 seconds at 48 kHz). Payloads exceeding this bound
 /// are rejected fail-closed with [`WavDecodeError::OversizedPayload`].
-pub const MAX_WAV_SAMPLES: usize = 4_800_000;
+pub const MAX_WAV_SAMPLES: usize = 8_388_608;
 
 /// Default target sample rate (16 kHz) commonly used for acoustic speech/audio framing.
 pub const DEFAULT_TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -30,6 +30,21 @@ pub const WAV_FORMAT_PCM: u16 = 1;
 
 /// Standard RIFF/WAVE format tag for 32-bit IEEE floating-point PCM (`WAVE_FORMAT_IEEE_FLOAT`).
 pub const WAV_FORMAT_IEEE_FLOAT: u16 = 3;
+
+/// Standard RIFF/WAVE format tag for extensible multi-channel / high-bit-depth streams (`WAVE_FORMAT_EXTENSIBLE`).
+pub const WAV_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+/// `KSDATAFORMAT_SUBTYPE_PCM` GUID (`00000001-0000-0010-8000-00aa00389b71`).
+pub const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` GUID (`00000003-0000-0010-8000-00aa00389b71`).
+pub const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
 
 /// Maximum channel count accepted in a WAV `fmt ` header to guard against malformed inputs.
 pub const MAX_WAV_CHANNELS: u16 = 64;
@@ -43,6 +58,8 @@ pub enum WavFormat {
     Pcm16,
     /// Uncompressed 24-bit signed little-endian PCM (format tag `1`, `bits_per_sample == 24`).
     Pcm24,
+    /// Uncompressed 32-bit signed little-endian integer PCM (format tag `1`, `bits_per_sample == 32`).
+    Pcm32,
     /// Uncompressed 32-bit little-endian IEEE 754 float (format tag `3`, `bits_per_sample == 32`).
     IeeeFloat32,
 }
@@ -55,7 +72,7 @@ impl WavFormat {
             Self::Pcm8 => 1,
             Self::Pcm16 => 2,
             Self::Pcm24 => 3,
-            Self::IeeeFloat32 => 4,
+            Self::Pcm32 | Self::IeeeFloat32 => 4,
         }
     }
 
@@ -63,7 +80,7 @@ impl WavFormat {
     #[inline]
     pub const fn format_tag(self) -> u16 {
         match self {
-            Self::Pcm8 | Self::Pcm16 | Self::Pcm24 => WAV_FORMAT_PCM,
+            Self::Pcm8 | Self::Pcm16 | Self::Pcm24 | Self::Pcm32 => WAV_FORMAT_PCM,
             Self::IeeeFloat32 => WAV_FORMAT_IEEE_FLOAT,
         }
     }
@@ -265,7 +282,7 @@ fn ieee_f32_bits_to_i16(
     }
 
     let mantissa: u64 = (1u64 << 23) | (frac as u64);
-    let scale: u64 = if sign { 32_768 } else { 32_767 };
+    let scale: u64 = 32_767;
     let shift = (23 - unbiased_exp) as u32; // 24..=39
     let scaled_num = mantissa * scale;
     let half = 1u64 << (shift - 1);
@@ -298,11 +315,36 @@ fn parse_fmt_chunk(chunk: &[u8]) -> Result<WavHeader, WavDecodeError> {
         return Err(WavDecodeError::InvalidSampleRate(sample_rate));
     }
 
-    let format = match audio_format {
+    let effective_format = if audio_format == WAV_FORMAT_EXTENSIBLE {
+        if chunk.len() < 40 {
+            return Err(WavDecodeError::InvalidFmtChunk);
+        }
+        let cb_size = read_u16_le(chunk, 16)?;
+        if cb_size < 22 {
+            return Err(WavDecodeError::InvalidFmtChunk);
+        }
+        let valid_bits_per_sample = read_u16_le(chunk, 18)?;
+        if valid_bits_per_sample == 0 || valid_bits_per_sample > bits_per_sample {
+            return Err(WavDecodeError::InvalidFmtChunk);
+        }
+        let subformat = &chunk[24..40];
+        if subformat == KSDATAFORMAT_SUBTYPE_PCM {
+            WAV_FORMAT_PCM
+        } else if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+            WAV_FORMAT_IEEE_FLOAT
+        } else {
+            return Err(WavDecodeError::UnsupportedFormat(audio_format));
+        }
+    } else {
+        audio_format
+    };
+
+    let format = match effective_format {
         WAV_FORMAT_PCM => match bits_per_sample {
             8 => WavFormat::Pcm8,
             16 => WavFormat::Pcm16,
             24 => WavFormat::Pcm24,
+            32 => WavFormat::Pcm32,
             other => return Err(WavDecodeError::UnsupportedBitDepth(other)),
         },
         WAV_FORMAT_IEEE_FLOAT => match bits_per_sample {
@@ -551,6 +593,15 @@ pub fn decode_wav_with_options(
                     let b2 = (data[sample_off + 2] as i8 as i32) << 16;
                     let raw24 = b0 | b1 | b2;
                     (raw24 >> 8) as i16
+                }
+                WavFormat::Pcm32 => {
+                    let s32 = i32::from_le_bytes([
+                        data[sample_off],
+                        data[sample_off + 1],
+                        data[sample_off + 2],
+                        data[sample_off + 3],
+                    ]);
+                    (s32 >> 16) as i16
                 }
                 WavFormat::IeeeFloat32 => {
                     let bits = u32::from_le_bytes([

@@ -8,7 +8,8 @@ use babelea::index::Index;
 use babelea::ingest::media_wav::{
     decode_wav, decode_wav_with_options, resample_pcm_linear, wav_to_acoustic_tokens,
     wav_to_acoustic_tokens_with_options, WavDecodeError, WavDecodeOptions, WavFormat,
-    DEFAULT_TARGET_SAMPLE_RATE, MAX_WAV_SAMPLES, WAV_FORMAT_IEEE_FLOAT, WAV_FORMAT_PCM,
+    DEFAULT_TARGET_SAMPLE_RATE, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM,
+    MAX_WAV_SAMPLES, WAV_FORMAT_EXTENSIBLE, WAV_FORMAT_IEEE_FLOAT, WAV_FORMAT_PCM,
 };
 use babelea::store::Store;
 use babelea::tokenizer::acoustic_rvq::{
@@ -301,12 +302,12 @@ fn wav_rejects_truncated_corrupted_and_oversized_fail_closed() {
         Err(WavDecodeError::UnsupportedFormat(6))
     );
 
-    // Unsupported bit depth (32-bit integer PCM not supported; only 8/16/24 PCM & 32 IEEE Float)
-    let bad_bits = build_fmt_payload(WAV_FORMAT_PCM, 1, 16_000, 32);
-    let wav_bad_bits = build_riff_wave(&[(*b"fmt ", &bad_bits), (*b"data", &[0u8; 8])]);
+    // Unsupported bit depth (64-bit integer PCM not supported; only 8/16/24/32 PCM & 32 IEEE Float)
+    let bad_bits = build_fmt_payload(WAV_FORMAT_PCM, 1, 16_000, 64);
+    let wav_bad_bits = build_riff_wave(&[(*b"fmt ", &bad_bits), (*b"data", &[0u8; 16])]);
     assert_eq!(
         decode_wav(&wav_bad_bits),
-        Err(WavDecodeError::UnsupportedBitDepth(32))
+        Err(WavDecodeError::UnsupportedBitDepth(64))
     );
 
     // Corrupted block_align (mismatch with channels * bytes_per_sample)
@@ -502,5 +503,109 @@ fn wav_rejects_mismatched_or_overflowing_byte_rate_fail_closed() {
     assert_eq!(
         decode_wav(&wav_overflow),
         Err(WavDecodeError::ArithmeticOverflow)
+    );
+}
+
+fn build_extensible_fmt_payload(
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    cb_size: u16,
+    valid_bits_per_sample: u16,
+    subformat: [u8; 16],
+) -> Vec<u8> {
+    let block_align = channels * (bits_per_sample / 8);
+    let byte_rate = sample_rate * (block_align as u32);
+    let mut fmt = Vec::with_capacity(40);
+    fmt.extend_from_slice(&WAV_FORMAT_EXTENSIBLE.to_le_bytes());
+    fmt.extend_from_slice(&channels.to_le_bytes());
+    fmt.extend_from_slice(&sample_rate.to_le_bytes());
+    fmt.extend_from_slice(&byte_rate.to_le_bytes());
+    fmt.extend_from_slice(&block_align.to_le_bytes());
+    fmt.extend_from_slice(&bits_per_sample.to_le_bytes());
+    fmt.extend_from_slice(&cb_size.to_le_bytes());
+    fmt.extend_from_slice(&valid_bits_per_sample.to_le_bytes());
+    fmt.extend_from_slice(&0u32.to_le_bytes()); // dwChannelMask
+    fmt.extend_from_slice(&subformat);
+    fmt
+}
+
+#[test]
+fn wav_decode_pcm_32bit_signed_le() {
+    let fmt = build_fmt_payload(WAV_FORMAT_PCM, 1, 48_000, 32);
+    let raw_samples: [i32; 5] = [i32::MIN, -65_536, 0, 65_536, i32::MAX];
+    let mut data = Vec::new();
+    for v in raw_samples {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    let wav = build_riff_wave(&[(*b"fmt ", &fmt), (*b"data", &data)]);
+    let decoded = decode_wav(&wav).expect("valid 32-bit integer PCM WAV");
+    assert_eq!(decoded.header.format, WavFormat::Pcm32);
+    assert_eq!(decoded.header.bits_per_sample, 32);
+    assert_eq!(decoded.samples, vec![i16::MIN, -1, 0, 1, i16::MAX]);
+}
+
+#[test]
+fn wav_decode_extensible_pcm_and_float_and_rejects_invalid_headers() {
+    // 1. WAVE_FORMAT_EXTENSIBLE 32-bit integer PCM
+    let fmt_pcm32 = build_extensible_fmt_payload(
+        2,
+        16_000,
+        32,
+        22,
+        24,
+        KSDATAFORMAT_SUBTYPE_PCM,
+    );
+    let mut data_pcm32 = Vec::new();
+    for (l, r) in [(10_000i32 << 16, 20_000i32 << 16), (-16_000i32 << 16, -8_000i32 << 16)] {
+        data_pcm32.extend_from_slice(&l.to_le_bytes());
+        data_pcm32.extend_from_slice(&r.to_le_bytes());
+    }
+    let wav_ext_pcm = build_riff_wave(&[(*b"fmt ", &fmt_pcm32), (*b"data", &data_pcm32)]);
+    let dec_pcm = decode_wav(&wav_ext_pcm).expect("valid WAVE_FORMAT_EXTENSIBLE 32-bit PCM");
+    assert_eq!(dec_pcm.header.format, WavFormat::Pcm32);
+    assert_eq!(dec_pcm.samples, vec![15_000, -12_000]);
+
+    // 2. WAVE_FORMAT_EXTENSIBLE 32-bit IEEE float
+    let fmt_f32 = build_extensible_fmt_payload(
+        1,
+        16_000,
+        32,
+        22,
+        32,
+        KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+    );
+    let mut data_f32 = Vec::new();
+    for f in [-1.0f32, 0.0, 0.5, 1.0] {
+        data_f32.extend_from_slice(&f.to_le_bytes());
+    }
+    let wav_ext_f32 = build_riff_wave(&[(*b"fmt ", &fmt_f32), (*b"data", &data_f32)]);
+    let dec_f32 = decode_wav(&wav_ext_f32).expect("valid WAVE_FORMAT_EXTENSIBLE 32-bit float");
+    assert_eq!(dec_f32.header.format, WavFormat::IeeeFloat32);
+    assert_eq!(dec_f32.samples, vec![i16::MIN, 0, 16_384, i16::MAX]);
+
+    // 3. Invalid cbSize < 22 -> InvalidFmtChunk
+    let bad_cb = build_extensible_fmt_payload(1, 16_000, 16, 16, 16, KSDATAFORMAT_SUBTYPE_PCM);
+    let wav_bad_cb = build_riff_wave(&[(*b"fmt ", &bad_cb), (*b"data", &[0u8; 4])]);
+    assert_eq!(decode_wav(&wav_bad_cb), Err(WavDecodeError::InvalidFmtChunk));
+
+    // 4. Invalid valid_bits_per_sample (0 or > bits_per_sample) -> InvalidFmtChunk
+    let bad_vb0 = build_extensible_fmt_payload(1, 16_000, 24, 22, 0, KSDATAFORMAT_SUBTYPE_PCM);
+    let wav_bad_vb0 = build_riff_wave(&[(*b"fmt ", &bad_vb0), (*b"data", &[0u8; 6])]);
+    assert_eq!(decode_wav(&wav_bad_vb0), Err(WavDecodeError::InvalidFmtChunk));
+
+    let bad_vb_hi = build_extensible_fmt_payload(1, 16_000, 16, 22, 24, KSDATAFORMAT_SUBTYPE_PCM);
+    let wav_bad_vb_hi = build_riff_wave(&[(*b"fmt ", &bad_vb_hi), (*b"data", &[0u8; 4])]);
+    assert_eq!(
+        decode_wav(&wav_bad_vb_hi),
+        Err(WavDecodeError::InvalidFmtChunk)
+    );
+
+    // 5. Unknown SubFormat GUID -> UnsupportedFormat(0xFFFE)
+    let bad_guid = build_extensible_fmt_payload(1, 16_000, 16, 22, 16, [0x99; 16]);
+    let wav_bad_guid = build_riff_wave(&[(*b"fmt ", &bad_guid), (*b"data", &[0u8; 4])]);
+    assert_eq!(
+        decode_wav(&wav_bad_guid),
+        Err(WavDecodeError::UnsupportedFormat(WAV_FORMAT_EXTENSIBLE))
     );
 }

@@ -153,30 +153,41 @@ impl fmt::Display for RasterDecodeError {
 impl Error for RasterDecodeError {}
 
 /// Validate `width`, `height`, and return `(pixel_count, rgb24_byte_len)` using
-/// checked arithmetic bounded by [`MAX_DECODE_PIXELS`].
+/// checked arithmetic bounded by `max_pixels` (clamped to [`MAX_DECODE_PIXELS`]).
 #[inline]
-fn validate_dimensions(width: u32, height: u32) -> Result<(usize, usize), RasterDecodeError> {
+fn validate_dimensions(
+    width: u32,
+    height: u32,
+    max_pixels: u64,
+) -> Result<(usize, usize), RasterDecodeError> {
     if width == 0 || height == 0 {
         return Err(RasterDecodeError::InvalidDimensions { width, height });
     }
-    let w = width as usize;
-    let h = height as usize;
-    let pixels = w.checked_mul(h).ok_or(RasterDecodeError::ImageTooLarge {
-        width,
-        height,
-        max_pixels: MAX_DECODE_PIXELS,
-    })?;
-    if pixels > MAX_DECODE_PIXELS {
+    let effective_max_u64 = max_pixels.min(MAX_DECODE_PIXELS as u64);
+    let effective_max = effective_max_u64 as usize;
+    let pixels_u64 = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or(RasterDecodeError::ImageTooLarge {
+            width,
+            height,
+            max_pixels: effective_max,
+        })?;
+    if pixels_u64 > effective_max_u64 {
         return Err(RasterDecodeError::ImageTooLarge {
             width,
             height,
-            max_pixels: MAX_DECODE_PIXELS,
+            max_pixels: effective_max,
         });
     }
+    let pixels = usize::try_from(pixels_u64).map_err(|_| RasterDecodeError::ImageTooLarge {
+        width,
+        height,
+        max_pixels: effective_max,
+    })?;
     let rgb_len = pixels.checked_mul(3).ok_or(RasterDecodeError::ImageTooLarge {
         width,
         height,
-        max_pixels: MAX_DECODE_PIXELS,
+        max_pixels: effective_max,
     })?;
     Ok((pixels, rgb_len))
 }
@@ -243,6 +254,15 @@ fn parse_pnm_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, RasterDecodeError
 /// `maxval == 255`, enforces [`MAX_DECODE_PIXELS`], and requires an exact
 /// raster byte length.
 pub fn decode_ppm_pgm(bytes: &[u8]) -> Result<DecodedRgbImage, RasterDecodeError> {
+    decode_ppm_pgm_with_max_pixels(bytes, MAX_DECODE_PIXELS as u64)
+}
+
+/// Decode a binary Netpbm image (`P6` PPM / `P5` PGM) enforcing `max_pixels`
+/// (clamped to [`MAX_DECODE_PIXELS`]) before allocating pixel buffers.
+pub fn decode_ppm_pgm_with_max_pixels(
+    bytes: &[u8],
+    max_pixels: u64,
+) -> Result<DecodedRgbImage, RasterDecodeError> {
     if bytes.is_empty() {
         return Err(RasterDecodeError::EmptyInput);
     }
@@ -292,7 +312,7 @@ pub fn decode_ppm_pgm(bytes: &[u8]) -> Result<DecodedRgbImage, RasterDecodeError
         return Err(RasterDecodeError::InvalidHeaderToken);
     }
 
-    let (pixels, rgb_len) = validate_dimensions(width, height)?;
+    let (pixels, rgb_len) = validate_dimensions(width, height, max_pixels)?;
     let payload = &bytes[pos..];
 
     if is_rgb {
@@ -371,6 +391,15 @@ fn read_le_i32(bytes: &[u8], offset: usize) -> i32 {
 /// (`height > 0`) and top-down (`height < 0`, rejecting `i32::MIN`), 4-byte
 /// row stride padding, and converts pixels to top-down RGB24.
 pub fn decode_bmp(bytes: &[u8]) -> Result<DecodedRgbImage, RasterDecodeError> {
+    decode_bmp_with_max_pixels(bytes, MAX_DECODE_PIXELS as u64)
+}
+
+/// Decode an uncompressed Windows BMP (`BM`) image enforcing `max_pixels`
+/// (clamped to [`MAX_DECODE_PIXELS`]) before allocating pixel buffers.
+pub fn decode_bmp_with_max_pixels(
+    bytes: &[u8],
+    max_pixels: u64,
+) -> Result<DecodedRgbImage, RasterDecodeError> {
     if bytes.is_empty() {
         return Err(RasterDecodeError::EmptyInput);
     }
@@ -426,7 +455,8 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<DecodedRgbImage, RasterDecodeError> {
         return Err(RasterDecodeError::UnsupportedCompression(compression));
     }
 
-    let (_pixels, rgb_len) = validate_dimensions(width, height)?;
+    let effective_max = max_pixels.min(MAX_DECODE_PIXELS as u64) as usize;
+    let (_pixels, rgb_len) = validate_dimensions(width, height, max_pixels)?;
 
     // `biClrUsed` resides at offset 32 within the DIB header (file offset 46)
     // whenever `dib_size >= 40` (already enforced above via `BMP_MIN_DIB_HEADER_LEN`).
@@ -463,7 +493,7 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<DecodedRgbImage, RasterDecodeError> {
         .ok_or(RasterDecodeError::ImageTooLarge {
             width,
             height,
-            max_pixels: MAX_DECODE_PIXELS,
+            max_pixels: effective_max,
         })?;
     let row_stride = raw_row_bytes
         .checked_add(3)
@@ -471,14 +501,14 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<DecodedRgbImage, RasterDecodeError> {
         .ok_or(RasterDecodeError::ImageTooLarge {
             width,
             height,
-            max_pixels: MAX_DECODE_PIXELS,
+            max_pixels: effective_max,
         })?;
     let required_bytes = row_stride
         .checked_mul(h)
         .ok_or(RasterDecodeError::ImageTooLarge {
             width,
             height,
-            max_pixels: MAX_DECODE_PIXELS,
+            max_pixels: effective_max,
         })?;
 
     let available = bytes.len() - pixel_offset;
@@ -516,6 +546,16 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<DecodedRgbImage, RasterDecodeError> {
 /// Auto-detect PPM (`P6`), PGM (`P5`), or BMP (`BM`) magic bytes and decode
 /// into a top-down [`DecodedRgbImage`].
 pub fn decode_raster(bytes: &[u8]) -> Result<DecodedRgbImage, RasterDecodeError> {
+    decode_raster_with_max_pixels(bytes, MAX_DECODE_PIXELS as u64)
+}
+
+/// Auto-detect PPM (`P6`), PGM (`P5`), or BMP (`BM`) magic bytes and decode
+/// into a top-down [`DecodedRgbImage`], enforcing `max_pixels` (clamped to
+/// [`MAX_DECODE_PIXELS`]) on image headers before allocating pixel buffers.
+pub fn decode_raster_with_max_pixels(
+    bytes: &[u8],
+    max_pixels: u64,
+) -> Result<DecodedRgbImage, RasterDecodeError> {
     if bytes.is_empty() {
         return Err(RasterDecodeError::EmptyInput);
     }
@@ -523,8 +563,8 @@ pub fn decode_raster(bytes: &[u8]) -> Result<DecodedRgbImage, RasterDecodeError>
         return Err(RasterDecodeError::TruncatedHeader);
     }
     match (bytes[0], bytes[1]) {
-        (b'P', b'6') | (b'P', b'5') => decode_ppm_pgm(bytes),
-        (b'B', b'M') => decode_bmp(bytes),
+        (b'P', b'6') | (b'P', b'5') => decode_ppm_pgm_with_max_pixels(bytes, max_pixels),
+        (b'B', b'M') => decode_bmp_with_max_pixels(bytes, max_pixels),
         _ => Err(RasterDecodeError::UnsupportedMagic),
     }
 }
@@ -534,6 +574,17 @@ pub fn decode_raster(bytes: &[u8]) -> Result<DecodedRgbImage, RasterDecodeError>
 /// produce deterministic `u24` visual patch tokens (`IMG_START`, patches,
 /// `IMG_ROW`, `IMG_END`).
 pub fn raster_to_visual_tokens(bytes: &[u8]) -> Result<Vec<TokenId>, RasterDecodeError> {
-    let img = decode_raster(bytes)?;
+    raster_to_visual_tokens_with_max_pixels(bytes, MAX_DECODE_PIXELS as u64)
+}
+
+/// Auto-detect PPM (`P6`), PGM (`P5`), or BMP (`BM`) raster bytes, decode to
+/// RGB24 enforcing `max_pixels` (clamped to [`MAX_DECODE_PIXELS`]) before
+/// allocating pixel buffers, and bridge directly to Phase 16's
+/// [`encode_rgb_image_patches`].
+pub fn raster_to_visual_tokens_with_max_pixels(
+    bytes: &[u8],
+    max_pixels: u64,
+) -> Result<Vec<TokenId>, RasterDecodeError> {
+    let img = decode_raster_with_max_pixels(bytes, max_pixels)?;
     Ok(img.to_visual_tokens())
 }

@@ -3646,7 +3646,8 @@ fn main() {
         }
         #[cfg(not(target_arch = "wasm32"))]
         "query-media" => {
-            match babelea::cli_media::exec_query_media_cli(&args[1..]) {
+            let tok = resolve_cli_tokenizer();
+            match babelea::cli_media::exec_query_media_cli_with_tokenizer(&args[1..], &tok) {
                 Ok(out) => println!("{out}"),
                 Err(err) => {
                     eprintln!("query-media error: {err}");
