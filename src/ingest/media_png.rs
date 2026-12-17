@@ -159,6 +159,8 @@ pub enum PngDecodeError {
     },
     /// A scanline began with a filter byte outside `0..=4`.
     InvalidScanlineFilter(u8),
+    /// Unknown or unsupported critical PNG chunk encountered (uppercase first byte).
+    UnsupportedCriticalChunk([u8; 4]),
     /// Checked size arithmetic overflowed `usize`.
     ArithmeticOverflow,
 }
@@ -228,6 +230,9 @@ impl fmt::Display for PngDecodeError {
             ),
             Self::InvalidScanlineFilter(filter) => {
                 write!(f, "invalid PNG scanline filter byte {filter}")
+            }
+            Self::UnsupportedCriticalChunk(chunk_type) => {
+                write!(f, "unsupported critical PNG chunk {:?}", chunk_type)
             }
             Self::ArithmeticOverflow => write!(f, "arithmetic overflow while computing PNG bounds"),
         }
@@ -439,9 +444,23 @@ pub fn decode_png(bytes: &[u8]) -> Result<PngImage, PngDecodeError> {
                 iend_seen = true;
                 break;
             }
+            b"PLTE" => {
+                let Some(ref header) = ihdr else {
+                    return Err(PngDecodeError::MissingIhdr);
+                };
+                if matches!(header.color_type, PngColorType::Grayscale) {
+                    return Err(PngDecodeError::UnsupportedCriticalChunk(chunk_type));
+                }
+                if idat_seen {
+                    idat_closed = true;
+                }
+            }
             _ => {
                 if ihdr.is_none() {
                     return Err(PngDecodeError::MissingIhdr);
+                }
+                if (chunk_type[0] & 0x20) == 0 {
+                    return Err(PngDecodeError::UnsupportedCriticalChunk(chunk_type));
                 }
                 if idat_seen {
                     idat_closed = true;
@@ -630,9 +649,10 @@ pub fn zlib_decompress(data: &[u8], max_out: usize) -> Result<Vec<u8>, PngDecode
         return Err(PngDecodeError::PresetDictionaryUnsupported);
     }
 
+    let max_window = 1usize << (usize::from(cinfo) + 8);
     let deflate_slice = &data[2..];
     let mut reader = BitReader::new(deflate_slice);
-    let out = inflate_deflate(&mut reader, max_out)?;
+    let out = inflate_deflate(&mut reader, max_out, max_window)?;
     reader.align_to_byte();
 
     let adler_pos = reader.byte_pos;
@@ -891,7 +911,7 @@ fn read_dynamic_huffman(
     let hdist = reader.read_bits(5)? as usize + 1;
     let hclen = reader.read_bits(4)? as usize + 4;
 
-    if hlit > 286 || hdist > 30 {
+    if hlit > 286 || hdist > 32 {
         return Err(PngDecodeError::InvalidDeflateStream(
             "HLIT/HDIST out of RFC 1951 range",
         ));
@@ -954,7 +974,11 @@ fn read_dynamic_huffman(
     Ok((lit_table, dist_table))
 }
 
-fn inflate_deflate(reader: &mut BitReader<'_>, max_out: usize) -> Result<Vec<u8>, PngDecodeError> {
+fn inflate_deflate(
+    reader: &mut BitReader<'_>,
+    max_out: usize,
+    max_window: usize,
+) -> Result<Vec<u8>, PngDecodeError> {
     let mut out = Vec::with_capacity(max_out.min(65_536));
 
     loop {
@@ -994,7 +1018,14 @@ fn inflate_deflate(reader: &mut BitReader<'_>, max_out: usize) -> Result<Vec<u8>
                 } else {
                     read_dynamic_huffman(reader)?
                 };
-                inflate_huffman_block(reader, &lit_table, &dist_table, &mut out, max_out)?;
+                inflate_huffman_block(
+                    reader,
+                    &lit_table,
+                    &dist_table,
+                    &mut out,
+                    max_out,
+                    max_window,
+                )?;
             }
             _ => {
                 return Err(PngDecodeError::InvalidDeflateStream(
@@ -1017,6 +1048,7 @@ fn inflate_huffman_block(
     dist_table: &HuffmanTable,
     out: &mut Vec<u8>,
     max_out: usize,
+    max_window: usize,
 ) -> Result<(), PngDecodeError> {
     loop {
         let sym = lit_table.decode(reader)?;
@@ -1047,9 +1079,9 @@ fn inflate_huffman_block(
                 let extra_dist = reader.read_bits(DIST_EXTRA[dist_sym])? as usize;
                 let dist = usize::from(DIST_BASE[dist_sym]) + extra_dist;
 
-                if dist == 0 || dist > out.len() {
+                if dist == 0 || dist > max_window || dist > out.len() {
                     return Err(PngDecodeError::InvalidDeflateStream(
-                        "LZ77 distance exceeds output history",
+                        "LZ77 distance exceeds output history or sliding window",
                     ));
                 }
                 if out

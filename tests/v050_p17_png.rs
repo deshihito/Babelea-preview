@@ -5,8 +5,8 @@ use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions};
 use babelea::fact::{Fact, FactId, FactKind, SourceRef, TokenBlock, TokenId};
 use babelea::index::Index;
 use babelea::ingest::media_png::{
-    adler32, crc32_ieee, decode_png, png_to_visual_tokens, PngDecodeError, MAX_PNG_CHUNK,
-    MAX_PNG_PIXELS, PNG_SIGNATURE,
+    adler32, crc32_ieee, decode_png, png_to_visual_tokens, zlib_decompress, PngDecodeError,
+    MAX_PNG_CHUNK, MAX_PNG_PIXELS, PNG_SIGNATURE,
 };
 use babelea::store::Store;
 use babelea::tokenizer::multimodal::{
@@ -463,4 +463,246 @@ fn png_to_visual_tokens_and_bpack_v2_roundtrip() {
     let pack = Bpack::from_bytes(bpack_bytes).expect("reopen compiled .bpack v2");
     assert!(pack.is_u24_arena(), "visual tokens must reside in u24 arena");
     assert_eq!(pack.fact_tokens(0), fact_tokens);
+}
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    buf: u64,
+    bits: u32,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    fn write_bits(&mut self, value: u32, count: u8) {
+        self.buf |= u64::from(value) << self.bits;
+        self.bits += u32::from(count);
+        while self.bits >= 8 {
+            self.bytes.push((self.buf & 0xFF) as u8);
+            self.buf >>= 8;
+            self.bits -= 8;
+        }
+    }
+
+    fn write_huffman_msb(&mut self, code: u32, len: u8) {
+        for shift in (0..len).rev() {
+            self.write_bits((code >> shift) & 1, 1);
+        }
+    }
+
+    fn align_byte(&mut self) {
+        let rem = self.bits % 8;
+        if rem != 0 {
+            self.write_bits(0, (8 - rem) as u8);
+        }
+    }
+
+    fn write_bytes_aligned(&mut self, data: &[u8]) {
+        self.align_byte();
+        self.bytes.extend_from_slice(data);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.bytes.push((self.buf & 0xFF) as u8);
+            self.buf = 0;
+            self.bits = 0;
+        }
+        self.bytes
+    }
+}
+
+/// Builds a Zlib stream with a dynamic Huffman block having `HDIST = 32`
+/// (distance codes 30/31 have code length 0) encoding the 4-byte 1x1 RGB scanline `[0, 10, 20, 30]`.
+fn build_zlib_dynamic_hdist32_1x1_rgb() -> Vec<u8> {
+    let payload: [u8; 4] = [0, 10, 20, 30];
+    let mut w = BitWriter::new();
+
+    // BFINAL=1, BTYPE=10 (dynamic Huffman)
+    w.write_bits(1, 1);
+    w.write_bits(2, 2);
+
+    // HLIT = 257 -> 0, HDIST = 32 -> 31, HCLEN = 18 -> 14
+    w.write_bits(0, 5);
+    w.write_bits(31, 5);
+    w.write_bits(14, 4);
+
+    // CL_ORDER: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    // Assign code length 3 to symbols {0, 1, 2, 3, 17, 18}:
+    // Wait: make a complete 4-symbol code-length tree {0, 1, 3, 18} with len 2:
+    //   0 -> 00, 1 -> 01, 3 -> 10, 18 -> 11
+    // Litlen symbols with nonzero length:
+    //   0 (len 3 -> 100), 10 (len 3 -> 101), 20 (len 3 -> 110), 30 (len 3 -> 111), 256 (len 1 -> 0)
+    //   Kraft sum: 1/2 + 4*(1/8) = 1.0 (complete!)
+    let cl_order: [usize; 18] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1];
+    for &sym in &cl_order {
+        let len = if matches!(sym, 0 | 1 | 3 | 18) { 2 } else { 0 };
+        w.write_bits(len, 3);
+    }
+
+    // Encode 257 litlen lengths:
+    //   0 -> 3
+    //   1..10 (9 zeros) -> 9x sym 0
+    //   10 -> 3
+    //   11..20 (9 zeros) -> 9x sym 0
+    //   20 -> 3
+    //   21..30 (9 zeros) -> 9x sym 0
+    //   30 -> 3
+    //   31..256 (225 zeros = 138 + 87) -> sym 18 (138), sym 18 (87)
+    //   256 -> 1
+    w.write_huffman_msb(0b10, 2); // sym 3
+    for _ in 0..9 {
+        w.write_huffman_msb(0b00, 2); // sym 0
+    }
+    w.write_huffman_msb(0b10, 2); // sym 3
+    for _ in 0..9 {
+        w.write_huffman_msb(0b00, 2); // sym 0
+    }
+    w.write_huffman_msb(0b10, 2); // sym 3
+    for _ in 0..9 {
+        w.write_huffman_msb(0b00, 2); // sym 0
+    }
+    w.write_huffman_msb(0b10, 2); // sym 3
+    w.write_huffman_msb(0b11, 2); // sym 18
+    w.write_bits(138 - 11, 7);
+    w.write_huffman_msb(0b11, 2); // sym 18
+    w.write_bits(87 - 11, 7);
+    w.write_huffman_msb(0b01, 2); // sym 1 (EOB 256)
+
+    // Encode 32 dist lengths: dist[0] = 1, dist[1..32] = 0 (31 zeros -> sym 18 with 31-11=20)
+    w.write_huffman_msb(0b01, 2); // sym 1
+    w.write_huffman_msb(0b11, 2); // sym 18
+    w.write_bits(31 - 11, 7);
+
+    // Emit symbols: 0 (100), 10 (101), 20 (110), 30 (111), 256 (0)
+    w.write_huffman_msb(0b100, 3);
+    w.write_huffman_msb(0b101, 3);
+    w.write_huffman_msb(0b110, 3);
+    w.write_huffman_msb(0b111, 3);
+    w.write_huffman_msb(0b0, 1);
+
+    let deflate = w.finish();
+    let mut zlib = Vec::with_capacity(2 + deflate.len() + 4);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    zlib.extend_from_slice(&deflate);
+    zlib.extend_from_slice(&adler32(&payload).to_be_bytes());
+    zlib
+}
+
+fn build_cinfo0_zlib_with_distance(distance: usize) -> (Vec<u8>, Vec<u8>) {
+    let prefix: Vec<u8> = (0..260usize).map(|i| (i % 251) as u8).collect();
+    let mut expected = prefix.clone();
+    for _ in 0..3 {
+        let b = expected[expected.len() - distance];
+        expected.push(b);
+    }
+
+    let mut w = BitWriter::new();
+    w.write_bits(0, 1);
+    w.write_bits(0, 2);
+    let len = prefix.len() as u16;
+    w.write_bytes_aligned(&len.to_le_bytes());
+    w.write_bytes_aligned(&(!len).to_le_bytes());
+    w.write_bytes_aligned(&prefix);
+
+    w.write_bits(1, 1);
+    w.write_bits(1, 2);
+    w.write_huffman_msb(0b000_0001, 7); // sym 257 (length 3)
+    match distance {
+        256 => {
+            w.write_huffman_msb(15, 5);
+            w.write_bits(63, 6);
+        }
+        257 => {
+            w.write_huffman_msb(16, 5);
+            w.write_bits(0, 7);
+        }
+        _ => panic!("unsupported test distance"),
+    }
+    w.write_huffman_msb(0b000_0000, 7); // sym 256 (EOB)
+
+    let deflate = w.finish();
+    let mut zlib = Vec::with_capacity(2 + deflate.len() + 4);
+    zlib.push(0x08); // CM=8, CINFO=0 (256-byte window)
+    zlib.push(0x1D); // 0x081D % 31 == 0, FDICT=0
+    zlib.extend_from_slice(&deflate);
+    zlib.extend_from_slice(&adler32(&expected).to_be_bytes());
+    (zlib, expected)
+}
+
+#[test]
+fn reject_unknown_critical_chunk_and_skip_ancillary_chunks() {
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 1x1 8-bit RGB
+    let idat = zlib_stored(&[0, 11, 22, 33]);
+
+    // Unknown critical chunks (uppercase first byte) with valid CRC must be rejected.
+    for crit in [*b"TEST", *b"XBAD"] {
+        let mut png = Vec::new();
+        png.extend_from_slice(&PNG_SIGNATURE);
+        png.extend_from_slice(&make_chunk(*b"IHDR", &ihdr));
+        png.extend_from_slice(&make_chunk(crit, b"payload"));
+        png.extend_from_slice(&make_chunk(*b"IDAT", &idat));
+        png.extend_from_slice(&make_chunk(*b"IEND", &[]));
+        assert_eq!(
+            decode_png(&png),
+            Err(PngDecodeError::UnsupportedCriticalChunk(crit))
+        );
+    }
+
+    // Unknown and standard ancillary chunks (lowercase first byte) must be skipped cleanly.
+    let mut png_ancillary = Vec::new();
+    png_ancillary.extend_from_slice(&PNG_SIGNATURE);
+    png_ancillary.extend_from_slice(&make_chunk(*b"IHDR", &ihdr));
+    png_ancillary.extend_from_slice(&make_chunk(*b"tEXt", b"Author\0Babelea"));
+    png_ancillary.extend_from_slice(&make_chunk(*b"zTXt", b"Note\0\0x"));
+    png_ancillary.extend_from_slice(&make_chunk(*b"pHYs", &[0, 0, 11, 19, 0, 0, 11, 19, 1]));
+    png_ancillary.extend_from_slice(&make_chunk(*b"tESt", b"custom-ancillary"));
+    png_ancillary.extend_from_slice(&make_chunk(*b"IDAT", &idat));
+    png_ancillary.extend_from_slice(&make_chunk(*b"IEND", &[]));
+
+    let img = decode_png(&png_ancillary).expect("ancillary chunks should be skipped cleanly");
+    assert_eq!(img.width, 1);
+    assert_eq!(img.height, 1);
+    assert_eq!(img.rgb24, vec![11, 22, 33]);
+}
+
+#[test]
+fn decode_dynamic_huffman_png_with_hdist_32_and_enforce_cinfo_window() {
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+
+    let mut png = Vec::new();
+    png.extend_from_slice(&PNG_SIGNATURE);
+    png.extend_from_slice(&make_chunk(*b"IHDR", &ihdr));
+    png.extend_from_slice(&make_chunk(*b"IDAT", &build_zlib_dynamic_hdist32_1x1_rgb()));
+    png.extend_from_slice(&make_chunk(*b"IEND", &[]));
+
+    let img = decode_png(&png).expect("dynamic Huffman PNG with HDIST=32 must decode");
+    assert_eq!(img.width, 1);
+    assert_eq!(img.height, 1);
+    assert_eq!(img.rgb24, vec![10, 20, 30]);
+
+    // CINFO=0 (256-byte window): distance 256 succeeds, distance 257 is rejected fail-closed.
+    let (zlib_256, expected_256) = build_cinfo0_zlib_with_distance(256);
+    assert_eq!(
+        zlib_decompress(&zlib_256, 1024).expect("distance 256 within CINFO=0 window"),
+        expected_256
+    );
+    let (zlib_257, _) = build_cinfo0_zlib_with_distance(257);
+    assert!(matches!(
+        zlib_decompress(&zlib_257, 1024),
+        Err(PngDecodeError::InvalidDeflateStream(_))
+    ));
 }
