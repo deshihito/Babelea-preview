@@ -1278,6 +1278,21 @@ fn has_nonassertive_ja_ending(text: &str) -> bool {
     .any(|suffix| stem.ends_with(suffix))
 }
 
+/// Whether the statement with these content stems, in text order, is about `subject`: the subject
+/// comes before the first predicate word shared with the incoming fact. `Lyon is located in Rhone`
+/// mentions `rhone` only as the object.
+fn is_about_subject(stems: &[String], subject: &str, shared_predicate: &HashSet<String>) -> bool {
+    let names_subject =
+        |stem: &String| stem == subject || (!subject.is_ascii() && stem.contains(subject));
+    let Some(subject_pos) = stems.iter().position(names_subject) else {
+        return false;
+    };
+    stems
+        .iter()
+        .position(|stem| stem != subject && shared_predicate.contains(stem))
+        .is_some_and(|predicate_pos| subject_pos < predicate_pos)
+}
+
 fn find_bpack_dense_id(pack: &Bpack, fact_id: FactId) -> Option<u32> {
     let n = pack.num_facts();
     if n == 0 {
@@ -2388,13 +2403,11 @@ impl OverlayEngine {
                 if base_text.trim().eq_ignore_ascii_case(text.trim()) {
                     continue;
                 }
-                let base_low = base_text.to_ascii_lowercase();
-                let base_stems: HashSet<String> = content_stems(&base_text).into_iter().collect();
-                if !base_low.contains(primary_ent.as_str())
-                    && !base_stems.contains(primary_ent.as_str())
-                {
+                let base_stems = content_stems(&base_text);
+                if !is_about_subject(&base_stems, primary_ent, &pred_stems) {
                     continue;
                 }
+                let base_stems: HashSet<String> = base_stems.into_iter().collect();
                 let shared_pred = pred_stems.intersection(&base_stems).count();
                 if shared_pred >= 1
                     && (shared_pred * 2 >= pred_stems.len().min(4))
@@ -2415,11 +2428,11 @@ impl OverlayEngine {
                 if dtext.trim().eq_ignore_ascii_case(text.trim()) {
                     continue;
                 }
-                let dlow = dtext.to_ascii_lowercase();
-                let dstems: HashSet<String> = content_stems(&dtext).into_iter().collect();
-                if !dlow.contains(primary_ent.as_str()) && !dstems.contains(primary_ent.as_str()) {
+                let dstems = content_stems(&dtext);
+                if !is_about_subject(&dstems, primary_ent, &pred_stems) {
                     continue;
                 }
+                let dstems: HashSet<String> = dstems.into_iter().collect();
                 let shared_pred = pred_stems.intersection(&dstems).count();
                 let existing_tier = self
                     .delta_tiers
@@ -2560,9 +2573,9 @@ impl OverlayEngine {
             if let Some(primary_ent) = subject_anchors.first() {
                 let ent_stems: HashSet<String> = content_stems(primary_ent).into_iter().collect();
                 let pred_stems: HashSet<String> = new_stems.difference(&ent_stems).cloned().collect();
-                let ex_low = existing_text.to_ascii_lowercase();
-                let ex_stems: HashSet<String> = content_stems(existing_text).into_iter().collect();
-                if ex_low.contains(primary_ent.as_str()) || ex_stems.contains(primary_ent.as_str()) {
+                let ex_stems = content_stems(existing_text);
+                if is_about_subject(&ex_stems, primary_ent, &pred_stems) {
+                    let ex_stems: HashSet<String> = ex_stems.into_iter().collect();
                     let shared_pred = pred_stems.intersection(&ex_stems).count();
                     if shared_pred >= 1 && (shared_pred * 2 >= pred_stems.len().min(4)) {
                         return true;
@@ -8581,6 +8594,63 @@ mod tests {
         assert_eq!(eng.stats().base_dead, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_fact_replaces_only_facts_about_its_own_subject() {
+        let root = std::env::temp_dir().join(format!("babelea_subject_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tok = O200kTokenizer::new();
+        let mut case = 0;
+        // (existing, incoming, replaced)
+        for (old, new, replaced) in [
+            ("Lyon is located in Rhone.", "Rhone is located in France.", false),
+            ("Lyon is located in Rhone in France.", "Rhone is located in France.", false),
+            ("Bob works with Alice.", "Alice works at Acme Corp.", false),
+            ("Billing is hosted on port 5432.", "OS port is 5433.", false),
+            ("監視サーバーは東京リージョンにある。", "東京リージョンは監視サーバーを収容する。", false),
+            ("Alice works at Acme Corp.", "Alice works at Globex Corp.", true),
+            ("Production database port is 5432.", "Database port is 5433.", true),
+            ("本番環境は東京リージョンである。", "本番環境は大阪リージョンである。", true),
+        ] {
+            // Once against a fact in the base pack, once against a fact in the live delta.
+            for in_delta in [false, true] {
+                for biba in [false, true] {
+                    case += 1;
+                    let dir = root.join(case.to_string());
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let mut eng = if in_delta {
+                        let empty = make_temp_bpack(&dir, &["Unrelated filler statement."]);
+                        let mut eng = OverlayEngine::open(&empty, None).unwrap();
+                        eng.upsert_fact(&tok, old, "p", None, vec![], None).unwrap();
+                        eng
+                    } else {
+                        let base = make_temp_bpack(&dir, &[old]);
+                        OverlayEngine::open(&base, None).unwrap()
+                    };
+                    let superseded = if biba {
+                        eng.upsert_fact_with_biba_policy(
+                            &tok,
+                            new,
+                            "p",
+                            None,
+                            vec![],
+                            TrustTier::L2Verified,
+                        )
+                        .unwrap()
+                        .superseded_ids
+                    } else {
+                        eng.upsert_fact_auto_supersede(&tok, new, "p", None, vec![]).unwrap().1
+                    };
+                    assert_eq!(
+                        superseded.len(),
+                        usize::from(replaced),
+                        "{old} / {new} (delta {in_delta}, biba {biba})"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
