@@ -173,6 +173,13 @@ pub enum InfiniteContractError {
         /// Invalid branch token length (`0` or `> 4`).
         len: u8,
     },
+    /// [`MtpShortBranch::tokens`] contained non-zero data in an inactive trailing slot `>= len`.
+    NonZeroTrailingMtpSlots {
+        /// Active branch token length (`1..=3`).
+        len: u8,
+        /// 0-based index of the first non-zero trailing slot (`len as usize..4`).
+        slot: usize,
+    },
     /// A [`DraftCandidateNode`] violated topological parent or 1-based depth invariants.
     InvalidDraftCandidateNode {
         /// 0-based node index within the candidate sequence (`0` for standalone decode).
@@ -266,6 +273,10 @@ impl fmt::Display for InfiniteContractError {
             Self::InvalidMtpBranchLen { len } => write!(
                 f,
                 "invalid MtpShortBranch len {len}: expected 1..=4"
+            ),
+            Self::NonZeroTrailingMtpSlots { len, slot } => write!(
+                f,
+                "non-zero trailing MtpShortBranch token slot {slot} for active len {len}"
             ),
             Self::InvalidDraftCandidateNode { index, reason } => write!(
                 f,
@@ -415,7 +426,9 @@ impl EpochId {
 
     /// Deserialize from 4 little-endian bytes.
     #[inline]
-    pub const fn from_le_bytes(bytes: [u8; Self::WIRE_BYTES]) -> Result<Self, InfiniteContractError> {
+    pub const fn from_le_bytes(
+        bytes: [u8; Self::WIRE_BYTES],
+    ) -> Result<Self, InfiniteContractError> {
         Ok(Self(u32::from_le_bytes(bytes)))
     }
 
@@ -475,13 +488,32 @@ impl BiTemporalWindow {
         }
     }
 
-    /// Construct an open-ended window `[valid_from, EPOCH_OPEN)`.
+    /// Construct a half-open window `[valid_from, EPOCH_OPEN)` with upper sentinel [`EPOCH_OPEN`].
+    ///
+    /// Note: if `valid_from == EPOCH_OPEN` (`u32::MAX`), this produces the degenerate empty
+    /// interval `[EPOCH_OPEN, EPOCH_OPEN)` (`is_open() == false`, `is_empty() == true`).
+    /// Call [`Self::try_open_from`] when `valid_from` must be a concrete epoch (`< EPOCH_OPEN`)
+    /// guaranteeing a non-empty open window.
     #[inline]
     pub const fn open_from(valid_from: u32) -> Self {
         Self {
             valid_from,
             invalid_at: EPOCH_OPEN,
         }
+    }
+
+    /// Construct a non-empty open-ended window `[valid_from, EPOCH_OPEN)` starting at a
+    /// concrete interaction epoch (`valid_from < EPOCH_OPEN`), failing closed with
+    /// [`InfiniteContractError::InvalidConcreteEpoch`] if `valid_from == EPOCH_OPEN`.
+    #[inline]
+    pub const fn try_open_from(valid_from: u32) -> Result<Self, InfiniteContractError> {
+        if valid_from == EPOCH_OPEN {
+            return Err(InfiniteContractError::InvalidConcreteEpoch { epoch: valid_from });
+        }
+        Ok(Self {
+            valid_from,
+            invalid_at: EPOCH_OPEN,
+        })
     }
 
     /// Validate that `valid_from <= invalid_at` (fail-closed against inverted intervals).
@@ -532,7 +564,9 @@ impl BiTemporalWindow {
     /// Decode from 8 little-endian bytes, failing closed with
     /// [`InfiniteContractError::InvertedBiTemporalWindow`] if `valid_from > invalid_at`.
     #[inline]
-    pub const fn from_le_bytes(bytes: [u8; Self::WIRE_BYTES]) -> Result<Self, InfiniteContractError> {
+    pub const fn from_le_bytes(
+        bytes: [u8; Self::WIRE_BYTES],
+    ) -> Result<Self, InfiniteContractError> {
         let valid_from = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let invalid_at = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         Self::new(valid_from, invalid_at)
@@ -782,7 +816,9 @@ impl SummaryNodeId {
 
     /// Deserialize from 4 little-endian bytes.
     #[inline]
-    pub const fn from_le_bytes(bytes: [u8; Self::WIRE_BYTES]) -> Result<Self, InfiniteContractError> {
+    pub const fn from_le_bytes(
+        bytes: [u8; Self::WIRE_BYTES],
+    ) -> Result<Self, InfiniteContractError> {
         Ok(Self(u32::from_le_bytes(bytes)))
     }
 
@@ -864,18 +900,18 @@ impl LosslessSpanPtr {
         token_start: u32,
         token_len: u32,
     ) -> Result<Self, InfiniteContractError> {
-        let byte_end = bsrc_offset
-            .checked_add(byte_len as u64)
-            .ok_or(InfiniteContractError::SpanByteRangeOverflow {
+        let byte_end = bsrc_offset.checked_add(byte_len as u64).ok_or(
+            InfiniteContractError::SpanByteRangeOverflow {
                 bsrc_offset,
                 byte_len,
-            })?;
-        let _token_end = token_start
-            .checked_add(token_len)
-            .ok_or(InfiniteContractError::SpanTokenRangeOverflow {
+            },
+        )?;
+        let _token_end = token_start.checked_add(token_len).ok_or(
+            InfiniteContractError::SpanTokenRangeOverflow {
                 token_start,
                 token_len,
-            })?;
+            },
+        )?;
         let start_usize =
             usize::try_from(bsrc_offset).map_err(|_| InfiniteContractError::SpanOutOfBounds {
                 bsrc_offset,
@@ -1132,50 +1168,67 @@ impl EpochFrameLayout {
         Ok(layout)
     }
 
-    /// Checked cumulative byte length (`frozen_bytes + warm_bytes + tail_bytes`).
+    #[inline]
+    fn checked_sum2_u32_to_usize(
+        a: u32,
+        b: u32,
+        field: &'static str,
+    ) -> Result<usize, InfiniteContractError> {
+        let sum_u64 = (a as u64) + (b as u64);
+        let sum_u32 = u32::try_from(sum_u64)
+            .map_err(|_| InfiniteContractError::EpochFrameOverflow { field })?;
+        usize::try_from(sum_u32).map_err(|_| InfiniteContractError::EpochFrameOverflow { field })
+    }
+
+    #[inline]
+    fn checked_sum3_u32_to_usize(
+        a: u32,
+        b: u32,
+        c: u32,
+        field: &'static str,
+    ) -> Result<usize, InfiniteContractError> {
+        let sum_u64 = (a as u64) + (b as u64) + (c as u64);
+        let sum_u32 = u32::try_from(sum_u64)
+            .map_err(|_| InfiniteContractError::EpochFrameOverflow { field })?;
+        usize::try_from(sum_u32).map_err(|_| InfiniteContractError::EpochFrameOverflow { field })
+    }
+
+    /// Checked cumulative byte length (`frozen_bytes + warm_bytes + tail_bytes`),
+    /// widened via `u64` and bounds-checked into both `u32` and target `usize` (`wasm32`-safe).
     #[inline]
     pub fn total_bytes(&self) -> Result<usize, InfiniteContractError> {
-        let sum_u32 = self
-            .frozen_bytes
-            .checked_add(self.warm_bytes)
-            .and_then(|v| v.checked_add(self.tail_bytes))
-            .ok_or(InfiniteContractError::EpochFrameOverflow { field: "bytes" })?;
-        usize::try_from(sum_u32)
-            .map_err(|_| InfiniteContractError::EpochFrameOverflow { field: "bytes" })
+        Self::checked_sum3_u32_to_usize(
+            self.frozen_bytes,
+            self.warm_bytes,
+            self.tail_bytes,
+            "bytes",
+        )
     }
 
-    /// Checked cumulative token count (`frozen_tokens + warm_tokens + tail_tokens`).
+    /// Checked cumulative token count (`frozen_tokens + warm_tokens + tail_tokens`),
+    /// widened via `u64` and bounds-checked into both `u32` and target `usize` (`wasm32`-safe).
     #[inline]
     pub fn total_tokens(&self) -> Result<usize, InfiniteContractError> {
-        let sum_u32 = self
-            .frozen_tokens
-            .checked_add(self.warm_tokens)
-            .and_then(|v| v.checked_add(self.tail_tokens))
-            .ok_or(InfiniteContractError::EpochFrameOverflow { field: "tokens" })?;
-        usize::try_from(sum_u32)
-            .map_err(|_| InfiniteContractError::EpochFrameOverflow { field: "tokens" })
+        Self::checked_sum3_u32_to_usize(
+            self.frozen_tokens,
+            self.warm_tokens,
+            self.tail_tokens,
+            "tokens",
+        )
     }
 
-    /// Checked byte length of the epoch-pinned prefix (`frozen_bytes + warm_bytes`).
+    /// Checked byte length of the epoch-pinned prefix (`frozen_bytes + warm_bytes`),
+    /// widened via `u64` and bounds-checked into both `u32` and target `usize` (`wasm32`-safe).
     #[inline]
     pub fn prefix_stable_bytes(&self) -> Result<usize, InfiniteContractError> {
-        let sum_u32 = self
-            .frozen_bytes
-            .checked_add(self.warm_bytes)
-            .ok_or(InfiniteContractError::EpochFrameOverflow { field: "bytes" })?;
-        usize::try_from(sum_u32)
-            .map_err(|_| InfiniteContractError::EpochFrameOverflow { field: "bytes" })
+        Self::checked_sum2_u32_to_usize(self.frozen_bytes, self.warm_bytes, "bytes")
     }
 
-    /// Checked token count of the epoch-pinned prefix (`frozen_tokens + warm_tokens`).
+    /// Checked token count of the epoch-pinned prefix (`frozen_tokens + warm_tokens`),
+    /// widened via `u64` and bounds-checked into both `u32` and target `usize` (`wasm32`-safe).
     #[inline]
     pub fn prefix_stable_tokens(&self) -> Result<usize, InfiniteContractError> {
-        let sum_u32 = self
-            .frozen_tokens
-            .checked_add(self.warm_tokens)
-            .ok_or(InfiniteContractError::EpochFrameOverflow { field: "tokens" })?;
-        usize::try_from(sum_u32)
-            .map_err(|_| InfiniteContractError::EpochFrameOverflow { field: "tokens" })
+        Self::checked_sum2_u32_to_usize(self.frozen_tokens, self.warm_tokens, "tokens")
     }
 
     /// Return the contiguous, monotonically ordered half-open byte ranges
@@ -1321,30 +1374,41 @@ pub const MAX_DRAFT_CANDIDATE_NODES: usize = 128;
 /// Short-horizon (`1..=4` tokens) lookahead branch emitted by model-internal Multi-Token
 /// Prediction (MTP) heads with a signed Q8 fixed-point cumulative log-probability.
 ///
-/// ### 20-Byte Little-Endian Wire Layout
-/// - `0..16`: `tokens: [u32; 4]` (4 × `u32` LE)
+/// ### 20-Byte Little-Endian Wire & `#[repr(C)]` Layout (Zero Implicit Padding)
+/// - `0..16`: `tokens: [u32; 4]` (4 × `u32` LE; inactive slots `len as usize..4` MUST be `0`)
 /// - `16`: `len: u8` (`1..=4`)
-/// - `17`: reserved zero byte (`0u8`, enforced zero on decode)
+/// - `17`: `reserved: u8` (`0u8`, explicit zero-initialized C-ABI padding enforced zero)
 /// - `18..20`: `logprob_q8: i16` (LE)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MtpShortBranch {
-    /// Fixed 4-slot token buffer; active predictions occupy `tokens[..len as usize]`.
+    /// Fixed 4-slot token buffer; active predictions occupy `tokens[..len as usize]`,
+    /// and trailing inactive slots `tokens[len as usize..4]` MUST be `0`.
     pub tokens: [u32; 4],
     /// Number of valid lookahead tokens in [`Self::tokens`] (`1..=4`).
     pub len: u8,
+    /// Explicit zero-initialized C-ABI alignment byte at offset `17` (MUST be `0`).
+    pub reserved: u8,
     /// Signed Q8 (`1/256`-scaled) cumulative log-probability of the short branch.
     pub logprob_q8: i16,
 }
 
 const _: () = assert!(core::mem::size_of::<MtpShortBranch>() == 20);
 const _: () = assert!(core::mem::align_of::<MtpShortBranch>() == 4);
+const _: () = assert!(
+    core::mem::size_of::<[u32; 4]>()
+        + core::mem::size_of::<u8>()
+        + core::mem::size_of::<u8>()
+        + core::mem::size_of::<i16>()
+        == core::mem::size_of::<MtpShortBranch>()
+);
 
 impl MtpShortBranch {
     /// Fixed little-endian wire size in bytes (`20`).
     pub const WIRE_BYTES: usize = 20;
 
-    /// Construct a validated [`MtpShortBranch`] from `1..=4` lookahead tokens and `logprob_q8`.
+    /// Construct a validated [`MtpShortBranch`] from `1..=4` lookahead tokens and `logprob_q8`,
+    /// zeroing [`Self::reserved`] and all unused trailing token slots.
     pub fn new(branch_tokens: &[u32], logprob_q8: i16) -> Result<Self, InfiniteContractError> {
         if branch_tokens.is_empty() || branch_tokens.len() > MAX_MTP_BRANCH_TOKENS {
             let bad_len = u8::try_from(branch_tokens.len()).unwrap_or(u8::MAX);
@@ -1355,33 +1419,54 @@ impl MtpShortBranch {
         Ok(Self {
             tokens,
             len: branch_tokens.len() as u8,
+            reserved: 0,
             logprob_q8,
         })
     }
 
-    /// Fail-closed check ensuring `1 <= self.len && self.len <= 4`.
+    /// Fail-closed check ensuring `self.reserved == 0`, `1 <= self.len <= 4`, and all
+    /// trailing unused token slots `tokens[self.len as usize..4]` are canonically `0`.
     #[inline]
     pub const fn validate(&self) -> Result<(), InfiniteContractError> {
+        if self.reserved != 0 {
+            return Err(InfiniteContractError::NonZeroReservedBytes { offset: 17 });
+        }
         if self.len < 1 || (self.len as usize) > MAX_MTP_BRANCH_TOKENS {
             return Err(InfiniteContractError::InvalidMtpBranchLen { len: self.len });
+        }
+        let mut slot = self.len as usize;
+        while slot < MAX_MTP_BRANCH_TOKENS {
+            if self.tokens[slot] != 0 {
+                return Err(InfiniteContractError::NonZeroTrailingMtpSlots {
+                    len: self.len,
+                    slot,
+                });
+            }
+            slot += 1;
         }
         Ok(())
     }
 
-    /// Return the active token slice `&self.tokens[..self.len]`, failing closed if `len` is invalid.
+    /// Return the active token slice `&self.tokens[..self.len]`, failing closed if canonical invariants fail.
     #[inline]
     pub fn active_tokens(&self) -> Result<&[u32], InfiniteContractError> {
         self.validate()?;
         Ok(&self.tokens[..self.len as usize])
     }
 
-    /// Serialize into 20 little-endian bytes (`tokens[0..4]`, `len`, `0u8` pad, `logprob_q8`).
+    /// Serialize into 20 canonical little-endian bytes (`tokens[0..4]` with inactive slots
+    /// `>= len` zeroed, `len`, `0u8` reserved byte, `logprob_q8`).
     #[inline]
     pub const fn to_le_bytes(&self) -> [u8; Self::WIRE_BYTES] {
-        let t0 = self.tokens[0].to_le_bytes();
-        let t1 = self.tokens[1].to_le_bytes();
-        let t2 = self.tokens[2].to_le_bytes();
-        let t3 = self.tokens[3].to_le_bytes();
+        let active = if (self.len as usize) <= MAX_MTP_BRANCH_TOKENS {
+            self.len as usize
+        } else {
+            0
+        };
+        let t0 = (if active > 0 { self.tokens[0] } else { 0 }).to_le_bytes();
+        let t1 = (if active > 1 { self.tokens[1] } else { 0 }).to_le_bytes();
+        let t2 = (if active > 2 { self.tokens[2] } else { 0 }).to_le_bytes();
+        let t3 = (if active > 3 { self.tokens[3] } else { 0 }).to_le_bytes();
         let lp = self.logprob_q8.to_le_bytes();
         [
             t0[0], t0[1], t0[2], t0[3], t1[0], t1[1], t1[2], t1[3], t2[0], t2[1], t2[2], t2[3],
@@ -1389,14 +1474,12 @@ impl MtpShortBranch {
         ]
     }
 
-    /// Deserialize from 20 little-endian bytes, rejecting non-zero reserved byte `17` or `len` outside `1..=4`.
+    /// Deserialize from 20 little-endian bytes, rejecting non-zero reserved byte `17`,
+    /// `len` outside `1..=4`, or non-zero trailing unused token slots `tokens[len..4]`.
     #[inline]
     pub const fn from_le_bytes(
         bytes: [u8; Self::WIRE_BYTES],
     ) -> Result<Self, InfiniteContractError> {
-        if bytes[17] != 0 {
-            return Err(InfiniteContractError::NonZeroReservedBytes { offset: 17 });
-        }
         let tokens = [
             u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
             u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
@@ -1404,10 +1487,12 @@ impl MtpShortBranch {
             u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
         ];
         let len = bytes[16];
+        let reserved = bytes[17];
         let logprob_q8 = i16::from_le_bytes([bytes[18], bytes[19]]);
         let branch = Self {
             tokens,
             len,
+            reserved,
             logprob_q8,
         };
         match branch.validate() {
@@ -1416,7 +1501,7 @@ impl MtpShortBranch {
         }
     }
 
-    /// Deserialize from a byte slice, failing closed if `bytes.len() != 20` or `len` is invalid.
+    /// Deserialize from a byte slice, failing closed if `bytes.len() != 20` or canonical validation fails.
     #[inline]
     pub fn from_le_slice(bytes: &[u8]) -> Result<Self, InfiniteContractError> {
         let arr: [u8; Self::WIRE_BYTES] =
@@ -1433,13 +1518,13 @@ impl MtpShortBranch {
 /// Topologically ordered candidate node emitted by an [`ExternalDraftProposal`] engine
 /// (compatible with `ContinuationDraftTree` and Dual-Drafter tree grafting).
 ///
-/// ### 12-Byte Little-Endian Wire Layout
+/// ### 12-Byte Little-Endian Wire & `#[repr(C)]` Layout (Zero Implicit Padding)
 /// - `0..4`: `token: u32` (LE)
 /// - `4..6`: `parent: i16` (LE; `-1` for depth-1 root children)
 /// - `6`: `depth: u8` (`>= 1`)
-/// - `7`: reserved zero byte (`0u8`)
+/// - `7`: `reserved0: u8` (`0u8`, explicit zero-initialized C-ABI padding)
 /// - `8..10`: `score_q8: u16` (LE)
-/// - `10..12`: reserved zero padding (`[0u8; 2]`)
+/// - `10..12`: `reserved1: [u8; 2]` (`[0u8; 2]`, explicit zero-initialized C-ABI padding)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DraftCandidateNode {
@@ -1449,18 +1534,31 @@ pub struct DraftCandidateNode {
     pub parent: i16,
     /// 1-based continuation depth (`depth == 1` iff `parent == -1`).
     pub depth: u8,
+    /// Explicit zero-initialized C-ABI alignment byte at offset `7` (MUST be `0`).
+    pub reserved0: u8,
     /// Unsigned Q8 (`1/256`-scaled) empirical confidence / expected acceptance score.
     pub score_q8: u16,
+    /// Explicit zero-initialized C-ABI trailing alignment bytes at offsets `10..12` (MUST be `[0; 2]`).
+    pub reserved1: [u8; 2],
 }
 
 const _: () = assert!(core::mem::size_of::<DraftCandidateNode>() == 12);
 const _: () = assert!(core::mem::align_of::<DraftCandidateNode>() == 4);
+const _: () = assert!(
+    core::mem::size_of::<u32>()
+        + core::mem::size_of::<i16>()
+        + core::mem::size_of::<u8>()
+        + core::mem::size_of::<u8>()
+        + core::mem::size_of::<u16>()
+        + core::mem::size_of::<[u8; 2]>()
+        == core::mem::size_of::<DraftCandidateNode>()
+);
 
 impl DraftCandidateNode {
     /// Fixed little-endian wire size in bytes (`12`).
     pub const WIRE_BYTES: usize = 12;
 
-    /// Construct a validated standalone [`DraftCandidateNode`].
+    /// Construct a validated standalone [`DraftCandidateNode`] with zeroed `reserved0` and `reserved1`.
     #[inline]
     pub const fn new(
         token: u32,
@@ -1472,7 +1570,9 @@ impl DraftCandidateNode {
             token,
             parent,
             depth,
+            reserved0: 0,
             score_q8,
+            reserved1: [0; 2],
         };
         match node.validate_standalone(0) {
             Ok(()) => Ok(node),
@@ -1480,9 +1580,16 @@ impl DraftCandidateNode {
         }
     }
 
-    /// Validate per-node local invariants (`parent >= -1`, `depth >= 1`, root/depth consistency).
+    /// Validate per-node local invariants (`reserved0 == 0`, `reserved1 == [0; 2]`,
+    /// `parent >= -1`, `depth >= 1`, and root/depth consistency).
     #[inline]
     pub const fn validate_standalone(&self, index: usize) -> Result<(), InfiniteContractError> {
+        if self.reserved0 != 0 {
+            return Err(InfiniteContractError::NonZeroReservedBytes { offset: 7 });
+        }
+        if self.reserved1[0] != 0 || self.reserved1[1] != 0 {
+            return Err(InfiniteContractError::NonZeroReservedBytes { offset: 10 });
+        }
         if self.parent < -1 {
             return Err(InfiniteContractError::InvalidDraftCandidateNode {
                 index,
@@ -1510,25 +1617,14 @@ impl DraftCandidateNode {
         Ok(())
     }
 
-    /// Serialize into 12 little-endian bytes.
+    /// Serialize into 12 canonical little-endian bytes (with zeroed reserved bytes at `7` and `10..12`).
     #[inline]
     pub const fn to_le_bytes(&self) -> [u8; Self::WIRE_BYTES] {
         let tok = self.token.to_le_bytes();
         let par = self.parent.to_le_bytes();
         let sc = self.score_q8.to_le_bytes();
         [
-            tok[0],
-            tok[1],
-            tok[2],
-            tok[3],
-            par[0],
-            par[1],
-            self.depth,
-            0,
-            sc[0],
-            sc[1],
-            0,
-            0,
+            tok[0], tok[1], tok[2], tok[3], par[0], par[1], self.depth, 0, sc[0], sc[1], 0, 0,
         ]
     }
 
@@ -1538,17 +1634,18 @@ impl DraftCandidateNode {
     pub const fn from_le_bytes(
         bytes: [u8; Self::WIRE_BYTES],
     ) -> Result<Self, InfiniteContractError> {
-        if bytes[7] != 0 {
-            return Err(InfiniteContractError::NonZeroReservedBytes { offset: 7 });
+        let node = Self {
+            token: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            parent: i16::from_le_bytes([bytes[4], bytes[5]]),
+            depth: bytes[6],
+            reserved0: bytes[7],
+            score_q8: u16::from_le_bytes([bytes[8], bytes[9]]),
+            reserved1: [bytes[10], bytes[11]],
+        };
+        match node.validate_standalone(0) {
+            Ok(()) => Ok(node),
+            Err(e) => Err(e),
         }
-        if bytes[10] != 0 || bytes[11] != 0 {
-            return Err(InfiniteContractError::NonZeroReservedBytes { offset: 10 });
-        }
-        let token = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let parent = i16::from_le_bytes([bytes[4], bytes[5]]);
-        let depth = bytes[6];
-        let score_q8 = u16::from_le_bytes([bytes[8], bytes[9]]);
-        Self::new(token, parent, depth, score_q8)
     }
 
     /// Deserialize from a byte slice, failing closed if `bytes.len() != 12` or invariants fail.
@@ -1566,7 +1663,8 @@ impl DraftCandidateNode {
 }
 
 /// Validate a complete slice of [`DraftCandidateNode`]s for topological acyclicity
-/// (`-1 <= parent < idx`), exact parent-child depth continuity, and capacity (`<= 128`).
+/// (`-1 <= parent < idx`), exact parent-child depth continuity (`depth == parent.depth + 1`),
+/// unique sibling `(parent, token)` edges, zeroed reserved padding, and capacity (`<= 128`).
 pub fn validate_candidate_tree(nodes: &[DraftCandidateNode]) -> Result<(), InfiniteContractError> {
     if nodes.len() > MAX_DRAFT_CANDIDATE_NODES {
         return Err(InfiniteContractError::DraftTreeCapacityExceeded {
@@ -1577,7 +1675,12 @@ pub fn validate_candidate_tree(nodes: &[DraftCandidateNode]) -> Result<(), Infin
     for (idx, node) in nodes.iter().enumerate() {
         node.validate_standalone(idx)?;
         if node.parent >= 0 {
-            let p_idx = node.parent as usize;
+            let p_idx = usize::try_from(node.parent).map_err(|_| {
+                InfiniteContractError::InvalidDraftCandidateNode {
+                    index: idx,
+                    reason: "parent index must be >= -1",
+                }
+            })?;
             if p_idx >= idx {
                 return Err(InfiniteContractError::InvalidDraftCandidateNode {
                     index: idx,
@@ -1594,6 +1697,14 @@ pub fn validate_candidate_tree(nodes: &[DraftCandidateNode]) -> Result<(), Infin
                 return Err(InfiniteContractError::InvalidDraftCandidateNode {
                     index: idx,
                     reason: "node depth does not equal parent.depth + 1",
+                });
+            }
+        }
+        for prev in &nodes[..idx] {
+            if prev.parent == node.parent && prev.token == node.token {
+                return Err(InfiniteContractError::InvalidDraftCandidateNode {
+                    index: idx,
+                    reason: "duplicate sibling (parent, token) edge in candidate tree",
                 });
             }
         }
@@ -1847,6 +1958,40 @@ mod tests {
         assert_eq!(b.active_tokens().unwrap(), &[101, 202]);
         assert_eq!(MtpShortBranch::from_le_bytes(b.to_le_bytes()), Ok(b));
 
+        // Non-zero inactive MTP slots must fail closed on both struct validate and wire decode.
+        let dirty_mtp = MtpShortBranch {
+            tokens: [101, 202, 999, 0],
+            len: 2,
+            reserved: 0,
+            logprob_q8: -32,
+        };
+        assert_eq!(
+            dirty_mtp.validate(),
+            Err(InfiniteContractError::NonZeroTrailingMtpSlots { len: 2, slot: 2 })
+        );
+        // to_le_bytes() zeroes inactive trailing slots >= len.
+        assert_eq!(
+            MtpShortBranch::from_le_bytes(dirty_mtp.to_le_bytes()),
+            Ok(b)
+        );
+
+        let mut raw_mtp = b.to_le_bytes();
+        raw_mtp[12..16].copy_from_slice(&77u32.to_le_bytes());
+        assert_eq!(
+            MtpShortBranch::from_le_bytes(raw_mtp),
+            Err(InfiniteContractError::NonZeroTrailingMtpSlots { len: 2, slot: 3 })
+        );
+
+        // try_open_from rejects EPOCH_OPEN sentinel.
+        assert_eq!(
+            BiTemporalWindow::try_open_from(EPOCH_OPEN),
+            Err(InfiniteContractError::InvalidConcreteEpoch { epoch: EPOCH_OPEN })
+        );
+        assert_eq!(
+            BiTemporalWindow::try_open_from(7),
+            Ok(BiTemporalWindow::open_from(7))
+        );
+
         let nodes = [
             DraftCandidateNode::new(10, -1, 1, 240).unwrap(),
             DraftCandidateNode::new(20, 0, 2, 200).unwrap(),
@@ -1854,5 +1999,16 @@ mod tests {
             DraftCandidateNode::new(40, 1, 3, 160).unwrap(),
         ];
         assert!(validate_candidate_tree(&nodes).is_ok());
+
+        // Duplicate sibling (parent, token) edge must fail closed.
+        let dup_siblings = [
+            DraftCandidateNode::new(10, -1, 1, 240).unwrap(),
+            DraftCandidateNode::new(20, 0, 2, 200).unwrap(),
+            DraftCandidateNode::new(20, 0, 2, 190).unwrap(),
+        ];
+        assert!(matches!(
+            validate_candidate_tree(&dup_siblings),
+            Err(InfiniteContractError::InvalidDraftCandidateNode { index: 2, .. })
+        ));
     }
 }

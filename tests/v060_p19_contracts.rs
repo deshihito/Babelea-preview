@@ -107,12 +107,42 @@ fn fixed_struct_sizes_and_wire_constants_are_stable() {
         MtpShortBranch::WIRE_BYTES
     );
     assert_eq!(MtpShortBranch::WIRE_BYTES, 20);
+    assert_eq!(core::mem::align_of::<MtpShortBranch>(), 4);
+    assert_eq!(
+        core::mem::size_of::<[u32; 4]>()
+            + core::mem::size_of::<u8>()
+            + core::mem::size_of::<u8>()
+            + core::mem::size_of::<i16>(),
+        core::mem::size_of::<MtpShortBranch>(),
+        "MtpShortBranch must have zero implicit compiler padding bytes"
+    );
+    assert_eq!(core::mem::offset_of!(MtpShortBranch, tokens), 0);
+    assert_eq!(core::mem::offset_of!(MtpShortBranch, len), 16);
+    assert_eq!(core::mem::offset_of!(MtpShortBranch, reserved), 17);
+    assert_eq!(core::mem::offset_of!(MtpShortBranch, logprob_q8), 18);
 
     assert_eq!(
         core::mem::size_of::<DraftCandidateNode>(),
         DraftCandidateNode::WIRE_BYTES
     );
     assert_eq!(DraftCandidateNode::WIRE_BYTES, 12);
+    assert_eq!(core::mem::align_of::<DraftCandidateNode>(), 4);
+    assert_eq!(
+        core::mem::size_of::<u32>()
+            + core::mem::size_of::<i16>()
+            + core::mem::size_of::<u8>()
+            + core::mem::size_of::<u8>()
+            + core::mem::size_of::<u16>()
+            + core::mem::size_of::<[u8; 2]>(),
+        core::mem::size_of::<DraftCandidateNode>(),
+        "DraftCandidateNode must have zero implicit compiler padding bytes"
+    );
+    assert_eq!(core::mem::offset_of!(DraftCandidateNode, token), 0);
+    assert_eq!(core::mem::offset_of!(DraftCandidateNode, parent), 4);
+    assert_eq!(core::mem::offset_of!(DraftCandidateNode, depth), 6);
+    assert_eq!(core::mem::offset_of!(DraftCandidateNode, reserved0), 7);
+    assert_eq!(core::mem::offset_of!(DraftCandidateNode, score_q8), 8);
+    assert_eq!(core::mem::offset_of!(DraftCandidateNode, reserved1), 10);
 }
 
 #[test]
@@ -145,10 +175,7 @@ fn epoch_id_and_summary_node_id_wire_and_overflow_contracts() {
             delta: 1,
         })
     );
-    assert_eq!(
-        EpochId::OPEN.checked_distance_since(EpochId::GENESIS),
-        None
-    );
+    assert_eq!(EpochId::OPEN.checked_distance_since(EpochId::GENESIS), None);
 
     // Wire roundtrip & slice length rejection.
     let e_wire = EpochId(0x1234_5678).to_le_bytes();
@@ -180,8 +207,22 @@ fn epoch_id_and_summary_node_id_wire_and_overflow_contracts() {
 fn bitemporal_window_8b_wire_roundtrip_inverted_rejection_and_filter() {
     // Open window [3, EPOCH_OPEN).
     let open_win = BiTemporalWindow::open_from(3);
+    assert_eq!(BiTemporalWindow::try_open_from(3), Ok(open_win));
     assert!(open_win.is_open());
     assert!(!open_win.is_empty());
+
+    // try_open_from rejects EPOCH_OPEN, whereas open_from(EPOCH_OPEN) is degenerate/empty.
+    assert_eq!(
+        BiTemporalWindow::try_open_from(EPOCH_OPEN),
+        Err(InfiniteContractError::InvalidConcreteEpoch { epoch: EPOCH_OPEN })
+    );
+    let max_concrete_open = BiTemporalWindow::try_open_from(EPOCH_OPEN - 1).unwrap();
+    assert!(max_concrete_open.is_open());
+    assert!(!max_concrete_open.is_empty());
+    assert!(max_concrete_open.is_active_at(EPOCH_OPEN - 1));
+    let degenerate = BiTemporalWindow::open_from(EPOCH_OPEN);
+    assert!(!degenerate.is_open());
+    assert!(degenerate.is_empty());
     assert!(!open_win.is_active_at(2));
     assert!(open_win.is_active_at(3));
     assert!(open_win.is_active_at(EPOCH_OPEN - 1));
@@ -277,7 +318,10 @@ fn lossless_span_ptr_32b_wire_overflow_and_sha256_verification() {
 
     let ptr = LosslessSpanPtr::from_bsrc_slice(&bsrc, span_offset, payload.len() as u32, 512, 24)
         .expect("valid span pointer");
-    assert_eq!(ptr.checked_byte_end(), Ok(span_offset + payload.len() as u64));
+    assert_eq!(
+        ptr.checked_byte_end(),
+        Ok(span_offset + payload.len() as u64)
+    );
     assert_eq!(ptr.checked_token_end(), Ok(536));
 
     // 32B wire roundtrip via both encode_32/decode_32 and to_le_bytes/from_le_bytes.
@@ -429,6 +473,55 @@ fn epoch_frame_layout_contiguity_budget_overflow_and_monotonicity() {
         Err(InfiniteContractError::EpochFrameOverflow { field: "tokens" })
     );
 
+    // 32-bit wasm32 wrap-around probe (0x8000_0000 + 0x8000_0000 == 2^32, which wraps to 0 in u32)
+    // must fail closed across total_*, prefix_stable_*, and tier_*_ranges.
+    let wrap32 = EpochFrameLayout {
+        frozen_bytes: 0x8000_0000,
+        warm_bytes: 0x8000_0000,
+        tail_bytes: 16,
+        frozen_tokens: 0x8000_0000,
+        warm_tokens: 0x8000_0000,
+        tail_tokens: 4,
+        epoch: 1,
+    };
+    assert_eq!(
+        wrap32.prefix_stable_bytes(),
+        Err(InfiniteContractError::EpochFrameOverflow { field: "bytes" })
+    );
+    assert_eq!(
+        wrap32.total_bytes(),
+        Err(InfiniteContractError::EpochFrameOverflow { field: "bytes" })
+    );
+    assert_eq!(
+        wrap32.tier_byte_ranges(),
+        Err(InfiniteContractError::EpochFrameOverflow { field: "bytes" })
+    );
+    assert_eq!(
+        wrap32.prefix_stable_tokens(),
+        Err(InfiniteContractError::EpochFrameOverflow { field: "tokens" })
+    );
+    assert_eq!(
+        wrap32.total_tokens(),
+        Err(InfiniteContractError::EpochFrameOverflow { field: "tokens" })
+    );
+    assert_eq!(
+        wrap32.tier_token_ranges(),
+        Err(InfiniteContractError::EpochFrameOverflow { field: "tokens" })
+    );
+
+    // Exact u32::MAX boundary succeeds on both 32-bit wasm32 and 64-bit targets without wrapping.
+    let max_u32_layout = EpochFrameLayout::new(u32::MAX - 2, 1, 1, u32::MAX - 3, 2, 1, 0).unwrap();
+    assert_eq!(max_u32_layout.total_bytes(), Ok(u32::MAX as usize));
+    assert_eq!(max_u32_layout.total_tokens(), Ok(u32::MAX as usize));
+    assert_eq!(
+        max_u32_layout.tier_byte_ranges(),
+        Ok((
+            0..(u32::MAX as usize - 2),
+            (u32::MAX as usize - 2)..(u32::MAX as usize - 1),
+            (u32::MAX as usize - 1)..(u32::MAX as usize),
+        ))
+    );
+
     // Monotonic transition failures:
     // 1. Frozen tier mutated.
     let bad_frozen = EpochFrameLayout::new(201, 600, 120, 50, 150, 30, 3).unwrap();
@@ -475,6 +568,7 @@ fn mtp_short_branch_rejects_len_0_and_5_and_roundtrips_1_to_4() {
         let unvalidated = MtpShortBranch {
             tokens: [1, 2, 3, 4],
             len: bad_len,
+            reserved: 0,
             logprob_q8: -128,
         };
         assert_eq!(
@@ -491,8 +585,16 @@ fn mtp_short_branch_rejects_len_0_and_5_and_roundtrips_1_to_4() {
         );
     }
 
-    // Reserved byte 17 tamper fails closed.
+    // Reserved byte 17 tamper fails closed on both struct validate() and wire decode.
     let valid = MtpShortBranch::new(&[11, 22, 33, 44], -512).unwrap();
+    let dirty_reserved_struct = MtpShortBranch {
+        reserved: 0x42,
+        ..valid
+    };
+    assert_eq!(
+        dirty_reserved_struct.validate(),
+        Err(InfiniteContractError::NonZeroReservedBytes { offset: 17 })
+    );
     let mut dirty = valid.to_le_bytes();
     dirty[17] = 1;
     assert_eq!(
@@ -500,8 +602,54 @@ fn mtp_short_branch_rejects_len_0_and_5_and_roundtrips_1_to_4() {
         Err(InfiniteContractError::NonZeroReservedBytes { offset: 17 })
     );
 
-    // Valid roundtrips for all lengths 1..=4.
+    // Non-zero inactive trailing token slots [len..4] must fail closed on struct validate(),
+    // active_tokens(), and wire from_le_bytes() / from_le_slice(), while to_le_bytes()
+    // canonically zeroes inactive slots >= len.
     let sample = [1001u32, 2002, 3003, 4004];
+    for len in 1..=3usize {
+        let canonical = MtpShortBranch::new(&sample[..len], -96).unwrap();
+        for trailing_slot in len..MAX_MTP_BRANCH_TOKENS {
+            let mut non_canonical_struct = canonical;
+            non_canonical_struct.tokens[trailing_slot] = 0xDEAD_BEEF;
+            assert_eq!(
+                non_canonical_struct.validate(),
+                Err(InfiniteContractError::NonZeroTrailingMtpSlots {
+                    len: len as u8,
+                    slot: trailing_slot,
+                })
+            );
+            assert_eq!(
+                non_canonical_struct.active_tokens(),
+                Err(InfiniteContractError::NonZeroTrailingMtpSlots {
+                    len: len as u8,
+                    slot: trailing_slot,
+                })
+            );
+            // to_le_bytes() scrubs trailing inactive garbage to canonical zero bytes.
+            assert_eq!(non_canonical_struct.to_le_bytes(), canonical.to_le_bytes());
+
+            // Tampered wire payload with non-zero bytes in trailing_slot fails closed on decode.
+            let mut tampered_wire = canonical.to_le_bytes();
+            let byte_off = trailing_slot * 4;
+            tampered_wire[byte_off..byte_off + 4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+            assert_eq!(
+                MtpShortBranch::from_le_bytes(tampered_wire),
+                Err(InfiniteContractError::NonZeroTrailingMtpSlots {
+                    len: len as u8,
+                    slot: trailing_slot,
+                })
+            );
+            assert_eq!(
+                MtpShortBranch::from_le_slice(&tampered_wire),
+                Err(InfiniteContractError::NonZeroTrailingMtpSlots {
+                    len: len as u8,
+                    slot: trailing_slot,
+                })
+            );
+        }
+    }
+
+    // Valid roundtrips for all lengths 1..=4.
     for len in 1..=4usize {
         let branch = MtpShortBranch::new(&sample[..len], -(len as i16 * 64)).unwrap();
         assert_eq!(branch.active_tokens().unwrap(), &sample[..len]);
@@ -557,7 +705,10 @@ impl ExternalDraftProposal for MockEpochTrustDrafter {
 fn draft_candidate_node_and_external_draft_proposal_epoch_biba_isolation() {
     // 12-byte wire roundtrip and adversarial rejections on DraftCandidateNode.
     let root = DraftCandidateNode::new(777, -1, 1, 250).unwrap();
-    assert_eq!(DraftCandidateNode::from_le_bytes(root.to_le_bytes()), Ok(root));
+    assert_eq!(
+        DraftCandidateNode::from_le_bytes(root.to_le_bytes()),
+        Ok(root)
+    );
 
     let mut bad_pad = root.to_le_bytes();
     bad_pad[7] = 0xFF;
@@ -565,21 +716,53 @@ fn draft_candidate_node_and_external_draft_proposal_epoch_biba_isolation() {
         DraftCandidateNode::from_le_bytes(bad_pad),
         Err(InfiniteContractError::NonZeroReservedBytes { offset: 7 })
     );
+    let mut bad_pad10 = root.to_le_bytes();
+    bad_pad10[11] = 0x01;
+    assert_eq!(
+        DraftCandidateNode::from_le_bytes(bad_pad10),
+        Err(InfiniteContractError::NonZeroReservedBytes { offset: 10 })
+    );
+
+    // Explicit C-ABI reserved0 / reserved1 fields enforced == 0 in validate_standalone & tree validation.
+    let dirty_res0 = DraftCandidateNode {
+        reserved0: 1,
+        ..root
+    };
+    assert_eq!(
+        dirty_res0.validate_standalone(0),
+        Err(InfiniteContractError::NonZeroReservedBytes { offset: 7 })
+    );
+    assert_eq!(
+        validate_candidate_tree(&[dirty_res0]),
+        Err(InfiniteContractError::NonZeroReservedBytes { offset: 7 })
+    );
+    let dirty_res1 = DraftCandidateNode {
+        reserved1: [0, 3],
+        ..root
+    };
+    assert_eq!(
+        dirty_res1.validate_standalone(0),
+        Err(InfiniteContractError::NonZeroReservedBytes { offset: 10 })
+    );
+    assert_eq!(
+        validate_candidate_tree(&[dirty_res1]),
+        Err(InfiniteContractError::NonZeroReservedBytes { offset: 10 })
+    );
 
     assert!(DraftCandidateNode::new(1, -2, 1, 10).is_err());
     assert!(DraftCandidateNode::new(1, -1, 0, 10).is_err());
     assert!(DraftCandidateNode::new(1, -1, 2, 10).is_err());
     assert!(DraftCandidateNode::new(1, 0, 1, 10).is_err());
 
-    // Non-topological cycle / self-parent / depth jump / >128 capacity rejection.
-    let self_cycle = [
-        DraftCandidateNode {
-            token: 1,
-            parent: 0,
-            depth: 2,
-            score_q8: 100,
-        },
-    ];
+    // Non-topological cycle / self-parent / depth jump / depth regression / u8::MAX depth / duplicate sibling / >128 capacity rejection.
+    let self_cycle = [DraftCandidateNode {
+        token: 1,
+        parent: 0,
+        depth: 2,
+        reserved0: 0,
+        score_q8: 100,
+        reserved1: [0; 2],
+    }];
     assert!(validate_candidate_tree(&self_cycle).is_err());
 
     let depth_jump = [
@@ -588,12 +771,65 @@ fn draft_candidate_node_and_external_draft_proposal_epoch_biba_isolation() {
             token: 2,
             parent: 0,
             depth: 3,
+            reserved0: 0,
             score_q8: 90,
+            reserved1: [0; 2],
         },
     ];
     assert!(validate_candidate_tree(&depth_jump).is_err());
 
-    let oversized = vec![DraftCandidateNode::new(1, -1, 1, 100).unwrap(); MAX_DRAFT_CANDIDATE_NODES + 1];
+    let depth_u8_max_mismatch = [
+        DraftCandidateNode::new(1, -1, 1, 100).unwrap(),
+        DraftCandidateNode::new(2, 0, u8::MAX, 90).unwrap(),
+    ];
+    assert!(matches!(
+        validate_candidate_tree(&depth_u8_max_mismatch),
+        Err(InfiniteContractError::InvalidDraftCandidateNode { index: 1, .. })
+    ));
+
+    let depth_stagnation = [
+        DraftCandidateNode::new(1, -1, 1, 100).unwrap(),
+        DraftCandidateNode::new(2, 0, 2, 95).unwrap(),
+        DraftCandidateNode::new(3, 1, 2, 90).unwrap(),
+    ];
+    assert!(matches!(
+        validate_candidate_tree(&depth_stagnation),
+        Err(InfiniteContractError::InvalidDraftCandidateNode { index: 2, .. })
+    ));
+
+    // Duplicate root sibling (parent == -1, same token) must fail closed.
+    let dup_root_sibling = [
+        DraftCandidateNode::new(42, -1, 1, 220).unwrap(),
+        DraftCandidateNode::new(42, -1, 1, 180).unwrap(),
+    ];
+    assert!(matches!(
+        validate_candidate_tree(&dup_root_sibling),
+        Err(InfiniteContractError::InvalidDraftCandidateNode { index: 1, .. })
+    ));
+
+    // Duplicate internal sibling (parent == 0, same token) must fail closed.
+    let dup_internal_sibling = [
+        DraftCandidateNode::new(10, -1, 1, 240).unwrap(),
+        DraftCandidateNode::new(77, 0, 2, 200).unwrap(),
+        DraftCandidateNode::new(88, 0, 2, 195).unwrap(),
+        DraftCandidateNode::new(77, 0, 2, 180).unwrap(),
+    ];
+    assert!(matches!(
+        validate_candidate_tree(&dup_internal_sibling),
+        Err(InfiniteContractError::InvalidDraftCandidateNode { index: 3, .. })
+    ));
+
+    // Same token along parent->child chain or under distinct parents is valid.
+    let valid_repeated_tokens = [
+        DraftCandidateNode::new(10, -1, 1, 240).unwrap(),
+        DraftCandidateNode::new(20, -1, 1, 220).unwrap(),
+        DraftCandidateNode::new(10, 0, 2, 200).unwrap(),
+        DraftCandidateNode::new(10, 1, 2, 190).unwrap(),
+    ];
+    assert!(validate_candidate_tree(&valid_repeated_tokens).is_ok());
+
+    let oversized =
+        vec![DraftCandidateNode::new(1, -1, 1, 100).unwrap(); MAX_DRAFT_CANDIDATE_NODES + 1];
     assert_eq!(
         validate_candidate_tree(&oversized),
         Err(InfiniteContractError::DraftTreeCapacityExceeded {
@@ -605,8 +841,12 @@ fn draft_candidate_node_and_external_draft_proposal_epoch_biba_isolation() {
     // NullDraftProposal returns empty summary cleanly.
     let mut buf = [DraftCandidateNode::default(); 8];
     assert_eq!(
-        NullDraftProposal
-            .propose_verified_candidates(&[10, 20], 0, &AllActiveEpochFilter, &mut buf),
+        NullDraftProposal.propose_verified_candidates(
+            &[10, 20],
+            0,
+            &AllActiveEpochFilter,
+            &mut buf
+        ),
         Ok(DraftProposalSummary::default())
     );
 
@@ -655,4 +895,80 @@ fn draft_candidate_node_and_external_draft_proposal_epoch_biba_isolation() {
         .unwrap();
     assert_eq!(sum_all.written, 2);
     assert_eq!(buf[0].token, 666);
+}
+
+#[test]
+fn adversarial_c_abi_zero_padding_canonical_mtp_and_tree_edge_hardening() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn hash64<T: Hash>(val: &T) -> u64 {
+        let mut h = DefaultHasher::new();
+        val.hash(&mut h);
+        h.finish()
+    }
+
+    // 1. Canonical MtpShortBranch equality, hash, and wire byte isomorphism:
+    // Any two validated MtpShortBranch values with identical active tokens and logprob_q8
+    // have identical struct fields, identical hashes, and identical 20-byte LE encodings.
+    let b1 = MtpShortBranch::new(&[55, 66], -120).unwrap();
+    let b2 = MtpShortBranch::from_le_bytes(b1.to_le_bytes()).unwrap();
+    assert_eq!(b1, b2);
+    assert_eq!(hash64(&b1), hash64(&b2));
+    assert_eq!(b1.reserved, 0);
+    assert_eq!(b1.tokens, [55, 66, 0, 0]);
+
+    // On little-endian targets, explicit reserved fields guarantee in-memory #[repr(C)] bytes
+    // match canonical to_le_bytes() byte-for-byte with zero uninitialized compiler padding!
+    #[cfg(target_endian = "little")]
+    {
+        let mtp_mem: [u8; MtpShortBranch::WIRE_BYTES] = unsafe {
+            core::slice::from_raw_parts(
+                (&b1 as *const MtpShortBranch).cast::<u8>(),
+                MtpShortBranch::WIRE_BYTES,
+            )
+            .try_into()
+            .unwrap()
+        };
+        assert_eq!(mtp_mem, b1.to_le_bytes());
+
+        let node = DraftCandidateNode::new(0x00AA_BBCC, -1, 1, 231).unwrap();
+        assert_eq!(node.reserved0, 0);
+        assert_eq!(node.reserved1, [0, 0]);
+        let node_mem: [u8; DraftCandidateNode::WIRE_BYTES] = unsafe {
+            core::slice::from_raw_parts(
+                (&node as *const DraftCandidateNode).cast::<u8>(),
+                DraftCandidateNode::WIRE_BYTES,
+            )
+            .try_into()
+            .unwrap()
+        };
+        assert_eq!(node_mem, node.to_le_bytes());
+    }
+
+    // 2. Maximal 128-node deep linear chain and 128-node wide root fan-out pass tree validation,
+    // while injecting a single duplicate sibling or depth mismatch fails closed.
+    let mut chain = Vec::with_capacity(MAX_DRAFT_CANDIDATE_NODES);
+    for i in 0..MAX_DRAFT_CANDIDATE_NODES {
+        let parent = if i == 0 { -1 } else { (i - 1) as i16 };
+        let depth = (i + 1) as u8;
+        chain.push(DraftCandidateNode::new(1000 + i as u32, parent, depth, 200).unwrap());
+    }
+    assert_eq!(validate_candidate_tree(&chain), Ok(()));
+
+    let mut wide = Vec::with_capacity(MAX_DRAFT_CANDIDATE_NODES);
+    for i in 0..MAX_DRAFT_CANDIDATE_NODES {
+        wide.push(DraftCandidateNode::new(5000 + i as u32, -1, 1, 180).unwrap());
+    }
+    assert_eq!(validate_candidate_tree(&wide), Ok(()));
+
+    // Colliding token on last sibling fails closed at index 127.
+    wide[MAX_DRAFT_CANDIDATE_NODES - 1].token = wide[0].token;
+    assert_eq!(
+        validate_candidate_tree(&wide),
+        Err(InfiniteContractError::InvalidDraftCandidateNode {
+            index: MAX_DRAFT_CANDIDATE_NODES - 1,
+            reason: "duplicate sibling (parent, token) edge in candidate tree",
+        })
+    );
 }
