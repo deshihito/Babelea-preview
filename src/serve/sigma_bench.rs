@@ -307,6 +307,7 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
             source_span: (start1, start1 + verbatim_prod.len()),
             aliases: vec![],
             title: Some(format!("{ent}:prod")),
+            ..Default::default()
         });
 
         let s_stage = format!(
@@ -320,6 +321,7 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
             source_span: (start2, start2 + s_stage.len()),
             aliases: vec![],
             title: Some(format!("{ent}:staging")),
+            ..Default::default()
         });
 
         targets.push(Dim1TargetSpec {
@@ -346,6 +348,7 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
             source_span: (st, st + stmt.len()),
             aliases: vec![],
             title: Some(format!("bg:{d}")),
+            ..Default::default()
         });
     }
 
@@ -507,6 +510,7 @@ fn eval_dim2_multilingual_and_dsl<T: Tokenizer>(
             source_span: (0, en_stmt.len()),
             aliases: vec![],
             title: Some(format!("en:{i}")),
+            ..Default::default()
         });
         probes.push(Dim2ProbeSpec {
             raw_idx: en_idx,
@@ -526,6 +530,7 @@ fn eval_dim2_multilingual_and_dsl<T: Tokenizer>(
             source_span: (0, ja_stmt.len()),
             aliases: vec![(kata_name.clone(), ascii_name.clone())],
             title: Some(format!("ja:{i}")),
+            ..Default::default()
         });
         let ja_query = if i % 2 == 0 {
             format!("{kata_name} 定格圧力上限")
@@ -551,6 +556,7 @@ fn eval_dim2_multilingual_and_dsl<T: Tokenizer>(
             source_span: (0, zh_stmt.len()),
             aliases: vec![],
             title: Some(format!("zh:{i}")),
+            ..Default::default()
         });
         probes.push(Dim2ProbeSpec {
             raw_idx: zh_idx,
@@ -573,6 +579,7 @@ fn eval_dim2_multilingual_and_dsl<T: Tokenizer>(
             source_span: (0, dsl_stmt.len()),
             aliases: vec![],
             title: Some(format!("dsl:{i}")),
+            ..Default::default()
         });
         probes.push(Dim2ProbeSpec {
             raw_idx: dsl_idx,
@@ -593,6 +600,7 @@ fn eval_dim2_multilingual_and_dsl<T: Tokenizer>(
             source_span: (0, s.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         });
     }
 
@@ -689,6 +697,7 @@ fn eval_dim3_temporal_and_contradiction<T: Tokenizer>(
             source_span: (st, st + old_stmt.len()),
             aliases: vec![],
             title: Some(format!("rate:{i}")),
+            ..Default::default()
         });
         updates.push((ent, old_limit, new_limit));
     }
@@ -819,6 +828,7 @@ fn eval_dim4_prefix_stability_and_delta<T: Tokenizer>(
             source_span: (0, stmt.len()),
             aliases: vec![],
             title: Some(format!("kv:{i}")),
+            ..Default::default()
         });
         specs.push((ent, cap, chan_tag));
     }
@@ -1029,18 +1039,21 @@ fn eval_dim5_multisource_and_drift_immunity<T: Tokenizer>(
             source_span: (st_a, st_a + verbatim_a.len()),
             aliases: vec![],
             title: Some(format!("labA-primary:{i}")),
+            ..Default::default()
         });
         raws_lab_a_dup.push(RawFact {
             statement: duplicate_a,
             source_span: (st_a, st_a + verbatim_a.len()),
             aliases: vec![],
             title: Some(format!("labA-dup:{i}")),
+            ..Default::default()
         });
         raws_lab_b.push(RawFact {
             statement: conflict_b,
             source_span: (st_b, st_b + verbatim_b.len()),
             aliases: vec![],
             title: Some(format!("labB:{i}")),
+            ..Default::default()
         });
         raw_specs.push((ent, tag_a, exact_val, alt_val));
     }
@@ -1236,6 +1249,7 @@ fn eval_dim6_snapshot_diff_and_merge<T: Tokenizer>(
             source_span: (0, stmt.len()),
             aliases: vec![],
             title: Some(format!("shared:{i}")),
+            ..Default::default()
         });
     }
     for i in 0..4 {
@@ -1248,6 +1262,7 @@ fn eval_dim6_snapshot_diff_and_merge<T: Tokenizer>(
             source_span: (0, stmt.len()),
             aliases: vec![],
             title: Some(format!("branchB:{i}")),
+            ..Default::default()
         });
     }
 
@@ -1387,6 +1402,7 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
             source_span: (st, st + stmt.len()),
             aliases: vec![],
             title: Some(format!("proof:{i}")),
+            ..Default::default()
         });
         span_coords.push((st, stmt.len()));
         for p in 0..24 {

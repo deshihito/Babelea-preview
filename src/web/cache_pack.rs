@@ -886,6 +886,7 @@ fn build_bsrc_and_raw_facts(
             source_span: (start, end),
             aliases: Vec::new(),
             title: Some(scoped_title),
+            ..Default::default()
         });
     }
 

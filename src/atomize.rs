@@ -32,6 +32,7 @@ impl SentenceAtomizer {
             source_span: (span_start, span_start + trimmed.len()),
             aliases: Vec::new(),
             title: None,
+            ..Default::default()
         });
     }
 }

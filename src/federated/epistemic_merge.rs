@@ -1208,6 +1208,7 @@ mod tests {
                 source_span: (0, s.len()),
                 aliases: Vec::new(),
                 title: None,
+                ..Default::default()
             })
             .collect();
         ingest_raw_facts(&mut store, &mut index, tok, &raws, "merge_test", 20600);

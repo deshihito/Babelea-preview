@@ -204,18 +204,21 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
             source_span: (0, f1.len()),
             aliases: vec![],
             title: Some("spec-1".to_string()),
+            ..Default::default()
         },
         RawFact {
             statement: f2.to_string(),
             source_span: (f2_start, f2_start + f2.len()),
             aliases: vec![],
             title: Some("spec-2".to_string()),
+            ..Default::default()
         },
         RawFact {
             statement: f3.to_string(),
             source_span: (f3_start, f3_start + f3.len()),
             aliases: vec![],
             title: Some("spec-3".to_string()),
+            ..Default::default()
         },
     ];
     let ids = ingest_raw_facts(&mut store, &mut index, &tok, &raw_facts, "safety", 20_790);
@@ -396,6 +399,7 @@ fn issue_39_rejects_spanless_appended_facts_before_and_after_shard_flush_and_emp
             source_span: (0, base_stmt.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         }],
         "net",
         20_800,
@@ -495,12 +499,14 @@ fn issue_39_adversarial_fact_span_binding_non_target_page_audit_and_authenticate
                 source_span: (0, f_page0.len()),
                 aliases: vec![],
                 title: None,
+                ..Default::default()
             },
             RawFact {
                 statement: f_page2.to_string(),
                 source_span: (f2_start, f2_start + f_page2.len()),
                 aliases: vec![],
                 title: None,
+                ..Default::default()
             },
         ],
         "quorum",
@@ -672,30 +678,35 @@ fn issue_40_associative_coprocessor_and_feature_toggles_contract() {
             source_span: (0, f_direct.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
         RawFact {
             statement: f_assoc.to_string(),
             source_span: (off2, off2 + f_assoc.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
         RawFact {
             statement: f_bg1.to_string(),
             source_span: (off3, off3 + f_bg1.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
         RawFact {
             statement: f_bg2.to_string(),
             source_span: (off4, off4 + f_bg2.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
         RawFact {
             statement: f_bg3.to_string(),
             source_span: (off5, off5 + f_bg3.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         },
     ];
     ingest_raw_facts(&mut store, &mut index, &tok, &raws, "net", 20_800);
@@ -821,6 +832,7 @@ fn issue_40_jsonrpc_stdio_preserves_16_mcp_tools_and_enforces_bound_path_confine
             source_span: (0, stmt.len()),
             aliases: vec![],
             title: Some("cluster".to_string()),
+            ..Default::default()
         }],
         "infra",
         20_800,
@@ -983,6 +995,7 @@ fn issue_40_adversarial_rpc_bitemporal_spanless_symlink_empty_and_4096_cap_guard
             source_span: (0, stmt.len()),
             aliases: vec![],
             title: None,
+            ..Default::default()
         }],
         "acoustics",
         20_800,

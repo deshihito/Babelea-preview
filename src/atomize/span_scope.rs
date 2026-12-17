@@ -42,6 +42,19 @@ pub const SCOPE_DATA_ONLY_ATTR: u16 = 1 << 4;
 pub const MANDATORY_GUARD_FLAGS: u16 =
     SCOPE_NEGATED | SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND;
 
+/// Bridge `SpanScopeRecord::scope_flags` into `CompactRelationEdge::edge_flags` (Phase 15, #118):
+/// sets [`crate::fact::EDGE_FLAG_GUARDED`] whenever any mandatory guard flag
+/// (`SCOPE_NEGATED | SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND`) is active.
+#[inline]
+pub const fn scope_flags_to_edge_flags(scope_flags: u16) -> u16 {
+    if (scope_flags & MANDATORY_GUARD_FLAGS) != 0 {
+        crate::fact::EDGE_FLAG_GUARDED
+    } else {
+        0
+    }
+}
+
+
 /// Fixed 16-byte `dense_id`-aligned scope & guard descriptor (`TAG_SPAN_SCOPE = 15`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

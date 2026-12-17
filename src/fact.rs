@@ -240,6 +240,509 @@ impl RelationKind {
             | RelationKind::NoIsA => &[],
         }
     }
+
+    /// Wire `rel_kind: u8` code in the `ProseRelation` namespace (`0..=31`).
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            RelationKind::LocatedIn => 0,
+            RelationKind::BornIn => 1,
+            RelationKind::DiedIn => 2,
+            RelationKind::HeadquarteredIn => 3,
+            RelationKind::CitizenOf => 4,
+            RelationKind::Capital => 5,
+            RelationKind::CreatedBy => 6,
+            RelationKind::CountryOfOrigin => 7,
+            RelationKind::SubclassOf => 8,
+            RelationKind::PartOf => 9,
+            RelationKind::DependsOn => 10,
+            RelationKind::Requires => 11,
+            RelationKind::Before => 12,
+            RelationKind::Comparative => 13,
+            RelationKind::Unavailable => 14,
+            RelationKind::UniversalIsA => 15,
+            RelationKind::NoIsA => 16,
+        }
+    }
+
+    /// Decode a wire `rel_kind: u8` code in the `ProseRelation` namespace (`0..=31`).
+    #[inline]
+    pub const fn from_u8(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(RelationKind::LocatedIn),
+            1 => Some(RelationKind::BornIn),
+            2 => Some(RelationKind::DiedIn),
+            3 => Some(RelationKind::HeadquarteredIn),
+            4 => Some(RelationKind::CitizenOf),
+            5 => Some(RelationKind::Capital),
+            6 => Some(RelationKind::CreatedBy),
+            7 => Some(RelationKind::CountryOfOrigin),
+            8 => Some(RelationKind::SubclassOf),
+            9 => Some(RelationKind::PartOf),
+            10 => Some(RelationKind::DependsOn),
+            11 => Some(RelationKind::Requires),
+            12 => Some(RelationKind::Before),
+            13 => Some(RelationKind::Comparative),
+            14 => Some(RelationKind::Unavailable),
+            15 => Some(RelationKind::UniversalIsA),
+            16 => Some(RelationKind::NoIsA),
+            _ => None,
+        }
+    }
+}
+
+/// Wire namespace partition for `CompactRelationEdge::rel_kind: u8` (Phase 15, #117).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EdgeNamespace {
+    /// `0..=31`: Prose reasoning relations ([`RelationKind`]).
+    Prose,
+    /// `32..=95`: Code AST dependency relations ([`CodeEdgeKind`]).
+    Code,
+    /// `96..=159`: Epistemic & proof provenance relations ([`EpistemicProofEdgeKind`]).
+    Epistemic,
+    /// `160..=255`: Reserved for future namespaces.
+    Reserved,
+}
+
+impl EdgeNamespace {
+    /// Classify a raw wire `rel_kind: u8` into its namespace.
+    #[inline]
+    pub const fn from_rel_kind(code: u8) -> Self {
+        match code {
+            0..=31 => EdgeNamespace::Prose,
+            32..=95 => EdgeNamespace::Code,
+            96..=159 => EdgeNamespace::Epistemic,
+            _ => EdgeNamespace::Reserved,
+        }
+    }
+}
+
+/// Code AST dependency edge kinds occupying wire namespace `32..=95` (Phase 15, #117/#118).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CodeEdgeKind {
+    Calls = 32,
+    Implements = 33,
+    HasField = 34,
+    HasVariant = 35,
+    Imports = 36,
+    TestCovers = 37,
+    TypeRef = 38,
+}
+
+impl CodeEdgeKind {
+    /// Wire `rel_kind: u8` code in `32..=95`.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a wire `rel_kind: u8` code in the `CodeEdgeKind` namespace (`32..=95`).
+    #[inline]
+    pub const fn from_u8(code: u8) -> Option<Self> {
+        match code {
+            32 => Some(CodeEdgeKind::Calls),
+            33 => Some(CodeEdgeKind::Implements),
+            34 => Some(CodeEdgeKind::HasField),
+            35 => Some(CodeEdgeKind::HasVariant),
+            36 => Some(CodeEdgeKind::Imports),
+            37 => Some(CodeEdgeKind::TestCovers),
+            38 => Some(CodeEdgeKind::TypeRef),
+            _ => None,
+        }
+    }
+}
+
+/// Epistemic and proof provenance edge kinds occupying wire namespace `96..=159` (Phase 15, #117/#120).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EpistemicProofEdgeKind {
+    RequiresPremise = 96,
+    Cites = 97,
+    Contradicts = 98,
+    Taints = 99,
+    Supersedes = 100,
+}
+
+impl EpistemicProofEdgeKind {
+    /// Wire `rel_kind: u8` code in `96..=159`.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a wire `rel_kind: u8` code in the `EpistemicProofEdgeKind` namespace (`96..=159`).
+    #[inline]
+    pub const fn from_u8(code: u8) -> Option<Self> {
+        match code {
+            96 => Some(EpistemicProofEdgeKind::RequiresPremise),
+            97 => Some(EpistemicProofEdgeKind::Cites),
+            98 => Some(EpistemicProofEdgeKind::Contradicts),
+            99 => Some(EpistemicProofEdgeKind::Taints),
+            100 => Some(EpistemicProofEdgeKind::Supersedes),
+            _ => None,
+        }
+    }
+}
+
+/// Unified 3-namespace typed edge kind backed by a single `rel_kind: u8` wire byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TypedEdgeKind {
+    Prose(RelationKind),
+    Code(CodeEdgeKind),
+    Epistemic(EpistemicProofEdgeKind),
+}
+
+impl TypedEdgeKind {
+    /// Wire `rel_kind: u8` representation.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            TypedEdgeKind::Prose(k) => k.as_u8(),
+            TypedEdgeKind::Code(k) => k.as_u8(),
+            TypedEdgeKind::Epistemic(k) => k.as_u8(),
+        }
+    }
+
+    /// Decode a wire `rel_kind: u8` into a typed edge kind across all 3 namespaces.
+    #[inline]
+    pub const fn from_u8(code: u8) -> Option<Self> {
+        if let Some(p) = RelationKind::from_u8(code) {
+            Some(TypedEdgeKind::Prose(p))
+        } else if let Some(c) = CodeEdgeKind::from_u8(code) {
+            Some(TypedEdgeKind::Code(c))
+        } else if let Some(e) = EpistemicProofEdgeKind::from_u8(code) {
+            Some(TypedEdgeKind::Epistemic(e))
+        } else {
+            None
+        }
+    }
+
+    /// Namespace of this typed edge kind.
+    #[inline]
+    pub const fn namespace(self) -> EdgeNamespace {
+        match self {
+            TypedEdgeKind::Prose(_) => EdgeNamespace::Prose,
+            TypedEdgeKind::Code(_) => EdgeNamespace::Code,
+            TypedEdgeKind::Epistemic(_) => EdgeNamespace::Epistemic,
+        }
+    }
+}
+
+/// `CompactRelationEdge::edge_flags` bit: edge originates from a test function or test module.
+pub const EDGE_FLAG_IS_TEST_ORIGIN: u16 = 1 << 0;
+/// `CompactRelationEdge::edge_flags` bit: edge represents a direct call site.
+pub const EDGE_FLAG_IS_DIRECT_CALL: u16 = 1 << 1;
+/// `CompactRelationEdge::edge_flags` bit: edge represents a trait / interface implementation.
+pub const EDGE_FLAG_IS_TRAIT_IMPL: u16 = 1 << 2;
+/// `CompactRelationEdge::edge_flags` bit: edge is eligible for or derived from transitive traversal.
+pub const EDGE_FLAG_TRANSITIVE: u16 = 1 << 3;
+/// `CompactRelationEdge::edge_flags` bit: edge is guarded by a conditional/negation scope (`SpanScopeRecord`).
+pub const EDGE_FLAG_GUARDED: u16 = 1 << 4;
+/// `CompactRelationEdge::edge_flags` bit: edge was resolved deterministically against a verified symbol table.
+pub const EDGE_FLAG_VERIFIED: u16 = 1 << 5;
+/// Bitmask for optional 4-bit quantized edge weight stored in bits `12..=15` (`0` = default/legacy).
+pub const EDGE_FLAG_WEIGHT_MASK: u16 = 0xF000;
+/// Bit shift for the 4-bit quantized edge weight in `edge_flags`.
+pub const EDGE_FLAG_WEIGHT_SHIFT: u16 = 12;
+
+/// Extract the 4-bit quantized weight (`0..=15`) encoded in `edge_flags` (`0` for legacy v1/v2 edges).
+#[inline]
+pub const fn edge_weight_quantized(edge_flags: u16) -> u8 {
+    ((edge_flags & EDGE_FLAG_WEIGHT_MASK) >> EDGE_FLAG_WEIGHT_SHIFT) as u8
+}
+
+/// Attach a 4-bit quantized weight (`0..=15`) into `edge_flags` while preserving attribute bits.
+#[inline]
+pub const fn with_edge_weight(edge_flags: u16, weight4: u8) -> u16 {
+    (edge_flags & !EDGE_FLAG_WEIGHT_MASK) | (((weight4 & 0x0F) as u16) << EDGE_FLAG_WEIGHT_SHIFT)
+}
+
+/// A 3-namespace typed multigraph edge emitted directly from AST or epistemic extractors (Phase 15, #117).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedRelationEdge {
+    pub kind: TypedEdgeKind,
+    pub subject: String,
+    pub object: String,
+    pub label: Option<String>,
+    pub edge_flags: u16,
+}
+
+impl TypedRelationEdge {
+    /// Lift a legacy prose [`RelationEdge`] into a [`TypedRelationEdge`] with `edge_flags = 0`.
+    pub fn from_prose(edge: &RelationEdge) -> Self {
+        Self {
+            kind: TypedEdgeKind::Prose(edge.kind),
+            subject: edge.subject.clone(),
+            object: edge.object.clone(),
+            label: edge.label.clone(),
+            edge_flags: 0,
+        }
+    }
+
+    /// Construct a code-namespace edge (`CodeEdgeKind`, `32..=95`).
+    pub fn code(
+        kind: CodeEdgeKind,
+        subject: impl Into<String>,
+        object: impl Into<String>,
+        edge_flags: u16,
+    ) -> Self {
+        Self {
+            kind: TypedEdgeKind::Code(kind),
+            subject: subject.into(),
+            object: object.into(),
+            label: None,
+            edge_flags,
+        }
+    }
+
+    /// Construct an epistemic/proof-namespace edge (`EpistemicProofEdgeKind`, `96..=159`).
+    pub fn epistemic(
+        kind: EpistemicProofEdgeKind,
+        subject: impl Into<String>,
+        object: impl Into<String>,
+        edge_flags: u16,
+    ) -> Self {
+        Self {
+            kind: TypedEdgeKind::Epistemic(kind),
+            subject: subject.into(),
+            object: object.into(),
+            label: None,
+            edge_flags,
+        }
+    }
+}
+
+/// Traversal direction filter for [`EdgeFilterMask`] (Phase 15, #119).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EdgeDirectionFilter {
+    /// Follow only forward edges (`direction == 0`, `src -> dst`).
+    Forward,
+    /// Follow only reverse edges (`direction == 1`, `dst -> src`).
+    Reverse,
+    /// Follow both forward and reverse edges.
+    Both,
+}
+
+/// Zero-allocation read-time selective closure filter over `TAG_RELATION_CSR` (Phase 15, #119).
+///
+/// Uses a 192-bit (`[u64; 3]`) allowed-kind bitmask covering all three `rel_kind`
+/// namespaces (`0..=31` Prose, `32..=95` Code, `96..=159` Epistemic), direction filter,
+/// hop cap, `edge_flags` include/exclude masks, and hub-degree decay
+/// `1.0 / (2.0 + deg as f32).log2()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeFilterMask {
+    /// Bitmask over `rel_kind: u8` (`0..192`).
+    pub allowed_kinds: [u64; 3],
+    /// Allowed edge direction (`Forward`, `Reverse`, `Both`).
+    pub direction: EdgeDirectionFilter,
+    /// Maximum hop depth for selective closure traversal.
+    pub max_hops: u8,
+    /// Any edge with `(edge_flags & excluded_flags) != 0` is skipped.
+    pub excluded_flags: u16,
+    /// Any edge without `(edge_flags & required_flags) == required_flags` is skipped.
+    pub required_flags: u16,
+    /// Whether hub degree decay `1.0 / (2.0 + deg as f32).log2()` is applied to traversal scores.
+    pub hub_degree_decay: bool,
+}
+
+impl Default for EdgeFilterMask {
+    fn default() -> Self {
+        Self::allow_all(2)
+    }
+}
+
+impl EdgeFilterMask {
+    /// Permissive mask allowing all edge kinds and both directions up to `max_hops`.
+    #[inline]
+    pub const fn allow_all(max_hops: u8) -> Self {
+        Self {
+            allowed_kinds: [u64::MAX; 3],
+            direction: EdgeDirectionFilter::Both,
+            max_hops,
+            excluded_flags: 0,
+            required_flags: 0,
+            hub_degree_decay: true,
+        }
+    }
+
+    /// Empty mask permitting no edge kinds until enabled via builder methods.
+    #[inline]
+    pub const fn empty(direction: EdgeDirectionFilter, max_hops: u8) -> Self {
+        Self {
+            allowed_kinds: [0; 3],
+            direction,
+            max_hops,
+            excluded_flags: 0,
+            required_flags: 0,
+            hub_degree_decay: true,
+        }
+    }
+
+    /// Enable a raw `rel_kind: u8` (`0..192`) in the bitmask.
+    #[inline]
+    pub const fn with_kind_code(mut self, rel_kind: u8) -> Self {
+        let idx = (rel_kind / 64) as usize;
+        if idx < 3 {
+            self.allowed_kinds[idx] |= 1u64 << (rel_kind % 64);
+        }
+        self
+    }
+
+    /// Disable a raw `rel_kind: u8` (`0..192`) in the bitmask.
+    #[inline]
+    pub const fn without_kind_code(mut self, rel_kind: u8) -> Self {
+        let idx = (rel_kind / 64) as usize;
+        if idx < 3 {
+            self.allowed_kinds[idx] &= !(1u64 << (rel_kind % 64));
+        }
+        self
+    }
+
+    /// Enable a prose [`RelationKind`].
+    #[inline]
+    pub const fn with_prose(self, kind: RelationKind) -> Self {
+        self.with_kind_code(kind.as_u8())
+    }
+
+    /// Enable a code [`CodeEdgeKind`].
+    #[inline]
+    pub const fn with_code(self, kind: CodeEdgeKind) -> Self {
+        self.with_kind_code(kind.as_u8())
+    }
+
+    /// Enable an epistemic/proof [`EpistemicProofEdgeKind`].
+    #[inline]
+    pub const fn with_epistemic(self, kind: EpistemicProofEdgeKind) -> Self {
+        self.with_kind_code(kind.as_u8())
+    }
+
+    /// Set the traversal direction filter.
+    #[inline]
+    pub const fn with_direction(mut self, direction: EdgeDirectionFilter) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    /// Set the maximum hop count.
+    #[inline]
+    pub const fn with_max_hops(mut self, max_hops: u8) -> Self {
+        self.max_hops = max_hops;
+        self
+    }
+
+    /// Exclude edges having any bit in `flags` set.
+    #[inline]
+    pub const fn excluding_flags(mut self, flags: u16) -> Self {
+        self.excluded_flags |= flags;
+        self
+    }
+
+    /// Require edges to have all bits in `flags` set.
+    #[inline]
+    pub const fn requiring_flags(mut self, flags: u16) -> Self {
+        self.required_flags |= flags;
+        self
+    }
+
+    /// Toggle hub degree decay (`1.0 / (2.0 + deg as f32).log2()`).
+    #[inline]
+    pub const fn with_hub_degree_decay(mut self, enabled: bool) -> Self {
+        self.hub_degree_decay = enabled;
+        self
+    }
+
+    /// Preset for production code localization: allows `Calls | HasField | TypeRef | Implements`,
+    /// excludes `TestCovers` and `EDGE_FLAG_IS_TEST_ORIGIN`, 2-hop traversal with hub degree decay.
+    #[inline]
+    pub const fn code_localization() -> Self {
+        Self::empty(EdgeDirectionFilter::Both, 2)
+            .with_code(CodeEdgeKind::Calls)
+            .with_code(CodeEdgeKind::HasField)
+            .with_code(CodeEdgeKind::TypeRef)
+            .with_code(CodeEdgeKind::Implements)
+            .excluding_flags(EDGE_FLAG_IS_TEST_ORIGIN)
+            .with_hub_degree_decay(true)
+    }
+
+    /// Preset for test-impact analysis: traverses reverse `TestCovers` edges to find tests
+    /// covering a modified production symbol.
+    #[inline]
+    pub const fn test_impact() -> Self {
+        Self::empty(EdgeDirectionFilter::Reverse, 2)
+            .with_code(CodeEdgeKind::TestCovers)
+            .with_hub_degree_decay(true)
+    }
+
+    /// Preset for premise closure / proof-dependency tracing: traverses reverse `RequiresPremise` edges.
+    #[inline]
+    pub const fn premise_closure() -> Self {
+        Self::empty(EdgeDirectionFilter::Reverse, 3)
+            .with_epistemic(EpistemicProofEdgeKind::RequiresPremise)
+            .with_hub_degree_decay(true)
+    }
+
+    /// Preset for reverse epistemic taint propagation (`RequiresPremise | DependsOn | Taints`).
+    #[inline]
+    pub const fn taint_closure() -> Self {
+        Self::empty(EdgeDirectionFilter::Reverse, 3)
+            .with_epistemic(EpistemicProofEdgeKind::RequiresPremise)
+            .with_epistemic(EpistemicProofEdgeKind::Taints)
+            .with_prose(RelationKind::DependsOn)
+            .with_hub_degree_decay(true)
+    }
+
+    /// Returns `true` iff `rel_kind` is enabled in `allowed_kinds`.
+    #[inline]
+    pub const fn allows_kind(&self, rel_kind: u8) -> bool {
+        let idx = (rel_kind / 64) as usize;
+        if idx >= 3 {
+            return false;
+        }
+        (self.allowed_kinds[idx] & (1u64 << (rel_kind % 64))) != 0
+    }
+
+    /// Returns `true` iff `direction` (`0` = forward, `1` = reverse) matches `self.direction`.
+    #[inline]
+    pub const fn allows_direction(&self, direction: u8) -> bool {
+        match self.direction {
+            EdgeDirectionFilter::Forward => direction == 0,
+            EdgeDirectionFilter::Reverse => direction == 1,
+            EdgeDirectionFilter::Both => direction <= 1,
+        }
+    }
+
+    /// Returns `true` iff `edge_flags` satisfies both `excluded_flags` and `required_flags`.
+    #[inline]
+    pub const fn allows_flags(&self, edge_flags: u16) -> bool {
+        (edge_flags & self.excluded_flags) == 0
+            && (edge_flags & self.required_flags) == self.required_flags
+    }
+
+    /// Combined zero-allocation predicate for raw CSR edge fields.
+    #[inline]
+    pub const fn matches_raw(&self, rel_kind: u8, direction: u8, edge_flags: u16) -> bool {
+        self.allows_kind(rel_kind)
+            && self.allows_direction(direction)
+            && self.allows_flags(edge_flags)
+    }
+
+    /// Hub degree decay multiplier `1.0 / (2.0 + deg as f32).log2()` in `(0.0, 1.0]`.
+    #[inline]
+    pub fn hub_decay_factor(degree: usize) -> f32 {
+        1.0 / (2.0 + degree as f32).log2()
+    }
+
+    /// Compute the effective decay multiplier for a node of degree `degree`
+    /// (`1.0` when `hub_degree_decay` is disabled).
+    #[inline]
+    pub fn decay_for_degree(&self, degree: usize) -> f32 {
+        if self.hub_degree_decay {
+            Self::hub_decay_factor(degree)
+        } else {
+            1.0
+        }
+    }
 }
 
 /// A typed relation edge carried by a fact (SPEC §9.2): the fact
@@ -366,6 +869,12 @@ pub struct Fact {
     /// (§9.3) composes located-in edges through place-valued
     /// relations; untyped facts never participate.
     pub relation: Option<RelationEdge>,
+    /// Additional prose relation edges emitted by this fact (Phase 15, #117).
+    /// Keeps [`Fact::relation`] backward-compatible while lifting the 1-edge-per-fact cap.
+    pub extra_relations: Vec<RelationEdge>,
+    /// Typed 3-namespace multigraph edges (`Prose` / `Code` / `Epistemic`) with `edge_flags`
+    /// emitted directly by AST or epistemic extractors (Phase 15, #117/#118).
+    pub typed_edges: Vec<TypedRelationEdge>,
     /// Provenance of a derived fact (SPEC §9.3): alternative
     /// premise sets this fact was materialized from at write time
     /// — one inner list per derivation path, each holding the
@@ -396,6 +905,27 @@ impl Fact {
     /// Cost of this fact against a token budget, in exact tokens.
     pub fn token_len(&self) -> usize {
         self.block.len()
+    }
+
+    /// Iterate over all prose [`RelationEdge`]s carried by this fact
+    /// ([`Fact::relation`] followed by [`Fact::extra_relations`]).
+    pub fn all_relations(&self) -> impl Iterator<Item = &RelationEdge> {
+        self.relation.iter().chain(self.extra_relations.iter())
+    }
+
+    /// Collect all 3-namespace [`TypedRelationEdge`]s emitted by this fact,
+    /// combining legacy prose relations (`relation` + `extra_relations`) with `typed_edges`.
+    pub fn all_typed_edges(&self) -> Vec<TypedRelationEdge> {
+        let mut out = Vec::with_capacity(
+            usize::from(self.relation.is_some())
+                + self.extra_relations.len()
+                + self.typed_edges.len(),
+        );
+        for rel in self.all_relations() {
+            out.push(TypedRelationEdge::from_prose(rel));
+        }
+        out.extend(self.typed_edges.iter().cloned());
+        out
     }
 }
 

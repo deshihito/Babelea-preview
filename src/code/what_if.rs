@@ -2345,6 +2345,55 @@ fn static_symbol_kind(kind: &str) -> &'static str {
     }
 }
 
+
+// ============================================================================
+// Phase 15 (#120): Epistemic Proof-Graph What-If Blast Radius
+// ============================================================================
+
+/// Counterfactual blast-radius report computed directly over `TAG_RELATION_CSR`
+/// epistemic/proof edges in $O(V + E)$ time (Phase 15, #120).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EpistemicBlastRadius {
+    pub mutated_entities: Vec<u64>,
+    pub impacted_entities: Vec<u64>,
+    pub impacted_fact_ids: Vec<u32>,
+    pub muc_trace: crate::code::muc_trace::EpistemicMucTrace,
+    pub max_depth: u32,
+    pub cycles_pruned: usize,
+}
+
+/// Simulate invalidating or revoking `invalidated_entities` over `TAG_RELATION_CSR`
+/// `RequiresPremise` / `DependsOn` / `Taints` / `Contradicts` edges in $O(V + E)$ time.
+pub fn simulate_epistemic_what_if(
+    edges: &[crate::bpack::CompactRelationEdge],
+    invalidated_entities: &[u64],
+) -> EpistemicBlastRadius {
+    let muc_trace =
+        crate::code::muc_trace::extract_epistemic_muc_trace(edges, invalidated_entities);
+    let max_depth = muc_trace.max_depth;
+    let cycles_pruned = muc_trace.cycles_pruned;
+    let impacted_entities = muc_trace.tainted_entities.clone();
+    let impacted_fact_ids = muc_trace.impacted_fact_ids.clone();
+    EpistemicBlastRadius {
+        mutated_entities: invalidated_entities.to_vec(),
+        impacted_entities,
+        impacted_fact_ids,
+        muc_trace,
+        max_depth,
+        cycles_pruned,
+    }
+}
+
+/// Convenience wrapper running [`simulate_epistemic_what_if`] directly on a [`crate::bpack::Bpack`].
+pub fn simulate_epistemic_what_if_bpack(
+    bpack: &crate::bpack::Bpack,
+    invalidated_entities: &[u64],
+    tombstone: Option<&crate::bpack::Tombstone>,
+) -> EpistemicBlastRadius {
+    let edges = bpack.all_relation_edges(tombstone);
+    simulate_epistemic_what_if(&edges, invalidated_entities)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

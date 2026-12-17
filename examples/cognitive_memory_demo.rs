@@ -22,6 +22,7 @@ fn raw(statement: &str) -> RawFact {
         source_span: (0, statement.len()),
         aliases: Vec::new(),
         title: None,
+        ..Default::default()
     }
 }
 

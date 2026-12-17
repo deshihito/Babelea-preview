@@ -80,6 +80,7 @@ fn compile_snapshot(
             source_span: (0, stmt.len()),
             aliases: Vec::new(),
             title: title.map(str::to_string),
+            ..Default::default()
         })
         .collect();
     ingest_raw_facts(&mut store, &mut index, tok, &raws, pack_name, day);
@@ -935,6 +936,7 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
         source_span: (0, s.len()),
         aliases: Vec::new(),
         title: None,
+        ..Default::default()
     };
 
     let base_mutual = build_custom_pack(
@@ -995,6 +997,7 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
             source_span: (0, stmt_a.len()),
             aliases: vec![("Coolant".to_string(), "PUMP-REV2".to_string())],
             title: None,
+            ..Default::default()
         }],
         &[],
         &[(stmt_a, Some(10), Some(999))],
@@ -1035,6 +1038,7 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
                 ("unit".to_string(), "SKU-7788".to_string()),
             ],
             title: None,
+            ..Default::default()
         }],
         &[],
         &[],
@@ -1162,6 +1166,7 @@ fn build_pack_and_bsrc(tok: &O200kTokenizer, pack_name: &str, sentences: &[&str]
             source_span: (start, end),
             aliases: Vec::new(),
             title: None,
+            ..Default::default()
         });
     }
     let mut store = Store::new();

@@ -888,6 +888,217 @@ fn bellman_ford_at_day(
     None
 }
 
+
+// ============================================================================
+// Phase 15 (#120): O(V + E) Bitset Epistemic / Proof Taint Closure
+// ============================================================================
+
+/// Result of an $O(V + E)$ visited-bitset reverse taint closure over
+/// `RequiresPremise` (`96`), `DependsOn` (`10`), and `Taints` (`99`) edges
+/// (Phase 15, #120). Handles diamond DAGs with zero double-counting and
+/// mutual recursion cycles with guaranteed termination.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EpistemicTaintClosure {
+    /// Initial unproved, revoked, or contradictory seed entity hashes.
+    pub seed_entities: Vec<u64>,
+    /// Deduplicated reachable tainted entity hashes in deterministic BFS order.
+    pub tainted_entities: Vec<u64>,
+    /// Deduplicated `fact_dense_id`s along the reverse taint closure.
+    pub tainted_fact_ids: Vec<u32>,
+    /// Deduplicated `fact_dense_id`s of `Contradicts` (`98`) edges touching tainted nodes.
+    pub contradiction_fact_ids: Vec<u32>,
+    /// Maximum hop depth reached from `seed_entities`.
+    pub max_depth: u32,
+    /// Number of already-visited / cycle back-edges pruned by the visited bitset.
+    pub cycles_pruned: usize,
+}
+
+/// Compute the reverse transitive taint closure over `RequiresPremise` (`96`),
+/// `DependsOn` (`10`), and `Taints` (`99`) edges in $O(V + E)$ time using a dense
+/// visited bitset (`Vec<u64>`).
+///
+/// Edge direction semantics:
+/// - `RequiresPremise` (`96`) and `DependsOn` (`10`): if `A` requires/depends on `B`
+///   (forward `src=A, dst=B, direction=0` or reverse `src=B, dst=A, direction=1`),
+///   tainting `B` propagates to `A`.
+/// - `Taints` (`99`): if `B` taints `A` (forward `src=B, dst=A, direction=0`),
+///   tainting `B` propagates to `A`.
+/// - `Contradicts` (`98`): recorded in `contradiction_fact_ids` whenever incident on a tainted node.
+pub fn compute_epistemic_taint_closure(
+    edges: &[crate::bpack::CompactRelationEdge],
+    tainted_seeds: &[u64],
+) -> EpistemicTaintClosure {
+    use crate::fact::{EpistemicProofEdgeKind, RelationKind};
+    use std::collections::HashMap;
+
+    if tainted_seeds.is_empty() {
+        return EpistemicTaintClosure::default();
+    }
+
+    let req_code = EpistemicProofEdgeKind::RequiresPremise.as_u8();
+    let taints_code = EpistemicProofEdgeKind::Taints.as_u8();
+    let contradicts_code = EpistemicProofEdgeKind::Contradicts.as_u8();
+    let dep_code = RelationKind::DependsOn.as_u8();
+
+    // Intern all entity hashes appearing in seeds or relevant edges into dense 0..V indices.
+    // For small neighborhoods (<= 64 edges), linear scan avoids HashMap SipHash overhead.
+    let use_map = edges.len() > 64;
+    let mut id_of: HashMap<u64, usize> = if use_map {
+        HashMap::with_capacity(edges.len().min(4096) + tainted_seeds.len())
+    } else {
+        HashMap::new()
+    };
+    let mut hash_of: Vec<u64> = Vec::with_capacity(tainted_seeds.len() + 16);
+    let mut intern = |h: u64| -> usize {
+        if use_map {
+            if let Some(&idx) = id_of.get(&h) {
+                idx
+            } else {
+                let idx = hash_of.len();
+                hash_of.push(h);
+                id_of.insert(h, idx);
+                idx
+            }
+        } else if let Some(idx) = hash_of.iter().position(|&x| x == h) {
+            idx
+        } else {
+            let idx = hash_of.len();
+            hash_of.push(h);
+            idx
+        }
+    };
+
+    let mut dedup_seeds: Vec<u64> = Vec::with_capacity(tainted_seeds.len());
+    let mut seed_indices: Vec<usize> = Vec::with_capacity(tainted_seeds.len());
+    for &s in tainted_seeds {
+        let idx = intern(s);
+        if dedup_seeds.iter().all(|&x| x != s) {
+            dedup_seeds.push(s);
+            seed_indices.push(idx);
+        }
+    }
+
+    // Pre-collect propagation pairs `(from_tainted_u, to_dependent_v, fact_dense_id)` and contradictions.
+    let mut prop_edges: Vec<(usize, usize, u32)> = Vec::new();
+    let mut contra_edges: Vec<(usize, u32)> = Vec::new();
+
+    for e in edges {
+        if e.rel_kind == req_code || e.rel_kind == dep_code {
+            // Forward `A -> B` means A depends on B => taint flows `B -> A`.
+            // Reverse `B -> A` already has `src = B, dst = A`.
+            let (from_h, to_h) = if e.direction == 0 {
+                (e.dst_entity_hash, e.src_entity_hash)
+            } else {
+                (e.src_entity_hash, e.dst_entity_hash)
+            };
+            let u = intern(from_h);
+            let v = intern(to_h);
+            prop_edges.push((u, v, e.fact_dense_id));
+        } else if e.rel_kind == taints_code && e.direction == 0 {
+            let u = intern(e.src_entity_hash);
+            let v = intern(e.dst_entity_hash);
+            prop_edges.push((u, v, e.fact_dense_id));
+        } else if e.rel_kind == contradicts_code {
+            let u = intern(e.src_entity_hash);
+            let v = intern(e.dst_entity_hash);
+            contra_edges.push((u, e.fact_dense_id));
+            contra_edges.push((v, e.fact_dense_id));
+        }
+    }
+
+    let num_nodes = hash_of.len();
+    // Build compact CSR adjacency in O(V + E).
+    let mut counts = vec![0usize; num_nodes];
+    for &(u, _, _) in &prop_edges {
+        counts[u] += 1;
+    }
+    let mut offsets = vec![0usize; num_nodes + 1];
+    for i in 0..num_nodes {
+        offsets[i + 1] = offsets[i] + counts[i];
+    }
+    let mut adj: Vec<(usize, u32)> = vec![(0, 0); prop_edges.len()];
+    let mut cursor = offsets[..num_nodes].to_vec();
+    for (u, v, fid) in prop_edges {
+        let pos = cursor[u];
+        adj[pos] = (v, fid);
+        cursor[u] += 1;
+    }
+
+    // Dense visited bitset: 1 bit per vertex => zero double-counting on diamond DAGs,
+    // guaranteed termination on mutual recursion cycles.
+    let mut visited = vec![0u64; num_nodes.div_ceil(64)];
+    let mut queue: Vec<(usize, u32)> = Vec::with_capacity(num_nodes);
+    let mut tainted_entities: Vec<u64> = Vec::with_capacity(num_nodes);
+    let mut tainted_fact_ids: Vec<u32> = Vec::new();
+    let mut max_depth = 0u32;
+    let mut cycles_pruned = 0usize;
+
+    for (&s, &u) in dedup_seeds.iter().zip(seed_indices.iter()) {
+        let w = u / 64;
+        let b = 1u64 << (u % 64);
+        if (visited[w] & b) == 0 {
+            visited[w] |= b;
+            tainted_entities.push(s);
+            queue.push((u, 0));
+        }
+    }
+
+    let mut q_head = 0usize;
+    while q_head < queue.len() {
+        let (u, depth) = queue[q_head];
+        q_head += 1;
+        if depth > max_depth {
+            max_depth = depth;
+        }
+        for &(v, fid) in &adj[offsets[u]..offsets[u + 1]] {
+            tainted_fact_ids.push(fid);
+            let w = v / 64;
+            let b = 1u64 << (v % 64);
+            if (visited[w] & b) == 0 {
+                visited[w] |= b;
+                tainted_entities.push(hash_of[v]);
+                queue.push((v, depth + 1));
+            } else {
+                cycles_pruned += 1;
+            }
+        }
+    }
+
+    let mut contradiction_fact_ids: Vec<u32> = Vec::new();
+    for (u, fid) in contra_edges {
+        let w = u / 64;
+        let b = 1u64 << (u % 64);
+        if (visited[w] & b) != 0 {
+            contradiction_fact_ids.push(fid);
+        }
+    }
+
+    tainted_fact_ids.sort_unstable();
+    tainted_fact_ids.dedup();
+    contradiction_fact_ids.sort_unstable();
+    contradiction_fact_ids.dedup();
+
+    EpistemicTaintClosure {
+        seed_entities: dedup_seeds,
+        tainted_entities,
+        tainted_fact_ids,
+        contradiction_fact_ids,
+        max_depth,
+        cycles_pruned,
+    }
+}
+
+/// Convenience wrapper running [`compute_epistemic_taint_closure`] directly over a compiled
+/// [`crate::bpack::Bpack`]'s `TAG_RELATION_CSR` section.
+pub fn compute_epistemic_taint_closure_from_bpack(
+    bpack: &crate::bpack::Bpack,
+    tainted_seeds: &[u64],
+    tombstone: Option<&crate::bpack::Tombstone>,
+) -> EpistemicTaintClosure {
+    let edges = bpack.all_relation_edges(tombstone);
+    compute_epistemic_taint_closure(&edges, tainted_seeds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

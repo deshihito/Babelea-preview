@@ -1968,6 +1968,7 @@ impl OverlayEngine {
             source_span: (0, 0),
             aliases,
             title: title.map(str::to_string),
+            ..Default::default()
         };
         self.upsert_raw_fact_with_tier_locked(
             tokenizer,
@@ -2073,6 +2074,7 @@ impl OverlayEngine {
             source_span: (0, 0),
             aliases,
             title: title.map(str::to_string),
+            ..Default::default()
         };
         self.upsert_raw_fact_internal_with_tier(tokenizer, raw, pack, day, trust_tier)
     }
@@ -2877,6 +2879,7 @@ impl OverlayEngine {
                 source_span: (0, 0),
                 aliases: Vec::new(),
                 title: Some(file_path.to_string()),
+                ..Default::default()
             })
             .collect();
         self.refresh_file_raw_facts(tokenizer, file_path, pack, &raws)
@@ -2921,6 +2924,7 @@ impl OverlayEngine {
                 source_span: raw.source_span,
                 aliases: raw.aliases.clone(),
                 title: raw.title.clone().or_else(|| Some(file_path.to_string())),
+                ..Default::default()
             };
             let ids = self.upsert_raw_fact_locked(tokenizer, owned, pack, None)?;
             inserted += ids.len();
@@ -4021,6 +4025,7 @@ impl OverlayEngine {
                     statement: text,
                     aliases: Vec::new(),
                     title,
+                    ..Default::default()
                 });
             }
         }
@@ -4037,6 +4042,7 @@ impl OverlayEngine {
                     statement: text,
                     aliases: Vec::new(),
                     title: f.source.title.clone(),
+                    ..Default::default()
                 });
         }
 
@@ -4788,6 +4794,7 @@ impl OverlayEngine {
                             statement: text,
                             aliases: Vec::new(),
                             title,
+                            ..Default::default()
                         });
                     }
                 }
@@ -4805,6 +4812,7 @@ impl OverlayEngine {
                             statement: text,
                             aliases: Vec::new(),
                             title: f.source.title.clone(),
+                            ..Default::default()
                         });
                 }
 
@@ -7223,6 +7231,178 @@ impl OverlayEngine {
             elapsed_us: t0.elapsed().as_micros(),
         }
     }
+
+    /// Traverse `TAG_RELATION_CSR` across all shards in this `OverlayEngine` using a zero-allocation
+    /// [`crate::fact::EdgeFilterMask`] and hub-degree decay `1.0 / (2.0 + deg as f32).log2()`
+    /// (Phase 15, #119), respecting per-shard tombstones and returning up to `top_k` live [`OverlayHit`]s.
+    pub fn collect_filtered_relation_hits(
+        &self,
+        seed_hashes: &[u64],
+        mask: &crate::fact::EdgeFilterMask,
+        top_k: usize,
+    ) -> Vec<OverlayHit> {
+        if seed_hashes.is_empty() || mask.max_hops == 0 || top_k == 0 {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        let mut seen_fact_ids: HashSet<FactId> = HashSet::new();
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
+            let scored = shard.bpack.collect_filtered_relation_neighborhood(
+                seed_hashes,
+                mask,
+                Some(&shard.tombstone),
+            );
+            for (dense_id, score) in scored {
+                let Some(meta) = shard.bpack.fact_meta_v2(dense_id) else {
+                    continue;
+                };
+                if seen_fact_ids.insert(meta.fact_id_hash) {
+                    let source = if shard_idx == 0 {
+                        OverlaySource::Base { dense_id }
+                    } else {
+                        OverlaySource::Shard {
+                            shard_idx: shard_idx as u16,
+                            dense_id,
+                        }
+                    };
+                    hits.push(OverlayHit {
+                        fact_id: meta.fact_id_hash,
+                        source,
+                        score: score as f64,
+                        anchor_matched: true,
+                    });
+                }
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.fact_id.cmp(&b.fact_id))
+        });
+        hits.truncate(top_k);
+        hits
+    }
+
+    /// Multi-wave selective-closure stigmergic recall across this `OverlayEngine` and its
+    /// `peer_mounts` constrained by [`crate::fact::EdgeFilterMask`] with hub-degree decay
+    /// (Phase 15, #119).
+    pub fn stigmergic_pack_with_mask<T: Tokenizer>(
+        &self,
+        tokenizer: &T,
+        seed_symbols: &[&str],
+        budget_tokens: usize,
+        top_k: usize,
+        max_waves: usize,
+        mask: &crate::fact::EdgeFilterMask,
+    ) -> OverlayStigmergyResult {
+        let t0 = Instant::now();
+        if seed_symbols.is_empty() || budget_tokens == 0 || top_k == 0 || mask.max_hops == 0 {
+            return OverlayStigmergyResult {
+                passthrough: true,
+                waves_fired: 0,
+                activated_shards: Vec::new(),
+                blackboard_symbols: Vec::new(),
+                intrinsic_premise: String::new(),
+                slots: Vec::new(),
+                total_tokens: 0,
+                elapsed_us: t0.elapsed().as_micros(),
+            };
+        }
+
+        let total_waves = max_waves.min(mask.max_hops as usize).clamp(1, 5);
+        let mut seed_hashes: Vec<u64> = seed_symbols
+            .iter()
+            .map(|s| crate::fact::fnv1a(s.to_lowercase().as_bytes()))
+            .collect();
+        let mut visited_hashes: HashSet<u64> = seed_hashes.iter().copied().collect();
+        let mut seen_fact_ids: HashSet<FactId> = HashSet::new();
+        let mut coalition: Vec<(String, OverlayHit, Vec<TokenId>, String)> = Vec::new();
+        let mut activated_shards: Vec<(String, usize, f64)> = Vec::new();
+        let blackboard: Vec<String> = seed_symbols.iter().map(|s| (*s).to_string()).collect();
+
+        let single_hop_mask = mask.with_max_hops(1);
+        let mut waves_fired = 0usize;
+
+        for wave in 0..total_waves {
+            if seed_hashes.is_empty() {
+                break;
+            }
+            waves_fired = wave + 1;
+            let mut next_hashes: Vec<u64> = Vec::new();
+
+            let mut harvest_engine = |shard_label: &str, eng: &OverlayEngine| {
+                let hits = eng.collect_filtered_relation_hits(&seed_hashes, &single_hop_mask, top_k);
+                let mut best_wave_score = 0.0f64;
+                for h in hits {
+                    if !seen_fact_ids.insert(h.fact_id) {
+                        continue;
+                    }
+                    let toks = eng.hit_tokens(&h);
+                    if toks.is_empty() {
+                        continue;
+                    }
+                    if h.score > best_wave_score {
+                        best_wave_score = h.score;
+                    }
+                    let dec = tokenizer.decode(&toks);
+                    coalition.push((shard_label.to_string(), h, toks, dec));
+                }
+                if best_wave_score > 0.0 {
+                    activated_shards.push((shard_label.to_string(), wave, best_wave_score));
+                }
+                for sh in eng.shards() {
+                    for &eh in &seed_hashes {
+                        for edge in sh.bpack.relation_edges_by_hash_filtered(eh, &single_hop_mask) {
+                            if !sh.tombstone.is_dead(edge.fact_dense_id)
+                                && visited_hashes.insert(edge.dst_entity_hash)
+                            {
+                                next_hashes.push(edge.dst_entity_hash);
+                            }
+                        }
+                    }
+                }
+            };
+
+            harvest_engine("primary", self);
+            for peer in &self.peer_mounts {
+                harvest_engine(&peer.0, &peer.2);
+            }
+            seed_hashes = next_hashes;
+        }
+
+        coalition.sort_by(|a, b| {
+            b.1.score
+                .total_cmp(&a.1.score)
+                .then_with(|| a.1.fact_id.cmp(&b.1.fact_id))
+        });
+        coalition.truncate(top_k);
+
+        let mut slots = Vec::new();
+        let mut used_tokens = 0usize;
+        for (_, _, toks, dec) in coalition {
+            let clean = crate::reasoning::clean_premise_sentence(&dec);
+            if clean.is_empty() || slots.contains(&clean) {
+                continue;
+            }
+            let dc = if slots.is_empty() { 0 } else { 1 };
+            if used_tokens + dc + toks.len() > budget_tokens {
+                continue;
+            }
+            used_tokens += dc + toks.len();
+            slots.push(clean);
+        }
+        let intrinsic_premise = crate::reasoning::join_premise_sentences(&slots);
+        OverlayStigmergyResult {
+            passthrough: slots.is_empty(),
+            waves_fired,
+            activated_shards,
+            blackboard_symbols: blackboard,
+            intrinsic_premise,
+            slots,
+            total_tokens: used_tokens,
+            elapsed_us: t0.elapsed().as_micros(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7241,6 +7421,7 @@ mod tests {
                 source_span: (0, s.len()),
                 aliases: Vec::new(),
                 title: None,
+                ..Default::default()
             })
             .collect();
         ingest_raw_facts(&mut store, &mut index, &tok, &raws, "base", 19000);
@@ -7511,6 +7692,7 @@ mod tests {
                         Vec::new()
                     },
                     title: Some(pack_name.clone()),
+                    ..Default::default()
                 }],
                 &pack_name,
                 19_000 + (idx as Day),
@@ -7877,6 +8059,7 @@ mod tests {
                 source_span: (0, 35),
                 aliases: Vec::new(),
                 title: Some("alpha.rs".to_string()),
+                ..Default::default()
             }],
             "alpha",
             20_000,
@@ -7890,6 +8073,7 @@ mod tests {
                 source_span: (0, 31),
                 aliases: Vec::new(),
                 title: Some("beta.rs".to_string()),
+                ..Default::default()
             }],
             "beta",
             20_000,
@@ -7946,6 +8130,7 @@ mod tests {
                 source_span: (0, 28),
                 aliases: Vec::new(),
                 title: Some("seed.rs".to_string()),
+                ..Default::default()
             }],
             "seed",
             20_000,
@@ -8008,6 +8193,7 @@ mod tests {
                 source_span: (0, 31),
                 aliases: Vec::new(),
                 title: Some("api.rs".to_string()),
+                ..Default::default()
             }],
             "api",
             20_000,
@@ -8752,6 +8938,7 @@ mod tests {
                     source_span: (0, stmt.len()),
                     aliases: Vec::new(),
                     title: None,
+                    ..Default::default()
                 }],
                 "docs",
                 20_100,
