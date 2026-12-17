@@ -1,9 +1,13 @@
-//! Phase 14 (Sub-Issue #94): Zero-allocation C-ABI / FFI bridge for real LLM decoders.
+//! Phase 14 (Sub-Issue #94), Phase 16, & Phase 21 (Sub-Issue #163):
+//! Zero-allocation C-ABI / FFI bridge for real LLM decoders.
 //!
 //! Exposes `extern "C"` handles and sampling-loop functions for `llama.cpp`, `vLLM`,
 //! and `Babelea-Minidora`:
 //! - [`babelea_draft_propose`]: sub-microsecond model-free speculative continuation draft
 //!   tree builder backed by [`crate::serialize::draft_tree`].
+//! - [`babelea_mtp_graft_propose`]: zero-allocation two-stage MTP × Babelea lookahead
+//!   tree-grafting proposer emitting topologically ordered draft nodes plus split
+//!   128-bit `(lo, hi)` causal tree-attention ancestor masks.
 //! - [`babelea_dfa_vocab_mask`]: 25,000-byte (`3,125 x u64`) allowed-vocabulary bitmask
 //!   DFA backed by [`crate::serialize::dfa_mask`].
 //!
@@ -12,6 +16,7 @@
 //! heap allocation on the hot path, and wrap execution in [`std::panic::catch_unwind`]
 //! so no Rust panic can ever unwind across the C ABI boundary.
 
+use crate::fact::{TokenBlock, TokenId};
 use crate::serialize::dfa_mask::{
     DfaState, GroundedDecodingDfa, GroundedSpanInput, VocabBitmask200k, VOCAB_200K_BYTES,
     VOCAB_200K_SIZE, VOCAB_200K_WORDS,
@@ -19,9 +24,9 @@ use crate::serialize::dfa_mask::{
 use crate::serialize::draft_tree::{
     build_continuation_draft_tree_into, build_projected_continuation_draft_tree_into,
     ContinuationDraftTree, DraftTreeArena, DraftTreeConfig, ModalityProjectionRule,
-    ModalityVocabProjection, MAX_PROJECTION_RULES, MAX_TREE_NODES,
+    ModalityVocabProjection, MAX_DRAFT_BRANCH, MAX_DRAFT_DEPTH, MAX_PROJECTION_RULES,
+    MAX_SUFFIX_TOKENS, MAX_TREE_NODES, MIN_SUFFIX_TOKENS,
 };
-use crate::fact::{TokenBlock, TokenId};
 use crate::tokenizer::{
     O200kTokenizer, PluggableBpeTokenizer, Tokenizer, CL100K_DELIMITER, O200K_DELIMITER,
 };
@@ -60,6 +65,20 @@ pub const BABELEA_VOCAB_200K_BYTES: usize = VOCAB_200K_BYTES;
 /// Maximum number of nodes emitted in a single continuation draft tree (`128`).
 pub const BABELEA_MAX_TREE_NODES: usize = MAX_TREE_NODES;
 
+/// Maximum number of lookahead tokens per [`BabeleaMtpBranch`] (`4`).
+pub const BABELEA_MTP_BRANCH_MAX_TOKENS: usize = 4;
+/// Fixed stack capacity of prioritized MTP branches considered per graft call (`32`).
+pub const BABELEA_MAX_MTP_BRANCHES: usize = 32;
+/// Sentinel `source_fact_ord` assigned to draft nodes proposed solely by an MTP branch (`0xFFFF`).
+pub const BABELEA_MTP_SOURCE_FACT_ORD: u16 = u16::MAX;
+
+/// Draft node origin tag: direct suffix match in [`DraftTreeArena`].
+pub const GRAFT_NODE_ORIGIN_ARENA: u8 = 0;
+/// Draft node origin tag: Multi-Token Prediction (MTP) lookahead branch seed.
+pub const GRAFT_NODE_ORIGIN_MTP: u8 = 1;
+/// Draft node origin tag: evidence arena continuation grafted onto an MTP lookahead tip.
+pub const GRAFT_NODE_ORIGIN_GRAFTED: u8 = 2;
+
 /// DFA state: unconstrained prose outside factual slots.
 pub const BABELEA_DFA_FREE_PROSE: u32 = 0;
 /// DFA state: constrained span citation tag slot (`#s0`, `[#s1]`, ...).
@@ -76,7 +95,7 @@ pub const BABELEA_TOKENIZER_O200K: u32 = 0;
 /// (delimiter `100_257`; requires `100_258 <= decoder_vocab_size <= 199_999`).
 pub const BABELEA_TOKENIZER_CL100K: u32 = 1;
 
-/// C-ABI configuration for [`babelea_draft_propose`].
+/// C-ABI configuration for [`babelea_draft_propose`] and [`babelea_mtp_graft_propose`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BabeleaDraftConfig {
@@ -130,8 +149,571 @@ pub struct BabeleaDraftNode {
     pub reserved: u8,
     /// Number of matching evidence occurrences supporting this prefix path.
     pub support_count: u16,
-    /// 0-based ordinal of the primary supporting evidence fact.
+    /// 0-based ordinal of the primary supporting evidence fact (or [`BABELEA_MTP_SOURCE_FACT_ORD`]).
     pub source_fact_ord: u16,
+}
+
+/// C-ABI representation of one Multi-Token Prediction (MTP) lookahead branch (`1..=4` tokens)
+/// passed to [`babelea_mtp_graft_propose`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BabeleaMtpBranch {
+    /// Candidate lookahead BPE token IDs (`tokens[0..len]`).
+    pub tokens: [u32; BABELEA_MTP_BRANCH_MAX_TOKENS],
+    /// Number of active tokens in `tokens` (`1..=4`).
+    pub len: u8,
+    /// Reserved alignment byte (conventionally `0`).
+    pub reserved: u8,
+    /// Unsigned fixed-point (`Q8.8`) confidence score from the MTP head (higher = higher priority).
+    pub score_q8: u16,
+}
+
+impl BabeleaMtpBranch {
+    /// Build a validated [`BabeleaMtpBranch`] from a `1..=4` token slice and `Q8.8` score.
+    #[inline]
+    pub fn from_slice(tokens: &[u32], score_q8: u16) -> Option<Self> {
+        if tokens.is_empty() || tokens.len() > BABELEA_MTP_BRANCH_MAX_TOKENS {
+            return None;
+        }
+        let mut arr = [0u32; BABELEA_MTP_BRANCH_MAX_TOKENS];
+        arr[..tokens.len()].copy_from_slice(tokens);
+        Some(Self {
+            tokens: arr,
+            len: tokens.len() as u8,
+            reserved: 0,
+            score_q8,
+        })
+    }
+
+    /// Return the active token slice (`1..=4` tokens), or `None` if `len` is invalid (`0` or `> 4`).
+    #[inline]
+    pub fn active_tokens(&self) -> Option<&[u32]> {
+        let l = self.len as usize;
+        if l == 0 || l > BABELEA_MTP_BRANCH_MAX_TOKENS {
+            None
+        } else {
+            Some(&self.tokens[..l])
+        }
+    }
+}
+
+/// Stack-resident result of two-stage MTP × Babelea lookahead tree grafting (`0` heap allocations).
+#[derive(Clone, Debug)]
+pub struct GraftedDraftTree {
+    nodes: [BabeleaDraftNode; BABELEA_MAX_TREE_NODES],
+    causal_mask_lo: [u64; BABELEA_MAX_TREE_NODES],
+    causal_mask_hi: [u64; BABELEA_MAX_TREE_NODES],
+    origins: [u8; BABELEA_MAX_TREE_NODES],
+    len: u16,
+    arena_matched_suffix_len: u8,
+    max_depth_reached: u8,
+    mtp_seed_nodes: u16,
+    grafted_lookahead_nodes: u16,
+}
+
+impl Default for GraftedDraftTree {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl GraftedDraftTree {
+    /// Construct an empty stack-resident grafted draft tree with zero heap allocations.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            nodes: [BabeleaDraftNode {
+                token: 0,
+                parent: -1,
+                depth: 0,
+                reserved: 0,
+                support_count: 0,
+                source_fact_ord: 0,
+            }; BABELEA_MAX_TREE_NODES],
+            causal_mask_lo: [0u64; BABELEA_MAX_TREE_NODES],
+            causal_mask_hi: [0u64; BABELEA_MAX_TREE_NODES],
+            origins: [GRAFT_NODE_ORIGIN_ARENA; BABELEA_MAX_TREE_NODES],
+            len: 0,
+            arena_matched_suffix_len: 0,
+            max_depth_reached: 0,
+            mtp_seed_nodes: 0,
+            grafted_lookahead_nodes: 0,
+        }
+    }
+
+    /// Reset the tree in O(1) time without zeroing unused capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.arena_matched_suffix_len = 0;
+        self.max_depth_reached = 0;
+        self.mtp_seed_nodes = 0;
+        self.grafted_lookahead_nodes = 0;
+    }
+
+    /// Number of active nodes in the grafted tree (`0..=128`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// True if zero draft nodes were emitted.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Active slice of topologically ordered [`BabeleaDraftNode`] entries.
+    #[inline]
+    pub fn nodes(&self) -> &[BabeleaDraftNode] {
+        &self.nodes[..self.len as usize]
+    }
+
+    /// Low 64-bit words (`nodes 0..63`) of each active node's 128-bit causal ancestor mask.
+    #[inline]
+    pub fn causal_mask_lo(&self) -> &[u64] {
+        &self.causal_mask_lo[..self.len as usize]
+    }
+
+    /// High 64-bit words (`nodes 64..127`) of each active node's 128-bit causal ancestor mask.
+    #[inline]
+    pub fn causal_mask_hi(&self) -> &[u64] {
+        &self.causal_mask_hi[..self.len as usize]
+    }
+
+    /// Combined 128-bit causal ancestor bitmask for `node_idx` (`0` if out of bounds).
+    #[inline]
+    pub fn causal_mask_u128(&self, node_idx: usize) -> u128 {
+        if node_idx >= self.len() {
+            return 0;
+        }
+        (self.causal_mask_lo[node_idx] as u128) | ((self.causal_mask_hi[node_idx] as u128) << 64)
+    }
+
+    /// Per-node origin tags ([`GRAFT_NODE_ORIGIN_ARENA`], [`GRAFT_NODE_ORIGIN_MTP`],
+    /// [`GRAFT_NODE_ORIGIN_GRAFTED`]).
+    #[inline]
+    pub fn origins(&self) -> &[u8] {
+        &self.origins[..self.len as usize]
+    }
+
+    /// Longest suffix length (`2..=8`, or `0`) matched in [`DraftTreeArena`] (direct or lookahead).
+    #[inline]
+    pub fn arena_matched_suffix_len(&self) -> usize {
+        self.arena_matched_suffix_len as usize
+    }
+
+    /// Maximum 1-based depth reached across all active nodes.
+    #[inline]
+    pub fn max_depth_reached(&self) -> usize {
+        self.max_depth_reached as usize
+    }
+
+    /// Count of nodes newly introduced directly by MTP lookahead seeds.
+    #[inline]
+    pub fn mtp_seed_nodes(&self) -> usize {
+        self.mtp_seed_nodes as usize
+    }
+
+    /// Count of nodes newly grafted onto MTP lookahead tips from [`DraftTreeArena`].
+    #[inline]
+    pub fn grafted_lookahead_nodes(&self) -> usize {
+        self.grafted_lookahead_nodes as usize
+    }
+}
+
+struct GraftTreeBuilder<'a> {
+    out: &'a mut GraftedDraftTree,
+    first_child: [i16; BABELEA_MAX_TREE_NODES + 1],
+    next_sibling: [i16; BABELEA_MAX_TREE_NODES],
+    child_count: [u8; BABELEA_MAX_TREE_NODES + 1],
+    max_depth: usize,
+    max_branch: usize,
+    max_nodes: usize,
+}
+
+impl<'a> GraftTreeBuilder<'a> {
+    #[inline]
+    fn new(
+        out: &'a mut GraftedDraftTree,
+        max_depth: usize,
+        max_branch: usize,
+        max_nodes: usize,
+    ) -> Self {
+        out.clear();
+        Self {
+            out,
+            first_child: [-1i16; BABELEA_MAX_TREE_NODES + 1],
+            next_sibling: [-1i16; BABELEA_MAX_TREE_NODES],
+            child_count: [0u8; BABELEA_MAX_TREE_NODES + 1],
+            max_depth,
+            max_branch,
+            max_nodes,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn insert_or_merge_child(
+        &mut self,
+        parent: i16,
+        token: u32,
+        depth: u8,
+        support_add: u16,
+        source_fact_ord: u16,
+        origin: u8,
+        root_branch_limit: usize,
+    ) -> Option<usize> {
+        if (depth as usize) == 0 || (depth as usize) > self.max_depth {
+            return None;
+        }
+        let p_slot = if parent < 0 {
+            BABELEA_MAX_TREE_NODES
+        } else {
+            let pu = parent as usize;
+            if pu >= self.out.len() {
+                return None;
+            }
+            pu
+        };
+
+        let mut ci = self.first_child[p_slot];
+        while ci >= 0 {
+            let idx = ci as usize;
+            if self.out.nodes[idx].token == token {
+                self.out.nodes[idx].support_count = self.out.nodes[idx]
+                    .support_count
+                    .saturating_add(support_add.max(1));
+                if self.out.nodes[idx].source_fact_ord == BABELEA_MTP_SOURCE_FACT_ORD
+                    && source_fact_ord != BABELEA_MTP_SOURCE_FACT_ORD
+                {
+                    self.out.nodes[idx].source_fact_ord = source_fact_ord;
+                }
+                return Some(idx);
+            }
+            ci = self.next_sibling[idx];
+        }
+
+        let effective_branch_cap = if parent < 0 {
+            root_branch_limit.min(self.max_branch)
+        } else {
+            self.max_branch
+        };
+        if (self.child_count[p_slot] as usize) >= effective_branch_cap
+            || self.out.len() >= self.max_nodes
+        {
+            return None;
+        }
+
+        let idx = self.out.len();
+        self.out.nodes[idx] = BabeleaDraftNode {
+            token,
+            parent,
+            depth,
+            reserved: 0,
+            support_count: support_add.max(1),
+            source_fact_ord,
+        };
+        let (mut lo, mut hi) = if parent < 0 {
+            (0u64, 0u64)
+        } else {
+            let pu = parent as usize;
+            (self.out.causal_mask_lo[pu], self.out.causal_mask_hi[pu])
+        };
+        if idx < 64 {
+            lo |= 1u64 << idx;
+        } else {
+            hi |= 1u64 << (idx - 64);
+        }
+        self.out.causal_mask_lo[idx] = lo;
+        self.out.causal_mask_hi[idx] = hi;
+        self.out.origins[idx] = origin;
+
+        if self.first_child[p_slot] < 0 {
+            self.first_child[p_slot] = idx as i16;
+        } else {
+            let mut tail = self.first_child[p_slot] as usize;
+            while self.next_sibling[tail] >= 0 {
+                tail = self.next_sibling[tail] as usize;
+            }
+            self.next_sibling[tail] = idx as i16;
+        }
+        self.child_count[p_slot] += 1;
+        self.out.len += 1;
+        if depth > self.out.max_depth_reached {
+            self.out.max_depth_reached = depth;
+        }
+        match origin {
+            GRAFT_NODE_ORIGIN_MTP => {
+                self.out.mtp_seed_nodes = self.out.mtp_seed_nodes.saturating_add(1);
+            }
+            GRAFT_NODE_ORIGIN_GRAFTED => {
+                self.out.grafted_lookahead_nodes =
+                    self.out.grafted_lookahead_nodes.saturating_add(1);
+            }
+            _ => {}
+        }
+        Some(idx)
+    }
+}
+
+/// Lossless greedy tree-verification oracle over a slice of [`BabeleaDraftNode`] entries:
+/// walks from `parent = -1` matching `oracle_continuation` step-by-step and returns the
+/// number of consecutively accepted draft tokens.
+pub fn verify_greedy_grafted_continuation(
+    nodes: &[BabeleaDraftNode],
+    oracle_continuation: &[TokenId],
+) -> usize {
+    if nodes.is_empty() || oracle_continuation.is_empty() {
+        return 0;
+    }
+    let mut cur_parent: i16 = -1;
+    let mut accepted = 0usize;
+    for &target_tok in oracle_continuation {
+        let mut next_parent: Option<i16> = None;
+        for (idx, node) in nodes.iter().enumerate() {
+            if node.parent == cur_parent && node.token == target_tok {
+                next_parent = Some(idx as i16);
+                break;
+            }
+        }
+        match next_parent {
+            Some(p) => {
+                cur_parent = p;
+                accepted += 1;
+            }
+            None => break,
+        }
+    }
+    accepted
+}
+
+/// Zero-heap-allocation two-stage MTP × Babelea lookahead tree-grafting builder.
+///
+/// Fails closed with [`BABELEA_ERR_INVALID_LEN`] if `prefix_tokens` is empty or any entry in
+/// `mtp_branches` has `len == 0` or `len > 4`.
+pub fn build_mtp_grafted_draft_tree_into(
+    arena: &DraftTreeArena,
+    prefix_tokens: &[TokenId],
+    mtp_branches: &[BabeleaMtpBranch],
+    raw_cfg: &DraftTreeConfig,
+    out: &mut GraftedDraftTree,
+) -> Result<(), i32> {
+    out.clear();
+    if prefix_tokens.is_empty() {
+        return Err(BABELEA_ERR_INVALID_LEN);
+    }
+
+    let mut top_mtp = [(BabeleaMtpBranch::default(), 0usize); BABELEA_MAX_MTP_BRANCHES];
+    let mut top_len = 0usize;
+    for (idx, &branch) in mtp_branches.iter().enumerate() {
+        if branch.len == 0 || (branch.len as usize) > BABELEA_MTP_BRANCH_MAX_TOKENS {
+            return Err(BABELEA_ERR_INVALID_LEN);
+        }
+        if top_len < BABELEA_MAX_MTP_BRANCHES {
+            let mut pos = top_len;
+            while pos > 0 && top_mtp[pos - 1].0.score_q8 < branch.score_q8 {
+                top_mtp[pos] = top_mtp[pos - 1];
+                pos -= 1;
+            }
+            top_mtp[pos] = (branch, idx);
+            top_len += 1;
+        } else if branch.score_q8 > top_mtp[top_len - 1].0.score_q8 {
+            let mut pos = top_len - 1;
+            while pos > 0 && top_mtp[pos - 1].0.score_q8 < branch.score_q8 {
+                top_mtp[pos] = top_mtp[pos - 1];
+                pos -= 1;
+            }
+            top_mtp[pos] = (branch, idx);
+        }
+    }
+
+    let min_suffix_len = raw_cfg
+        .min_suffix_len
+        .clamp(MIN_SUFFIX_TOKENS, MAX_SUFFIX_TOKENS);
+    let max_suffix_len = raw_cfg.max_suffix_len.clamp(min_suffix_len, MAX_SUFFIX_TOKENS);
+    let max_depth = raw_cfg.max_depth.clamp(1, MAX_DRAFT_DEPTH);
+    let max_branch = raw_cfg.max_branch.clamp(1, MAX_DRAFT_BRANCH);
+    let max_nodes = raw_cfg.max_nodes.clamp(1, BABELEA_MAX_TREE_NODES);
+
+    let base_cfg = DraftTreeConfig::default()
+        .with_suffix_window(min_suffix_len, max_suffix_len)
+        .with_max_depth(max_depth)
+        .with_max_branch(max_branch)
+        .with_max_nodes(max_nodes);
+
+    let mut scratch = ContinuationDraftTree::empty();
+    build_continuation_draft_tree_into(arena, prefix_tokens, &base_cfg, &mut scratch);
+    let initial_matched = scratch.matched_suffix_len() as u8;
+
+    let mut builder = GraftTreeBuilder::new(out, max_depth, max_branch, max_nodes);
+    builder.out.arena_matched_suffix_len = initial_matched;
+
+    let stage1_root_limit = if top_len > 0 && max_branch >= 2 {
+        max_branch - 1
+    } else {
+        max_branch
+    };
+
+    let mut stage1_map = [-1i16; BABELEA_MAX_TREE_NODES];
+    for (si, snode) in scratch.nodes().iter().enumerate() {
+        let target_parent = if snode.parent < 0 {
+            -1
+        } else {
+            let mp = stage1_map[snode.parent as usize];
+            if mp < 0 {
+                continue;
+            }
+            mp
+        };
+        if let Some(ins) = builder.insert_or_merge_child(
+            target_parent,
+            snode.token,
+            snode.depth,
+            snode.support_count,
+            snode.source_fact_ord,
+            GRAFT_NODE_ORIGIN_ARENA,
+            stage1_root_limit,
+        ) {
+            stage1_map[si] = ins as i16;
+        }
+    }
+
+    let mut branch_anchors =
+        [[-1i16; BABELEA_MTP_BRANCH_MAX_TOKENS]; BABELEA_MAX_MTP_BRANCHES];
+    for b_idx in 0..top_len {
+        let branch = top_mtp[b_idx].0;
+        let blen = branch.len as usize;
+        let support = (branch.score_q8 >> 6).max(1);
+        let mut cur_parent: i16 = -1;
+        for step in 0..blen {
+            let depth = (step + 1) as u8;
+            if (depth as usize) > max_depth {
+                break;
+            }
+            match builder.insert_or_merge_child(
+                cur_parent,
+                branch.tokens[step],
+                depth,
+                support,
+                BABELEA_MTP_SOURCE_FACT_ORD,
+                GRAFT_NODE_ORIGIN_MTP,
+                max_branch,
+            ) {
+                Some(ins) => {
+                    branch_anchors[b_idx][step] = ins as i16;
+                    cur_parent = ins as i16;
+                }
+                None => break,
+            }
+        }
+    }
+
+    if stage1_root_limit < max_branch
+        && (builder.child_count[BABELEA_MAX_TREE_NODES] as usize) < max_branch
+    {
+        for (si, snode) in scratch.nodes().iter().enumerate() {
+            if stage1_map[si] >= 0 {
+                continue;
+            }
+            let target_parent = if snode.parent < 0 {
+                -1
+            } else {
+                let mp = stage1_map[snode.parent as usize];
+                if mp < 0 {
+                    continue;
+                }
+                mp
+            };
+            if let Some(ins) = builder.insert_or_merge_child(
+                target_parent,
+                snode.token,
+                snode.depth,
+                snode.support_count,
+                snode.source_fact_ord,
+                GRAFT_NODE_ORIGIN_ARENA,
+                max_branch,
+            ) {
+                stage1_map[si] = ins as i16;
+            }
+        }
+    }
+
+    let tail_take = prefix_tokens.len().min(MAX_SUFFIX_TOKENS);
+    let tail_start = prefix_tokens.len() - tail_take;
+    let mut lookahead_buf = [0u32; MAX_SUFFIX_TOKENS + BABELEA_MTP_BRANCH_MAX_TOKENS];
+    lookahead_buf[..tail_take].copy_from_slice(&prefix_tokens[tail_start..]);
+
+    for b_idx in 0..top_len {
+        if builder.out.len() >= max_nodes {
+            break;
+        }
+        let branch = top_mtp[b_idx].0;
+        let blen = branch.len as usize;
+        lookahead_buf[tail_take..tail_take + blen].copy_from_slice(&branch.tokens[..blen]);
+
+        let mut k = blen;
+        while k >= 1 {
+            let anchor = branch_anchors[b_idx][k - 1];
+            let cur_k = k;
+            k -= 1;
+            if anchor < 0 || cur_k >= max_depth || builder.out.len() >= max_nodes {
+                continue;
+            }
+            let look_len = tail_take + cur_k;
+            if look_len < min_suffix_len {
+                continue;
+            }
+            let rem_depth = max_depth - cur_k;
+            let rem_nodes = (max_nodes - builder.out.len()).max(1);
+            let graft_cfg = DraftTreeConfig::default()
+                .with_suffix_window(min_suffix_len, max_suffix_len)
+                .with_max_depth(rem_depth)
+                .with_max_branch(max_branch)
+                .with_max_nodes(rem_nodes);
+
+            build_continuation_draft_tree_into(
+                arena,
+                &lookahead_buf[..look_len],
+                &graft_cfg,
+                &mut scratch,
+            );
+            if scratch.is_empty() {
+                continue;
+            }
+            let matched = scratch.matched_suffix_len() as u8;
+            if matched > builder.out.arena_matched_suffix_len {
+                builder.out.arena_matched_suffix_len = matched;
+            }
+
+            let mut graft_map = [-1i16; BABELEA_MAX_TREE_NODES];
+            for (gi, gnode) in scratch.nodes().iter().enumerate() {
+                let target_parent = if gnode.parent < 0 {
+                    anchor
+                } else {
+                    let gp = graft_map[gnode.parent as usize];
+                    if gp < 0 {
+                        continue;
+                    }
+                    gp
+                };
+                let target_depth = (cur_k as u8).saturating_add(gnode.depth);
+                if let Some(ins) = builder.insert_or_merge_child(
+                    target_parent,
+                    gnode.token,
+                    target_depth,
+                    gnode.support_count,
+                    gnode.source_fact_ord,
+                    GRAFT_NODE_ORIGIN_GRAFTED,
+                    max_branch,
+                ) {
+                    graft_map[gi] = ins as i16;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// C-ABI descriptor for one grounded evidence span passed to [`babelea_dfa_handle_new`].
@@ -310,8 +892,12 @@ fn exceeds_max_slice_len<T>(len: usize) -> bool {
 /// Returns null if an unexpected internal panic occurs.
 #[no_mangle]
 pub extern "C" fn babelea_draft_handle_new() -> *mut BabeleaDraftHandle {
-    catch_unwind(|| Box::into_raw(Box::new(BabeleaDraftHandle { arena: DraftTreeArena::new() })))
-        .unwrap_or(std::ptr::null_mut())
+    catch_unwind(|| {
+        Box::into_raw(Box::new(BabeleaDraftHandle {
+            arena: DraftTreeArena::new(),
+        }))
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Free a [`BabeleaDraftHandle`] previously returned by [`babelea_draft_handle_new`].
@@ -327,7 +913,6 @@ pub unsafe extern "C" fn babelea_draft_handle_free(handle: *mut BabeleaDraftHand
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Caller guarantees `handle` came from `Box::into_raw` and is uniquely owned.
         drop(unsafe { Box::from_raw(handle) });
     }));
 }
@@ -343,7 +928,6 @@ pub unsafe extern "C" fn babelea_draft_handle_clear(handle: *mut BabeleaDraftHan
         return BABELEA_ERR_NULL_PTR;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Non-null handle guaranteed valid and uniquely borrowed by caller.
         let h = unsafe { &mut *handle };
         h.arena.clear();
         BABELEA_OK
@@ -374,7 +958,6 @@ pub unsafe extern "C" fn babelea_draft_handle_push_fact(
         return BABELEA_ERR_INVALID_LEN;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Non-null pointers and valid `len` guaranteed by caller contract.
         let h = unsafe { &mut *handle };
         let toks = unsafe { slice::from_raw_parts(tokens, len) };
         match h.arena.push_fact_tokens(toks) {
@@ -413,8 +996,6 @@ pub unsafe extern "C" fn babelea_draft_propose(
     if out_written.is_null() {
         return BABELEA_ERR_NULL_PTR;
     }
-    // Fail-closed initialization before validating remaining arguments.
-    // SAFETY: `out_written` was just verified non-null and is writable per caller contract.
     unsafe {
         *out_written = 0;
     }
@@ -430,7 +1011,6 @@ pub unsafe extern "C" fn babelea_draft_propose(
     }
 
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: All pointers have been checked non-null and bounded by caller lengths.
         let h = unsafe { &*handle };
         let prefix = unsafe { slice::from_raw_parts(prefix_tokens, prefix_len) };
         let rust_cfg = if cfg.is_null() {
@@ -456,11 +1036,123 @@ pub unsafe extern "C" fn babelea_draft_propose(
                 support_count: src.support_count,
                 source_fact_ord: src.source_fact_ord,
             };
-            // SAFETY: `i < count <= out_capacity` and `out_nodes` points to writable storage
-            // for `out_capacity` elements. Writing via raw pointer avoids creating a `&mut`
-            // slice over uninitialized caller memory.
             unsafe {
                 out_nodes.add(i).write_unaligned(node);
+            }
+        }
+        unsafe {
+            *out_written = count;
+        }
+        BABELEA_OK
+    }))
+    .unwrap_or(BABELEA_ERR_INTERNAL_PANIC)
+}
+
+/// Propose a two-stage MTP × Babelea lookahead-grafted speculative continuation draft tree
+/// and optional 128-bit `(lo, hi)` causal ancestor bitmasks directly into caller-owned fixed
+/// buffers with zero heap allocations.
+///
+/// - Pass `cfg == null` to use [`DraftTreeConfig::default`].
+/// - Pass `mtp_branches == null` with `mtp_branches_len == 0` for pure arena continuation;
+///   if `mtp_branches_len > 0` and `mtp_branches == null`, fails closed with
+///   [`BABELEA_ERR_NULL_PTR`].
+/// - Every branch in `mtp_branches` must have `1 <= len <= 4`; otherwise fails closed with
+///   [`BABELEA_ERR_INVALID_LEN`] and zero partial writes.
+/// - `out_causal_mask_lo` and `out_causal_mask_hi` are independently optional nullable output
+///   arrays. When non-null, entry `i` receives bits `0..63` (`lo`) and/or bits `64..127` (`hi`)
+///   of node `i`'s 128-bit causal ancestor mask (`bit j == 1` iff node `j` lies on the
+///   root-to-`i` path, inclusive).
+/// - Fails closed with [`BABELEA_ERR_BUFFER_TOO_SMALL`] (leaving `*out_written = 0` and zero
+///   partial writes) whenever the generated tree exceeds `out_capacity`.
+///
+/// # Safety
+/// - `handle` must be null or a valid pointer to a [`BabeleaDraftHandle`].
+/// - `prefix_tokens` must be null or point to `prefix_len` initialized `u32` values.
+/// - When `mtp_branches_len > 0` and `mtp_branches` is non-null, `mtp_branches` must point to
+///   `mtp_branches_len` initialized [`BabeleaMtpBranch`] structs.
+/// - `cfg` must be null or point to a valid [`BabeleaDraftConfig`].
+/// - `out_nodes` must be null or point to writable storage for `out_capacity`
+///   [`BabeleaDraftNode`] elements.
+/// - When non-null, `out_causal_mask_lo` and `out_causal_mask_hi` must each point to writable
+///   storage for at least `out_capacity` `u64` words.
+/// - `out_written` must be null or point to a valid writable `usize`.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn babelea_mtp_graft_propose(
+    handle: *const BabeleaDraftHandle,
+    prefix_tokens: *const u32,
+    prefix_len: usize,
+    mtp_branches: *const BabeleaMtpBranch,
+    mtp_branches_len: usize,
+    cfg: *const BabeleaDraftConfig,
+    out_nodes: *mut BabeleaDraftNode,
+    out_causal_mask_lo: *mut u64,
+    out_causal_mask_hi: *mut u64,
+    out_capacity: usize,
+    out_written: *mut usize,
+) -> i32 {
+    if out_written.is_null() {
+        return BABELEA_ERR_NULL_PTR;
+    }
+    unsafe {
+        *out_written = 0;
+    }
+    if handle.is_null() || prefix_tokens.is_null() || out_nodes.is_null() {
+        return BABELEA_ERR_NULL_PTR;
+    }
+    if mtp_branches_len > 0 && mtp_branches.is_null() {
+        return BABELEA_ERR_NULL_PTR;
+    }
+    if prefix_len == 0
+        || out_capacity == 0
+        || exceeds_max_slice_len::<u32>(prefix_len)
+        || exceeds_max_slice_len::<BabeleaMtpBranch>(mtp_branches_len)
+        || exceeds_max_slice_len::<BabeleaDraftNode>(out_capacity)
+        || (!out_causal_mask_lo.is_null() && exceeds_max_slice_len::<u64>(out_capacity))
+        || (!out_causal_mask_hi.is_null() && exceeds_max_slice_len::<u64>(out_capacity))
+    {
+        return BABELEA_ERR_INVALID_LEN;
+    }
+
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = unsafe { &*handle };
+        let prefix = unsafe { slice::from_raw_parts(prefix_tokens, prefix_len) };
+        let branches: &[BabeleaMtpBranch] = if mtp_branches_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(mtp_branches, mtp_branches_len) }
+        };
+        let rust_cfg = if cfg.is_null() {
+            DraftTreeConfig::default()
+        } else {
+            DraftTreeConfig::from(unsafe { cfg.read_unaligned() })
+        };
+
+        let mut grafted = GraftedDraftTree::empty();
+        if let Err(code) =
+            build_mtp_grafted_draft_tree_into(&h.arena, prefix, branches, &rust_cfg, &mut grafted)
+        {
+            return code;
+        }
+
+        let count = grafted.len();
+        if count > out_capacity {
+            return BABELEA_ERR_BUFFER_TOO_SMALL;
+        }
+
+        let nodes_slice = grafted.nodes();
+        let lo_slice = grafted.causal_mask_lo();
+        let hi_slice = grafted.causal_mask_hi();
+
+        for i in 0..count {
+            unsafe {
+                out_nodes.add(i).write_unaligned(nodes_slice[i]);
+                if !out_causal_mask_lo.is_null() {
+                    out_causal_mask_lo.add(i).write_unaligned(lo_slice[i]);
+                }
+                if !out_causal_mask_hi.is_null() {
+                    out_causal_mask_hi.add(i).write_unaligned(hi_slice[i]);
+                }
             }
         }
         unsafe {
@@ -493,7 +1185,6 @@ pub unsafe extern "C" fn babelea_dfa_handle_new(
         let Some(tok) = shared_o200k_tokenizer() else {
             return std::ptr::null_mut();
         };
-        // SAFETY: `spans` is non-null and valid for `spans_len` items per caller contract.
         let raw_spans = unsafe { slice::from_raw_parts(spans, spans_len) };
         let mut rust_spans = Vec::with_capacity(spans_len);
         for s in raw_spans {
@@ -509,7 +1200,6 @@ pub unsafe extern "C" fn babelea_dfa_handle_new(
             {
                 return std::ptr::null_mut();
             }
-            // SAFETY: Non-null pointers and lengths verified above.
             let sid_bytes = unsafe { slice::from_raw_parts(s.span_id_ptr, s.span_id_len) };
             let tok_slice = unsafe { slice::from_raw_parts(s.tokens_ptr, s.tokens_len) };
             let text_bytes = unsafe { slice::from_raw_parts(s.verbatim_ptr, s.verbatim_len) };
@@ -542,7 +1232,6 @@ pub unsafe extern "C" fn babelea_dfa_handle_free(handle: *mut BabeleaDfaHandle) 
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Caller guarantees `handle` came from `Box::into_raw` and is uniquely owned.
         drop(unsafe { Box::from_raw(handle) });
     }));
 }
@@ -586,7 +1275,6 @@ pub unsafe extern "C" fn babelea_dfa_vocab_mask(
     };
 
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Non-null pointers and lengths verified above.
         let h = unsafe { &*handle };
         let recent = if recent_len == 0 {
             &[]
@@ -594,12 +1282,7 @@ pub unsafe extern "C" fn babelea_dfa_vocab_mask(
             unsafe { slice::from_raw_parts(recent_tokens, recent_len) }
         };
 
-        // Zero-copy, zero-allocation fast path when `out_mask_words` is 8-byte aligned.
         if (out_mask_words as usize) % std::mem::align_of::<VocabBitmask200k>() == 0 {
-            // SAFETY: `VocabBitmask200k` is `#[repr(C)]` containing solely `[u64; 3125]`,
-            // `out_words_len >= 3125`, and alignment was verified above. Zero-initializing via
-            // `write_bytes` before forming `&mut VocabBitmask200k` ensures no Rust reference
-            // ever observes uninitialized caller memory.
             unsafe {
                 std::ptr::write_bytes(out_mask_words, 0, VOCAB_200K_WORDS);
                 let out_mask = &mut *(out_mask_words as *mut VocabBitmask200k);
@@ -610,8 +1293,6 @@ pub unsafe extern "C" fn babelea_dfa_vocab_mask(
             let mut stack_mask = VocabBitmask200k::new_empty();
             h.dfa
                 .compute_allowed_vocab_bitmask(dfa_state, recent, &mut stack_mask);
-            // SAFETY: `out_mask_words` is non-null and writable for >= VOCAB_200K_BYTES bytes;
-            // copying as `u8` avoids the `u64` alignment precondition of `copy_nonoverlapping::<u64>`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     stack_mask.words.as_ptr().cast::<u8>(),
@@ -624,7 +1305,6 @@ pub unsafe extern "C" fn babelea_dfa_vocab_mask(
     }))
     .unwrap_or(BABELEA_ERR_INTERNAL_PANIC)
 }
-
 
 /// C-ABI contiguous range mapping rule between Babelea `u24` modality IDs and native
 /// multimodal decoder VQ token IDs.
@@ -667,7 +1347,6 @@ pub unsafe extern "C" fn babelea_projection_handle_new(
     catch_unwind(AssertUnwindSafe(|| {
         let mut proj = ModalityVocabProjection::new(text_passthrough_limit);
         if rules_len > 0 {
-            // SAFETY: Non-null pointer and bounded `rules_len <= MAX_PROJECTION_RULES` verified above.
             let slice = unsafe { slice::from_raw_parts(rules, rules_len) };
             for &r in slice {
                 if !proj.add_rule(r) {
@@ -691,7 +1370,6 @@ pub unsafe extern "C" fn babelea_projection_handle_free(handle: *mut BabeleaProj
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Caller guarantees `handle` came from `Box::into_raw` and is uniquely owned.
         drop(unsafe { Box::from_raw(handle) });
     }));
 }

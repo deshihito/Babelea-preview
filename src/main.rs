@@ -18,6 +18,9 @@
 //! - `babelea what-if <file.bpack> --change <expr|signature> [--json]`
 //! - `babelea verify-proof <proof.bproof> --bsrc <file.bsrc> [--bpack <file.bpack>] [--tombstone FILE] [--json]`
 //! - `babelea sigma-bench [--seed N] [--json]`
+//! - `babelea compact-dag <file.bpack> [-o <out.dag.json|out.bpack>] [--tau-soft N] [--tau-hard N] [--bsrc FILE] [--json]`
+//! - `babelea expand-node <file.bpack> [<node_or_fact_id>] [--node ID] [--span OFFSET:LEN] [--bsrc FILE] [--bproof FILE] [--issue-proof] [--max-bytes N] [--json]`
+//! - `babelea draft-bench [<file.bpack>] [--pack FILE] [--synthetic N] [--prefix t1,t2,...] [--mtp t1,t2[:score]] [--iters N] [--max-depth D] [--max-branch B] [--max-nodes M] [--json]`
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{decode_bsrc_payload_bytes, write_bpack, write_bpack_bytes_atomic, Bpack, BsrcStore, BuildOptions, Tombstone};
@@ -2393,6 +2396,928 @@ fn run_verify_proof_cmd(proof_path: &str, bsrc_path: &str, opts: &VerifyProofCli
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn derive_sibling_bsrc_path(pack_path: &std::path::Path) -> std::path::PathBuf {
+    let mut p = pack_path.to_path_buf();
+    p.set_extension("bsrc");
+    p
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_optional_bsrc_decoded(bsrc_path: &std::path::Path) -> Result<Option<(Vec<u8>, bool)>, String> {
+    if !bsrc_path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read(bsrc_path)
+        .map_err(|e| format!("failed to read .bsrc '{}': {e}", bsrc_path.display()))?;
+    let view = babelea::bsrc_compress::UnifiedBsrcView::from_bytes(raw)
+        .map_err(|e| format!("invalid .bsrc container '{}': {e}", bsrc_path.display()))?;
+    let is_comp = view.is_compressed();
+    let decoded = view
+        .read_all()
+        .map_err(|e| format!("failed to decode .bsrc '{}': {e}", bsrc_path.display()))?;
+    Ok(Some((decoded, is_comp)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn split_subject_value_for_skeleton(statement: &str, fallback_idx: u32) -> (String, String, String) {
+    let trimmed = statement.trim();
+    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        let subj = lhs.trim();
+        let val = rhs.trim();
+        if !subj.is_empty() && !val.is_empty() {
+            return (
+                subj.chars().take(40).collect(),
+                "eq".to_string(),
+                val.chars().take(64).collect(),
+            );
+        }
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once(':') {
+        let subj = lhs.trim();
+        let val = rhs.trim();
+        if !subj.is_empty() && !val.is_empty() {
+            return (
+                subj.chars().take(40).collect(),
+                "prop".to_string(),
+                val.chars().take(64).collect(),
+            );
+        }
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() >= 3 {
+        let subj = words[..2].join(" ");
+        let val = words[2..].join(" ");
+        return (
+            subj.chars().take(40).collect(),
+            "stmt".to_string(),
+            val.chars().take(64).collect(),
+        );
+    }
+    (
+        format!("fact_{fallback_idx}"),
+        "stmt".to_string(),
+        trimmed.chars().take(64).collect(),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_compact_dag_cmd(cli_args: &[String]) {
+    use babelea::bpack_compress::{compress_bpack_bytes, is_compressed_bpack, open_bpack_auto};
+    use babelea::repack::modal_packer::{
+        compute_fact_bloom40_mask, ModalCandidate, TypedVerbatimSkeleton,
+    };
+    use babelea::serve::bproof::compute_bsrc_merkle_root;
+    use babelea::soa_compress::CompressedCsrDag;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    if cli_args.is_empty() {
+        usage();
+    }
+    let pack_path = PathBuf::from(expand_tilde_path(validate_positional_arg(&cli_args[0]).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        usage();
+    })));
+    let mut out_path: Option<PathBuf> = None;
+    let mut bsrc_override: Option<PathBuf> = None;
+    let mut tau_soft: usize = 128;
+    let mut tau_hard: usize = 512;
+    let mut as_json = false;
+
+    let mut i = 1usize;
+    while i < cli_args.len() {
+        match cli_args[i].as_str() {
+            "-o" | "--out" => {
+                out_path = Some(PathBuf::from(expand_tilde_path(require_flag_value(cli_args, i))));
+                i += 2;
+            }
+            "--bsrc" => {
+                bsrc_override = Some(PathBuf::from(expand_tilde_path(require_flag_value(cli_args, i))));
+                i += 2;
+            }
+            "--tau-soft" => {
+                tau_soft = require_flag_value(cli_args, i)
+                    .parse::<usize>()
+                    .unwrap_or_else(|_| usage())
+                    .max(1);
+                i += 2;
+            }
+            "--tau-hard" => {
+                tau_hard = require_flag_value(cli_args, i)
+                    .parse::<usize>()
+                    .unwrap_or_else(|_| usage())
+                    .max(1);
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            _ => usage(),
+        }
+    }
+    if tau_hard < tau_soft {
+        tau_hard = tau_soft;
+    }
+
+    let pack = open_bpack_auto(&pack_path).unwrap_or_else(|e| {
+        eprintln!("compact-dag error: failed to open '{}': {e}", pack_path.display());
+        std::process::exit(1);
+    });
+    let bsrc_path = bsrc_override.unwrap_or_else(|| derive_sibling_bsrc_path(&pack_path));
+    let bsrc_opt = load_optional_bsrc_decoded(&bsrc_path).unwrap_or_else(|e| {
+        eprintln!("compact-dag error: {e}");
+        std::process::exit(1);
+    });
+    let bsrc_merkle_root_hex = bsrc_opt
+        .as_ref()
+        .map(|(bytes, _)| hex_encode_32(&compute_bsrc_merkle_root(bytes)))
+        .unwrap_or_default();
+
+    let tok = resolve_cli_tokenizer();
+    struct LeafItem {
+        dense_id: u32,
+        fact_id: u64,
+        raw_tokens: usize,
+        skeleton: TypedVerbatimSkeleton,
+    }
+    let mut leaves: Vec<LeafItem> = Vec::new();
+    let mut raw_tokens_total = 0usize;
+
+    for d in 0..pack.num_facts() {
+        if let Some(meta) = pack.fact_meta_v2(d) {
+            if meta.is_superseded() {
+                continue;
+            }
+        }
+        let fid = pack.fact_meta_v2(d).map_or(u64::from(d), |m| m.fact_id_hash);
+        let ftoks = pack.fact_tokens(d);
+        let tok_len = ftoks.len().max(1);
+        raw_tokens_total += tok_len;
+
+        let text = bsrc_opt
+            .as_ref()
+            .and_then(|(bsrc_bytes, _)| {
+                let (s, e) = pack.fact_span(d)?;
+                let slice = bsrc_bytes.get(s..e)?;
+                std::str::from_utf8(slice).ok().map(str::to_string)
+            })
+            .unwrap_or_else(|| tok.decode(&ftoks));
+
+        let (subject, attribute_key, value) = split_subject_value_for_skeleton(&text, d);
+        let ym = pack
+            .fact_meta_v2(d)
+            .map(|m| {
+                let iso = canonical_iso_date(i64::from(m.valid_from));
+                iso.get(..7).unwrap_or("2026-12").to_string()
+            })
+            .unwrap_or_else(|| "2026-12".to_string());
+        let modal = ModalCandidate {
+            fact_id: fid,
+            relevance: 1.0,
+            bloom40: compute_fact_bloom40_mask(&text),
+            verbatim_tokens: tok_len,
+            skeleton_tokens: None,
+            tier: 2,
+            source_id: d,
+            subject,
+            attribute_key,
+            value,
+            verbatim_span: text,
+            year_month: ym,
+            valid_from_year: None,
+            valid_to_year: None,
+            is_superseded: false,
+            supersedes_fact_id: None,
+        };
+        let skeleton = TypedVerbatimSkeleton::from_candidate_with_tokenizer(&modal, &tok);
+        leaves.push(LeafItem {
+            dense_id: d,
+            fact_id: fid,
+            raw_tokens: tok_len,
+            skeleton,
+        });
+    }
+
+    let mut l1_groups: Vec<Vec<usize>> = Vec::new();
+    let mut cur_group: Vec<usize> = Vec::new();
+    let mut cur_tokens = 0usize;
+    for (idx, leaf) in leaves.iter().enumerate() {
+        let next_cost = leaf.skeleton.token_cost.max(1);
+        if !cur_group.is_empty() && (cur_tokens + next_cost > tau_hard || cur_tokens >= tau_soft) {
+            l1_groups.push(std::mem::take(&mut cur_group));
+            cur_tokens = 0;
+        }
+        cur_group.push(idx);
+        cur_tokens += next_cost;
+    }
+    if !cur_group.is_empty() {
+        l1_groups.push(cur_group);
+    }
+
+    let num_l1 = l1_groups.len();
+    let total_dag_nodes = num_l1 + leaves.len();
+    let mut edges: Vec<(u32, u32, u16)> = Vec::new();
+    let mut compacted_tokens_total = 0usize;
+    let mut nodes_json: Vec<JsonVal> = Vec::with_capacity(num_l1);
+
+    for (g_idx, member_indices) in l1_groups.iter().enumerate() {
+        let mut lines = Vec::with_capacity(member_indices.len());
+        let mut group_comp_toks = 0usize;
+        let mut group_raw_toks = 0usize;
+        let mut child_fids = Vec::with_capacity(member_indices.len());
+        for &li in member_indices {
+            let leaf = &leaves[li];
+            let leaf_node_id = (num_l1 + li) as u32;
+            edges.push((g_idx as u32, leaf_node_id, 1u16));
+            lines.push(leaf.skeleton.rendered.clone());
+            group_comp_toks += leaf.skeleton.token_cost;
+            group_raw_toks += leaf.raw_tokens;
+            child_fids.push(JsonVal::Str(leaf.fact_id.to_string()));
+        }
+        compacted_tokens_total += group_comp_toks;
+        let mut nm = BTreeMap::new();
+        nm.insert("node_id".to_string(), JsonVal::Str(format!("dag:{g_idx}")));
+        nm.insert("level".to_string(), JsonVal::UInt(1));
+        nm.insert("leaf_count".to_string(), JsonVal::UInt(member_indices.len() as u64));
+        nm.insert("raw_tokens".to_string(), JsonVal::UInt(group_raw_toks as u64));
+        nm.insert("compacted_tokens".to_string(), JsonVal::UInt(group_comp_toks as u64));
+        nm.insert("first_dense_id".to_string(), JsonVal::UInt(u64::from(leaves[member_indices[0]].dense_id)));
+        nm.insert("child_fact_ids".to_string(), JsonVal::Arr(child_fids));
+        nm.insert("summary_skeleton".to_string(), JsonVal::Str(lines.join("\n")));
+        nodes_json.push(JsonVal::Obj(nm));
+    }
+
+    let dag = CompressedCsrDag::from_edges(total_dag_nodes, &edges).unwrap_or_else(|e| {
+        eprintln!("compact-dag error: failed to build CompressedCsrDag: {e}");
+        std::process::exit(1);
+    });
+    let csr_bytes = dag.to_bytes();
+
+    let mut report_map = BTreeMap::new();
+    report_map.insert("leaf_facts".to_string(), JsonVal::UInt(leaves.len() as u64));
+    report_map.insert("l1_summary_nodes".to_string(), JsonVal::UInt(num_l1 as u64));
+    report_map.insert("total_dag_nodes".to_string(), JsonVal::UInt(total_dag_nodes as u64));
+    report_map.insert("dag_edges".to_string(), JsonVal::UInt(edges.len() as u64));
+    report_map.insert("csr_dag_bytes".to_string(), JsonVal::UInt(csr_bytes.len() as u64));
+    report_map.insert("raw_tokens".to_string(), JsonVal::UInt(raw_tokens_total as u64));
+    report_map.insert("compacted_tokens".to_string(), JsonVal::UInt(compacted_tokens_total as u64));
+    report_map.insert("tau_soft".to_string(), JsonVal::UInt(tau_soft as u64));
+    report_map.insert("tau_hard".to_string(), JsonVal::UInt(tau_hard as u64));
+    report_map.insert("bsrc_merkle_root_hex".to_string(), JsonVal::Str(bsrc_merkle_root_hex));
+    if let Some(op) = &out_path {
+        report_map.insert("out_path".to_string(), JsonVal::Str(op.display().to_string()));
+    }
+    report_map.insert("nodes".to_string(), JsonVal::Arr(nodes_json));
+    let report_val = JsonVal::Obj(report_map);
+
+    if let Some(op) = &out_path {
+        let ext = op
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "bpack" || ext == "bpackz" {
+            let raw_pack_bytes = std::fs::read(&pack_path).unwrap_or_else(|e| {
+                eprintln!("compact-dag error: failed to read '{}': {e}", pack_path.display());
+                std::process::exit(1);
+            });
+            let out_bytes = if is_compressed_bpack(&raw_pack_bytes) {
+                raw_pack_bytes
+            } else {
+                compress_bpack_bytes(&raw_pack_bytes).unwrap_or_else(|e| {
+                    eprintln!("compact-dag error: BPACKZ compression failed: {e}");
+                    std::process::exit(1);
+                })
+            };
+            write_bpack_bytes_atomic(op, &out_bytes).unwrap_or_else(|e| {
+                eprintln!("compact-dag error: failed to write '{}': {e}", op.display());
+                std::process::exit(1);
+            });
+        } else {
+            let mut payload = report_val.to_json_string();
+            payload.push('\n');
+            write_bpack_bytes_atomic(op, payload.as_bytes()).unwrap_or_else(|e| {
+                eprintln!("compact-dag error: failed to write '{}': {e}", op.display());
+                std::process::exit(1);
+            });
+        }
+    }
+
+    if as_json {
+        println!("{}", report_val.to_json_string());
+    } else {
+        println!("leaf_facts: {}", leaves.len());
+        println!("l1_summary_nodes: {num_l1}");
+        println!("csr_dag_bytes: {}", csr_bytes.len());
+        println!("raw_tokens: {raw_tokens_total}");
+        println!("compacted_tokens: {compacted_tokens_total}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_cli_node_selector(raw: &str) -> Result<(Option<u32>, Option<u64>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty node/fact selector".to_string());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("#s")
+        .or_else(|| trimmed.strip_prefix("@s"))
+        .or_else(|| trimmed.strip_prefix("fact:"))
+    {
+        let id = rest
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid fact selector '{trimmed}'"))?;
+        let dense = u32::try_from(id).ok();
+        return Ok((dense, Some(id)));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("dag:")
+        .or_else(|| trimmed.strip_prefix("dense:"))
+        .or_else(|| trimmed.strip_prefix("node:"))
+    {
+        let d = rest
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("invalid dense/node selector '{trimmed}'"))?;
+        return Ok((Some(d), None));
+    }
+    let n = trimmed
+        .parse::<u64>()
+        .map_err(|_| format!("invalid numeric selector '{trimmed}'"))?;
+    Ok((u32::try_from(n).ok(), Some(n)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_expand_node_cmd(cli_args: &[String]) {
+    use babelea::bpack_compress::open_bpack_auto;
+    use babelea::serve::bproof::{
+        compute_bsrc_merkle_root, hash256, hex_encode, BproofIssueParams, BproofSpanInput,
+        BsrcMerkleTree, TRUST_TIER_L1_CORROBORATED, TRUST_TIER_L2_VERIFIED,
+    };
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    if cli_args.is_empty() {
+        usage();
+    }
+    let pack_path = PathBuf::from(expand_tilde_path(validate_positional_arg(&cli_args[0]).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        usage();
+    })));
+    let mut selector: Option<String> = None;
+    let mut explicit_span: Option<(usize, usize)> = None;
+    let mut bsrc_override: Option<PathBuf> = None;
+    let mut bproof_path: Option<PathBuf> = None;
+    let mut issue_proof = false;
+    let mut max_bytes: usize = 256 * 1024;
+    let mut as_json = false;
+
+    let mut i = 1usize;
+    if i < cli_args.len() && !cli_args[i].starts_with('-') {
+        selector = Some(cli_args[i].clone());
+        i += 1;
+    }
+    while i < cli_args.len() {
+        match cli_args[i].as_str() {
+            "--node" | "--fact" => {
+                selector = Some(require_flag_value(cli_args, i).to_string());
+                i += 2;
+            }
+            "--span" => {
+                let raw_sp = require_flag_value(cli_args, i);
+                let Some((off_s, len_s)) = raw_sp.split_once(':') else {
+                    eprintln!("expand-node error: --span expects OFFSET:LEN");
+                    std::process::exit(2);
+                };
+                let off = off_s.parse::<usize>().unwrap_or_else(|_| usage());
+                let len = len_s.parse::<usize>().unwrap_or_else(|_| usage());
+                if len == 0 {
+                    eprintln!("expand-node error: span length must be >= 1");
+                    std::process::exit(2);
+                }
+                explicit_span = Some((off, len));
+                i += 2;
+            }
+            "--bsrc" => {
+                bsrc_override = Some(PathBuf::from(expand_tilde_path(require_flag_value(cli_args, i))));
+                i += 2;
+            }
+            "--bproof" => {
+                bproof_path = Some(PathBuf::from(expand_tilde_path(require_flag_value(cli_args, i))));
+                i += 2;
+            }
+            "--issue-proof" => {
+                issue_proof = true;
+                i += 1;
+            }
+            "--max-bytes" => {
+                max_bytes = require_flag_value(cli_args, i)
+                    .parse::<usize>()
+                    .unwrap_or_else(|_| usage())
+                    .max(1);
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            _ => usage(),
+        }
+    }
+
+    let pack = open_bpack_auto(&pack_path).unwrap_or_else(|e| {
+        eprintln!("expand-node error: failed to open '{}': {e}", pack_path.display());
+        std::process::exit(1);
+    });
+    let mut tomb_cand = pack_path.clone();
+    tomb_cand.set_extension("tomb");
+    let tomb_alt = PathBuf::from(format!("{}.tomb", pack_path.display()));
+    let tomb_opt = if tomb_alt.is_file() {
+        Some(Tombstone::load_from_path(&tomb_alt).unwrap_or_else(|e| {
+            eprintln!("expand-node error: failed to read tombstone: {e}");
+            std::process::exit(1);
+        }))
+    } else if tomb_cand.is_file() {
+        Some(Tombstone::load_from_path(&tomb_cand).unwrap_or_else(|e| {
+            eprintln!("expand-node error: failed to read tombstone: {e}");
+            std::process::exit(1);
+        }))
+    } else {
+        None
+    };
+
+    let bsrc_path = bsrc_override.unwrap_or_else(|| derive_sibling_bsrc_path(&pack_path));
+    let (bsrc_bytes, bsrc_compressed) = match load_optional_bsrc_decoded(&bsrc_path) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            eprintln!("expand-node error: .bsrc sidecar not found at '{}'", bsrc_path.display());
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("expand-node error: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let (fact_id, byte_start, byte_len) = if let Some((off, len)) = explicit_span {
+        (0u64, off, len)
+    } else if let Some(sel_str) = &selector {
+        let (dense_cand, fid_cand) = parse_cli_node_selector(sel_str).unwrap_or_else(|e| {
+            eprintln!("expand-node error: {e}");
+            std::process::exit(2);
+        });
+        let dense_id = if let Some(fid) = fid_cand {
+            if let Some(d) = pack.find_dense_id(fid) {
+                d
+            } else if let Some(d) = dense_cand.filter(|&d| d < pack.num_facts()) {
+                d
+            } else {
+                eprintln!("expand-node error: selector '{sel_str}' not found in '{}'", pack_path.display());
+                std::process::exit(1);
+            }
+        } else if let Some(d) = dense_cand.filter(|&d| d < pack.num_facts()) {
+            d
+        } else {
+            eprintln!("expand-node error: selector '{sel_str}' out of bounds");
+            std::process::exit(1);
+        };
+        let meta = pack.fact_meta_v2(dense_id);
+        let fid = meta.map_or(u64::from(dense_id), |m| m.fact_id_hash);
+        if meta.is_some_and(|m| m.is_superseded())
+            || tomb_opt.as_ref().is_some_and(|t| t.is_dead(dense_id))
+        {
+            eprintln!("expand-node error: refusing expansion of revoked/superseded fact_id {fid}");
+            std::process::exit(1);
+        }
+        let Some((s, e)) = pack.fact_span(dense_id) else {
+            eprintln!("expand-node error: fact_id {fid} has no .bsrc byte span");
+            std::process::exit(1);
+        };
+        (fid, s, e.saturating_sub(s))
+    } else {
+        eprintln!("expand-node error: specify <node_or_fact_id>, --node ID, or --span OFFSET:LEN");
+        usage();
+    };
+
+    if byte_len == 0 || byte_len > max_bytes {
+        eprintln!("expand-node error: span byte_len {byte_len} invalid or exceeds max_bytes {max_bytes}");
+        std::process::exit(1);
+    }
+    let Some(span_end) = byte_start.checked_add(byte_len) else {
+        eprintln!("expand-node error: span byte offset overflow");
+        std::process::exit(1);
+    };
+    let Some(span_slice) = bsrc_bytes.get(byte_start..span_end) else {
+        eprintln!(
+            "expand-node error: span ({byte_start}..{span_end}) exceeds .bsrc size {}",
+            bsrc_bytes.len()
+        );
+        std::process::exit(1);
+    };
+    let Ok(text_str) = std::str::from_utf8(span_slice) else {
+        eprintln!("expand-node error: .bsrc span is not valid UTF-8");
+        std::process::exit(1);
+    };
+
+    let merkle_root = compute_bsrc_merkle_root(&bsrc_bytes);
+    let span_sha = hash256(span_slice);
+
+    let mut bproof_obj: Option<JsonVal> = None;
+    if let Some(bp) = &bproof_path {
+        let raw_cert = std::fs::read(bp).unwrap_or_else(|e| {
+            eprintln!("expand-node error: failed to read '{}': {e}", bp.display());
+            std::process::exit(1);
+        });
+        let cert = BproofCertificate::from_bytes(&raw_cert).unwrap_or_else(|e| {
+            eprintln!("expand-node error: invalid .bproof certificate: {e}");
+            std::process::exit(1);
+        });
+        let expected_spans = if byte_len <= usize::from(u16::MAX) && u32::try_from(byte_start).is_ok() {
+            let exp_fid = if fact_id != 0 {
+                fact_id
+            } else {
+                cert.spans.first().map_or(0, |s| s.fact_id)
+            };
+            vec![(exp_fid, byte_start as u32, byte_len as u16)]
+        } else {
+            Vec::new()
+        };
+        let verify_ctx = BproofVerifyContext {
+            expected_merkle_root: None,
+            expected_commitment_digest: None,
+            expected_manifest_gen: None,
+            required_as_of_day: None,
+            required_min_trust_tier: TRUST_TIER_L1_CORROBORATED,
+            require_unsat_checked: false,
+            max_conformal_alpha_q8: None,
+            engine: None,
+            revoked_fact_ids: &[],
+            live_trust_tiers: &[],
+            expected_fact_spans: &expected_spans,
+            enforce_bitemporal_window: false,
+            full_source_audit: true,
+        };
+        let report = verify_bproof_offline(&cert, &bsrc_bytes, &verify_ctx);
+        if !report.valid {
+            eprintln!(
+                "expand-node error: .bproof verification failed ({:?})",
+                report.reject_reason
+            );
+            std::process::exit(1);
+        }
+        let mut bm = BTreeMap::new();
+        bm.insert("valid".to_string(), JsonVal::Bool(true));
+        bm.insert("certificate_hex".to_string(), JsonVal::Str(hex_encode(&raw_cert)));
+        bm.insert("merkle_root_hex".to_string(), JsonVal::Str(hex_encode_32(&cert.header.bsrc_merkle_root)));
+        bproof_obj = Some(JsonVal::Obj(bm));
+    } else if issue_proof {
+        if byte_len > usize::from(u16::MAX) {
+            eprintln!("expand-node error: span byte_len {byte_len} exceeds 65535-byte .bproof descriptor limit");
+            std::process::exit(1);
+        }
+        let tree = BsrcMerkleTree::build(&bsrc_bytes);
+        let cert = BproofCertificate::issue(
+            &tree,
+            BproofIssueParams {
+                manifest_gen: 1,
+                as_of_day: 20_805,
+                modality: 0,
+                conformal_alpha_q8: 13,
+                min_trust_tier: TRUST_TIER_L1_CORROBORATED,
+                unsat_checked: true,
+            },
+            &[BproofSpanInput {
+                fact_id,
+                byte_start,
+                byte_len,
+                trust_tier: TRUST_TIER_L2_VERIFIED,
+            }],
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("expand-node error: failed to issue .bproof: {e}");
+            std::process::exit(1);
+        });
+        let cert_bytes = cert.to_bytes();
+        let mut bm = BTreeMap::new();
+        bm.insert("valid".to_string(), JsonVal::Bool(true));
+        bm.insert("certificate_hex".to_string(), JsonVal::Str(hex_encode(&cert_bytes)));
+        bm.insert("merkle_root_hex".to_string(), JsonVal::Str(hex_encode_32(&cert.header.bsrc_merkle_root)));
+        bm.insert("digest_hex".to_string(), JsonVal::Str(hex_encode_32(&cert.commitment_digest())));
+        bproof_obj = Some(JsonVal::Obj(bm));
+    }
+
+    if as_json {
+        let mut out = BTreeMap::new();
+        out.insert("fact_id".to_string(), JsonVal::Str(fact_id.to_string()));
+        out.insert("byte_offset".to_string(), JsonVal::UInt(byte_start as u64));
+        out.insert("byte_len".to_string(), JsonVal::UInt(byte_len as u64));
+        out.insert("bsrc_compressed".to_string(), JsonVal::Bool(bsrc_compressed));
+        out.insert("span_sha256_hex".to_string(), JsonVal::Str(hex_encode_32(&span_sha)));
+        out.insert("bsrc_merkle_root_hex".to_string(), JsonVal::Str(hex_encode_32(&merkle_root)));
+        out.insert("text".to_string(), JsonVal::Str(text_str.to_string()));
+        if let Some(bp_val) = bproof_obj {
+            out.insert("bproof".to_string(), bp_val);
+        }
+        println!("{}", JsonVal::Obj(out).to_json_string());
+    } else {
+        println!("{text_str}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_comma_u32_tokens(raw: &str) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let v = t
+            .parse::<u32>()
+            .map_err(|_| format!("invalid u32 token '{t}'"))?;
+        out.push(v);
+    }
+    if out.is_empty() {
+        return Err("expected at least one u32 token".to_string());
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_draft_bench_cmd(cli_args: &[String]) {
+    use babelea::bpack_compress::open_bpack_auto;
+    use babelea::ffi::{
+        babelea_draft_handle_free, babelea_draft_handle_new, babelea_draft_handle_push_fact,
+        babelea_mtp_graft_propose, verify_greedy_grafted_continuation, BabeleaDraftConfig,
+        BabeleaDraftNode, BabeleaMtpBranch, BABELEA_MAX_TREE_NODES, BABELEA_OK,
+    };
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    let mut pack_path: Option<PathBuf> = None;
+    let mut synthetic_facts: usize = 16;
+    let mut prefix_override: Option<Vec<u32>> = None;
+    let mut mtp_branches: Vec<BabeleaMtpBranch> = Vec::new();
+    let mut iters: usize = 100;
+    let mut max_depth: u8 = 16;
+    let mut max_branch: u8 = 4;
+    let mut max_nodes: u8 = 64;
+    let mut as_json = false;
+
+    let mut i = 0usize;
+    if i < cli_args.len() && !cli_args[i].starts_with('-') {
+        pack_path = Some(PathBuf::from(expand_tilde_path(&cli_args[i])));
+        i += 1;
+    }
+    while i < cli_args.len() {
+        match cli_args[i].as_str() {
+            "--pack" => {
+                pack_path = Some(PathBuf::from(expand_tilde_path(require_flag_value(cli_args, i))));
+                i += 2;
+            }
+            "--synthetic" => {
+                synthetic_facts = require_flag_value(cli_args, i)
+                    .parse::<usize>()
+                    .unwrap_or_else(|_| usage())
+                    .clamp(1, 2048);
+                i += 2;
+            }
+            "--prefix" => {
+                let parsed = parse_comma_u32_tokens(require_flag_value(cli_args, i))
+                    .unwrap_or_else(|e| {
+                        eprintln!("draft-bench error: --prefix: {e}");
+                        std::process::exit(2);
+                    });
+                prefix_override = Some(parsed);
+                i += 2;
+            }
+            "--mtp" => {
+                let raw_mtp = require_flag_value(cli_args, i);
+                let (tok_part, score_q8) = if let Some((lhs, rhs)) = raw_mtp.split_once(':') {
+                    let sc = rhs.parse::<u16>().unwrap_or_else(|_| usage());
+                    (lhs, sc)
+                } else {
+                    (raw_mtp, 224u16)
+                };
+                let toks = parse_comma_u32_tokens(tok_part).unwrap_or_else(|e| {
+                    eprintln!("draft-bench error: --mtp: {e}");
+                    std::process::exit(2);
+                });
+                let Some(branch) = BabeleaMtpBranch::from_slice(&toks, score_q8) else {
+                    eprintln!("draft-bench error: --mtp branch must have 1..=4 tokens");
+                    std::process::exit(2);
+                };
+                mtp_branches.push(branch);
+                i += 2;
+            }
+            "--iters" => {
+                iters = require_flag_value(cli_args, i)
+                    .parse::<usize>()
+                    .unwrap_or_else(|_| usage())
+                    .max(1);
+                i += 2;
+            }
+            "--max-depth" => {
+                max_depth = require_flag_value(cli_args, i)
+                    .parse::<u8>()
+                    .unwrap_or_else(|_| usage())
+                    .clamp(1, 16);
+                i += 2;
+            }
+            "--max-branch" => {
+                max_branch = require_flag_value(cli_args, i)
+                    .parse::<u8>()
+                    .unwrap_or_else(|_| usage())
+                    .clamp(1, 4);
+                i += 2;
+            }
+            "--max-nodes" => {
+                max_nodes = require_flag_value(cli_args, i)
+                    .parse::<u8>()
+                    .unwrap_or_else(|_| usage())
+                    .clamp(1, 128);
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            _ => usage(),
+        }
+    }
+
+    let mut sequences: Vec<Vec<u32>> = Vec::new();
+    if let Some(pp) = &pack_path {
+        let pack = open_bpack_auto(pp).unwrap_or_else(|e| {
+            eprintln!("draft-bench error: failed to open '{}': {e}", pp.display());
+            std::process::exit(1);
+        });
+        for d in 0..pack.num_facts().min(2048) {
+            if pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded()) {
+                continue;
+            }
+            let toks = pack.fact_tokens(d);
+            if toks.len() >= 3 {
+                sequences.push(toks.to_vec());
+            }
+        }
+    } else {
+        for f in 0..synthetic_facts {
+            let mut seq = Vec::with_capacity(18);
+            seq.push(100);
+            seq.push(101);
+            seq.push(102 + (f % 4) as u32);
+            for step in 0..14u32 {
+                seq.push(1_000 + (f as u32) * 32 + step);
+            }
+            sequences.push(seq);
+        }
+    }
+
+    if sequences.is_empty() {
+        sequences.push(vec![100, 101, 102, 103, 104, 105]);
+    }
+
+    let anchor_seq = sequences
+        .iter()
+        .find(|s| s.len() >= 5)
+        .unwrap_or(&sequences[0])
+        .clone();
+    let prefix = prefix_override.unwrap_or_else(|| {
+        let plen = anchor_seq.len().clamp(1, 2);
+        anchor_seq[..plen].to_vec()
+    });
+    if mtp_branches.is_empty() && anchor_seq.len() > prefix.len() {
+        let rem = &anchor_seq[prefix.len()..];
+        let mlen = rem.len().min(3);
+        if let Some(b) = BabeleaMtpBranch::from_slice(&rem[..mlen], 240) {
+            mtp_branches.push(b);
+        }
+    }
+
+    let handle = babelea_draft_handle_new();
+    if handle.is_null() {
+        eprintln!("draft-bench error: failed to allocate BabeleaDraftHandle");
+        std::process::exit(1);
+    }
+
+    let cfg = BabeleaDraftConfig {
+        min_suffix_len: 2,
+        max_suffix_len: 8,
+        max_depth: u32::from(max_depth),
+        max_branch: u32::from(max_branch),
+        max_nodes: u32::from(max_nodes),
+    };
+    let mut nodes = [BabeleaDraftNode::default(); BABELEA_MAX_TREE_NODES];
+    let mut mask_lo = [0u64; BABELEA_MAX_TREE_NODES];
+    let mut mask_hi = [0u64; BABELEA_MAX_TREE_NODES];
+    let mut written = 0usize;
+
+    let elapsed_ns = unsafe {
+        for seq in &sequences {
+            let rc = babelea_draft_handle_push_fact(handle, seq.as_ptr(), seq.len());
+            if rc != BABELEA_OK {
+                babelea_draft_handle_free(handle);
+                eprintln!("draft-bench error: babelea_draft_handle_push_fact returned {rc}");
+                std::process::exit(1);
+            }
+        }
+        let mtp_ptr = if mtp_branches.is_empty() {
+            std::ptr::null()
+        } else {
+            mtp_branches.as_ptr()
+        };
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let rc = babelea_mtp_graft_propose(
+                handle,
+                prefix.as_ptr(),
+                prefix.len(),
+                mtp_ptr,
+                mtp_branches.len(),
+                &cfg,
+                nodes.as_mut_ptr(),
+                mask_lo.as_mut_ptr(),
+                mask_hi.as_mut_ptr(),
+                BABELEA_MAX_TREE_NODES,
+                &mut written,
+            );
+            if rc != BABELEA_OK {
+                babelea_draft_handle_free(handle);
+                eprintln!("draft-bench error: babelea_mtp_graft_propose returned {rc}");
+                std::process::exit(1);
+            }
+        }
+        let dt = t0.elapsed().as_nanos();
+        babelea_draft_handle_free(handle);
+        dt
+    };
+
+    let mut causal_mask_valid = true;
+    for idx in 0..written {
+        let n = nodes[idx];
+        let mask = u128::from(mask_lo[idx]) | (u128::from(mask_hi[idx]) << 64);
+        let self_bit = 1u128 << idx;
+        if n.parent < 0 {
+            if n.parent != -1 || n.depth != 1 || mask != self_bit {
+                causal_mask_valid = false;
+                break;
+            }
+        } else {
+            let p = n.parent as usize;
+            if p >= idx || n.depth != nodes[p].depth.saturating_add(1) {
+                causal_mask_valid = false;
+                break;
+            }
+            let pmask = u128::from(mask_lo[p]) | (u128::from(mask_hi[p]) << 64);
+            if mask != (pmask | self_bit) {
+                causal_mask_valid = false;
+                break;
+            }
+        }
+    }
+
+    let oracle = if anchor_seq.len() > prefix.len() {
+        &anchor_seq[prefix.len()..]
+    } else {
+        &[]
+    };
+    let greedy_accepted = verify_greedy_grafted_continuation(&nodes[..written], oracle);
+    let avg_ns = (elapsed_ns / (iters as u128)) as u64;
+    let avg_us = (avg_ns as f64) / 1_000.0;
+    let within_sla = avg_us <= 10.0;
+
+    if as_json {
+        let mut m = BTreeMap::new();
+        m.insert("iters".to_string(), JsonVal::UInt(iters as u64));
+        m.insert("indexed_facts".to_string(), JsonVal::UInt(sequences.len() as u64));
+        m.insert("node_count".to_string(), JsonVal::UInt(written as u64));
+        m.insert("causal_mask_valid".to_string(), JsonVal::Bool(causal_mask_valid));
+        m.insert("greedy_accepted_tokens".to_string(), JsonVal::UInt(greedy_accepted as u64));
+        m.insert("avg_latency_ns".to_string(), JsonVal::UInt(avg_ns));
+        m.insert("avg_latency_us".to_string(), JsonVal::Num(avg_us));
+        m.insert("within_10us_sla".to_string(), JsonVal::Bool(within_sla));
+        println!("{}", JsonVal::Obj(m).to_json_string());
+    } else {
+        println!("iters: {iters}");
+        println!("indexed_facts: {}", sequences.len());
+        println!("node_count: {written}");
+        println!("causal_mask_valid: {causal_mask_valid}");
+        println!("greedy_accepted_tokens: {greedy_accepted}");
+        println!("avg_latency_us: {avg_us:.3}");
+        println!("within_10us_sla: {within_sla}");
+    }
+
+    if !causal_mask_valid {
+        std::process::exit(1);
+    }
+}
+
 fn run_sigma_bench_cmd(seed: u64, as_json: bool) {
     let report = match O200kTokenizer::try_new() {
         Some(tok) => run_sigma_benchmark_suite_with_tokenizer(seed, &tok),
@@ -2433,6 +3358,9 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea web-sync <query> [--rustxng <url>] [--budget N] [--include-domains d1,d2] [--max-results N] [--ttl SECS] [--cache-dir DIR] [--json]\n  \
      babelea ingest-media <file> --pack <out.bpack> [--caption <text>] [--modality auto|image-rgb|audio-pcm|vq-tokens] [--width <W>] [--height <H>] [--store-raw-bsrc] [--json]\n  \
      babelea query-media <query_file> --pack <in.bpack> [--modality auto|image-rgb|audio-pcm|vq-tokens] [--width <W>] [--height <H>] [--top-k <N>] [--mode wand|bfmi] [--verify-proof] [--json]\n  \
+     babelea compact-dag <file.bpack> [-o <out.dag.json|out.bpack>] [--tau-soft N] [--tau-hard N] [--bsrc FILE] [--json]\n  \
+     babelea expand-node <file.bpack> [<node_or_fact_id>] [--node ID] [--span OFFSET:LEN] [--bsrc FILE] [--bproof FILE] [--issue-proof] [--max-bytes N] [--json]\n  \
+     babelea draft-bench [<file.bpack>] [--pack FILE] [--synthetic N] [--prefix t1,t2,...] [--mtp t1,t2[:score]] [--iters N] [--max-depth D] [--max-branch B] [--max-nodes M] [--json]\n  \
      note: pass a fixed --pack NAME to `babelea export` across revisions for diff/merge.";
 
 fn usage() -> ! {
@@ -3654,6 +4582,18 @@ fn main() {
                     std::process::exit(err.exit_code());
                 }
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        "compact-dag" => {
+            run_compact_dag_cmd(&args[1..]);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        "expand-node" => {
+            run_expand_node_cmd(&args[1..]);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        "draft-bench" => {
+            run_draft_bench_cmd(&args[1..]);
         }
         "run" => {
             if args.len() < 3 {
