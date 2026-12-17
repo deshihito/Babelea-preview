@@ -1,0 +1,851 @@
+//! Phase 20 (Issue #159 / P20-SW5) Dedicated Integration & Verification Suite:
+//! Bi-Temporal & Biba-Quarantine-Masked Infinite-Context `u24` Dual Suffix Drafter.
+
+use babelea::atomize::SentenceAtomizer;
+use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions};
+use babelea::fact::TokenId;
+use babelea::federated::epistemic_diff::TrustTier as EpistemicDiffTrustTier;
+use babelea::index::Index;
+use babelea::ingest::ingest;
+use babelea::ingest::media_deflate::crc32;
+use babelea::serialize::draft_tree::{DraftNode, MAX_TREE_NODES};
+use babelea::store::Store;
+use babelea::tokenizer::suffix_drafter::{
+    ActiveEpochFilter, CorpusSpan, ExternalDraftProposal, GlobalSuffixIndex, InfiniteSuffixDrafter,
+    Q16_ONE, SpanValidityMeta, SuffixDraftScratch, SuffixDraftTree, SuffixDrafterConfig,
+    SuffixWireError, TrustTier, MAX_INFINITE_DRAFT_DEPTH, MAX_INFINITE_DRAFT_NODES,
+    MAX_INFINITE_SUFFIX_MATCH, TAG_SUFFIX_AUTOMATON, U24_TOKEN_MASK,
+};
+use babelea::tokenizer::{O200kTokenizer, Tokenizer};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::time::Instant;
+
+struct ThreadCountingAlloc;
+
+thread_local! {
+    static COUNTING_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+// SAFETY: Delegates directly to `std::alloc::System` while incrementing a thread-local counter
+// when enabled on the current test thread.
+unsafe impl GlobalAlloc for ThreadCountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        COUNTING_ENABLED.with(|enabled| {
+            if enabled.get() {
+                THREAD_ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+            }
+        });
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        COUNTING_ENABLED.with(|enabled| {
+            if enabled.get() {
+                THREAD_ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+            }
+        });
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        COUNTING_ENABLED.with(|enabled| {
+            if enabled.get() {
+                THREAD_ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+            }
+        });
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: ThreadCountingAlloc = ThreadCountingAlloc;
+
+fn measure_thread_allocs<F: FnOnce()>(f: F) -> usize {
+    THREAD_ALLOC_COUNT.with(|c| c.set(0));
+    COUNTING_ENABLED.with(|e| e.set(true));
+    f();
+    COUNTING_ENABLED.with(|e| e.set(false));
+    THREAD_ALLOC_COUNT.with(|c| c.get())
+}
+
+fn assert_tree_topological_invariants(tree: &SuffixDraftTree) {
+    assert!(tree.len() <= MAX_INFINITE_DRAFT_NODES);
+    assert!(tree.matched_suffix_len() <= MAX_INFINITE_SUFFIX_MATCH);
+    assert!(tree.max_depth_reached() <= MAX_INFINITE_DRAFT_DEPTH);
+
+    let nodes = tree.nodes();
+    for (idx, n) in nodes.iter().enumerate() {
+        assert_eq!(n.token, n.token & U24_TOKEN_MASK, "token must fit in u24");
+        assert!(
+            n.depth >= 1 && (n.depth as usize) <= tree.effective_max_depth(),
+            "invalid node depth {} vs effective_max_depth {}",
+            n.depth,
+            tree.effective_max_depth()
+        );
+        if n.parent == -1 {
+            assert_eq!(n.depth, 1, "root children must have depth 1");
+        } else {
+            assert!(
+                n.parent >= 0 && (n.parent as usize) < idx,
+                "topological parent < child violated at idx={idx}, parent={}",
+                n.parent
+            );
+            let p = &nodes[n.parent as usize];
+            assert_eq!(n.depth, p.depth + 1, "child depth must equal parent.depth + 1");
+        }
+        let mask = tree.attention_ancestor_mask(idx);
+        assert_ne!(mask & (1u128 << idx), 0, "self bit must be set in ancestor mask");
+        assert_eq!(
+            mask.count_ones() as u8,
+            n.depth,
+            "ancestor mask popcount must equal 1-based depth"
+        );
+    }
+
+    let mut exported = [DraftNode::default(); MAX_TREE_NODES];
+    let exported_len = tree.export_draft_nodes_into(&mut exported);
+    assert_eq!(exported_len, tree.len());
+    for i in 0..exported_len {
+        assert_eq!(exported[i].token, nodes[i].token);
+        assert_eq!(exported[i].parent, nodes[i].parent);
+        assert_eq!(exported[i].depth, nodes[i].depth);
+        assert_eq!(exported[i].support_count, nodes[i].support_count);
+    }
+}
+
+#[test]
+fn constants_and_zero_heap_alloc_hot_path_verified() {
+    assert_eq!(TAG_SUFFIX_AUTOMATON, 24);
+    assert_eq!(MAX_INFINITE_SUFFIX_MATCH, 64);
+    assert_eq!(MAX_INFINITE_DRAFT_DEPTH, 64);
+    assert_eq!(MAX_INFINITE_DRAFT_NODES, 128);
+
+    let span_a: Vec<TokenId> = (100..220).collect();
+    let span_b: Vec<TokenId> = (100..140).chain(500..580).collect();
+    let spans = [
+        CorpusSpan::active_verified(11, &span_a),
+        CorpusSpan::active_verified(12, &span_b),
+    ];
+    let global = GlobalSuffixIndex::build_from_spans(&spans);
+    let mut drafter = InfiniteSuffixDrafter::from_global(global);
+    let sess_tokens: Vec<TokenId> = (900..990).collect();
+    drafter.append_session_tokens(&sess_tokens);
+
+    let mut scratch = SuffixDraftScratch::new();
+    let mut tree = SuffixDraftTree::empty();
+    let mut best_path = [0u32; MAX_INFINITE_DRAFT_DEPTH];
+    let mut draft_nodes = [DraftNode::default(); MAX_TREE_NODES];
+
+    let q_global: Vec<TokenId> = (105..140).collect();
+    let q_session: Vec<TokenId> = (910..935).collect();
+    let q_miss: Vec<TokenId> = vec![777_777, 888_888, 999_999];
+    let filter = ActiveEpochFilter::new(42);
+
+    let allocs = measure_thread_allocs(|| {
+        for turn in 0..500usize {
+            let q = match turn % 3 {
+                0 => q_global.as_slice(),
+                1 => q_session.as_slice(),
+                _ => q_miss.as_slice(),
+            };
+            drafter.propose_draft_into(q, &filter, &mut scratch, &mut tree);
+            let _ = tree.greedy_best_path_into(&mut best_path);
+            let _ = tree.export_draft_nodes_into(&mut draft_nodes);
+        }
+    });
+
+    assert_eq!(
+        allocs, 0,
+        "propose_into_scratch hot path must perform ZERO heap allocations across 500 queries"
+    );
+}
+
+#[test]
+fn adaptive_depth_expands_deeply_on_deterministic_code_sql_json_and_shrinks_on_high_entropy() {
+    let tok = O200kTokenizer::new();
+
+    let rust_repeat = tok.encode_text(
+        "pub fn verify_bpack_section_header(buf: &[u8], expected_tag: u32, min_version: u32) \
+         -> Result<SectionDescriptor, WireDecodeError> { \
+         if buf.len() < 48 { return Err(WireDecodeError::TruncatedHeader(buf.len())); } \
+         let actual_tag = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]); \
+         if actual_tag != expected_tag { return Err(WireDecodeError::InvalidTag(actual_tag)); } \
+         Ok(SectionDescriptor::from_verified_slice(&buf[..48])) }",
+    );
+    let sql_repeat = tok.encode_text(
+        "SELECT f.fact_id, f.valid_from_epoch, f.invalid_at_epoch, f.trust_tier, s.span_bytes \
+         FROM epistemic_facts AS f \
+         INNER JOIN bsrc_verified_spans AS s ON s.fact_id = f.fact_id \
+         WHERE f.valid_from_epoch <= :current_epoch AND :current_epoch < f.invalid_at_epoch \
+         AND f.trust_tier >= 2 ORDER BY f.fact_id ASC LIMIT 128;",
+    );
+    let json_repeat = tok.encode_text(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"babelea.sigma.propose_draft\",\"params\":{\
+         \"max_suffix_tokens\":64,\"max_draft_depth\":64,\"max_tree_nodes\":128,\
+         \"quarantine_l0_staging\":true,\"bitemporal_filter\":{\"current_epoch\":20261217,\
+         \"require_verified_lattice\":true,\"allow_cold_archive\":false}}}",
+    );
+
+    assert!(rust_repeat.len() >= 80);
+    assert!(sql_repeat.len() >= 75);
+    assert!(json_repeat.len() >= 70);
+
+    // Also index a high-entropy 12-way branching template sharing an identical 16-token prefix.
+    let high_entropy_prefix: Vec<TokenId> = (40_000..40_016).collect();
+    let mut high_entropy_spans: Vec<Vec<TokenId>> = Vec::new();
+    for branch in 0..12u32 {
+        let mut s = high_entropy_prefix.clone();
+        for step in 0..48u32 {
+            s.push(50_000 + branch * 100 + step);
+        }
+        high_entropy_spans.push(s);
+    }
+
+    let mut corpus_spans = vec![
+        CorpusSpan::active_verified(1, &rust_repeat),
+        CorpusSpan::active_verified(2, &sql_repeat),
+        CorpusSpan::active_verified(3, &json_repeat),
+    ];
+    for (i, s) in high_entropy_spans.iter().enumerate() {
+        corpus_spans.push(CorpusSpan::active_verified(100 + i as u64, s));
+    }
+
+    let drafter = InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_spans(&corpus_spans));
+    let filter = ActiveEpochFilter::new(20_261_217);
+    let mut scratch = SuffixDraftScratch::new();
+    let mut tree = SuffixDraftTree::empty();
+
+    // 1) Deterministic Rust code signature & body repeat -> deep expansion (32..=64 tokens).
+    for (label, full_seq) in [
+        ("Rust", &rust_repeat),
+        ("SQL", &sql_repeat),
+        ("JSON", &json_repeat),
+    ] {
+        let split = 14usize;
+        let prefix = &full_seq[..split];
+        let oracle_tail = &full_seq[split..];
+
+        drafter.propose_into_scratch(prefix, &filter, &mut scratch, &mut tree);
+        assert_tree_topological_invariants(&tree);
+        assert_eq!(tree.matched_suffix_len(), split, "{label}: full prefix suffix should match");
+        assert_eq!(tree.root_entropy_q16(), 0, "{label}: deterministic continuation has 0 entropy");
+        assert_eq!(tree.root_top_prob_q16(), Q16_ONE, "{label}: top1 prob must be 1.0 in Q16.16");
+        assert_eq!(
+            tree.effective_max_depth(),
+            64,
+            "{label}: deterministic match must unlock full 64-token depth budget"
+        );
+
+        let expected_depth = oracle_tail.len().min(64);
+        assert!(
+            tree.max_depth_reached() >= 32 && tree.max_depth_reached() == expected_depth,
+            "{label}: expected deep draft (32..=64), got {}",
+            tree.max_depth_reached()
+        );
+        let accepted = tree.verify_greedy_continuation(oracle_tail);
+        assert_eq!(
+            accepted, expected_depth,
+            "{label}: lossless oracle verification must accept all {expected_depth} drafted tokens"
+        );
+    }
+
+    // 2) High-entropy 12-way fork -> entropy > 3.5 bits, depth budget & emitted tree shrink sharply!
+    drafter.propose_into_scratch(&high_entropy_prefix, &filter, &mut scratch, &mut tree);
+    assert_tree_topological_invariants(&tree);
+    assert_eq!(tree.matched_suffix_len(), 16);
+    assert!(
+        tree.root_entropy_q16() >= 3 * Q16_ONE,
+        "12-way uniform fork must have >= 3.0 bits empirical entropy, got {}",
+        tree.root_entropy_q16()
+    );
+    assert!(
+        tree.effective_max_depth() <= 4,
+        "high-entropy fork must shrink effective_max_depth to <= 4, got {}",
+        tree.effective_max_depth()
+    );
+    assert!(
+        tree.max_depth_reached() <= 4,
+        "high-entropy fork must cap max_depth_reached <= 4, got {}",
+        tree.max_depth_reached()
+    );
+    assert!(
+        tree.effective_max_nodes() < MAX_INFINITE_DRAFT_NODES,
+        "high-entropy fork must tighten node budget below 128, got {}",
+        tree.effective_max_nodes()
+    );
+}
+
+#[test]
+fn bitemporal_expiration_and_biba_l0_staging_contribute_zero_tokens() {
+    // Prefix: `[10, 20, 30, 40, 50, 60]` (represents refactored `fn connect_pool(`)
+    let shared_prefix = [10u32, 20, 30, 40, 50, 60];
+
+    // Deprecated v1 signature (`valid_from = 0, invalid_at = 100`, L2Verified) repeated 40 times!
+    let mut deprecated_v1 = shared_prefix.to_vec();
+    deprecated_v1.extend_from_slice(&[9001, 9002, 9003, 9004, 9005]);
+
+    // Future not-yet-valid v3 signature (`valid_from = 200, invalid_at = 999`, L3Axiom) repeated 15 times!
+    let mut future_v3 = shared_prefix.to_vec();
+    future_v3.extend_from_slice(&[8001, 8002, 8003, 8004]);
+
+    // Untrusted quarantined L0Staging payload (`valid_from = 0, invalid_at = 999`, L0Staging) repeated 30 times!
+    let mut quarantined_l0 = shared_prefix.to_vec();
+    quarantined_l0.extend_from_slice(&[6661, 6662, 6663, 6664]);
+
+    // ColdArchive evicted span (`valid_from = 0, invalid_at = 999`, ColdArchive) repeated 10 times!
+    let mut cold_span = shared_prefix.to_vec();
+    cold_span.extend_from_slice(&[7771, 7772, 7773]);
+
+    // Active verified v2 signature (`valid_from = 100, invalid_at = 200`, L2Verified) appearing ONLY ONCE!
+    let mut active_v2 = shared_prefix.to_vec();
+    let v2_tail: Vec<TokenId> = (2001..2045).collect();
+    active_v2.extend_from_slice(&v2_tail);
+
+    let mut spans = Vec::new();
+    for i in 0..40u64 {
+        spans.push(CorpusSpan::new(
+            &deprecated_v1,
+            SpanValidityMeta::new(1000 + i, 0, 100, TrustTier::L2Verified),
+        ));
+    }
+    for i in 0..15u64 {
+        spans.push(CorpusSpan::new(
+            &future_v3,
+            SpanValidityMeta::new(2000 + i, 200, 999, TrustTier::L3Axiom),
+        ));
+    }
+    for i in 0..30u64 {
+        spans.push(CorpusSpan::new(
+            &quarantined_l0,
+            SpanValidityMeta::from_epistemic_diff(3000 + i, 0, 999, EpistemicDiffTrustTier::L0),
+        ));
+    }
+    for i in 0..10u64 {
+        spans.push(CorpusSpan::new(
+            &cold_span,
+            SpanValidityMeta::new(4000 + i, 0, 999, TrustTier::ColdArchive),
+        ));
+    }
+    spans.push(CorpusSpan::new(
+        &active_v2,
+        SpanValidityMeta::new(5000, 100, 200, TrustTier::L2Verified),
+    ));
+
+    let mut drafter = InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_spans(&spans));
+
+    // Also inject an L0Staging span and an expired span into the per-session ring!
+    let mut sess_l0 = shared_prefix.to_vec();
+    sess_l0.extend_from_slice(&[6665, 6666, 6667]);
+    drafter.append_session_span(&sess_l0, SpanValidityMeta::l0_staging(6000, 0, 999));
+
+    let mut sess_expired = shared_prefix.to_vec();
+    sess_expired.extend_from_slice(&[9009, 9010, 9011]);
+    drafter.append_session_span(
+        &sess_expired,
+        SpanValidityMeta::new(6001, 0, 100, TrustTier::L2Verified),
+    );
+
+    // Query right at boundary `current_epoch = 100` (`invalid_at == 100` MUST be expired!).
+    let filter_100 = ActiveEpochFilter::new(100);
+    let tree_100 = drafter.propose(&shared_prefix, &filter_100);
+    assert_tree_topological_invariants(&tree_100);
+    assert!(!tree_100.is_empty());
+    assert_eq!(tree_100.active_match_count(), 1);
+
+    let forbidden_tokens = [
+        9001, 9002, 9003, 9004, 9005, 9009, 9010, 9011, // expired v1
+        8001, 8002, 8003, 8004, // future v3
+        6661, 6662, 6663, 6664, 6665, 6666, 6667, // quarantined L0Staging
+        7771, 7772, 7773, // ColdArchive
+    ];
+    for node in tree_100.nodes() {
+        assert!(
+            !forbidden_tokens.contains(&node.token),
+            "forbidden expired/future/L0Staging/ColdArchive token {} leaked into draft tree!",
+            node.token
+        );
+        assert_eq!(node.source_fact_id, 5000);
+    }
+    assert_eq!(
+        tree_100.verify_greedy_continuation(&v2_tail),
+        v2_tail.len(),
+        "entire active v2 signature must be drafted cleanly without v1/L0 interference"
+    );
+
+    // Dynamic runtime invalidation of `fact_id = 5000` at epoch 150 -> 0 tokens proposed at epoch 150!
+    assert_eq!(drafter.invalidate_fact(5000, 150), 1);
+    let tree_150 = drafter.propose(&shared_prefix, &ActiveEpochFilter::new(150));
+    assert!(
+        tree_150.is_empty(),
+        "when all matching spans are expired or L0-quarantined, draft tree must emit 0 tokens"
+    );
+}
+
+#[test]
+fn longest_64_token_u24_suffix_and_online_session_ring_wraparound_work() {
+    // Verify full 64-token suffix disambiguation and u24 high-plane tokens (`0x10_0000..=0xFF_FFFF`).
+    let mut global_a: Vec<TokenId> = (0..64).map(|i| 0x20_0000 + i).collect();
+    global_a.push(0xAB_0001);
+    global_a.push(0xAB_0002);
+
+    // Differs ONLY at 64th token from the end (`index 0` of the 64-token suffix)!
+    let mut global_b: Vec<TokenId> = (0..64).map(|i| 0x20_0000 + i).collect();
+    global_b[0] = 0xFF_FFFF; // max u24 token value!
+    global_b.push(0xCD_0001);
+    global_b.push(0xCD_0002);
+
+    let spans = [
+        CorpusSpan::active_verified(1, &global_a),
+        CorpusSpan::active_verified(2, &global_b),
+    ];
+    // Small 128-token session ring to exercise multiple full ring wrap-arounds.
+    let mut drafter = InfiniteSuffixDrafter::new(
+        GlobalSuffixIndex::build_from_spans(&spans),
+        128,
+        SuffixDrafterConfig::default(),
+    );
+
+    let filter = ActiveEpochFilter::new(0);
+    let prefix_b = &global_b[..64];
+    let tree_b = drafter.propose(prefix_b, &filter);
+    assert_tree_topological_invariants(&tree_b);
+    assert_eq!(tree_b.matched_suffix_len(), 64);
+    assert_eq!(tree_b.nodes()[0].token, 0xCD_0001);
+    assert_eq!(tree_b.nodes()[1].token, 0xCD_0002);
+
+    // Push > 400 tokens into the 128-token session ring to wrap around 3+ times, then push a fresh
+    // 30-token session pattern and verify online session lookup wins over shorter global suffixes.
+    for chunk in 0..10u32 {
+        let filler: Vec<TokenId> = (0..45).map(|i| 5000 + chunk * 50 + i).collect();
+        drafter.append_session_tokens(&filler);
+    }
+    let session_pattern: Vec<TokenId> = (0..40).map(|i| 0x7F_0000 + i).collect();
+    drafter.append_session_tokens(&session_pattern);
+
+    let sess_prefix = &session_pattern[..20];
+    let sess_oracle = &session_pattern[20..];
+    let sess_tree = drafter.propose(sess_prefix, &filter);
+    assert_tree_topological_invariants(&sess_tree);
+    assert_eq!(sess_tree.matched_suffix_len(), 20);
+    assert_eq!(
+        sess_tree.verify_greedy_continuation(sess_oracle),
+        sess_oracle.len()
+    );
+}
+
+#[test]
+fn tag_suffix_automaton_wire_roundtrip_and_fail_closed_corruption_rejection() {
+    let span1: Vec<TokenId> = vec![0, 42, 199_999, 0x10_0000, 0xFF_FFFE, 0xFF_FFFF];
+    let span2: Vec<TokenId> = vec![42, 199_999, 0x10_0000, 777, 888, 999, 1000];
+    let span3: Vec<TokenId> = vec![42, 199_999, 0x10_0000, 666, 667];
+
+    let spans = [
+        CorpusSpan::new(&span1, SpanValidityMeta::new(101, -50, 500, TrustTier::L3Axiom)),
+        CorpusSpan::new(
+            &span2,
+            SpanValidityMeta::new(102, 100, 200, TrustTier::L1Corroborated),
+        ),
+        CorpusSpan::new(&span3, SpanValidityMeta::l0_staging(103, 0, 999)),
+    ];
+
+    let orig = GlobalSuffixIndex::build_from_spans(&spans);
+    assert_eq!(orig.num_tokens(), 18);
+    assert_eq!(orig.packed_arena_bytes().len(), 18 * 3);
+
+    let wire = orig.to_wire_bytes();
+    assert_eq!(
+        u32::from_le_bytes([wire[8], wire[9], wire[10], wire[11]]),
+        TAG_SUFFIX_AUTOMATON
+    );
+
+    let decoded = GlobalSuffixIndex::from_wire_bytes(&wire).expect("valid TAG_SUFFIX_AUTOMATON wire");
+    assert_eq!(decoded.num_tokens(), orig.num_tokens());
+    assert_eq!(decoded.num_spans(), orig.num_spans());
+    assert_eq!(decoded.num_indexed_positions(), orig.num_indexed_positions());
+    assert_eq!(decoded.to_wire_bytes(), wire, "wire serialization must be deterministic");
+
+    let d1 = InfiniteSuffixDrafter::from_global(orig);
+    let d2 = InfiniteSuffixDrafter::from_global(decoded);
+    let q = [42u32, 199_999, 0x10_0000];
+    for epoch in [50i64, 150, 250] {
+        let f = ActiveEpochFilter::new(epoch);
+        let t1 = d1.propose(&q, &f);
+        let t2 = d2.propose(&q, &f);
+        assert_eq!(t1.nodes(), t2.nodes());
+        assert_eq!(t1.matched_suffix_len(), t2.matched_suffix_len());
+    }
+
+    // 1. Truncated header rejected.
+    assert!(matches!(
+        GlobalSuffixIndex::from_wire_bytes(&wire[..32]),
+        Err(SuffixWireError::TruncatedHeader { .. })
+    ));
+
+    // 2. Corrupted magic rejected.
+    let mut bad_magic = wire.clone();
+    bad_magic[0] ^= 0xFF;
+    assert_eq!(
+        GlobalSuffixIndex::from_wire_bytes(&bad_magic),
+        Err(SuffixWireError::InvalidMagic)
+    );
+
+    // 3. Wrong tag rejected.
+    let mut bad_tag = wire.clone();
+    bad_tag[8..12].copy_from_slice(&99u32.to_le_bytes());
+    assert_eq!(
+        GlobalSuffixIndex::from_wire_bytes(&bad_tag),
+        Err(SuffixWireError::InvalidTag(99))
+    );
+
+    // 4. Header single-bit flip rejected by HeaderCrcMismatch before allocation.
+    let mut bad_hdr_crc = wire.clone();
+    bad_hdr_crc[24] ^= 0x01;
+    assert!(matches!(
+        GlobalSuffixIndex::from_wire_bytes(&bad_hdr_crc),
+        Err(SuffixWireError::HeaderCrcMismatch { .. })
+    ));
+
+    // 5. Payload single-bit flip rejected by PayloadCrcMismatch.
+    let mut bad_payload_crc = wire.clone();
+    let last = bad_payload_crc.len() - 1;
+    bad_payload_crc[last] ^= 0x01;
+    assert!(matches!(
+        GlobalSuffixIndex::from_wire_bytes(&bad_payload_crc),
+        Err(SuffixWireError::PayloadCrcMismatch { .. })
+    ));
+
+    // 6. Extra trailing byte rejected by LengthMismatch.
+    let mut extra_byte = wire.clone();
+    extra_byte.push(0);
+    assert!(matches!(
+        GlobalSuffixIndex::from_wire_bytes(&extra_byte),
+        Err(SuffixWireError::LengthMismatch { .. })
+    ));
+
+    // 7. Forged valid CRC over invalid TrustTier discriminant (`99`) rejected by CorruptStructure.
+    let mut forged_tier = wire.clone();
+    forged_tier[48 + 32] = 99; // first span record's trust_tier byte
+    let new_payload_crc = crc32(&forged_tier[48..]);
+    forged_tier[40..44].copy_from_slice(&new_payload_crc.to_le_bytes());
+    assert!(matches!(
+        GlobalSuffixIndex::from_wire_bytes(&forged_tier),
+        Err(SuffixWireError::CorruptStructure(_))
+    ));
+
+    // 8. Forged valid CRC over out-of-bounds RSA position rejected by CorruptStructure.
+    let mut forged_rsa = wire.clone();
+    let rsa_off = 48 + 3 * 36 + 18 * 3;
+    forged_rsa[rsa_off..rsa_off + 4].copy_from_slice(&9999u32.to_le_bytes());
+    let new_crc = crc32(&forged_rsa[48..]);
+    forged_rsa[40..44].copy_from_slice(&new_crc.to_le_bytes());
+    assert!(matches!(
+        GlobalSuffixIndex::from_wire_bytes(&forged_rsa),
+        Err(SuffixWireError::CorruptStructure(_))
+    ));
+}
+
+#[test]
+fn store_and_bpack_builders_respect_validity_windows() {
+    let tok = O200kTokenizer::new();
+    let mut store = Store::new();
+    let mut index = Index::new();
+
+    let ids_v1 = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        "Primary database endpoint uses db-v1-legacy.internal on port 5432.",
+        "infra",
+        10,
+    );
+    for id in ids_v1 {
+        if let Some(f) = store.fact_mut(id) {
+            f.valid_from = Some(10);
+            f.valid_to = Some(50);
+            f.validity_explicit = true;
+        }
+    }
+    let ids_v2 = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        "Primary database endpoint uses db-v2-tls.internal on port 6432.",
+        "infra",
+        50,
+    );
+    for id in ids_v2 {
+        if let Some(f) = store.fact_mut(id) {
+            f.valid_from = Some(50);
+            f.valid_to = None;
+            f.validity_explicit = true;
+        }
+    }
+    ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        "Read replica pool routes analytical SQL queries to replica-ro.internal.",
+        "infra",
+        50,
+    );
+
+    let prefix = tok.encode_text("Primary database endpoint uses");
+    let v2_full = tok.encode_text("Primary database endpoint uses db-v2-tls.internal on port 6432.");
+    let v2_tail = &v2_full[prefix.len()..];
+
+    let drafter_store = InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_store(
+        &store,
+        TrustTier::L2Verified,
+    ));
+    let tree_store = drafter_store.propose(&prefix, &ActiveEpochFilter::new(60));
+    assert_eq!(tree_store.verify_greedy_continuation(v2_tail), v2_tail.len());
+
+    let bpack_bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let bpack = Bpack::from_bytes(bpack_bytes).expect("open in-memory bpack");
+    let drafter_bpack = InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_bpack(
+        &bpack,
+        None,
+        TrustTier::L2Verified,
+    ));
+    let tree_bpack = drafter_bpack.propose(&prefix, &ActiveEpochFilter::new(60));
+    assert_eq!(tree_bpack.verify_greedy_continuation(v2_tail), v2_tail.len());
+}
+
+#[test]
+fn corpus_100k_tokens_indexing_and_microsecond_lookup_benchmark() {
+    // Construct a deterministic 102,400-token corpus (`512` spans * `200` tokens) combining:
+    // - active verified technical patterns,
+    // - expired historical spans (`invalid_at <= 500`), and
+    // - quarantined `L0Staging` spans.
+    const NUM_SPANS: usize = 512;
+    const SPAN_LEN: usize = 200;
+    let mut raw_spans: Vec<(Vec<TokenId>, SpanValidityMeta)> = Vec::with_capacity(NUM_SPANS);
+
+    let mut state: u64 = 0x5EED_CAFE_BABE_2026;
+    let mut next_u24 = || -> TokenId {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        // Mix dense text-range tokens (85%) with high-plane u24 tokens (15%).
+        let v = state as u32;
+        if (v & 7) == 0 {
+            0x10_0000 | (v & 0x0F_FFFF)
+        } else {
+            v % 32_768
+        }
+    };
+
+    for s in 0..NUM_SPANS {
+        let mut toks = Vec::with_capacity(SPAN_LEN);
+        // Deterministic structured header prefix per span family + long deterministic body.
+        toks.push(1000 + ((s % 32) as u32));
+        toks.push(2000 + ((s / 32) as u32));
+        toks.push(3000 + ((s % 64) as u32));
+        toks.push(4000 + ((s * 7 % 128) as u32));
+        while toks.len() < SPAN_LEN {
+            toks.push(next_u24());
+        }
+        let meta = if s % 5 == 0 {
+            // 20% expired spans
+            SpanValidityMeta::new(s as u64 + 1, 0, 500, TrustTier::L2Verified)
+        } else if s % 7 == 0 {
+            // ~11% quarantined L0Staging spans
+            SpanValidityMeta::l0_staging(s as u64 + 1, 0, 10_000)
+        } else {
+            SpanValidityMeta::new(s as u64 + 1, 0, 10_000, TrustTier::L2Verified)
+        };
+        raw_spans.push((toks, meta));
+    }
+
+    let borrowed: Vec<CorpusSpan<'_>> = raw_spans
+        .iter()
+        .map(|(t, m)| CorpusSpan::new(t.as_slice(), *m))
+        .collect();
+
+    let build_start = Instant::now();
+    let global = GlobalSuffixIndex::build_from_spans(&borrowed);
+    let build_elapsed = build_start.elapsed();
+
+    assert_eq!(global.num_tokens(), NUM_SPANS * SPAN_LEN); // 102,400 tokens
+    assert_eq!(global.packed_arena_bytes().len(), NUM_SPANS * SPAN_LEN * 3); // 307,200 bytes (3B/tok)
+
+    let drafter = InfiniteSuffixDrafter::from_global(global);
+    let filter = ActiveEpochFilter::new(1_000);
+    let mut scratch = SuffixDraftScratch::new();
+    let mut tree = SuffixDraftTree::empty();
+
+    // Prepare 256 diverse query prefixes (length 16..48) sampled across active, expired, and miss regions.
+    let mut queries: Vec<Vec<TokenId>> = Vec::with_capacity(256);
+    for i in 0..256usize {
+        let s_idx = (i * 2) % NUM_SPANS;
+        let q_end = 24 + (i % 32);
+        queries.push(raw_spans[s_idx].0[..q_end].to_vec());
+    }
+
+    // Warm up instruction/data caches and verify zero heap allocations on 100k corpus.
+    let warm_allocs = measure_thread_allocs(|| {
+        for q in &queries[..32] {
+            drafter.propose_into_scratch(q, &filter, &mut scratch, &mut tree);
+        }
+    });
+    assert_eq!(warm_allocs, 0);
+
+    // Measure individual query latencies across 512 queries.
+    let mut samples_ns: Vec<u128> = Vec::with_capacity(512);
+    let mut non_empty_count = 0usize;
+    for round in 0..512usize {
+        let q = &queries[round & 255];
+        let t0 = Instant::now();
+        drafter.propose_into_scratch(q, &filter, &mut scratch, &mut tree);
+        let dt = t0.elapsed().as_nanos();
+        samples_ns.push(dt);
+        if !tree.is_empty() {
+            non_empty_count += 1;
+        }
+    }
+    assert!(non_empty_count >= 300, "active queries must produce draft trees");
+
+    samples_ns.sort_unstable();
+    let median_us = (samples_ns[samples_ns.len() / 2] as f64) / 1_000.0;
+    let p95_us = (samples_ns[(samples_ns.len() * 95) / 100] as f64) / 1_000.0;
+
+    eprintln!(
+        "[v060_sw5_100k_bench] tokens={} build_ms={:.2} median_us={:.2} p95_us={:.2}",
+        drafter.global_index().num_tokens(),
+        build_elapsed.as_secs_f64() * 1_000.0,
+        median_us,
+        p95_us
+    );
+
+    // Release builds strictly enforce Issue #159's `<= 20 us` median SLA; unoptimized debug builds
+    // enforce fast sub-millisecond (`<= 250 us`) execution.
+    let median_budget_us = if cfg!(debug_assertions) { 250.0 } else { 20.0 };
+    assert!(
+        median_us <= median_budget_us,
+        "100k-token lookup median latency {median_us:.2} us exceeded budget {median_budget_us:.1} us"
+    );
+}
+
+#[test]
+fn multi_branch_tree_expansion_and_adversarial_99pct_expired_block_skip() {
+    // 1. Two frequent verified continuations (`Ok(...)` vs `Err(...)`) must BOTH be drafted
+    // in topological order inside the same SuffixDraftTree.
+    let prefix = [100u32, 200, 300, 400, 500, 600];
+    let mut branch_ok = prefix.to_vec();
+    let ok_tail: Vec<TokenId> = (1001..1015).collect();
+    branch_ok.extend_from_slice(&ok_tail);
+
+    let mut branch_err = prefix.to_vec();
+    let err_tail: Vec<TokenId> = (2001..2015).collect();
+    branch_err.extend_from_slice(&err_tail);
+
+    // Surround with 500 expired spans matching the exact same prefix to exercise 64-entry
+    // `RsaBlockSummary` O(1) skipping across multiple consecutive dead blocks!
+    let mut expired_noise = prefix.to_vec();
+    expired_noise.extend_from_slice(&[9991, 9992, 9993, 9994]);
+
+    let mut spans = Vec::new();
+    for i in 0..250u64 {
+        spans.push(CorpusSpan::new(
+            &expired_noise,
+            SpanValidityMeta::new(10_000 + i, 0, 50, TrustTier::L2Verified),
+        ));
+    }
+    for i in 0..8u64 {
+        spans.push(CorpusSpan::new(
+            &branch_ok,
+            SpanValidityMeta::new(100 + i, 50, 500, TrustTier::L2Verified),
+        ));
+    }
+    for i in 0..6u64 {
+        spans.push(CorpusSpan::new(
+            &branch_err,
+            SpanValidityMeta::new(200 + i, 50, 500, TrustTier::L1Corroborated),
+        ));
+    }
+    for i in 250..500u64 {
+        spans.push(CorpusSpan::new(
+            &expired_noise,
+            SpanValidityMeta::new(10_000 + i, 0, 50, TrustTier::L2Verified),
+        ));
+    }
+
+    let drafter = InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_spans(&spans));
+    let tree = drafter.propose(&prefix, &ActiveEpochFilter::new(100));
+    assert_tree_topological_invariants(&tree);
+    assert_eq!(tree.matched_suffix_len(), prefix.len());
+    assert_eq!(tree.active_match_count(), 14);
+
+    // Neither branch may contain expired noise tokens `9991..=9994`.
+    assert!(tree.nodes().iter().all(|n| !(9991..=9994).contains(&n.token)));
+
+    // Both `ok_tail` and `err_tail` must verify deeply through the parallel candidate tree!
+    let accepted_ok = tree.verify_greedy_continuation(&ok_tail);
+    let accepted_err = tree.verify_greedy_continuation(&err_tail);
+    assert!(
+        accepted_ok >= 8 && accepted_err >= 8,
+        "both high-probability branches must be present in tree (ok={accepted_ok}, err={accepted_err})"
+    );
+}
+
+#[test]
+fn empty_wire_roundtrip_and_forged_unsorted_rsa_or_wrong_rlcp_rejected() {
+    let empty = GlobalSuffixIndex::empty();
+    let empty_wire = empty.to_wire_bytes();
+    let empty_dec = GlobalSuffixIndex::from_wire_bytes(&empty_wire).expect("empty wire roundtrip");
+    assert_eq!(empty_dec, empty);
+
+    let s1 = [10u32, 20, 30, 40];
+    let s2 = [10u32, 20, 30, 50];
+    let idx = GlobalSuffixIndex::build_from_spans(&[
+        CorpusSpan::active_verified(1, &s1),
+        CorpusSpan::active_verified(2, &s2),
+    ]);
+    let wire = idx.to_wire_bytes();
+
+    // Forged wrong RLCP value (with valid recomputed payload CRC32) must be rejected!
+    let mut bad_rlcp = wire.clone();
+    let last_lcp_idx = bad_rlcp.len() - 1;
+    bad_rlcp[last_lcp_idx] = bad_rlcp[last_lcp_idx].wrapping_add(1) % 3;
+    let crc_a = crc32(&bad_rlcp[48..]);
+    bad_rlcp[40..44].copy_from_slice(&crc_a.to_le_bytes());
+    assert!(matches!(
+        GlobalSuffixIndex::from_wire_bytes(&bad_rlcp),
+        Err(SuffixWireError::CorruptStructure(_))
+    ));
+
+    // Forged swapped RSA entries (out of canonical lexicographical order, with valid CRC32) rejected!
+    let mut swapped_rsa = wire.clone();
+    let num_sa = idx.num_indexed_positions();
+    let rsa_off = 48 + 2 * 36 + 8 * 3;
+    let p0 = u32::from_le_bytes([
+        swapped_rsa[rsa_off],
+        swapped_rsa[rsa_off + 1],
+        swapped_rsa[rsa_off + 2],
+        swapped_rsa[rsa_off + 3],
+    ]);
+    let p1 = u32::from_le_bytes([
+        swapped_rsa[rsa_off + 4],
+        swapped_rsa[rsa_off + 5],
+        swapped_rsa[rsa_off + 6],
+        swapped_rsa[rsa_off + 7],
+    ]);
+    assert!(num_sa >= 2 && p0 != p1);
+    swapped_rsa[rsa_off..rsa_off + 4].copy_from_slice(&p1.to_le_bytes());
+    swapped_rsa[rsa_off + 4..rsa_off + 8].copy_from_slice(&p0.to_le_bytes());
+    let crc_b = crc32(&swapped_rsa[48..]);
+    swapped_rsa[40..44].copy_from_slice(&crc_b.to_le_bytes());
+    assert!(matches!(
+        GlobalSuffixIndex::from_wire_bytes(&swapped_rsa),
+        Err(SuffixWireError::CorruptStructure(_))
+    ));
+}
