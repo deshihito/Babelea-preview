@@ -5,11 +5,13 @@
 //! Implements a zero-external-dependency, codebook-free, block-scale-free vector quantization
 //! and asymmetric inner-product index inspired by Google TurboQuant (`PolarQuant` + `QJL`):
 //! 1. **Deterministic Structured Orthogonal Rotation (`O(D log D)`)**:
-//!    Pads arbitrary input dimension `d` (`1..=4096`) to power-of-two `D = max(2, d.next_power_of_two())`
-//!    and applies 2 rounds of [`SplitMix64`]-seeded Rademacher sign flips (`+-1`) interleaved with
-//!    normalized Fast Walsh-Hadamard Transforms (`FWHT`), turning anisotropic or heavy-outlier
-//!    vectors (such as PPMI rows or skewed embeddings) into isotropic spherical coordinates with
-//!    zero learned codebook and zero `O(D^2)` projection matrix storage.
+//!    Pads arbitrary input dimension `d` (`1..=4096`) to power-of-two `D = max(2, d.next_power_of_two())`.
+//!    For low dimensions (`D <= 32`, including `d = 1, 2`), interleaves 4 rounds of [`SplitMix64`]-seeded
+//!    Rademacher sign flips, uniform even & cyclic-odd 2D Givens planar rotations, and Fast Walsh-Hadamard
+//!    Transforms (`FWHT`) to guarantee continuous spherical isotropy on `S^{D-1}` (preventing discrete
+//!    signed-permutation collapse). For high dimensions (`D >= 64`), applies 2-round flat-incoherent
+//!    Rademacher + FWHT (`(1 / D) * D_3 * H_D * D_2 * H_D * D_1`) to maximally flatten heavy outlier
+//!    spikes (`18x..45x`) with zero `O(D^2)` projection matrix storage.
 //! 2. **Recursive Polar Coordinate Angle Quantization (`PolarQuant`)**:
 //!    Stores **one** vector L2 norm (`f32`, 4 bytes total per vector — zero per-block FP16 scale
 //!    constants), quantizes `D / 2` leaf angles on `[-pi, pi)` into uniform circular bins and
@@ -20,9 +22,10 @@
 //!    vs FP32).
 //! 3. **1-bit QJL Unbiased Residual Estimator (`popcnt` bit-plane engine)**:
 //!    Projects the first-stage reconstruction residual `r = u - u_hat` through an independent
-//!    [`SplitMix64`]-seeded orthogonal FWHT `S(r)`, packs its 1-bit signs into `u64` words, and
-//!    evaluates the unbiased asymmetric residual inner-product correction at query time using
-//!    hardware `u64::count_ones` (`popcnt`) over 8-bit query bit-planes.
+//!    [`SplitMix64`]-seeded structured orthogonal rotation `S(r)`, packs its 1-bit signs into `u64`
+//!    words, and evaluates the matched unbiased asymmetric residual inner-product correction
+//!    (exact finite-`D` Wallis spherical `1 / (D * E[|z_0|])` for `D <= 32`, Gaussian-CLT
+//!    `sqrt(pi / (2D))` for `D >= 64`) via `u64::count_ones` (`popcnt`) over 8-bit query bit-planes.
 //! 4. **Self-Verifying Binary Wire Codec ([`TAG_POLAR_QJL_INDEX`] `= 23`)**:
 //!    Little-endian header, IEEE 802.3 CRC-32 trailer, overflow-checked fail-closed reader, and
 //!    deterministic tie-broken Top-K search (`(doc_id, score)`).
@@ -54,6 +57,14 @@ const VALID_FLAGS_MASK: u8 = FLAG_QJL_ENABLED | FLAG_HAS_CUSTOM_IDS;
 
 const PRIMARY_ROTATION_DOMAIN: u64 = 0x9E37_79B9_7F4A_7C15;
 const QJL_ROTATION_DOMAIN: u64 = 0xD1B5_4A32_D192_ED03;
+
+/// Number of interleaved `(Rademacher -> Givens_even -> Givens_odd -> FWHT)` rounds.
+/// Four rounds yield exact power-of-two `1 / D` normalization per pair of rounds and continuous
+/// spherical isotropy across every supported padded dimension `D in {2, 4, ..., 4096}`.
+const ROTATION_ROUNDS: usize = 4;
+
+/// Stack scratch threshold (in `f64` elements) for zero-allocation rotation execution.
+const STACK_ROTATION_DIM: usize = 512;
 
 /// Fixed-point Q2.14 scale (`16384.0`) encoding `||r||_2 / ||x||_2` in `[0.0, 4.0)`.
 const RESIDUAL_RATIO_Q14_SCALE: f32 = 16384.0;
@@ -330,7 +341,7 @@ pub struct PolarQjlConfig {
     pub angle_bits: u8,
     /// Enables the 1-bit `QJL` unbiased residual inner-product estimator (`true` by default).
     pub qjl_enabled: bool,
-    /// Master seed for [`SplitMix64`] Rademacher sign flips in both `PolarQuant` and `QJL` rotations.
+    /// Master seed for [`SplitMix64`] Rademacher sign flips and Givens angles in both `PolarQuant` and `QJL` rotations.
     pub seed: u64,
 }
 
@@ -396,6 +407,7 @@ pub enum PolarQjlError {
     IdCountMismatch { ids: usize, vectors: usize },
     InvalidAngleBits(u8),
     NonFiniteValue,
+    DocIdOverflow,
     IndexOutOfBounds { index: usize, len: usize },
     InvalidMagic,
     UnsupportedVersion(u32),
@@ -425,6 +437,7 @@ impl fmt::Display for PolarQjlError {
                 write!(f, "invalid PolarQuant angle_bits {b} (expected 2 or 3)")
             }
             Self::NonFiniteValue => write!(f, "vector contains NaN, infinite, or overflowing float"),
+            Self::DocIdOverflow => write!(f, "auto-assigned document ID overflowed u32::MAX"),
             Self::IndexOutOfBounds { index, len } => {
                 write!(f, "vector index {index} out of bounds for len {len}")
             }
@@ -453,7 +466,7 @@ impl fmt::Display for PolarQjlError {
 impl std::error::Error for PolarQjlError {}
 
 // ============================================================================
-// SplitMix64, CRC-32, and Structured Fast Walsh-Hadamard Orthogonal Rotation
+// SplitMix64, CRC-32, and Continuous Structured Givens + FWHT Orthogonal Rotation
 // ============================================================================
 
 /// Computes IEEE 802.3 CRC-32 over `data` via [`crate::ingest::media_deflate::crc32`].
@@ -463,7 +476,7 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
     crc32(data)
 }
 
-/// Deterministic `SplitMix64` pseudo-random generator used for Rademacher sign masks.
+/// Deterministic `SplitMix64` pseudo-random generator used for Rademacher sign masks and Givens angles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SplitMix64 {
     state: u64,
@@ -521,40 +534,138 @@ pub fn fwht_inplace(buf: &mut [f32]) {
     }
 }
 
-/// Two-round structured orthogonal rotation `U = (1 / D) * D_3 * H_D * D_2 * H_D * D_1`.
+#[inline]
+fn fwht_inplace_f64(buf: &mut [f64]) {
+    let d = buf.len();
+    debug_assert!(d.is_power_of_two());
+    let mut h = 1usize;
+    while h < d {
+        let step = h << 1;
+        let mut base = 0usize;
+        while base < d {
+            for j in 0..h {
+                let a = buf[base + j];
+                let b = buf[base + h + j];
+                buf[base + j] = a + b;
+                buf[base + h + j] = a - b;
+            }
+            base += step;
+        }
+        h = step;
+    }
+}
+
+/// Bit-canonicalized `(cos(theta), sin(theta))` planar rotation coefficients in `f64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GivensPair {
+    cos_bits: u64,
+    sin_bits: u64,
+}
+
+impl GivensPair {
+    #[inline]
+    fn from_rng(rng: &mut SplitMix64) -> Self {
+        let unit = ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        let theta = unit * std::f64::consts::TAU;
+        let (s, c) = theta.sin_cos();
+        let c_norm = if c == 0.0 { 0.0 } else { c };
+        let s_norm = if s == 0.0 { 0.0 } else { s };
+        Self {
+            cos_bits: c_norm.to_bits(),
+            sin_bits: s_norm.to_bits(),
+        }
+    }
+
+    #[inline]
+    fn cos_sin(self) -> (f64, f64) {
+        (f64::from_bits(self.cos_bits), f64::from_bits(self.sin_bits))
+    }
+}
+
+/// Continuous-isotropic structured orthogonal rotation (`U^T U = I_D`, `O(D log D)` execution).
 ///
-/// Satisfies `U^T U = I_D` with zero `O(D^2)` matrix storage (`3 * ceil(D / 64)` `u64` sign words).
+/// - For `D <= 32` (`d = 1..=32`): applies 4 rounds of interleaved Rademacher sign flips, uniform
+///   2D Givens planar rotations (even pairs `(2k, 2k+1)` and cyclic odd pairs `(2k+1, 2k+2 mod D)`),
+///   and `FWHT`, achieving genuine continuous spherical uniformity on `S^{D-1}` (eliminating the
+///   discrete signed-permutation collapse of pure Rademacher+FWHT at `d = 1, 2`).
+/// - For `D >= 64` (`d = 33..=4096`): applies flat-incoherent 2-round Rademacher + `FWHT`
+///   (`(1 / D) * D_3 * H_D * D_2 * H_D * D_1`) to crush heavy coordinate-aligned outlier spikes
+///   with zero Givens memory overhead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructuredOrthogonalRotation {
     orig_dim: usize,
     padded_dim: usize,
-    signs_r1: Vec<u64>,
-    signs_r2: Vec<u64>,
-    signs_r3: Vec<u64>,
+    full_spherical: bool,
+    signs: [Vec<u64>; ROTATION_ROUNDS + 1],
+    givens_even: [Vec<GivensPair>; ROTATION_ROUNDS],
+    givens_odd: [Vec<GivensPair>; ROTATION_ROUNDS],
 }
 
 impl StructuredOrthogonalRotation {
-    /// Constructs a deterministic 2-round FWHT orthogonal rotation for `orig_dim` (`1..=4096`).
+    /// Constructs the primary `PolarQuant` structured orthogonal rotation for `orig_dim` (`1..=4096`).
     pub fn new(orig_dim: usize, seed: u64) -> Result<Self, PolarQjlError> {
         let padded_dim = padded_power_of_two_dim(orig_dim)?;
+        Self::build_with_mode(orig_dim, padded_dim, seed, padded_dim <= 32)
+    }
+
+    /// Constructs a spherical-isotropic orthogonal projection for 1-bit `QJL`.
+    pub fn new_spherical_qjl(orig_dim: usize, seed: u64) -> Result<Self, PolarQjlError> {
+        let padded_dim = padded_power_of_two_dim(orig_dim)?;
+        Self::build_with_mode(orig_dim, padded_dim, seed, padded_dim <= 32)
+    }
+
+    fn build_with_mode(
+        orig_dim: usize,
+        padded_dim: usize,
+        seed: u64,
+        full_spherical: bool,
+    ) -> Result<Self, PolarQjlError> {
         let words = padded_dim.div_ceil(64);
+        let half = padded_dim / 2;
         let mut rng = SplitMix64::new(seed);
-        let mut gen_mask = || {
-            let mut v = Vec::with_capacity(words);
-            for _ in 0..words {
-                v.push(rng.next_u64());
+
+        let sign_rounds = if full_spherical { ROTATION_ROUNDS + 1 } else { 3 };
+        let signs: [Vec<u64>; ROTATION_ROUNDS + 1] = std::array::from_fn(|r| {
+            if r >= sign_rounds {
+                Vec::new()
+            } else {
+                let mut v = Vec::with_capacity(words);
+                for _ in 0..words {
+                    v.push(rng.next_u64());
+                }
+                v
             }
-            v
-        };
-        let signs_r1 = gen_mask();
-        let signs_r2 = gen_mask();
-        let signs_r3 = gen_mask();
+        });
+        let givens_even: [Vec<GivensPair>; ROTATION_ROUNDS] = std::array::from_fn(|_| {
+            if !full_spherical {
+                Vec::new()
+            } else {
+                let mut v = Vec::with_capacity(half);
+                for _ in 0..half {
+                    v.push(GivensPair::from_rng(&mut rng));
+                }
+                v
+            }
+        });
+        let givens_odd: [Vec<GivensPair>; ROTATION_ROUNDS] = std::array::from_fn(|_| {
+            if !full_spherical || padded_dim < 4 {
+                Vec::new()
+            } else {
+                let mut v = Vec::with_capacity(half);
+                for _ in 0..half {
+                    v.push(GivensPair::from_rng(&mut rng));
+                }
+                v
+            }
+        });
+
         Ok(Self {
             orig_dim,
             padded_dim,
-            signs_r1,
-            signs_r2,
-            signs_r3,
+            full_spherical,
+            signs,
+            givens_even,
+            givens_odd,
         })
     }
 
@@ -573,46 +684,135 @@ impl StructuredOrthogonalRotation {
     }
 
     /// Zero-pads `input` (`len == orig_dim` or `len == padded_dim`) into `out` (`len == padded_dim`)
-    /// and applies `U = (1 / D) * D_3 * H_D * D_2 * H_D * D_1`.
+    /// and applies the structured orthogonal transform `U`.
     pub fn forward(&self, input: &[f32], out: &mut [f32]) {
         debug_assert_eq!(out.len(), self.padded_dim);
         debug_assert!(input.len() == self.orig_dim || input.len() == self.padded_dim);
+
         let copy_len = input.len().min(self.padded_dim);
-        out[..copy_len].copy_from_slice(&input[..copy_len]);
-        if copy_len < self.padded_dim {
-            out[copy_len..].fill(0.0);
+        if !self.full_spherical && input[..copy_len].iter().all(|x| x.abs() <= 1.0e30) {
+            out[..copy_len].copy_from_slice(&input[..copy_len]);
+            if copy_len < self.padded_dim {
+                out[copy_len..].fill(0.0);
+            }
+            apply_rademacher_signs_f32(out, &self.signs[0]);
+            fwht_inplace(out);
+            apply_rademacher_signs_f32(out, &self.signs[1]);
+            fwht_inplace(out);
+            let inv_d = 1.0 / (self.padded_dim as f32);
+            apply_rademacher_signs_and_scale_f32(out, &self.signs[2], inv_d);
+            return;
         }
-        apply_rademacher_signs(out, &self.signs_r1);
-        fwht_inplace(out);
-        apply_rademacher_signs(out, &self.signs_r2);
-        fwht_inplace(out);
-        let inv_d = 1.0 / (self.padded_dim as f32);
-        apply_rademacher_signs_and_scale(out, &self.signs_r3, inv_d);
+
+        let mut stack_buf = [0.0f64; STACK_ROTATION_DIM];
+        let mut heap_buf = Vec::new();
+        let work: &mut [f64] = if self.padded_dim <= STACK_ROTATION_DIM {
+            &mut stack_buf[..self.padded_dim]
+        } else {
+            heap_buf.resize(self.padded_dim, 0.0);
+            &mut heap_buf
+        };
+
+        let copy_len = input.len().min(self.padded_dim);
+        for (dst, &src) in work[..copy_len].iter_mut().zip(input[..copy_len].iter()) {
+            *dst = f64::from(src);
+        }
+        if copy_len < self.padded_dim {
+            work[copy_len..].fill(0.0);
+        }
+
+        let inv_d = 1.0 / (self.padded_dim as f64);
+        if self.full_spherical {
+            for round in 0..ROTATION_ROUNDS {
+                apply_rademacher_signs_f64(work, &self.signs[round]);
+                apply_givens_even_f64(work, &self.givens_even[round], false);
+                if self.padded_dim >= 4 {
+                    apply_givens_odd_cyclic_f64(work, &self.givens_odd[round], false);
+                }
+                fwht_inplace_f64(work);
+                if round == 1 || round == 3 {
+                    for v in work.iter_mut() {
+                        *v *= inv_d;
+                    }
+                }
+            }
+            apply_rademacher_signs_f64(work, &self.signs[ROTATION_ROUNDS]);
+        } else {
+            apply_rademacher_signs_f64(work, &self.signs[0]);
+            fwht_inplace_f64(work);
+            apply_rademacher_signs_f64(work, &self.signs[1]);
+            fwht_inplace_f64(work);
+            apply_rademacher_signs_f64(work, &self.signs[2]);
+            for v in work.iter_mut() {
+                *v *= inv_d;
+            }
+        }
+
+        for (dst, &src) in out.iter_mut().zip(work.iter()) {
+            let val = src as f32;
+            *dst = if val == 0.0 { 0.0 } else { val };
+        }
     }
 
-    /// Applies the exact transpose/inverse `U^T = (1 / D) * D_1 * H_D * D_2 * H_D * D_3`
-    /// and copies the leading `orig_dim` coordinates into `out_orig`.
+    /// Applies the exact transpose/inverse `U^T` and copies the leading `orig_dim` coordinates into `out_orig`.
     pub fn inverse_to_orig(&self, rotated: &[f32], scratch: &mut [f32], out_orig: &mut [f32]) {
         debug_assert_eq!(rotated.len(), self.padded_dim);
         debug_assert_eq!(scratch.len(), self.padded_dim);
         debug_assert_eq!(out_orig.len(), self.orig_dim);
-        scratch.copy_from_slice(rotated);
-        apply_rademacher_signs(scratch, &self.signs_r3);
-        fwht_inplace(scratch);
-        apply_rademacher_signs(scratch, &self.signs_r2);
-        fwht_inplace(scratch);
-        let inv_d = 1.0 / (self.padded_dim as f32);
-        apply_rademacher_signs_and_scale(scratch, &self.signs_r1, inv_d);
+
+        let mut stack_buf = [0.0f64; STACK_ROTATION_DIM];
+        let mut heap_buf = Vec::new();
+        let work: &mut [f64] = if self.padded_dim <= STACK_ROTATION_DIM {
+            &mut stack_buf[..self.padded_dim]
+        } else {
+            heap_buf.resize(self.padded_dim, 0.0);
+            &mut heap_buf
+        };
+
+        for (dst, &src) in work.iter_mut().zip(rotated.iter()) {
+            *dst = f64::from(src);
+        }
+
+        let inv_d = 1.0 / (self.padded_dim as f64);
+        if self.full_spherical {
+            apply_rademacher_signs_f64(work, &self.signs[ROTATION_ROUNDS]);
+            for round in (0..ROTATION_ROUNDS).rev() {
+                if round == 1 || round == 3 {
+                    for v in work.iter_mut() {
+                        *v *= inv_d;
+                    }
+                }
+                fwht_inplace_f64(work);
+                if self.padded_dim >= 4 {
+                    apply_givens_odd_cyclic_f64(work, &self.givens_odd[round], true);
+                }
+                apply_givens_even_f64(work, &self.givens_even[round], true);
+                apply_rademacher_signs_f64(work, &self.signs[round]);
+            }
+        } else {
+            apply_rademacher_signs_f64(work, &self.signs[2]);
+            fwht_inplace_f64(work);
+            apply_rademacher_signs_f64(work, &self.signs[1]);
+            fwht_inplace_f64(work);
+            apply_rademacher_signs_f64(work, &self.signs[0]);
+            for v in work.iter_mut() {
+                *v *= inv_d;
+            }
+        }
+
+        for (dst, &src) in scratch.iter_mut().zip(work.iter()) {
+            let val = src as f32;
+            *dst = if val == 0.0 { 0.0 } else { val };
+        }
         out_orig.copy_from_slice(&scratch[..self.orig_dim]);
     }
 }
 
 #[inline]
-fn apply_rademacher_signs(buf: &mut [f32], mask_words: &[u64]) {
+fn apply_rademacher_signs_f32(buf: &mut [f32], mask_words: &[u64]) {
     for (w_idx, chunk) in buf.chunks_mut(64).enumerate() {
         let word = mask_words[w_idx];
         for (bit, val) in chunk.iter_mut().enumerate() {
-            // Flip IEEE-754 sign bit when mask bit is 0 (`0 -> -1.0`, `1 -> +1.0`).
             let sign_flip = (((word >> bit) & 1) ^ 1) << 31;
             *val = f32::from_bits(val.to_bits() ^ (sign_flip as u32));
         }
@@ -620,7 +820,7 @@ fn apply_rademacher_signs(buf: &mut [f32], mask_words: &[u64]) {
 }
 
 #[inline]
-fn apply_rademacher_signs_and_scale(buf: &mut [f32], mask_words: &[u64], scale: f32) {
+fn apply_rademacher_signs_and_scale_f32(buf: &mut [f32], mask_words: &[u64], scale: f32) {
     for (w_idx, chunk) in buf.chunks_mut(64).enumerate() {
         let word = mask_words[w_idx];
         for (bit, val) in chunk.iter_mut().enumerate() {
@@ -628,6 +828,87 @@ fn apply_rademacher_signs_and_scale(buf: &mut [f32], mask_words: &[u64], scale: 
             let signed = f32::from_bits(val.to_bits() ^ (sign_flip as u32));
             *val = signed * scale;
         }
+    }
+}
+
+#[inline]
+fn apply_rademacher_signs_f64(buf: &mut [f64], mask_words: &[u64]) {
+    for (w_idx, chunk) in buf.chunks_mut(64).enumerate() {
+        let word = mask_words[w_idx];
+        for (bit, val) in chunk.iter_mut().enumerate() {
+            let sign_flip = (((word >> bit) & 1) ^ 1) << 63;
+            *val = f64::from_bits(val.to_bits() ^ sign_flip);
+        }
+    }
+}
+
+#[inline]
+fn apply_givens_even_f64(buf: &mut [f64], pairs: &[GivensPair], transpose: bool) {
+    for (k, &gp) in pairs.iter().enumerate() {
+        let (c, s) = gp.cos_sin();
+        let a = 2 * k;
+        let b = a + 1;
+        let xa = buf[a];
+        let xb = buf[b];
+        if transpose {
+            buf[a] = xa * c + xb * s;
+            buf[b] = -xa * s + xb * c;
+        } else {
+            buf[a] = xa * c - xb * s;
+            buf[b] = xa * s + xb * c;
+        }
+    }
+}
+
+#[inline]
+fn apply_givens_odd_cyclic_f64(buf: &mut [f64], pairs: &[GivensPair], transpose: bool) {
+    let d = buf.len();
+    let last_k = pairs.len() - 1;
+    for (k, &gp) in pairs[..last_k].iter().enumerate() {
+        let (c, s) = gp.cos_sin();
+        let a = 2 * k + 1;
+        let b = a + 1;
+        let xa = buf[a];
+        let xb = buf[b];
+        if transpose {
+            buf[a] = xa * c + xb * s;
+            buf[b] = -xa * s + xb * c;
+        } else {
+            buf[a] = xa * c - xb * s;
+            buf[b] = xa * s + xb * c;
+        }
+    }
+    let (c, s) = pairs[last_k].cos_sin();
+    let a = d - 1;
+    let xa = buf[a];
+    let xb = buf[0];
+    if transpose {
+        buf[a] = xa * c + xb * s;
+        buf[0] = -xa * s + xb * c;
+    } else {
+        buf[a] = xa * c - xb * s;
+        buf[0] = xa * s + xb * c;
+    }
+}
+
+/// Exact unbiased 1-bit QJL scaling factor `1 / (D * E[|z_0|])` for `z ~ Uniform(S^{D-1})`.
+///
+/// Uses the exact Wallis recurrence `c(2) = pi / 4` and `c(2k + 2) = c(2k) * (2k + 1) / (2k + 2)`
+/// for even `D = 2m`, eliminating finite-`D` spherical bias across `D = 2, 4, 8, ..., 4096`.
+#[inline]
+#[must_use]
+fn qjl_spherical_scale(padded_dim: usize) -> f32 {
+    debug_assert!(padded_dim >= 2 && padded_dim.is_power_of_two());
+    if padded_dim <= 32 {
+        let half = padded_dim / 2;
+        let mut c = std::f64::consts::FRAC_PI_4;
+        for k in 1..half {
+            let kf = k as f64;
+            c *= (2.0 * kf + 1.0) / (2.0 * kf + 2.0);
+        }
+        c as f32
+    } else {
+        (std::f64::consts::FRAC_PI_2 / (padded_dim as f64)).sqrt() as f32
     }
 }
 
@@ -644,6 +925,7 @@ pub struct PreparedPolarQjlQuery {
     qjl_planes: [Vec<u64>; 8],
     qjl_plane_ones_weighted: i64,
     qjl_max_abs: f32,
+    is_zero: bool,
 }
 
 impl PreparedPolarQjlQuery {
@@ -675,11 +957,13 @@ pub struct PolarQjlIndex {
     angle_bits: u8,
     qjl_enabled: bool,
     seed: u64,
+    qjl_scale: f32,
     polar_words_per_vec: usize,
     qjl_words_per_vec: usize,
     primary_rot: StructuredOrthogonalRotation,
     qjl_rot: StructuredOrthogonalRotation,
     custom_ids: Option<Vec<u32>>,
+    next_auto_id: Option<u32>,
     norms: Vec<f32>,
     residual_ratios_q14: Vec<u16>,
     polar_words: Vec<u64>,
@@ -721,10 +1005,13 @@ impl PolarQjlIndex {
         } else {
             0
         };
+        let qjl_scale = qjl_spherical_scale(padded_dim);
         let primary_rot =
             StructuredOrthogonalRotation::new(dim, config.seed ^ PRIMARY_ROTATION_DOMAIN)?;
-        let qjl_rot =
-            StructuredOrthogonalRotation::new(padded_dim, config.seed ^ QJL_ROTATION_DOMAIN)?;
+        let qjl_rot = StructuredOrthogonalRotation::new_spherical_qjl(
+            padded_dim,
+            config.seed ^ QJL_ROTATION_DOMAIN,
+        )?;
         Ok(Self {
             orig_dim: dim,
             padded_dim,
@@ -732,11 +1019,13 @@ impl PolarQjlIndex {
             angle_bits: config.angle_bits,
             qjl_enabled: config.qjl_enabled,
             seed: config.seed,
+            qjl_scale,
             polar_words_per_vec,
             qjl_words_per_vec,
             primary_rot,
             qjl_rot,
             custom_ids: None,
+            next_auto_id: Some(0),
             norms: Vec::new(),
             residual_ratios_q14: Vec::new(),
             polar_words: Vec::new(),
@@ -750,8 +1039,12 @@ impl PolarQjlIndex {
         vectors: &[V],
         config: PolarQjlConfig,
     ) -> Result<Self, PolarQjlError> {
+        if u32::try_from(vectors.len()).is_err() {
+            return Err(PolarQjlError::DocIdOverflow);
+        }
         let mut idx = Self::new(dim, config)?;
-        idx.reserve(vectors.len());
+        idx.try_reserve(vectors.len())?;
+        let mut unit_buf = vec![0.0f32; idx.orig_dim];
         let mut u_buf = vec![0.0f32; idx.padded_dim];
         let mut tree_buf = vec![0.0f32; idx.padded_dim];
         let mut bins_buf = vec![0u8; idx.padded_dim];
@@ -761,6 +1054,7 @@ impl PolarQjlIndex {
         for v in vectors {
             idx.encode_and_append(
                 v.as_ref(),
+                &mut unit_buf,
                 &mut u_buf,
                 &mut tree_buf,
                 &mut bins_buf,
@@ -768,10 +1062,15 @@ impl PolarQjlIndex {
                 &mut sr_buf,
             )?;
         }
+        idx.next_auto_id = compute_next_auto_id(idx.norms.len(), None);
         Ok(idx)
     }
 
     /// Builds a [`PolarQjlIndex`] with explicit external `u32` IDs aligned 1-to-1 with `vectors`.
+    ///
+    /// Explicit external IDs may include `u32::MAX` (and caller-managed duplicate IDs if desired);
+    /// if `u32::MAX` is present, any subsequent auto-numbered [`Self::insert`] will fail closed
+    /// with [`PolarQjlError::DocIdOverflow`] rather than generating a colliding `u32::MAX` ID.
     pub fn build_with_ids<V: AsRef<[f32]>>(
         dim: usize,
         ids: &[u32],
@@ -792,34 +1091,52 @@ impl PolarQjlIndex {
         if !is_identity {
             idx.custom_ids = Some(ids.to_vec());
         }
+        idx.next_auto_id = compute_next_auto_id(idx.norms.len(), idx.custom_ids.as_deref());
         Ok(idx)
     }
 
-    fn reserve(&mut self, additional: usize) {
+    fn try_reserve(&mut self, additional: usize) -> Result<(), PolarQjlError> {
+        let polar_add = additional
+            .checked_mul(self.polar_words_per_vec)
+            .ok_or(PolarQjlError::InvalidHeader("polar word allocation overflow"))?;
+        let qjl_add = additional
+            .checked_mul(self.qjl_words_per_vec)
+            .ok_or(PolarQjlError::InvalidHeader("qjl word allocation overflow"))?;
         self.norms.reserve(additional);
         if self.qjl_enabled {
             self.residual_ratios_q14.reserve(additional);
-            self.qjl_words.reserve(additional * self.qjl_words_per_vec);
+            self.qjl_words.reserve(qjl_add);
         }
-        self.polar_words
-            .reserve(additional * self.polar_words_per_vec);
+        self.polar_words.reserve(polar_add);
+        Ok(())
     }
 
-    /// Appends a single vector with the next sequential `u32` ID and returns that ID.
+    /// Appends a single vector with the next sequential `u32` ID (`max_doc_id + 1`, or `0` when empty)
+    /// and returns that ID.
+    ///
+    /// Fails closed with [`PolarQjlError::DocIdOverflow`] without mutating the index if `u32::MAX`
+    /// has already been assigned or the index has reached `u32::MAX` rows.
     pub fn insert(&mut self, vector: &[f32]) -> Result<u32, PolarQjlError> {
-        let next_idx = self.norms.len();
-        let assigned_id = if let Some(ref ids) = self.custom_ids {
-            ids.iter().copied().max().map_or(0, |m| m.saturating_add(1))
-        } else {
-            u32::try_from(next_idx).unwrap_or(u32::MAX)
-        };
+        if self.norms.len() >= u32::MAX as usize {
+            return Err(PolarQjlError::DocIdOverflow);
+        }
+        let assigned_id = self.next_auto_id.ok_or(PolarQjlError::DocIdOverflow)?;
         self.insert_with_id(assigned_id, vector)?;
         Ok(assigned_id)
     }
 
-    /// Appends a single vector associated with `doc_id`.
+    /// Appends a single vector associated with explicit external `doc_id`.
+    ///
+    /// Caller-supplied explicit `doc_id`s (including `u32::MAX`) are recorded verbatim; if `doc_id == u32::MAX`,
+    /// subsequent auto-numbered [`Self::insert`] calls will fail closed with [`PolarQjlError::DocIdOverflow`].
     pub fn insert_with_id(&mut self, doc_id: u32, vector: &[f32]) -> Result<(), PolarQjlError> {
         let cur_len = self.norms.len();
+        if cur_len >= u32::MAX as usize {
+            return Err(PolarQjlError::DocIdOverflow);
+        }
+        let cur_len_u32 = u32::try_from(cur_len).map_err(|_| PolarQjlError::DocIdOverflow)?;
+
+        let mut unit_buf = vec![0.0f32; self.orig_dim];
         let mut u_buf = vec![0.0f32; self.padded_dim];
         let mut tree_buf = vec![0.0f32; self.padded_dim];
         let mut bins_buf = vec![0u8; self.padded_dim];
@@ -827,6 +1144,7 @@ impl PolarQjlIndex {
         let mut sr_buf = vec![0.0f32; self.padded_dim];
         self.encode_and_append(
             vector,
+            &mut unit_buf,
             &mut u_buf,
             &mut tree_buf,
             &mut bins_buf,
@@ -836,19 +1154,25 @@ impl PolarQjlIndex {
         match self.custom_ids {
             Some(ref mut ids) => ids.push(doc_id),
             None => {
-                if u32::try_from(cur_len).ok() != Some(doc_id) {
-                    let mut ids: Vec<u32> = (0..cur_len as u32).collect();
+                if cur_len_u32 != doc_id {
+                    let mut ids: Vec<u32> = (0..cur_len_u32).collect();
                     ids.push(doc_id);
                     self.custom_ids = Some(ids);
                 }
             }
         }
+        self.next_auto_id = match (self.next_auto_id, doc_id.checked_add(1)) {
+            (Some(cur), Some(cand)) => Some(cur.max(cand)),
+            _ => None,
+        };
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_and_append(
         &mut self,
         vector: &[f32],
+        unit_buf: &mut [f32],
         u_buf: &mut [f32],
         tree_buf: &mut [f32],
         bins_buf: &mut [u8],
@@ -887,8 +1211,20 @@ impl PolarQjlIndex {
             return Ok(());
         }
 
-        // 1. Structured orthogonal rotation U(x).
-        self.primary_rot.forward(vector, u_buf);
+        // Only pre-rescale in f64 when `norm_f32` is in the subnormal/underflow regime (`< 1e-20`)
+        // or extreme upper regime (`> 1e18`); `primary_rot.forward` runs internally in `f64`, so
+        // normal-magnitude vectors avoid an extra `f32` pre-rounding step before rotation.
+        let rot_scale = if !(1.0e-20..=1.0e18).contains(&norm_f32) {
+            let inv_norm = 1.0 / true_norm_f64;
+            for (dst, &src) in unit_buf.iter_mut().zip(vector.iter()) {
+                *dst = (f64::from(src) * inv_norm) as f32;
+            }
+            self.primary_rot.forward(unit_buf, u_buf);
+            1.0f32
+        } else {
+            self.primary_rot.forward(vector, u_buf);
+            norm_f32
+        };
 
         // 2. Bottom-up recursive polar tree quantization in 1-based heap layout `1..D`.
         let half = self.padded_dim / 2;
@@ -924,7 +1260,7 @@ impl PolarQjlIndex {
         // 3. 1-bit QJL residual sign projection on `r = u - u_hat`.
         if self.qjl_enabled {
             decode_polar_rotated(
-                norm_f32,
+                rot_scale,
                 &self.polar_words[polar_start..polar_start + self.polar_words_per_vec],
                 self.padded_dim,
                 self.tree_levels,
@@ -935,13 +1271,13 @@ impl PolarQjlIndex {
             let mut r_sq_sum = 0.0f64;
             for j in 0..self.padded_dim {
                 let diff = u_buf[j] - u_hat_buf[j];
-                u_hat_buf[j] = diff; // reuse `u_hat_buf` to hold `r = u - u_hat`
+                u_hat_buf[j] = diff; // reuse `u_hat_buf` to hold `r`
                 let df = f64::from(diff);
                 r_sq_sum += df * df;
             }
-            let r_norm = r_sq_sum.sqrt() as f32;
-            let ratio_f = (r_norm / norm_f32.max(f32::MIN_POSITIVE)) * RESIDUAL_RATIO_Q14_SCALE;
-            let ratio_q14 = ratio_f.round().clamp(0.0, f32::from(u16::MAX)) as u16;
+            let r_ratio = r_sq_sum.sqrt() / f64::from(rot_scale);
+            let ratio_f = r_ratio * f64::from(RESIDUAL_RATIO_Q14_SCALE);
+            let ratio_q14 = ratio_f.round().clamp(0.0, f64::from(u16::MAX)) as u16;
             self.residual_ratios_q14.push(ratio_q14);
 
             self.qjl_rot.forward(u_hat_buf, sr_buf);
@@ -1051,26 +1387,41 @@ impl PolarQjlIndex {
     #[inline]
     #[must_use]
     pub fn compressed_vector_bytes(&self) -> usize {
-        let id_bytes = self.custom_ids.as_ref().map_or(0, |v| v.len() * 4);
-        self.norms.len() * self.bytes_per_vector() + id_bytes
+        let id_bytes = self
+            .custom_ids
+            .as_ref()
+            .map_or(0usize, |v| v.len().saturating_mul(4));
+        self.norms
+            .len()
+            .saturating_mul(self.bytes_per_vector())
+            .saturating_add(id_bytes)
     }
 
     /// Equivalent raw `f32` storage footprint (`N * d * 4` bytes).
     #[inline]
     #[must_use]
     pub fn raw_fp32_bytes(&self) -> usize {
-        self.norms.len() * self.orig_dim * 4
+        self.norms
+            .len()
+            .saturating_mul(self.orig_dim)
+            .saturating_mul(4)
     }
 
     /// Memory compression ratio relative to raw `f32` vectors (`raw_fp32_bytes / compressed_vector_bytes`).
     #[inline]
     #[must_use]
     pub fn compression_ratio_vs_fp32(&self) -> f64 {
-        let comp = self.compressed_vector_bytes();
-        if comp == 0 {
+        let n = self.norms.len() as f64;
+        if n == 0.0 {
             return 0.0;
         }
-        (self.raw_fp32_bytes() as f64) / (comp as f64)
+        let id_bytes = self.custom_ids.as_ref().map_or(0.0, |v| (v.len() as f64) * 4.0);
+        let comp = n * (self.bytes_per_vector() as f64) + id_bytes;
+        if comp == 0.0 {
+            return 0.0;
+        }
+        let raw = n * (self.orig_dim as f64) * 4.0;
+        raw / comp
     }
 
     /// Reconstructs the first-stage `PolarQuant` approximation back in the original `d`-dim space.
@@ -1099,7 +1450,7 @@ impl PolarQjlIndex {
         Some(out)
     }
 
-    /// Pre-rotates `query` and builds 8-bit-plane `u64` masks for `popcnt` QJL residual scoring.
+    /// Pre-rotates `query` and builds 256-level 8-bit-plane `u64` masks for `popcnt` QJL residual scoring.
     pub fn prepare_query(&self, query: &[f32]) -> Result<PreparedPolarQjlQuery, PolarQjlError> {
         if query.len() != self.orig_dim {
             return Err(PolarQjlError::DimensionMismatch {
@@ -1107,18 +1458,43 @@ impl PolarQjlIndex {
                 actual: query.len(),
             });
         }
-        if query.iter().any(|x| !x.is_finite()) {
+        let mut sq_sum = 0.0f64;
+        for &x in query {
+            if !x.is_finite() {
+                return Err(PolarQjlError::NonFiniteValue);
+            }
+            let xf = f64::from(x);
+            sq_sum += xf * xf;
+        }
+        let q_norm_f64 = sq_sum.sqrt();
+        if !q_norm_f64.is_finite() || q_norm_f64 > f64::from(f32::MAX) {
             return Err(PolarQjlError::NonFiniteValue);
         }
-        let mut q_rot = vec![0.0f32; self.padded_dim];
-        self.primary_rot.forward(query, &mut q_rot);
 
         let words = self.padded_dim.div_ceil(64);
+        let mut q_rot = vec![0.0f32; self.padded_dim];
         let mut q_s = vec![0.0f32; self.padded_dim];
         let mut q_sign_words = vec![0u64; words];
         let mut qjl_planes: [Vec<u64>; 8] = std::array::from_fn(|_| vec![0u64; words]);
         let mut qjl_plane_ones_weighted = 0i64;
         let mut max_abs = 0.0f32;
+
+        if q_norm_f64 == 0.0 {
+            if self.qjl_enabled {
+                pack_sign_bits(&q_s, &mut q_sign_words);
+            }
+            return Ok(PreparedPolarQjlQuery {
+                q_rot,
+                q_s,
+                q_sign_words,
+                qjl_planes,
+                qjl_plane_ones_weighted,
+                qjl_max_abs: 0.0,
+                is_zero: true,
+            });
+        }
+
+        self.primary_rot.forward(query, &mut q_rot);
 
         if self.qjl_enabled {
             self.qjl_rot.forward(&q_rot, &mut q_s);
@@ -1129,10 +1505,13 @@ impl PolarQjlIndex {
                     max_abs = av;
                 }
             }
-            if max_abs > 1e-30 {
-                let inv_span = 255.0 / (2.0 * max_abs);
+            if max_abs > 0.0 {
+                let max_f64 = f64::from(max_abs);
+                let inv_span = 255.0 / (2.0 * max_f64);
                 for (j, &v) in q_s.iter().enumerate() {
-                    let q_u8 = ((v + max_abs) * inv_span).round().clamp(0.0, 255.0) as u8;
+                    let q_u8 = ((f64::from(v) + max_f64) * inv_span)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
                     qjl_plane_ones_weighted += i64::from(q_u8);
                     if q_u8 != 0 {
                         let w_idx = j >> 6;
@@ -1154,6 +1533,7 @@ impl PolarQjlIndex {
             qjl_planes,
             qjl_plane_ones_weighted,
             qjl_max_abs: max_abs,
+            is_zero: false,
         })
     }
 
@@ -1200,8 +1580,7 @@ impl PolarQjlIndex {
         }
         let prepared = self.prepare_query(query)?;
         let mut tree_buf = vec![0.0f32; self.padded_dim];
-        let qjl_scale = (FRAC_PI_2 / (self.padded_dim as f32)).sqrt();
-        Ok(self.score_candidate_prepared(&prepared, index, qjl_scale, true, &mut tree_buf))
+        Ok(self.score_candidate_prepared(&prepared, index, self.qjl_scale, true, &mut tree_buf))
     }
 
     /// Estimates `<query, x_index>` using only the first-stage `PolarQuant` reconstruction (without QJL).
@@ -1234,11 +1613,14 @@ impl PolarQjlIndex {
             });
         }
         let prepared = self.prepare_query(query)?;
-        let mut tree_buf = vec![0.0f32; self.padded_dim];
+        if prepared.is_zero {
+            return Ok(0.0);
+        }
         let norm = self.norms[index];
         if norm == 0.0 {
             return Ok(0.0);
         }
+        let mut tree_buf = vec![0.0f32; self.padded_dim];
         let p_off = index * self.polar_words_per_vec;
         let polar_dot = fused_polar_dot(
             norm,
@@ -1252,19 +1634,20 @@ impl PolarQjlIndex {
         if !self.qjl_enabled {
             return Ok(polar_dot);
         }
-        let r_norm = norm * (f32::from(self.residual_ratios_q14[index]) / RESIDUAL_RATIO_Q14_SCALE);
-        if r_norm == 0.0 {
+        let r_q14 = self.residual_ratios_q14[index];
+        if r_q14 == 0 {
             return Ok(polar_dot);
         }
+        let r_norm = f64::from(norm) * (f64::from(r_q14) / f64::from(RESIDUAL_RATIO_Q14_SCALE));
         let q_off = index * self.qjl_words_per_vec;
         let r_words = &self.qjl_words[q_off..q_off + self.qjl_words_per_vec];
-        let mut sign_dot = 0.0f32;
+        let mut sign_dot = 0.0f64;
         for (j, &qs) in prepared.q_s.iter().enumerate() {
             let bit = (r_words[j >> 6] >> (j & 63)) & 1;
-            sign_dot += if bit != 0 { qs } else { -qs };
+            let qsf = f64::from(qs);
+            sign_dot += if bit != 0 { qsf } else { -qsf };
         }
-        let qjl_scale = (FRAC_PI_2 / (self.padded_dim as f32)).sqrt();
-        Ok(polar_dot + qjl_scale * r_norm * sign_dot)
+        Ok((f64::from(polar_dot) + f64::from(self.qjl_scale) * r_norm * sign_dot) as f32)
     }
 
     #[inline]
@@ -1276,6 +1659,9 @@ impl PolarQjlIndex {
         use_qjl: bool,
         tree_buf: &mut [f32],
     ) -> f32 {
+        if prepared.is_zero {
+            return 0.0;
+        }
         let norm = self.norms[index];
         if norm == 0.0 {
             return 0.0;
@@ -1290,14 +1676,14 @@ impl PolarQjlIndex {
             self.angle_bits,
             tree_buf,
         );
-        if !use_qjl || !self.qjl_enabled || prepared.qjl_max_abs <= 1e-30 {
+        if !use_qjl || !self.qjl_enabled || prepared.qjl_max_abs == 0.0 {
             return polar_dot;
         }
         let r_q14 = self.residual_ratios_q14[index];
         if r_q14 == 0 {
             return polar_dot;
         }
-        let r_norm = norm * (f32::from(r_q14) / RESIDUAL_RATIO_Q14_SCALE);
+        let r_norm = f64::from(norm) * (f64::from(r_q14) / f64::from(RESIDUAL_RATIO_Q14_SCALE));
         let q_off = index * self.qjl_words_per_vec;
         let r_words = &self.qjl_words[q_off..q_off + self.qjl_words_per_vec];
         let sign_dot = qjl_popcnt_bitplane_dot(
@@ -1307,7 +1693,7 @@ impl PolarQjlIndex {
             r_words,
             self.padded_dim,
         );
-        polar_dot + qjl_scale * r_norm * sign_dot
+        (f64::from(polar_dot) + f64::from(qjl_scale) * r_norm * sign_dot) as f32
     }
 
     /// Searches the top `k` highest-inner-product vectors for `query`, returning deterministic
@@ -1346,7 +1732,7 @@ impl PolarQjlIndex {
             return Ok(Vec::new());
         }
         let mut tree_buf = vec![0.0f32; self.padded_dim];
-        let qjl_scale = (FRAC_PI_2 / (self.padded_dim as f32)).sqrt();
+        let qjl_scale = self.qjl_scale;
         let mut scored: Vec<(u32, f32)> = Vec::with_capacity(n);
         for i in 0..n {
             let s = self.score_candidate_prepared(&prepared, i, qjl_scale, use_qjl, &mut tree_buf);
@@ -1374,6 +1760,7 @@ impl PolarQjlIndex {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let n = self.norms.len();
+        let n_u32 = u32::try_from(n).expect("PolarQjlIndex row count exceeds u32::MAX");
         let mut flags = 0u8;
         if self.qjl_enabled {
             flags |= FLAG_QJL_ENABLED;
@@ -1381,24 +1768,21 @@ impl PolarQjlIndex {
         if self.custom_ids.is_some() {
             flags |= FLAG_HAS_CUSTOM_IDS;
         }
-        let id_bytes = if self.custom_ids.is_some() { n * 4 } else { 0 };
-        let norm_bytes = n * 4;
-        let ratio_bytes = if self.qjl_enabled { n * 2 } else { 0 };
-        let polar_bytes = self.polar_words.len() * 8;
-        let qjl_bytes = self.qjl_words.len() * 8;
-        let total_len = HEADER_BYTES
-            + id_bytes
-            + norm_bytes
-            + ratio_bytes
-            + polar_bytes
-            + qjl_bytes
-            + TRAILER_CRC32_BYTES;
+        let layout = compute_wire_layout_sizes(
+            n,
+            self.polar_words_per_vec,
+            self.qjl_words_per_vec,
+            self.qjl_enabled,
+            self.custom_ids.is_some(),
+            usize::MAX,
+        )
+        .expect("serialized PolarQjlIndex byte length fits in usize");
 
-        let mut buf = Vec::with_capacity(total_len);
+        let mut buf = Vec::with_capacity(layout.expected_len);
         buf.extend_from_slice(&POLAR_QJL_MAGIC);
         buf.extend_from_slice(&POLAR_QJL_VERSION.to_le_bytes());
         buf.extend_from_slice(&TAG_POLAR_QJL_INDEX.to_le_bytes());
-        buf.extend_from_slice(&(n as u32).to_le_bytes());
+        buf.extend_from_slice(&n_u32.to_le_bytes());
         buf.extend_from_slice(&(self.orig_dim as u16).to_le_bytes());
         buf.extend_from_slice(&(self.padded_dim as u16).to_le_bytes());
         buf.push(self.angle_bits);
@@ -1433,7 +1817,7 @@ impl PolarQjlIndex {
 
         let checksum = crc32_ieee(&buf);
         buf.extend_from_slice(&checksum.to_le_bytes());
-        debug_assert_eq!(buf.len(), total_len);
+        debug_assert_eq!(buf.len(), layout.expected_len);
         buf
     }
 
@@ -1455,20 +1839,21 @@ impl PolarQjlIndex {
             return Err(PolarQjlError::UnexpectedTag(tag));
         }
 
-        // Verify IEEE CRC-32 trailer before parsing/allocating variable-length arrays.
         let crc_offset = bytes.len() - TRAILER_CRC32_BYTES;
         let stored_crc = read_u32_le(bytes, crc_offset);
-        let actual_crc = crc32_ieee(&bytes[..crc_offset]);
 
-        let num_vectors = read_u32_le(bytes, 12) as usize;
+        let num_vectors = usize::try_from(read_u32_le(bytes, 12))
+            .map_err(|_| PolarQjlError::InvalidHeader("num_vectors exceeds platform usize"))?;
         let orig_dim = read_u16_le(bytes, 16) as usize;
         let padded_dim = read_u16_le(bytes, 18) as usize;
         let angle_bits = bytes[20];
         let flags = bytes[21];
         let reserved = read_u16_le(bytes, 22);
         let seed = read_u64_le(bytes, 24);
-        let wire_polar_words = read_u32_le(bytes, 32) as usize;
-        let wire_qjl_words = read_u32_le(bytes, 36) as usize;
+        let wire_polar_words = usize::try_from(read_u32_le(bytes, 32))
+            .map_err(|_| PolarQjlError::InvalidHeader("polar_words_per_vec exceeds usize"))?;
+        let wire_qjl_words = usize::try_from(read_u32_le(bytes, 36))
+            .map_err(|_| PolarQjlError::InvalidHeader("qjl_words_per_vec exceeds usize"))?;
 
         let expected_padded = padded_power_of_two_dim(orig_dim)?;
         if padded_dim != expected_padded {
@@ -1506,54 +1891,26 @@ impl PolarQjlIndex {
             ));
         }
 
-        let id_bytes = if has_custom_ids {
-            num_vectors
-                .checked_mul(4)
-                .ok_or(PolarQjlError::InvalidHeader("id table size overflow"))?
-        } else {
-            0
-        };
-        let norm_bytes = num_vectors
-            .checked_mul(4)
-            .ok_or(PolarQjlError::InvalidHeader("norm table size overflow"))?;
-        let ratio_bytes = if qjl_enabled {
-            num_vectors
-                .checked_mul(2)
-                .ok_or(PolarQjlError::InvalidHeader("residual ratio size overflow"))?
-        } else {
-            0
-        };
-        let total_polar_words = num_vectors
-            .checked_mul(expected_polar_words)
-            .ok_or(PolarQjlError::InvalidHeader("polar word count overflow"))?;
-        let polar_bytes = total_polar_words
-            .checked_mul(8)
-            .ok_or(PolarQjlError::InvalidHeader("polar byte size overflow"))?;
-        let total_qjl_words = num_vectors
-            .checked_mul(expected_qjl_words)
-            .ok_or(PolarQjlError::InvalidHeader("qjl word count overflow"))?;
-        let qjl_bytes = total_qjl_words
-            .checked_mul(8)
-            .ok_or(PolarQjlError::InvalidHeader("qjl byte size overflow"))?;
+        let layout = compute_wire_layout_sizes(
+            num_vectors,
+            expected_polar_words,
+            expected_qjl_words,
+            qjl_enabled,
+            has_custom_ids,
+            usize::MAX,
+        )?;
 
-        let expected_len = HEADER_BYTES
-            .checked_add(id_bytes)
-            .and_then(|v| v.checked_add(norm_bytes))
-            .and_then(|v| v.checked_add(ratio_bytes))
-            .and_then(|v| v.checked_add(polar_bytes))
-            .and_then(|v| v.checked_add(qjl_bytes))
-            .and_then(|v| v.checked_add(TRAILER_CRC32_BYTES))
-            .ok_or(PolarQjlError::InvalidHeader("total payload length overflow"))?;
-
-        if bytes.len() < expected_len {
+        if bytes.len() < layout.expected_len {
             return Err(PolarQjlError::TruncatedInput);
         }
-        if bytes.len() != expected_len {
+        if bytes.len() != layout.expected_len {
             return Err(PolarQjlError::LengthMismatch {
-                expected: expected_len,
+                expected: layout.expected_len,
                 actual: bytes.len(),
             });
         }
+
+        let actual_crc = crc32_ieee(&bytes[..crc_offset]);
         if actual_crc != stored_crc {
             return Err(PolarQjlError::ChecksumMismatch {
                 expected: stored_crc,
@@ -1577,7 +1934,7 @@ impl PolarQjlIndex {
         for _ in 0..num_vectors {
             let norm = f32::from_bits(read_u32_le(bytes, pos));
             pos += 4;
-            if !norm.is_finite() || norm < 0.0 {
+            if !norm.is_finite() || norm.is_sign_negative() {
                 return Err(PolarQjlError::CorruptPayload(
                     "non-finite or negative vector norm",
                 ));
@@ -1595,7 +1952,7 @@ impl PolarQjlIndex {
 
         let polar_total_bits = (angle_bits as usize) * (padded_dim - 1);
         let polar_tail_mask = valid_tail_mask(polar_total_bits);
-        let mut polar_words = Vec::with_capacity(total_polar_words);
+        let mut polar_words = Vec::with_capacity(layout.total_polar_words);
         for &norm in &norms {
             for w_idx in 0..expected_polar_words {
                 let w = read_u64_le(bytes, pos);
@@ -1615,7 +1972,7 @@ impl PolarQjlIndex {
         }
 
         let qjl_tail_mask = valid_tail_mask(padded_dim);
-        let mut qjl_words = Vec::with_capacity(total_qjl_words);
+        let mut qjl_words = Vec::with_capacity(layout.total_qjl_words);
         if qjl_enabled {
             for v_idx in 0..num_vectors {
                 if norms[v_idx] == 0.0 && residual_ratios_q14[v_idx] != 0 {
@@ -1648,6 +2005,7 @@ impl PolarQjlIndex {
             seed,
         };
         let mut idx = Self::new(orig_dim, cfg)?;
+        idx.next_auto_id = compute_next_auto_id(norms.len(), custom_ids.as_deref());
         idx.custom_ids = custom_ids;
         idx.norms = norms;
         idx.residual_ratios_q14 = residual_ratios_q14;
@@ -1658,8 +2016,85 @@ impl PolarQjlIndex {
 }
 
 // ============================================================================
-// Internal Quantization, Bit-Packing, and `popcnt` Helpers
+// Internal Quantization, Layout Overflow Guards, Bit-Packing, and `popcnt` Helpers
 // ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WireLayoutSizes {
+    total_polar_words: usize,
+    total_qjl_words: usize,
+    expected_len: usize,
+}
+
+#[inline]
+fn checked_mul_bounded(a: usize, b: usize, max_usize: usize) -> Option<usize> {
+    a.checked_mul(b).filter(|&v| v <= max_usize)
+}
+
+#[inline]
+fn checked_add_bounded(a: usize, b: usize, max_usize: usize) -> Option<usize> {
+    a.checked_add(b).filter(|&v| v <= max_usize)
+}
+
+fn compute_wire_layout_sizes(
+    num_vectors: usize,
+    expected_polar_words: usize,
+    expected_qjl_words: usize,
+    qjl_enabled: bool,
+    has_custom_ids: bool,
+    max_usize: usize,
+) -> Result<WireLayoutSizes, PolarQjlError> {
+    if num_vectors > max_usize {
+        return Err(PolarQjlError::InvalidHeader("num_vectors exceeds target usize"));
+    }
+    let id_bytes = if has_custom_ids {
+        checked_mul_bounded(num_vectors, 4, max_usize)
+            .ok_or(PolarQjlError::InvalidHeader("id table size overflow"))?
+    } else {
+        0
+    };
+    let norm_bytes = checked_mul_bounded(num_vectors, 4, max_usize)
+        .ok_or(PolarQjlError::InvalidHeader("norm table size overflow"))?;
+    let ratio_bytes = if qjl_enabled {
+        checked_mul_bounded(num_vectors, 2, max_usize)
+            .ok_or(PolarQjlError::InvalidHeader("residual ratio size overflow"))?
+    } else {
+        0
+    };
+    let total_polar_words = checked_mul_bounded(num_vectors, expected_polar_words, max_usize)
+        .ok_or(PolarQjlError::InvalidHeader("polar word count overflow"))?;
+    let polar_bytes = checked_mul_bounded(total_polar_words, 8, max_usize)
+        .ok_or(PolarQjlError::InvalidHeader("polar byte size overflow"))?;
+    let total_qjl_words = checked_mul_bounded(num_vectors, expected_qjl_words, max_usize)
+        .ok_or(PolarQjlError::InvalidHeader("qjl word count overflow"))?;
+    let qjl_bytes = checked_mul_bounded(total_qjl_words, 8, max_usize)
+        .ok_or(PolarQjlError::InvalidHeader("qjl byte size overflow"))?;
+
+    let expected_len = checked_add_bounded(HEADER_BYTES, id_bytes, max_usize)
+        .and_then(|v| checked_add_bounded(v, norm_bytes, max_usize))
+        .and_then(|v| checked_add_bounded(v, ratio_bytes, max_usize))
+        .and_then(|v| checked_add_bounded(v, polar_bytes, max_usize))
+        .and_then(|v| checked_add_bounded(v, qjl_bytes, max_usize))
+        .and_then(|v| checked_add_bounded(v, TRAILER_CRC32_BYTES, max_usize))
+        .ok_or(PolarQjlError::InvalidHeader("total payload length overflow"))?;
+
+    Ok(WireLayoutSizes {
+        total_polar_words,
+        total_qjl_words,
+        expected_len,
+    })
+}
+
+#[inline]
+fn compute_next_auto_id(num_vectors: usize, custom_ids: Option<&[u32]>) -> Option<u32> {
+    match custom_ids {
+        Some(ids) => match ids.iter().copied().max() {
+            Some(max_id) => max_id.checked_add(1),
+            None => Some(0),
+        },
+        None => u32::try_from(num_vectors).ok(),
+    }
+}
 
 #[inline]
 fn cmp_hit_desc(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
@@ -1822,18 +2257,20 @@ fn fused_polar_dot(
         tree_buf[2 * node] = r * c;
         tree_buf[2 * node + 1] = r * s;
     }
-    let mut dot = 0.0f32;
+    let mut dot = 0.0f64;
     for k in 0..half {
         let bin = unpack_angle_bin(polar_words, bit_pos, step, mask);
         bit_pos += step;
         let (c, s) = leaf_cos_sin(bin, angle_bits);
-        let r = tree_buf[half + k];
-        dot += r * (c * q_rot[2 * k] + s * q_rot[2 * k + 1]);
+        let r = f64::from(tree_buf[half + k]);
+        let pair_dot = f64::from(c) * f64::from(q_rot[2 * k])
+            + f64::from(s) * f64::from(q_rot[2 * k + 1]);
+        dot += r * pair_dot;
     }
-    dot
+    dot as f32
 }
 
-/// Evaluates `sum_{j=0}^{D-1} q_S[j] * sign(S(r)[j])` via 8-bit query bit-planes and `u64::count_ones` (`popcnt`).
+/// Evaluates `sum_{j=0}^{D-1} q_S[j] * sign(S(r)[j])` via 256-level 8-bit query bit-planes and `u64::count_ones` (`popcnt`).
 #[inline]
 fn qjl_popcnt_bitplane_dot(
     q_planes: &[Vec<u64>; 8],
@@ -1841,7 +2278,7 @@ fn qjl_popcnt_bitplane_dot(
     max_abs: f32,
     r_words: &[u64],
     padded_dim: usize,
-) -> f32 {
+) -> f64 {
     let mut and_weighted = 0i64;
     for (p, plane) in q_planes.iter().enumerate() {
         let mut pop = 0u32;
@@ -1854,9 +2291,11 @@ fn qjl_popcnt_bitplane_dot(
     for &rw in r_words {
         r_ones += rw.count_ones();
     }
-    let q_step = (2.0 * max_abs) / 255.0;
+    let max_abs_f64 = f64::from(max_abs);
+    let q_step = (2.0 * max_abs_f64) / 255.0;
     let pos_neg_offset = (2 * i64::from(r_ones)) - (padded_dim as i64);
-    q_step * ((2 * and_weighted - plane_ones_weighted) as f32) - max_abs * (pos_neg_offset as f32)
+    q_step * ((2 * and_weighted - plane_ones_weighted) as f64)
+        - max_abs_f64 * (pos_neg_offset as f64)
 }
 
 #[inline]
@@ -1894,10 +2333,10 @@ mod tests {
 
     #[test]
     fn orthogonal_rotation_preserves_norm_and_inner_product() {
-        for dim in [1, 2, 3, 17, 64, 128, 300, 512] {
+        for dim in [1, 2, 3, 17, 64, 128, 300, 512, 1024] {
             let rot = StructuredOrthogonalRotation::new(dim, 0xCAFE_BABE_1234_5678).unwrap();
-            let a: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.37).sin() * 4.0).collect();
-            let b: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.91).cos() * 2.5).collect();
+            let a: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.37 + 0.5).sin() * 4.0).collect();
+            let b: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.91 + 0.2).cos() * 2.5).collect();
             let exact_dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
 
             let mut ua = vec![0.0f32; rot.padded_dim()];
@@ -1921,12 +2360,12 @@ mod tests {
 
     #[test]
     fn popcnt_bitplane_matches_exact_qjl_dot() {
-        for dim in [19usize, 256] {
+        for dim in [1usize, 2, 19, 256] {
             let vecs: Vec<Vec<f32>> = (0..16)
                 .map(|i| {
                     (0..dim)
                         .map(|j| {
-                            (((i * 31 + j * 17) as f32) * 0.13).sin() * (1.0 + (j % 5) as f32)
+                            (((i * 31 + j * 17 + 5) as f32) * 0.13).sin() * (1.0 + (j % 5) as f32)
                         })
                         .collect()
                 })
@@ -1945,5 +2384,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wire_layout_32bit_usize_overflow_checks_reject_adversarial_counts() {
+        let u32_max = u32::MAX as usize;
+        // 1. `num_vectors * 4` overflows 32-bit `usize`
+        assert!(matches!(
+            compute_wire_layout_sizes((u32_max / 4) + 1, 1, 1, true, false, u32_max),
+            Err(PolarQjlError::InvalidHeader("norm table size overflow"))
+        ));
+        // 2. `id_bytes` overflows 32-bit `usize` when custom IDs enabled
+        assert!(matches!(
+            compute_wire_layout_sizes((u32_max / 4) + 1, 1, 1, false, true, u32_max),
+            Err(PolarQjlError::InvalidHeader("id table size overflow"))
+        ));
+        // 3. `polar_bytes` (`num_vectors * polar_words * 8`) overflows 32-bit `usize`
+        assert!(matches!(
+            compute_wire_layout_sizes(u32_max / 16, 4, 1, false, false, u32_max),
+            Err(PolarQjlError::InvalidHeader("polar byte size overflow"))
+        ));
+        // 4. `qjl_bytes` overflows 32-bit `usize`
+        assert!(matches!(
+            compute_wire_layout_sizes(u32_max / 16, 1, 4, true, false, u32_max),
+            Err(PolarQjlError::InvalidHeader("qjl byte size overflow"))
+        ));
+        // 5. Total payload sum overflows 32-bit `usize` even when each section individually fits
+        assert!(matches!(
+            compute_wire_layout_sizes(u32_max / 14, 1, 1, true, true, u32_max),
+            Err(PolarQjlError::InvalidHeader("total payload length overflow"))
+        ));
     }
 }

@@ -511,3 +511,280 @@ fn wire_roundtrip_and_adversarial_fail_closed_corruption_suite() {
     assert_eq!(rot.orig_dim(), 19);
     assert_eq!(rot.padded_dim(), 32);
 }
+
+#[test]
+fn low_dim_1d_and_2d_axis_aligned_qjl_unbiased_across_256_seeds_on_exact_and_topk_paths() {
+    let seeds = 256usize;
+    #[derive(Clone, Copy)]
+    struct LowDimCase<'a> {
+        name: &'a str,
+        dim: usize,
+        x: &'a [f32],
+        q: &'a [f32],
+        true_ip: f64,
+    }
+    let cases = [
+        LowDimCase { name: "1d_pos_pos", dim: 1, x: &[1.0], q: &[1.0], true_ip: 1.0 },
+        LowDimCase { name: "1d_pos_neg", dim: 1, x: &[1.0], q: &[-1.0], true_ip: -1.0 },
+        LowDimCase { name: "2d_e0_e0", dim: 2, x: &[1.0, 0.0], q: &[1.0, 0.0], true_ip: 1.0 },
+        LowDimCase { name: "2d_e1_e1", dim: 2, x: &[0.0, 1.0], q: &[0.0, 1.0], true_ip: 1.0 },
+        LowDimCase { name: "2d_e0_e1", dim: 2, x: &[1.0, 0.0], q: &[0.0, 1.0], true_ip: 0.0 },
+        LowDimCase { name: "3d_e0_e0", dim: 3, x: &[1.0, 0.0, 0.0], q: &[1.0, 0.0, 0.0], true_ip: 1.0 },
+        LowDimCase { name: "4d_e0_e0", dim: 4, x: &[1.0, 0.0, 0.0, 0.0], q: &[1.0, 0.0, 0.0, 0.0], true_ip: 1.0 },
+    ];
+
+    for (mode_name, base_cfg) in [
+        ("polar3_qjl1", PolarQjlConfig::polar3_qjl1()),
+        ("turbo_3bit", PolarQjlConfig::turbo_3bit()),
+    ] {
+        for LowDimCase { name: case_name, dim, x, q, true_ip } in cases {
+            let mut sum_exact = 0.0f64;
+            let mut sum_popcnt = 0.0f64;
+            let mut sum_topk = 0.0f64;
+            let mut max_bitplane_quant_diff = 0.0f64;
+
+            for s in 0..seeds {
+                let seed = DEFAULT_POLAR_QJL_SEED
+                    .wrapping_add((s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let idx = PolarQjlIndex::build(dim, &[x], base_cfg.with_seed(seed))
+                    .expect("build low-dim index");
+
+                let est_exact = f64::from(idx.estimate_inner_product_exact_qjl(q, 0).unwrap());
+                let est_popcnt = f64::from(idx.estimate_inner_product(q, 0).unwrap());
+                let hits = idx.search_top_k(q, 1);
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].0, 0);
+                let est_topk = f64::from(hits[0].1);
+
+                // Top-K path and direct bit-plane estimator must agree bit-for-bit.
+                assert_eq!(hits[0].1.to_bits(), (est_popcnt as f32).to_bits());
+
+                let q_diff = (est_popcnt - est_exact).abs();
+                if q_diff > max_bitplane_quant_diff {
+                    max_bitplane_quant_diff = q_diff;
+                }
+
+                sum_exact += est_exact;
+                sum_popcnt += est_popcnt;
+                sum_topk += est_topk;
+            }
+
+            let mean_exact = sum_exact / (seeds as f64);
+            let mean_popcnt = sum_popcnt / (seeds as f64);
+            let mean_topk = sum_topk / (seeds as f64);
+
+            assert!(
+                (mean_exact - true_ip).abs() <= 0.03,
+                "mode={mode_name} case={case_name}: exact QJL mean {mean_exact:.5} deviated > 0.03 from {true_ip:.4}"
+            );
+            assert!(
+                (mean_popcnt - true_ip).abs() <= 0.03,
+                "mode={mode_name} case={case_name}: popcnt QJL mean {mean_popcnt:.5} deviated > 0.03 from {true_ip:.4}"
+            );
+            assert!(
+                (mean_topk - true_ip).abs() <= 0.03,
+                "mode={mode_name} case={case_name}: search_top_k QJL mean {mean_topk:.5} deviated > 0.03 from {true_ip:.4}"
+            );
+            assert!(
+                max_bitplane_quant_diff <= 0.01,
+                "mode={mode_name} case={case_name}: 8-bit query quantization error {max_bitplane_quant_diff:.5} > 0.01"
+            );
+        }
+    }
+}
+
+#[test]
+fn doc_id_u32_max_auto_increment_fails_closed_without_mutating_state() {
+    let dim = 4;
+    let v0 = [1.0f32, -0.5, 0.25, 2.0];
+    let v1 = [-0.25f32, 1.5, -0.75, 0.5];
+
+    // 1. Explicit `insert_with_id(u32::MAX, ...)` followed by auto-numbered `insert`
+    let mut idx = PolarQjlIndex::new(dim, PolarQjlConfig::default()).unwrap();
+    // Failed explicit insert with `u32::MAX` (invalid vector) must NOT poison `next_auto_id`!
+    assert_eq!(
+        idx.insert_with_id(u32::MAX, &[f32::NAN, 0.0, 0.0, 0.0]),
+        Err(PolarQjlError::NonFiniteValue)
+    );
+    assert_eq!(idx.len(), 0);
+    assert_eq!(idx.insert(&v0), Ok(0));
+    assert_eq!(idx.len(), 1);
+
+    // Insert `u32::MAX - 1`, verify one auto-numbered `insert` reaches `u32::MAX`, and the next fails closed!
+    idx.insert_with_id(u32::MAX - 1, &v0).unwrap();
+    assert_eq!(idx.len(), 2);
+    assert_eq!(idx.insert(&v0), Ok(u32::MAX));
+    assert_eq!(idx.len(), 3);
+    assert_eq!(idx.doc_id(2), Some(u32::MAX));
+
+    let snapshot_bytes = idx.to_bytes();
+    assert_eq!(idx.insert(&v1), Err(PolarQjlError::DocIdOverflow));
+    assert_eq!(idx.len(), 3, "failed auto-insert must not modify row count");
+    assert_eq!(
+        idx.to_bytes(),
+        snapshot_bytes,
+        "failed auto-insert must leave serialized index untouched"
+    );
+
+    // 2. Deserialized index containing `u32::MAX` must also fail closed on auto-numbered `insert`
+    let mut decoded = PolarQjlIndex::from_bytes(&snapshot_bytes).unwrap();
+    assert_eq!(decoded.insert(&v1), Err(PolarQjlError::DocIdOverflow));
+    assert_eq!(decoded.len(), 3);
+
+    // 3. `build_with_ids` containing `u32::MAX` must also fail closed on subsequent `insert`
+    let mut built_max = PolarQjlIndex::build_with_ids(
+        dim,
+        &[u32::MAX],
+        &[v0.as_slice()],
+        PolarQjlConfig::turbo_3bit(),
+    )
+    .unwrap();
+    assert_eq!(built_max.len(), 1);
+    assert_eq!(built_max.doc_id(0), Some(u32::MAX));
+    assert_eq!(built_max.insert(&v1), Err(PolarQjlError::DocIdOverflow));
+    assert_eq!(built_max.len(), 1);
+}
+
+#[test]
+fn adversarial_nan_inf_overflow_zero_vectors_and_wire_bounds() {
+    let dim = 8;
+    let normal = [1.0f32, -2.0, 0.5, 3.0, -1.5, 0.25, 0.75, -0.5];
+    let zero_pos = [0.0f32; 8];
+    let zero_neg = [-0.0f32; 8];
+    let subnormal = [1.0e-40f32, -1.0e-40, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let huge_single_axis = [3.0e38f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    // 1. Finite components whose L2 norm overflows `f32::MAX` (`sqrt(2) * 3e38 > 3.4028e38`)
+    let l2_overflow = [3.0e38f32, 3.0e38, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut nan_vec = normal;
+    nan_vec[3] = f32::NAN;
+    let mut pos_inf_vec = normal;
+    pos_inf_vec[5] = f32::INFINITY;
+    let mut neg_inf_vec = normal;
+    neg_inf_vec[7] = f32::NEG_INFINITY;
+
+    for bad in [&nan_vec, &pos_inf_vec, &neg_inf_vec, &l2_overflow] {
+        assert_eq!(
+            PolarQjlIndex::build(dim, &[bad.as_slice()], PolarQjlConfig::default()),
+            Err(PolarQjlError::NonFiniteValue)
+        );
+    }
+
+    let idx = PolarQjlIndex::build(
+        dim,
+        &[
+            normal.as_slice(),
+            zero_pos.as_slice(),
+            zero_neg.as_slice(),
+            subnormal.as_slice(),
+            huge_single_axis.as_slice(),
+        ],
+        PolarQjlConfig::default(),
+    )
+    .expect("build index with zero, subnormal, and near-f32::MAX single-axis vectors");
+    assert_eq!(idx.len(), 5);
+
+    // 2. Query rejections for NaN, +Inf, -Inf, and L2-norm overflow
+    for bad_q in [&nan_vec, &pos_inf_vec, &neg_inf_vec, &l2_overflow] {
+        assert_eq!(
+            idx.prepare_query(bad_q).unwrap_err(),
+            PolarQjlError::NonFiniteValue
+        );
+        assert_eq!(
+            idx.estimate_inner_product(bad_q, 0),
+            Err(PolarQjlError::NonFiniteValue)
+        );
+        assert_eq!(
+            idx.estimate_polar_only_inner_product(bad_q, 0),
+            Err(PolarQjlError::NonFiniteValue)
+        );
+        assert_eq!(
+            idx.estimate_inner_product_exact_qjl(bad_q, 0),
+            Err(PolarQjlError::NonFiniteValue)
+        );
+        assert_eq!(
+            idx.try_search_top_k(bad_q, 3),
+            Err(PolarQjlError::NonFiniteValue)
+        );
+        assert!(idx.search_top_k(bad_q, 3).is_empty());
+    }
+
+    // 3. Zero-vector inner products (indexed zero, query zero, `-0.0`, and zero-vs-zero) must be canonical `+0.0`
+    for zq in [&zero_pos, &zero_neg] {
+        for row in 0..idx.len() {
+            let e1 = idx.estimate_inner_product(zq, row).unwrap();
+            let e2 = idx.estimate_polar_only_inner_product(zq, row).unwrap();
+            let e3 = idx.estimate_inner_product_exact_qjl(zq, row).unwrap();
+            assert_eq!(e1.to_bits(), 0.0f32.to_bits());
+            assert_eq!(e2.to_bits(), 0.0f32.to_bits());
+            assert_eq!(e3.to_bits(), 0.0f32.to_bits());
+        }
+        let hits = idx.search_top_k(zq, 5);
+        assert_eq!(hits.len(), 5);
+        for (expected_id, (got_id, score)) in (0..5u32).zip(hits) {
+            assert_eq!(got_id, expected_id);
+            assert_eq!(score.to_bits(), 0.0f32.to_bits());
+        }
+    }
+    for zero_row in [1usize, 2] {
+        assert_eq!(idx.vector_norm(zero_row), Some(0.0));
+        assert_eq!(idx.residual_norm(zero_row), Some(0.0));
+        assert_eq!(
+            idx.estimate_inner_product(&normal, zero_row).unwrap().to_bits(),
+            0.0f32.to_bits()
+        );
+        assert_eq!(
+            idx.estimate_inner_product_exact_qjl(&normal, zero_row)
+                .unwrap()
+                .to_bits(),
+            0.0f32.to_bits()
+        );
+    }
+
+    // 4. Subnormal and near-f32::MAX vectors produce finite, non-NaN reconstructions and inner products
+    for row in [3usize, 4] {
+        let rec = idx.reconstruct_vector(row).unwrap();
+        assert!(rec.iter().all(|v| v.is_finite()));
+        assert!(idx.estimate_inner_product(&normal, row).unwrap().is_finite());
+        assert!(idx
+            .estimate_inner_product_exact_qjl(&normal, row)
+            .unwrap()
+            .is_finite());
+    }
+    assert!(idx
+        .estimate_inner_product(&subnormal, 0)
+        .unwrap()
+        .is_finite());
+    assert!(idx
+        .estimate_inner_product(&huge_single_axis, 0)
+        .unwrap()
+        .is_finite());
+
+    // 5. Wire roundtrip + rejection of non-canonical `-0.0f32` (`0x8000_0000`) norm and 32-bit overflow counts
+    let wire = idx.to_bytes();
+    let rt = PolarQjlIndex::from_bytes(&wire).unwrap();
+    assert_eq!(idx, rt);
+
+    let resign_crc = |buf: &mut [u8]| {
+        let n = buf.len();
+        let crc = crc32_ieee(&buf[..n - 4]);
+        buf[n - 4..].copy_from_slice(&crc.to_le_bytes());
+    };
+
+    // Row 1 is a zero vector; tampering its norm from `+0.0` to `-0.0` (`0x8000_0000`) must be rejected
+    let mut neg_zero_wire = wire.clone();
+    neg_zero_wire[44..48].copy_from_slice(&(-0.0f32).to_le_bytes());
+    resign_crc(&mut neg_zero_wire);
+    assert!(matches!(
+        PolarQjlIndex::from_bytes(&neg_zero_wire),
+        Err(PolarQjlError::CorruptPayload(_))
+    ));
+
+    // Boundary vector counts that wrap 32-bit `usize` byte multiplications (`* 4`, `* 8`) fail closed
+    for adv_count in [(u32::MAX / 8) + 1, (u32::MAX / 4) + 1, u32::MAX] {
+        let mut adv_wire = wire.clone();
+        adv_wire[12..16].copy_from_slice(&adv_count.to_le_bytes());
+        resign_crc(&mut adv_wire);
+        assert!(PolarQjlIndex::from_bytes(&adv_wire).is_err());
+    }
+}
