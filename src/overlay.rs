@@ -3640,6 +3640,14 @@ impl OverlayEngine {
                 (top_k * 2).max(32),
             );
             for (fid, s) in delta_scored {
+                let fact_tier = self
+                    .delta_tiers
+                    .get(&fid)
+                    .copied()
+                    .unwrap_or(TrustTier::L2Verified);
+                if !shard_matches_trust_mask(fact_tier, allowed_trust_mask) {
+                    continue;
+                }
                 if !self
                     .delta_store
                     .get(fid)
@@ -8516,6 +8524,34 @@ mod tests {
         assert_eq!(hp4.memory_pack.hits.len(), 1);
         assert_eq!(hp4.memory_pack.hits[0].turn_id, "t1");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unflushed_l0_facts_stay_out_of_verified_search() {
+        let dir = std::env::temp_dir().join(format!("babelea_l0_search_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok = O200kTokenizer::new();
+        let base = make_temp_bpack(&dir, &["Redis listens on port 6379."]);
+        let mut eng = OverlayEngine::open(&base, None).unwrap();
+        for (text, tier) in [
+            ("Staging rumor claims MD5 checksums.", TrustTier::L0Staging),
+            ("Vault signs releases with Ed25519 checksums.", TrustTier::L2Verified),
+        ] {
+            eng.upsert_fact_with_biba_policy(&tok, text, "sec", None, vec![], tier).unwrap();
+        }
+        let texts = |mask: u8, multihop: bool| -> Vec<String> {
+            let hits = if multihop {
+                eng.search_multihop(&tok, "MD5 checksums", &[], None, 10).0
+            } else {
+                eng.search_with_trust_mask(&tok, "MD5 checksums", &[], None, mask, 10).0
+            };
+            hits.iter().map(|h| eng.hit_text(&tok, h)).collect()
+        };
+        let verified = ["Vault signs releases with Ed25519 checksums."];
+        assert_eq!(texts(TRUST_MASK_VERIFIED_DEFAULT, false), verified);
+        assert_eq!(texts(TRUST_MASK_VERIFIED_DEFAULT, true), verified);
+        assert_eq!(texts(u8::MAX, false).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
