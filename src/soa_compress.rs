@@ -243,28 +243,63 @@ fn packed_byte_len(len: usize, bit_width: u8) -> Result<usize, SoaError> {
     usize::try_from(bytes_u128).map_err(|_| SoaError::CorruptData("byte length overflow"))
 }
 
+/// Compute exact 64-bit word count `ceil(len * bit_width / 64)` using 128-bit
+/// bit-count arithmetic so 32-bit `usize` targets (e.g. `wasm32`) never overflow
+/// when total bit count exceeds `2^32` bits (> 512 MiB).
+#[inline]
+pub fn packed_word_count(len: u64, bit_width: u8) -> Result<usize, SoaError> {
+    if len == 0 || bit_width == 0 {
+        return Ok(0);
+    }
+    let total_bits = (len as u128)
+        .checked_mul(bit_width as u128)
+        .ok_or(SoaError::CorruptData("bit count overflow"))?;
+    let words_u128 = total_bits.div_ceil(64);
+    usize::try_from(words_u128).map_err(|_| SoaError::CorruptData("word count overflow"))
+}
+
+/// Compute `(word_idx, bit_offset)` for element `idx` of `bit_width` bits using
+/// 128-bit bit-position arithmetic so bit offsets above `2^32` never overflow
+/// 32-bit `usize` (e.g. `wasm32`).
+#[inline]
+pub fn bit_word_index_and_offset(idx: u64, bit_width: u8) -> Result<(usize, u32), SoaError> {
+    let bit_pos = (idx as u128)
+        .checked_mul(bit_width as u128)
+        .ok_or(SoaError::CorruptData("bit offset overflow"))?;
+    let word_idx = usize::try_from(bit_pos / 64)
+        .map_err(|_| SoaError::CorruptData("word index overflow"))?;
+    let bit_off = (bit_pos % 64) as u32;
+    Ok((word_idx, bit_off))
+}
+
+/// Compute `(len * bit_width) % 8` without multiplying total bits in `usize`.
+#[inline]
+pub fn trailing_used_bits_in_last_byte(len: u64, bit_width: u8) -> u8 {
+    (((len % 8) * ((bit_width as u64) % 8)) % 8) as u8
+}
+
 /// Pack `deltas` (each `< 2^bit_width` when `bit_width < 64`) tightly into
 /// little-endian 64-bit words.
 fn pack_u64_words(deltas: &[u64], bit_width: u8) -> Vec<u64> {
     if deltas.is_empty() || bit_width == 0 {
         return Vec::new();
     }
-    let total_bits = deltas.len() * (bit_width as usize);
-    let num_words = total_bits.div_ceil(64);
+    let num_words = packed_word_count(deltas.len() as u64, bit_width)
+        .expect("in-memory slice word count fits in usize");
     let mut words = vec![0u64; num_words];
-    let w = bit_width as usize;
+    let w = bit_width as u32;
     let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
 
-    let mut bit_pos: usize = 0;
+    let mut bit_pos: u128 = 0;
     for &val in deltas {
         let v = val & mask;
-        let word_idx = bit_pos / 64;
-        let bit_off = bit_pos % 64;
+        let word_idx = (bit_pos / 64) as usize;
+        let bit_off = (bit_pos % 64) as u32;
         words[word_idx] |= v << bit_off;
         if bit_off + w > 64 {
             words[word_idx + 1] |= v >> (64 - bit_off);
         }
-        bit_pos += w;
+        bit_pos += w as u128;
     }
     words
 }
@@ -275,10 +310,10 @@ fn unpack_u64_word(words: &[u64], idx: usize, bit_width: u8) -> u64 {
     if bit_width == 0 {
         return 0;
     }
-    let w = bit_width as usize;
-    let bit_pos = idx * w;
-    let word_idx = bit_pos / 64;
-    let bit_off = bit_pos % 64;
+    let w = bit_width as u32;
+    let bit_pos = (idx as u128) * (w as u128);
+    let word_idx = (bit_pos / 64) as usize;
+    let bit_off = (bit_pos % 64) as u32;
     let lo = words[word_idx] >> bit_off;
     if w == 64 {
         if bit_off == 0 {
@@ -320,16 +355,19 @@ fn read_packed_words(
         return Ok(Vec::new());
     }
     // Reject non-zero padding bits in the final byte for canonical determinism.
-    let total_bits = len * (bit_width as usize);
-    let used_bits_in_last_byte = total_bits % 8;
+    let used_bits_in_last_byte = trailing_used_bits_in_last_byte(len as u64, bit_width);
     if used_bits_in_last_byte != 0 {
         let pad_mask = !((1u8 << used_bits_in_last_byte) - 1);
         if (raw[byte_len - 1] & pad_mask) != 0 {
             return Err(SoaError::CorruptData("non-zero trailing padding bits"));
         }
     }
-    let num_words = byte_len.div_ceil(8);
-    let mut words = vec![0u64; num_words];
+    let num_words = packed_word_count(len as u64, bit_width)?;
+    let mut words = Vec::new();
+    words
+        .try_reserve_exact(num_words)
+        .map_err(|_| SoaError::CorruptData("packed words allocation failed"))?;
+    words.resize(num_words, 0u64);
     let full_words = byte_len / 8;
     for (i, slot) in words.iter_mut().enumerate().take(full_words) {
         let base = i * 8;
@@ -439,7 +477,7 @@ impl BitPackedU32 {
             return Some(self.min_val);
         }
         let delta = unpack_u64_word(&self.words, idx, self.bit_width) as u32;
-        Some(self.min_val.wrapping_add(delta))
+        self.min_val.checked_add(delta)
     }
 
     pub fn to_vec(&self) -> Vec<u32> {
@@ -471,6 +509,20 @@ impl BitPackedU32 {
             });
         }
         let words = read_packed_words(cur, len, bit_width)?;
+        if len > 0 && bit_width > 0 {
+            let max_allowed_delta = u32::MAX - min_val;
+            let max_possible_delta = (1u128 << bit_width) - 1;
+            if max_possible_delta > max_allowed_delta as u128 {
+                for i in 0..len {
+                    let delta = unpack_u64_word(&words, i, bit_width) as u32;
+                    if delta > max_allowed_delta {
+                        return Err(SoaError::CorruptData(
+                            "BitPackedU32 min_val + delta overflow",
+                        ));
+                    }
+                }
+            }
+        }
         Ok(Self {
             len,
             min_val,
@@ -580,7 +632,7 @@ impl BitPackedU64 {
             return Some(self.min_val);
         }
         let delta = unpack_u64_word(&self.words, idx, self.bit_width);
-        Some(self.min_val.wrapping_add(delta))
+        self.min_val.checked_add(delta)
     }
 
     pub fn to_vec(&self) -> Vec<u64> {
@@ -611,6 +663,20 @@ impl BitPackedU64 {
             });
         }
         let words = read_packed_words(cur, len, bit_width)?;
+        if len > 0 && bit_width > 0 {
+            let max_allowed_delta = u64::MAX - min_val;
+            let max_possible_delta = (1u128 << bit_width) - 1;
+            if max_possible_delta > max_allowed_delta as u128 {
+                for i in 0..len {
+                    let delta = unpack_u64_word(&words, i, bit_width);
+                    if delta > max_allowed_delta {
+                        return Err(SoaError::CorruptData(
+                            "BitPackedU64 min_val + delta overflow",
+                        ));
+                    }
+                }
+            }
+        }
         Ok(Self {
             len,
             min_val,
@@ -634,6 +700,200 @@ impl BitPackedU64 {
         cur.ensure_eof()?;
         Ok(arr)
     }
+}
+
+fn validate_u32_column_max(
+    col: &BitPackedU32,
+    max_val: u32,
+    field: &'static str,
+) -> Result<(), SoaError> {
+    if col.is_empty() {
+        return Ok(());
+    }
+    if col.min_val() > max_val {
+        return Err(SoaError::ValueOutOfRange(field));
+    }
+    if col.bit_width() == 0 {
+        return Ok(());
+    }
+    let max_possible = (col.min_val() as u64) + ((1u64 << col.bit_width()) - 1);
+    if max_possible <= max_val as u64 {
+        return Ok(());
+    }
+    for i in 0..col.len() {
+        if col.get(i).unwrap_or(u32::MAX) > max_val {
+            return Err(SoaError::ValueOutOfRange(field));
+        }
+    }
+    Ok(())
+}
+
+fn validate_monotone_delta_u32(
+    len: usize,
+    block_bases: &BitPackedU32,
+    deltas: &BitPackedU32,
+) -> Result<(), SoaError> {
+    let expected_blocks = len.div_ceil(DELTA_BLOCK_SIZE);
+    let expected_deltas = len.saturating_sub(expected_blocks);
+    if block_bases.len() != expected_blocks {
+        return Err(SoaError::LengthMismatch {
+            expected: expected_blocks,
+            actual: block_bases.len(),
+        });
+    }
+    if deltas.len() != expected_deltas {
+        return Err(SoaError::LengthMismatch {
+            expected: expected_deltas,
+            actual: deltas.len(),
+        });
+    }
+    if expected_blocks == 0 {
+        return Ok(());
+    }
+    if block_bases.bit_width() == 0 && deltas.bit_width() == 0 {
+        let base = block_bases.min_val();
+        let d = deltas.min_val();
+        if expected_blocks == 1 {
+            let num_deltas = (len - 1) as u32;
+            let total_delta = d
+                .checked_mul(num_deltas)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU32 intra-block overflow"))?;
+            base.checked_add(total_delta)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU32 intra-block overflow"))?;
+            return Ok(());
+        }
+        if d != 0 {
+            let total_delta = d
+                .checked_mul((DELTA_BLOCK_SIZE - 1) as u32)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU32 intra-block overflow"))?;
+            base.checked_add(total_delta)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU32 intra-block overflow"))?;
+            return Err(SoaError::CorruptData(
+                "DeltaBitPackedU32 non-monotone block boundary",
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut prev_block_end: u32 = 0;
+    for b in 0..expected_blocks {
+        let base = block_bases
+            .get(b)
+            .ok_or(SoaError::CorruptData("missing block base"))?;
+        if b > 0 && base < prev_block_end {
+            return Err(SoaError::CorruptData(
+                "DeltaBitPackedU32 non-monotone block boundary",
+            ));
+        }
+        let block_start = b * DELTA_BLOCK_SIZE;
+        let block_deltas = (len - block_start).min(DELTA_BLOCK_SIZE) - 1;
+        let acc = if deltas.bit_width() == 0 {
+            let d = deltas.min_val();
+            let total_delta = d
+                .checked_mul(block_deltas as u32)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU32 intra-block overflow"))?;
+            base.checked_add(total_delta)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU32 intra-block overflow"))?
+        } else {
+            let mut acc = base;
+            let delta_base = b * (DELTA_BLOCK_SIZE - 1);
+            for k in 0..block_deltas {
+                let d = deltas
+                    .get(delta_base + k)
+                    .ok_or(SoaError::CorruptData("missing block delta"))?;
+                acc = acc
+                    .checked_add(d)
+                    .ok_or(SoaError::CorruptData("DeltaBitPackedU32 intra-block overflow"))?;
+            }
+            acc
+        };
+        prev_block_end = acc;
+    }
+    Ok(())
+}
+
+fn validate_monotone_delta_u64(
+    len: usize,
+    block_bases: &BitPackedU64,
+    deltas: &BitPackedU64,
+) -> Result<(), SoaError> {
+    let expected_blocks = len.div_ceil(DELTA_BLOCK_SIZE);
+    let expected_deltas = len.saturating_sub(expected_blocks);
+    if block_bases.len() != expected_blocks {
+        return Err(SoaError::LengthMismatch {
+            expected: expected_blocks,
+            actual: block_bases.len(),
+        });
+    }
+    if deltas.len() != expected_deltas {
+        return Err(SoaError::LengthMismatch {
+            expected: expected_deltas,
+            actual: deltas.len(),
+        });
+    }
+    if expected_blocks == 0 {
+        return Ok(());
+    }
+    if block_bases.bit_width() == 0 && deltas.bit_width() == 0 {
+        let base = block_bases.min_val();
+        let d = deltas.min_val();
+        if expected_blocks == 1 {
+            let num_deltas = (len - 1) as u64;
+            let total_delta = d
+                .checked_mul(num_deltas)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU64 intra-block overflow"))?;
+            base.checked_add(total_delta)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU64 intra-block overflow"))?;
+            return Ok(());
+        }
+        if d != 0 {
+            let total_delta = d
+                .checked_mul((DELTA_BLOCK_SIZE - 1) as u64)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU64 intra-block overflow"))?;
+            base.checked_add(total_delta)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU64 intra-block overflow"))?;
+            return Err(SoaError::CorruptData(
+                "DeltaBitPackedU64 non-monotone block boundary",
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut prev_block_end: u64 = 0;
+    for b in 0..expected_blocks {
+        let base = block_bases
+            .get(b)
+            .ok_or(SoaError::CorruptData("missing block base"))?;
+        if b > 0 && base < prev_block_end {
+            return Err(SoaError::CorruptData(
+                "DeltaBitPackedU64 non-monotone block boundary",
+            ));
+        }
+        let block_start = b * DELTA_BLOCK_SIZE;
+        let block_deltas = (len - block_start).min(DELTA_BLOCK_SIZE) - 1;
+        let acc = if deltas.bit_width() == 0 {
+            let d = deltas.min_val();
+            let total_delta = d
+                .checked_mul(block_deltas as u64)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU64 intra-block overflow"))?;
+            base.checked_add(total_delta)
+                .ok_or(SoaError::CorruptData("DeltaBitPackedU64 intra-block overflow"))?
+        } else {
+            let mut acc = base;
+            let delta_base = b * (DELTA_BLOCK_SIZE - 1);
+            for k in 0..block_deltas {
+                let d = deltas
+                    .get(delta_base + k)
+                    .ok_or(SoaError::CorruptData("missing block delta"))?;
+                acc = acc
+                    .checked_add(d)
+                    .ok_or(SoaError::CorruptData("DeltaBitPackedU64 intra-block overflow"))?;
+            }
+            acc
+        };
+        prev_block_end = acc;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -726,7 +986,7 @@ impl DeltaBitPackedU32 {
                 let mut acc = block_bases.get(block_idx)?;
                 let delta_base = block_idx * (DELTA_BLOCK_SIZE - 1);
                 for k in 0..offset {
-                    acc = acc.wrapping_add(deltas.get(delta_base + k)?);
+                    acc = acc.checked_add(deltas.get(delta_base + k)?)?;
                 }
                 Some(acc)
             }
@@ -766,20 +1026,7 @@ impl DeltaBitPackedU32 {
                     .map_err(|_| SoaError::CorruptData("length overflow"))?;
                 let block_bases = BitPackedU32::read_raw(cur)?;
                 let deltas = BitPackedU32::read_raw(cur)?;
-                let expected_blocks = len.div_ceil(DELTA_BLOCK_SIZE);
-                let expected_deltas = len.saturating_sub(expected_blocks);
-                if block_bases.len() != expected_blocks {
-                    return Err(SoaError::LengthMismatch {
-                        expected: expected_blocks,
-                        actual: block_bases.len(),
-                    });
-                }
-                if deltas.len() != expected_deltas {
-                    return Err(SoaError::LengthMismatch {
-                        expected: expected_deltas,
-                        actual: deltas.len(),
-                    });
-                }
+                validate_monotone_delta_u32(len, &block_bases, &deltas)?;
                 Ok(Self::MonotoneDelta {
                     len,
                     block_bases,
@@ -886,7 +1133,7 @@ impl DeltaBitPackedU64 {
                 let mut acc = block_bases.get(block_idx)?;
                 let delta_base = block_idx * (DELTA_BLOCK_SIZE - 1);
                 for k in 0..offset {
-                    acc = acc.wrapping_add(deltas.get(delta_base + k)?);
+                    acc = acc.checked_add(deltas.get(delta_base + k)?)?;
                 }
                 Some(acc)
             }
@@ -926,20 +1173,7 @@ impl DeltaBitPackedU64 {
                     .map_err(|_| SoaError::CorruptData("length overflow"))?;
                 let block_bases = BitPackedU64::read_raw(cur)?;
                 let deltas = BitPackedU64::read_raw(cur)?;
-                let expected_blocks = len.div_ceil(DELTA_BLOCK_SIZE);
-                let expected_deltas = len.saturating_sub(expected_blocks);
-                if block_bases.len() != expected_blocks {
-                    return Err(SoaError::LengthMismatch {
-                        expected: expected_blocks,
-                        actual: block_bases.len(),
-                    });
-                }
-                if deltas.len() != expected_deltas {
-                    return Err(SoaError::LengthMismatch {
-                        expected: expected_deltas,
-                        actual: deltas.len(),
-                    });
-                }
+                validate_monotone_delta_u64(len, &block_bases, &deltas)?;
                 Ok(Self::MonotoneDelta {
                     len,
                     block_bases,
@@ -1185,7 +1419,7 @@ impl SoaFactMetaTable {
             }
         }
 
-        // Validate narrow column bounds fail-closed.
+        // Validate narrow column bounds fail-closed (O(1) when bounded or bit_width == 0).
         if !token_len.is_empty() && token_len.bit_width() > 16 {
             return Err(SoaError::ValueOutOfRange("token_len"));
         }
@@ -1198,20 +1432,10 @@ impl SoaFactMetaTable {
         if !role.is_empty() && role.bit_width() > 8 {
             return Err(SoaError::ValueOutOfRange("role"));
         }
-        for i in 0..len {
-            if token_len.get(i).unwrap_or(u32::MAX) > u16::MAX as u32 {
-                return Err(SoaError::ValueOutOfRange("token_len"));
-            }
-            if kind_flags.get(i).unwrap_or(u32::MAX) > u16::MAX as u32 {
-                return Err(SoaError::ValueOutOfRange("kind_flags"));
-            }
-            if taint_flags.get(i).unwrap_or(u32::MAX) > u8::MAX as u32 {
-                return Err(SoaError::ValueOutOfRange("taint_flags"));
-            }
-            if role.get(i).unwrap_or(u32::MAX) > u8::MAX as u32 {
-                return Err(SoaError::ValueOutOfRange("role"));
-            }
-        }
+        validate_u32_column_max(&token_len, u16::MAX as u32, "token_len")?;
+        validate_u32_column_max(&kind_flags, u16::MAX as u32, "kind_flags")?;
+        validate_u32_column_max(&taint_flags, u8::MAX as u32, "taint_flags")?;
+        validate_u32_column_max(&role, u8::MAX as u32, "role")?;
 
         Ok(Self {
             len,
@@ -1301,7 +1525,10 @@ impl CompressedCsrDag {
     /// Build a compressed CSR multi-graph from a list of `(src, target, kind_flags)`
     /// tuples with `num_nodes` total nodes. Returns an error if any `src >= num_nodes`.
     pub fn from_edges(num_nodes: usize, edges: &[(u32, u32, u16)]) -> Result<Self, SoaError> {
-        let mut adj: Vec<Vec<CsrEdge>> = vec![Vec::new(); num_nodes];
+        let mut adj: Vec<Vec<CsrEdge>> = Vec::new();
+        adj.try_reserve_exact(num_nodes)
+            .map_err(|_| SoaError::CorruptData("num_nodes allocation failed"))?;
+        adj.resize_with(num_nodes, Vec::new);
         for &(src, target, kind_flags) in edges {
             let s = src as usize;
             if s >= num_nodes {
@@ -1352,7 +1579,8 @@ impl CompressedCsrDag {
         let slice = self.target_bytes.get(byte_start..byte_end)?;
 
         let mut cur = Cursor::new(slice);
-        let mut out = Vec::with_capacity(degree);
+        let mut out = Vec::new();
+        out.try_reserve_exact(degree).ok()?;
         let mut prev = node_id as i64;
         for k in 0..degree {
             let zz = cur.read_varint_u64().ok()?;
@@ -1395,7 +1623,12 @@ impl CompressedCsrDag {
         let row_byte_offsets = DeltaBitPackedU32::read_raw(&mut cur)?;
         let target_len = usize::try_from(cur.read_varint_u64()?)
             .map_err(|_| SoaError::CorruptData("target_bytes length overflow"))?;
-        let target_bytes = cur.read_bytes(target_len)?.to_vec();
+        let target_slice = cur.read_bytes(target_len)?;
+        let mut target_bytes = Vec::new();
+        target_bytes
+            .try_reserve_exact(target_len)
+            .map_err(|_| SoaError::CorruptData("target_bytes allocation failed"))?;
+        target_bytes.extend_from_slice(target_slice);
         let edge_kind_flags = BitPackedU32::read_raw(&mut cur)?;
         cur.ensure_eof()?;
 
@@ -1423,11 +1656,12 @@ impl CompressedCsrDag {
         if !edge_kind_flags.is_empty() && edge_kind_flags.bit_width() > 16 {
             return Err(SoaError::ValueOutOfRange("edge_kind_flags"));
         }
-        for i in 0..num_edges {
-            if edge_kind_flags.get(i).unwrap_or(u32::MAX) > u16::MAX as u32 {
-                return Err(SoaError::ValueOutOfRange("edge_kind_flags"));
-            }
-        }
+        validate_u32_column_max(&edge_kind_flags, u16::MAX as u32, "edge_kind_flags")?;
+
+        let num_edges_u32 = u32::try_from(num_edges)
+            .map_err(|_| SoaError::CorruptData("num_edges exceeds u32"))?;
+        let target_len_u32 = u32::try_from(target_bytes.len())
+            .map_err(|_| SoaError::CorruptData("target_bytes exceeds u32"))?;
 
         // Verify offset monotonicity, boundary invariants, and per-row varint streams.
         if row_edge_offsets.get(0) != Some(0) {
@@ -1436,15 +1670,37 @@ impl CompressedCsrDag {
         if row_byte_offsets.get(0) != Some(0) {
             return Err(SoaError::CorruptData("row_byte_offsets[0] != 0"));
         }
-        if row_edge_offsets.get(num_nodes) != Some(num_edges as u32) {
+        if row_edge_offsets.get(num_nodes) != Some(num_edges_u32) {
             return Err(SoaError::CorruptData(
                 "row_edge_offsets sentinel != num_edges",
             ));
         }
-        if row_byte_offsets.get(num_nodes) != Some(target_bytes.len() as u32) {
+        if row_byte_offsets.get(num_nodes) != Some(target_len_u32) {
             return Err(SoaError::CorruptData(
                 "row_byte_offsets sentinel != target_bytes.len()",
             ));
+        }
+        if num_edges == 0 && !target_bytes.is_empty() {
+            return Err(SoaError::CorruptData(
+                "non-empty target_bytes with zero edges",
+            ));
+        }
+
+        // O(1) fast path for empty-edge graphs whose offset arrays are already proven
+        // monotone (MonotoneDelta) or all-zero (Direct with bit_width == 0, min == 0).
+        let edge_offsets_proven_zero = num_edges == 0
+            && (row_edge_offsets.is_delta_encoded() || row_edge_offsets.bit_width() == 0);
+        let byte_offsets_proven_zero = target_bytes.is_empty()
+            && (row_byte_offsets.is_delta_encoded() || row_byte_offsets.bit_width() == 0);
+        if edge_offsets_proven_zero && byte_offsets_proven_zero {
+            return Ok(Self {
+                num_nodes,
+                num_edges,
+                row_edge_offsets,
+                row_byte_offsets,
+                target_bytes,
+                edge_kind_flags,
+            });
         }
 
         let mut prev_e = 0usize;

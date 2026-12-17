@@ -1,7 +1,8 @@
 use babelea::bpack::FactMetaV2;
 use babelea::soa_compress::{
-    crc32_ieee, BitPackedU32, BitPackedU64, CompressedCsrDag, CsrEdge, DeltaBitPackedU32,
-    DeltaBitPackedU64, FactMetaRecord, SoaError, SoaFactMetaTable,
+    bit_word_index_and_offset, crc32_ieee, packed_word_count, trailing_used_bits_in_last_byte,
+    BitPackedU32, BitPackedU64, CompressedCsrDag, CsrEdge, DeltaBitPackedU32, DeltaBitPackedU64,
+    FactMetaRecord, SoaError, SoaFactMetaTable, DELTA_BLOCK_SIZE,
 };
 
 /// Simple deterministic xorshift64* PRNG for reproducible test vectors.
@@ -506,4 +507,269 @@ fn compression_ratio_exceeds_2_5x_vs_aos_fact_meta_v2_and_uncompressed_csr() {
         combined_ratio >= 2.5,
         "Combined compression ratio {combined_ratio:.2}x < 2.5x"
     );
+}
+
+
+/// Helper to strip the 5-byte header (magic + version) and 4-byte trailing CRC32
+/// from a serialized `BitPackedU32` / `BitPackedU64` so we can assemble crafted
+/// valid-CRC32 `DB32` / `DB64` payloads for adversarial tests.
+fn strip_envelope(bytes: &[u8]) -> &[u8] {
+    &bytes[5..bytes.len() - 4]
+}
+
+fn push_varint_u64(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn wrap_envelope(magic: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len() + 4);
+    out.extend_from_slice(magic);
+    out.push(1u8);
+    out.extend_from_slice(payload);
+    let crc = crc32_ieee(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+#[test]
+fn regression_149_1_bit_index_helpers_above_2_pow_32_bits() {
+    // Above 2^32 bits (> 512 MiB): len * bit_width overflows 32-bit usize on wasm32,
+    // but u64/u128 bit-position arithmetic must remain exact.
+    let len_512mib_plus = (1u64 << 27) + 1; // 134_217_729 elements * 32 bits = 2^32 + 32 bits
+    assert_eq!(
+        packed_word_count(len_512mib_plus, 32).unwrap(),
+        ((1u64 << 26) + 1) as usize
+    );
+
+    let len_odd = (1u64 << 28) + 3; // 268_435_459 * 23 = 6_174_015_557 bits (> 2^32)
+    let expected_words = ((len_odd as u128 * 23).div_ceil(64)) as usize;
+    assert_eq!(packed_word_count(len_odd, 23).unwrap(), expected_words);
+
+    // Exact 2^32-bit boundary and above
+    assert_eq!(
+        bit_word_index_and_offset(1u64 << 27, 32).unwrap(),
+        ((1u64 << 26) as usize, 0)
+    );
+    let idx_large = 200_000_000u64;
+    let bit_pos_large = (idx_large as u128) * 33; // 6_600_000_000 > u32::MAX
+    assert_eq!(
+        bit_word_index_and_offset(idx_large, 33).unwrap(),
+        ((bit_pos_large / 64) as usize, (bit_pos_large % 64) as u32)
+    );
+
+    // Trailing padding bit remainder never multiplies total bits in usize
+    for &(len, bw) in &[
+        (0u64, 0u8),
+        (len_512mib_plus, 32),
+        (len_odd, 23),
+        ((1u64 << 30) + 5, 7),
+        (u64::MAX, 63),
+    ] {
+        let expected = (((len as u128) * (bw as u128)) % 8) as u8;
+        assert_eq!(
+            trailing_used_bits_in_last_byte(len, bw),
+            expected,
+            "mismatch for len={len}, bw={bw}"
+        );
+    }
+}
+
+#[test]
+fn regression_149_2_bitpacked_u32_and_u64_min_plus_delta_overflow_rejected() {
+    // --- BitPackedU32 ---
+    // Start from a valid BitPackedU32 with deltas [0, 3, 1] (bit_width = 2) and min_val = 0,
+    // then patch min_val to u32::MAX - 2 so min_val + 3 overflows u32::MAX, with valid CRC32.
+    let mut bp32_overflow = BitPackedU32::from_slice(&[0, 3, 1]).to_bytes();
+    // Layout: [0..4] BP32, [4] ver, [5] len=3, [6..10] min_val, [10] bit_width=2, [11..] packed
+    bp32_overflow[6..10].copy_from_slice(&(u32::MAX - 2).to_le_bytes());
+    assert_eq!(
+        BitPackedU32::from_bytes(&re_crc(bp32_overflow)),
+        Err(SoaError::CorruptData(
+            "BitPackedU32 min_val + delta overflow"
+        ))
+    );
+
+    // Boundary check: min_val = u32::MAX - 2 with deltas [0, 2, 1] hits u32::MAX exactly -> OK.
+    let mut bp32_exact_max = BitPackedU32::from_slice(&[0, 2, 1]).to_bytes();
+    bp32_exact_max[6..10].copy_from_slice(&(u32::MAX - 2).to_le_bytes());
+    let dec32 = BitPackedU32::from_bytes(&re_crc(bp32_exact_max)).expect("exact u32::MAX must pass");
+    assert_eq!(dec32.to_vec(), vec![u32::MAX - 2, u32::MAX, u32::MAX - 1]);
+
+    // --- BitPackedU64 ---
+    // Start from deltas [0, 6, 1] (bit_width = 3) and patch min_val to u64::MAX - 5 -> overflow.
+    let mut bp64_overflow = BitPackedU64::from_slice(&[0, 6, 1]).to_bytes();
+    // Layout: [0..4] BP64, [4] ver, [5] len=3, [6..14] min_val, [14] bit_width=3, [15..] packed
+    bp64_overflow[6..14].copy_from_slice(&(u64::MAX - 5).to_le_bytes());
+    assert_eq!(
+        BitPackedU64::from_bytes(&re_crc(bp64_overflow)),
+        Err(SoaError::CorruptData(
+            "BitPackedU64 min_val + delta overflow"
+        ))
+    );
+
+    // Boundary check: min_val = u64::MAX - 5 with deltas [0, 5, 1] hits u64::MAX exactly -> OK.
+    let mut bp64_exact_max = BitPackedU64::from_slice(&[0, 5, 1]).to_bytes();
+    bp64_exact_max[6..14].copy_from_slice(&(u64::MAX - 5).to_le_bytes());
+    let dec64 = BitPackedU64::from_bytes(&re_crc(bp64_exact_max)).expect("exact u64::MAX must pass");
+    assert_eq!(dec64.to_vec(), vec![u64::MAX - 5, u64::MAX, u64::MAX - 4]);
+}
+
+#[test]
+fn regression_149_3_delta_u32_and_u64_overflow_and_non_monotone_rejected() {
+    // 1. DeltaBitPackedU32 intra-block overflow (variable deltas, bit_width > 0)
+    {
+        let bases = BitPackedU32::from_slice(&[u32::MAX - 4]).to_bytes();
+        let deltas = BitPackedU32::from_slice(&[1, 2, 3]).to_bytes(); // sum = 6 > 4
+        let mut payload = vec![1u8]; // mode = MonotoneDelta
+        push_varint_u64(4, &mut payload);
+        payload.extend_from_slice(strip_envelope(&bases));
+        payload.extend_from_slice(strip_envelope(&deltas));
+        let frame = wrap_envelope(b"DB32", &payload);
+        assert_eq!(
+            DeltaBitPackedU32::from_bytes(&frame),
+            Err(SoaError::CorruptData(
+                "DeltaBitPackedU32 intra-block overflow"
+            ))
+        );
+    }
+
+    // 2. DeltaBitPackedU32 intra-block overflow (constant deltas, bit_width == 0)
+    {
+        let bases = BitPackedU32::from_slice(&[u32::MAX - 2]).to_bytes();
+        let deltas = BitPackedU32::from_slice(&[1, 1, 1]).to_bytes(); // sum = 3 > 2
+        let mut payload = vec![1u8];
+        push_varint_u64(4, &mut payload);
+        payload.extend_from_slice(strip_envelope(&bases));
+        payload.extend_from_slice(strip_envelope(&deltas));
+        let frame = wrap_envelope(b"DB32", &payload);
+        assert_eq!(
+            DeltaBitPackedU32::from_bytes(&frame),
+            Err(SoaError::CorruptData(
+                "DeltaBitPackedU32 intra-block overflow"
+            ))
+        );
+    }
+
+    // 3. DeltaBitPackedU32 cross-block non-monotonicity (block 0 ends at 131 > block 1 base 120)
+    {
+        let len = DELTA_BLOCK_SIZE + 1; // 2 blocks: 31 deltas in block 0, 0 in block 1
+        let bases = BitPackedU32::from_slice(&[100, 120]).to_bytes();
+        let deltas = BitPackedU32::from_slice(&[1u32; DELTA_BLOCK_SIZE - 1]).to_bytes();
+        let mut payload = vec![1u8];
+        push_varint_u64(len as u64, &mut payload);
+        payload.extend_from_slice(strip_envelope(&bases));
+        payload.extend_from_slice(strip_envelope(&deltas));
+        let frame = wrap_envelope(b"DB32", &payload);
+        assert_eq!(
+            DeltaBitPackedU32::from_bytes(&frame),
+            Err(SoaError::CorruptData(
+                "DeltaBitPackedU32 non-monotone block boundary"
+            ))
+        );
+    }
+
+    // 4. DeltaBitPackedU32 cross-block non-monotonicity with identical bases (bit_width == 0 fast path)
+    {
+        let len = DELTA_BLOCK_SIZE + 1;
+        let bases = BitPackedU32::from_slice(&[100, 100]).to_bytes();
+        let deltas = BitPackedU32::from_slice(&[1u32; DELTA_BLOCK_SIZE - 1]).to_bytes();
+        let mut payload = vec![1u8];
+        push_varint_u64(len as u64, &mut payload);
+        payload.extend_from_slice(strip_envelope(&bases));
+        payload.extend_from_slice(strip_envelope(&deltas));
+        let frame = wrap_envelope(b"DB32", &payload);
+        assert_eq!(
+            DeltaBitPackedU32::from_bytes(&frame),
+            Err(SoaError::CorruptData(
+                "DeltaBitPackedU32 non-monotone block boundary"
+            ))
+        );
+    }
+
+    // 5. DeltaBitPackedU64 intra-block overflow (variable deltas)
+    {
+        let bases = BitPackedU64::from_slice(&[u64::MAX - 4]).to_bytes();
+        let deltas = BitPackedU64::from_slice(&[1, 2, 3]).to_bytes();
+        let mut payload = vec![1u8];
+        push_varint_u64(4, &mut payload);
+        payload.extend_from_slice(strip_envelope(&bases));
+        payload.extend_from_slice(strip_envelope(&deltas));
+        let frame = wrap_envelope(b"DB64", &payload);
+        assert_eq!(
+            DeltaBitPackedU64::from_bytes(&frame),
+            Err(SoaError::CorruptData(
+                "DeltaBitPackedU64 intra-block overflow"
+            ))
+        );
+    }
+
+    // 6. DeltaBitPackedU64 cross-block non-monotonicity (block 0 ends at 1_000_031 > 1_000_020)
+    {
+        let len = DELTA_BLOCK_SIZE + 1;
+        let bases = BitPackedU64::from_slice(&[1_000_000, 1_000_020]).to_bytes();
+        let deltas = BitPackedU64::from_slice(&[1u64; DELTA_BLOCK_SIZE - 1]).to_bytes();
+        let mut payload = vec![1u8];
+        push_varint_u64(len as u64, &mut payload);
+        payload.extend_from_slice(strip_envelope(&bases));
+        payload.extend_from_slice(strip_envelope(&deltas));
+        let frame = wrap_envelope(b"DB64", &payload);
+        assert_eq!(
+            DeltaBitPackedU64::from_bytes(&frame),
+            Err(SoaError::CorruptData(
+                "DeltaBitPackedU64 non-monotone block boundary"
+            ))
+        );
+    }
+}
+
+#[test]
+fn adversarial_crafted_headers_fail_closed_without_oom_or_dos() {
+    // 1. Huge num_nodes in from_edges fails closed instead of OOM-panicking
+    assert_eq!(
+        CompressedCsrDag::from_edges(usize::MAX, &[]),
+        Err(SoaError::CorruptData("num_nodes allocation failed"))
+    );
+
+    // 2. Crafted valid-CRC32 BP32 claiming len = u64::MAX with bit_width = 1 fails closed
+    {
+        let mut payload = Vec::new();
+        push_varint_u64(u64::MAX, &mut payload);
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.push(1u8); // bit_width = 1
+        let frame = wrap_envelope(b"BP32", &payload);
+        assert!(BitPackedU32::from_bytes(&frame).is_err());
+    }
+
+    // 3. Crafted tiny DB32 with len = 1_000_000_000 and bit_width = 0 non-monotone deltas
+    //    must reject in O(1) without spinning 1B iterations.
+    {
+        let len: u64 = 1_000_000_000;
+        let expected_blocks = len.div_ceil(DELTA_BLOCK_SIZE as u64);
+        let expected_deltas = len - expected_blocks;
+        let mut payload = vec![1u8]; // mode = MonotoneDelta
+        push_varint_u64(len, &mut payload);
+        // block_bases: len = expected_blocks, min_val = 0, bit_width = 0
+        push_varint_u64(expected_blocks, &mut payload);
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.push(0u8);
+        // deltas: len = expected_deltas, min_val = 1, bit_width = 0
+        push_varint_u64(expected_deltas, &mut payload);
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.push(0u8);
+        let frame = wrap_envelope(b"DB32", &payload);
+        assert_eq!(
+            DeltaBitPackedU32::from_bytes(&frame),
+            Err(SoaError::CorruptData(
+                "DeltaBitPackedU32 non-monotone block boundary"
+            ))
+        );
+    }
 }
