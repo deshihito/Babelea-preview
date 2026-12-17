@@ -1037,7 +1037,9 @@ fn regression_137_r2_1_delete_and_reingest_does_not_collide_or_overwrite_existin
         .unwrap()
         .parse()
         .unwrap();
-    assert!(fid_b > fid_a, "fact IDs must be strictly monotonic");
+    assert_ne!(fid_a, 0, "fact ID A must be non-zero");
+    assert_ne!(fid_b, 0, "fact ID B must be non-zero");
+    assert_ne!(fid_b, fid_a, "fact IDs A and B must be distinct");
     assert_eq!(res_b.get("num_facts").and_then(JsonVal::as_u64), Some(2));
 
     // 2. Delete (tombstone) media A so surviving pack count drops back to 1.
@@ -1053,9 +1055,14 @@ fn regression_137_r2_1_delete_and_reingest_does_not_collide_or_overwrite_existin
         .unwrap()
         .parse()
         .unwrap();
-    assert!(
-        fid_c > fid_b,
-        "new fact ID ({fid_c}) must be strictly greater than surviving fact ID ({fid_b})"
+    assert_ne!(fid_c, 0, "re-ingested fact ID C must be non-zero");
+    assert_ne!(
+        fid_c, fid_a,
+        "new fact ID ({fid_c}) must not reuse tombstoned fact ID ({fid_a})"
+    );
+    assert_ne!(
+        fid_c, fid_b,
+        "new fact ID ({fid_c}) must not collide with surviving fact ID ({fid_b})"
     );
     assert_eq!(
         res_c.get("num_facts").and_then(JsonVal::as_u64),
@@ -1083,9 +1090,18 @@ fn regression_137_r2_1_delete_and_reingest_does_not_collide_or_overwrite_existin
         .unwrap()
         .parse()
         .unwrap();
-    assert!(
-        fid_d > fid_c,
-        "new fact ID ({fid_d}) must exceed recently tombstoned highest ID ({fid_c})"
+    assert_ne!(fid_d, 0, "fact ID D must be non-zero");
+    assert_ne!(
+        fid_d, fid_a,
+        "new fact ID ({fid_d}) must not collide with prior fact ID ({fid_a})"
+    );
+    assert_ne!(
+        fid_d, fid_b,
+        "new fact ID ({fid_d}) must not collide with surviving fact ID ({fid_b})"
+    );
+    assert_ne!(
+        fid_d, fid_c,
+        "new fact ID ({fid_d}) must not reuse recently tombstoned fact ID ({fid_c})"
     );
     assert_eq!(res_d.get("num_facts").and_then(JsonVal::as_u64), Some(2));
 

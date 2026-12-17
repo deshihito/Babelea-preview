@@ -24,6 +24,10 @@ use crate::bpack::{
 };
 use crate::fact::{Fact, FactId, FactKind, SourceRef, TokenBlock, TokenId};
 use crate::index::Index;
+use crate::ingest::media_png::{png_to_visual_tokens, PNG_SIGNATURE};
+use crate::ingest::media_raster::raster_to_visual_tokens;
+use crate::ingest::media_wav::{decode_wav_with_options, wav_to_acoustic_tokens, WavDecodeOptions};
+use crate::ingest::vq_ndjson::parse_vq_ndjson_stream;
 use crate::overlay::OverlayEngine;
 use crate::store::Store;
 use crate::tokenizer::acoustic_rvq::encode_pcm_stream;
@@ -76,7 +80,7 @@ pub fn media_tool_schemas() -> Vec<JsonVal> {
     vec![
         tool_schema(
             "babelea_ingest_media",
-            "Ingest multimodal media (image_rgb, audio_pcm, or vq_tokens) with optional caption and BSRM .bsrc raw media storage into a confined .bpack v2 shard.",
+            "Ingest multimodal media (auto, image_rgb, png, bmp, ppm, wav, audio_pcm, vq_tokens, or vq_ndjson) with optional caption and BSRM .bsrc raw media storage into a confined .bpack v2 shard.",
             vec![
                 (
                     "pack_path",
@@ -86,7 +90,7 @@ pub fn media_tool_schemas() -> Vec<JsonVal> {
                 (
                     "modality",
                     "string",
-                    "Media modality: 'image_rgb', 'audio_pcm', or 'vq_tokens'.",
+                    "Media modality: 'auto', 'image_rgb', 'png', 'bmp', 'ppm', 'wav', 'audio_pcm', 'vq_tokens', or 'vq_ndjson'.",
                 ),
                 (
                     "caption",
@@ -155,7 +159,7 @@ pub fn media_tool_schemas() -> Vec<JsonVal> {
                 (
                     "modality",
                     "string",
-                    "Optional query payload modality: 'image_rgb', 'audio_pcm', or 'vq_tokens'.",
+                    "Optional query payload modality: 'auto', 'image_rgb', 'png', 'bmp', 'ppm', 'wav', 'audio_pcm', 'vq_tokens', or 'vq_ndjson'.",
                 ),
                 ("caption", "string", "Optional UTF-8 cross-modal query text."),
                 ("payload_hex", "string", "Optional hex-encoded query media payload."),
@@ -737,9 +741,65 @@ struct EncodedModalityPayload {
     tokens: Vec<TokenId>,
     raw_bytes: Vec<u8>,
     modality_code: u8,
+    resolved_modality: &'static str,
 }
 
-fn encode_modality_payload(modality: &str, args: &JsonVal) -> Result<EncodedModalityPayload, String> {
+fn decode_ndjson_text(args: &JsonVal) -> Result<Option<String>, String> {
+    for key in ["ndjson", "payload_text"] {
+        if let Some(v) = args.get(key) {
+            if !matches!(v, JsonVal::Null) {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("field '{key}' must be a string"))?;
+                if s.len() > MAX_MEDIA_PAYLOAD_BYTES {
+                    return Err(format!(
+                        "'{key}' exceeds maximum payload limit of {MAX_MEDIA_PAYLOAD_BYTES} bytes"
+                    ));
+                }
+                return Ok(Some(s.to_string()));
+            }
+        }
+    }
+    if let Some(raw) = decode_binary_payload(args)? {
+        let s = String::from_utf8(raw)
+            .map_err(|_| "vq_ndjson payload must be valid UTF-8 text".to_string())?;
+        return Ok(Some(s));
+    }
+    Ok(None)
+}
+
+fn parse_and_validate_audio_window(args: &JsonVal, label: &str) -> Result<(usize, usize), String> {
+    let frame_len = parse_optional_usize_field(
+        args,
+        "frame_len",
+        "frame_samples",
+        DEFAULT_AUDIO_FRAME_LEN,
+    )?;
+    let hop_len = parse_optional_usize_field(
+        args,
+        "hop_len",
+        "hop_samples",
+        DEFAULT_AUDIO_HOP_LEN,
+    )?;
+    if !(MIN_AUDIO_FRAME_LEN..=MAX_AUDIO_FRAME_LEN).contains(&frame_len) {
+        return Err(format!(
+            "{label} 'frame_len'/'frame_samples' ({frame_len}) must be in {MIN_AUDIO_FRAME_LEN}..={MAX_AUDIO_FRAME_LEN}"
+        ));
+    }
+    let min_hop = (frame_len / 8).max(MIN_AUDIO_HOP_LEN);
+    if hop_len < min_hop || hop_len > MAX_AUDIO_FRAME_LEN {
+        return Err(format!(
+            "{label} 'hop_len'/'hop_samples' ({hop_len}) must be in {min_hop}..={MAX_AUDIO_FRAME_LEN}"
+        ));
+    }
+    Ok((frame_len, hop_len))
+}
+
+fn encode_modality_payload<T: Tokenizer>(
+    modality: &str,
+    tokenizer: &T,
+    args: &JsonVal,
+) -> Result<EncodedModalityPayload, String> {
     match modality {
         "image_rgb" => {
             let width = args
@@ -779,6 +839,7 @@ fn encode_modality_payload(modality: &str, args: &JsonVal) -> Result<EncodedModa
                 tokens,
                 raw_bytes,
                 modality_code: 1,
+                resolved_modality: "image_rgb",
             })
         }
         "audio_pcm" => {
@@ -844,6 +905,7 @@ fn encode_modality_payload(modality: &str, args: &JsonVal) -> Result<EncodedModa
                 tokens,
                 raw_bytes,
                 modality_code: 2,
+                resolved_modality: "audio_pcm",
             })
         }
         "vq_tokens" => {
@@ -894,10 +956,179 @@ fn encode_modality_payload(modality: &str, args: &JsonVal) -> Result<EncodedModa
                 tokens: framed,
                 raw_bytes,
                 modality_code: 4,
+                resolved_modality: "vq_tokens",
             })
         }
+        "png" => {
+            let raw_bytes = decode_binary_payload(args)?.ok_or_else(|| {
+                "modality 'png' requires 'payload_hex', 'payload_base64', or 'payload'".to_string()
+            })?;
+            let tokens = png_to_visual_tokens(&raw_bytes)
+                .map_err(|e| format!("PNG decode failed: {e}"))?;
+            Ok(EncodedModalityPayload {
+                tokens,
+                raw_bytes,
+                modality_code: 1,
+                resolved_modality: "png",
+            })
+        }
+        "bmp" => {
+            let raw_bytes = decode_binary_payload(args)?.ok_or_else(|| {
+                "modality 'bmp' requires 'payload_hex', 'payload_base64', or 'payload'".to_string()
+            })?;
+            if raw_bytes.len() < 2 || &raw_bytes[0..2] != b"BM" {
+                return Err("BMP payload must start with 'BM' magic bytes".to_string());
+            }
+            let tokens = raster_to_visual_tokens(&raw_bytes)
+                .map_err(|e| format!("BMP decode failed: {e}"))?;
+            Ok(EncodedModalityPayload {
+                tokens,
+                raw_bytes,
+                modality_code: 1,
+                resolved_modality: "bmp",
+            })
+        }
+        "ppm" | "pgm" => {
+            let raw_bytes = decode_binary_payload(args)?.ok_or_else(|| {
+                "modality 'ppm' requires 'payload_hex', 'payload_base64', or 'payload'".to_string()
+            })?;
+            if raw_bytes.len() < 2 || (&raw_bytes[0..2] != b"P6" && &raw_bytes[0..2] != b"P5") {
+                return Err("PPM/PGM payload must start with 'P6' or 'P5' magic bytes".to_string());
+            }
+            let tokens = raster_to_visual_tokens(&raw_bytes)
+                .map_err(|e| format!("PPM/PGM decode failed: {e}"))?;
+            Ok(EncodedModalityPayload {
+                tokens,
+                raw_bytes,
+                modality_code: 1,
+                resolved_modality: "ppm",
+            })
+        }
+        "wav" => {
+            let (frame_len, hop_len) = parse_and_validate_audio_window(args, "wav")?;
+            let raw_bytes = decode_binary_payload(args)?.ok_or_else(|| {
+                "modality 'wav' requires 'payload_hex', 'payload_base64', or 'payload'".to_string()
+            })?;
+            // Enforce the same PCM frame-count DoS bound as `audio_pcm` before tokenization.
+            let max_samples = MAX_PCM_FRAMES
+                .saturating_mul(hop_len)
+                .saturating_add(frame_len)
+                .saturating_add(1);
+            let decoded = decode_wav_with_options(
+                &raw_bytes,
+                WavDecodeOptions {
+                    max_samples,
+                    ..WavDecodeOptions::default()
+                },
+            )
+            .map_err(|e| format!("WAV decode failed: {e}"))?;
+            let estimated_frames = exact_pcm_frame_count(decoded.samples.len(), frame_len, hop_len);
+            if estimated_frames > MAX_PCM_FRAMES {
+                return Err(format!(
+                    "wav generated frame count {estimated_frames} exceeds maximum limit of {MAX_PCM_FRAMES}"
+                ));
+            }
+            let tokens = wav_to_acoustic_tokens(&raw_bytes, frame_len, hop_len)
+                .map_err(|e| format!("WAV decode failed: {e}"))?;
+            Ok(EncodedModalityPayload {
+                tokens,
+                raw_bytes,
+                modality_code: 2,
+                resolved_modality: "wav",
+            })
+        }
+        "vq_ndjson" => {
+            let text = decode_ndjson_text(args)?.ok_or_else(|| {
+                "modality 'vq_ndjson' requires 'ndjson', 'payload_text', 'payload_base64', or 'payload_hex'"
+                    .to_string()
+            })?;
+            let records = parse_vq_ndjson_stream(&text, tokenizer)
+                .map_err(|e| format!("VQ NDJSON parse failed: {e}"))?;
+            if records.is_empty() {
+                return Err("vq_ndjson payload contained no records".to_string());
+            }
+            let mut tokens = Vec::new();
+            for rec in records {
+                if tokens.len().saturating_add(rec.block.tokens.len()) > MAX_MEDIA_VQ_TOKENS {
+                    return Err(format!(
+                        "vq_ndjson total token count exceeds maximum limit of {MAX_MEDIA_VQ_TOKENS}"
+                    ));
+                }
+                tokens.extend_from_slice(&rec.block.tokens);
+            }
+            Ok(EncodedModalityPayload {
+                tokens,
+                raw_bytes: text.into_bytes(),
+                modality_code: 4,
+                resolved_modality: "vq_ndjson",
+            })
+        }
+        "auto" => {
+            if args
+                .get("ndjson")
+                .or_else(|| args.get("payload_text"))
+                .is_some_and(|v| !matches!(v, JsonVal::Null))
+            {
+                return encode_modality_payload("vq_ndjson", tokenizer, args);
+            }
+            if let Some(raw_bytes) = decode_binary_payload(args)? {
+                if raw_bytes.len() >= PNG_SIGNATURE.len() && raw_bytes[..8] == PNG_SIGNATURE {
+                    return encode_modality_payload("png", tokenizer, args);
+                }
+                if raw_bytes.len() >= 12
+                    && &raw_bytes[0..4] == b"RIFF"
+                    && &raw_bytes[8..12] == b"WAVE"
+                {
+                    return encode_modality_payload("wav", tokenizer, args);
+                }
+                if raw_bytes.len() >= 2 && &raw_bytes[0..2] == b"BM" {
+                    return encode_modality_payload("bmp", tokenizer, args);
+                }
+                if raw_bytes.len() >= 2
+                    && (&raw_bytes[0..2] == b"P6" || &raw_bytes[0..2] == b"P5")
+                {
+                    return encode_modality_payload("ppm", tokenizer, args);
+                }
+                if let Ok(text) = std::str::from_utf8(&raw_bytes) {
+                    if text.trim_start().starts_with('{')
+                        && parse_vq_ndjson_stream(text, tokenizer)
+                            .is_ok_and(|recs| !recs.is_empty())
+                    {
+                        return encode_modality_payload("vq_ndjson", tokenizer, args);
+                    }
+                }
+                if args.get("width").is_some() && args.get("height").is_some() {
+                    return encode_modality_payload("image_rgb", tokenizer, args);
+                }
+                if !raw_bytes.is_empty() && raw_bytes.len() % 2 == 0 {
+                    return encode_modality_payload("audio_pcm", tokenizer, args);
+                }
+                return Err(
+                    "could not auto-detect media modality from payload; specify explicit 'modality'"
+                        .to_string(),
+                );
+            }
+            if args
+                .get("pcm_samples")
+                .is_some_and(|v| !matches!(v, JsonVal::Null))
+            {
+                return encode_modality_payload("audio_pcm", tokenizer, args);
+            }
+            if args
+                .get("tokens")
+                .or_else(|| args.get("vq_tokens"))
+                .or_else(|| args.get("payload_tokens"))
+                .is_some_and(|v| !matches!(v, JsonVal::Null))
+            {
+                return encode_modality_payload("vq_tokens", tokenizer, args);
+            }
+            Err(
+                "modality 'auto' requires a binary payload, 'ndjson'/'payload_text', 'pcm_samples', or 'tokens'"
+                    .to_string(),
+            )
+        }
         other => Err(format!(
-            "unsupported modality '{other}': expected 'image_rgb', 'audio_pcm', or 'vq_tokens'"
+            "unsupported modality '{other}': expected 'auto', 'image_rgb', 'png', 'bmp', 'ppm', 'wav', 'audio_pcm', 'vq_tokens', or 'vq_ndjson'"
         )),
     }
 }
@@ -926,14 +1157,14 @@ fn parse_plane_filter(args: &JsonVal) -> Result<Option<ModalityPlane>, String> {
     match s.to_ascii_lowercase().as_str() {
         "all" | "" => Ok(None),
         "text" | "text_bpe" => Ok(Some(ModalityPlane::TextBpe)),
-        "visual" | "visual_spatial" | "image" | "image_rgb" => {
+        "visual" | "visual_spatial" | "image" | "image_rgb" | "png" | "bmp" | "ppm" => {
             Ok(Some(ModalityPlane::VisualSpatial))
         }
-        "audio" | "audio_rvq" | "audio_pcm" => Ok(Some(ModalityPlane::AudioRvq)),
+        "audio" | "audio_rvq" | "audio_pcm" | "wav" => Ok(Some(ModalityPlane::AudioRvq)),
         "geometry" | "geometry_time_series" | "timeseries" => {
             Ok(Some(ModalityPlane::GeometryTimeSeries))
         }
-        "vq" | "vq_tokens" | "external_vq_slots" => Ok(Some(ModalityPlane::ExternalVqSlots)),
+        "vq" | "vq_tokens" | "vq_ndjson" | "external_vq_slots" => Ok(Some(ModalityPlane::ExternalVqSlots)),
         other => Err(format!(
             "invalid 'plane_filter' '{other}': expected all|text|visual|audio|geometry|vq"
         )),
@@ -1084,7 +1315,7 @@ fn handle_ingest_media<T: Tokenizer>(
         ));
     }
 
-    let encoded = encode_modality_payload(modality, args)?;
+    let encoded = encode_modality_payload(modality, tokenizer, args)?;
     let mut fact_tokens = Vec::new();
     if !caption.is_empty() {
         let cap_toks = tokenizer.encode_text(caption);
@@ -1185,7 +1416,7 @@ fn handle_ingest_media<T: Tokenizer>(
             pre_compact_max_id,
             existing_pack.as_ref(),
             engine,
-            modality,
+            encoded.resolved_modality,
             caption,
             &fact_tokens,
         )
@@ -1209,7 +1440,7 @@ fn handle_ingest_media<T: Tokenizer>(
         subject: None,
         predicate: None,
         source: SourceRef {
-            pack: format!("media_{modality}"),
+            pack: format!("media_{}", encoded.resolved_modality),
             span: source_span,
             title: (!caption.is_empty()).then(|| caption.to_string()),
         },
@@ -1292,7 +1523,7 @@ fn handle_ingest_media<T: Tokenizer>(
             ),
         ),
         ("fact_id", JsonVal::Str(fact_id.to_string())),
-        ("modality", JsonVal::Str(modality.to_string())),
+        ("modality", JsonVal::Str(encoded.resolved_modality.to_string())),
         ("modality_code", JsonVal::UInt(encoded.modality_code as u64)),
         ("num_facts", JsonVal::UInt(final_pack.num_facts() as u64)),
         ("num_tokens", JsonVal::UInt(num_ingested_tokens as u64)),
@@ -1346,7 +1577,7 @@ fn build_query_tokens<T: Tokenizer>(
             let modality = mod_val
                 .as_str()
                 .ok_or_else(|| "field 'modality' must be a string".to_string())?;
-            let encoded = encode_modality_payload(modality, args)?;
+            let encoded = encode_modality_payload(modality, tokenizer, args)?;
             modality_code = encoded.modality_code;
             query_tokens.extend_from_slice(&encoded.tokens);
         }

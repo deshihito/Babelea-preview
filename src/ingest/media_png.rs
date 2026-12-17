@@ -12,9 +12,14 @@
 //! - Direct bridge to Phase 16's deterministic 8x8 visual patch tokenizer
 //!   ([`encode_rgb_image_patches`]) via [`png_to_visual_tokens`].
 
+extern crate alloc;
+
+use alloc::vec;
+use alloc::vec::Vec;
 use core::fmt;
 
 use crate::fact::TokenId;
+use crate::ingest::media_deflate::{self, crc32, inflate_zlib, DeflateError};
 use crate::tokenizer::multimodal::encode_rgb_image_patches;
 
 /// Standard 8-byte PNG file signature (`\x89PNG\r\n\x1a\n`).
@@ -241,40 +246,16 @@ impl fmt::Display for PngDecodeError {
 
 impl core::error::Error for PngDecodeError {}
 
-/// Compute IEEE 802.3 CRC32 (reflected polynomial `0xEDB8_8320`) over `slices`.
-fn crc32_slices(slices: &[&[u8]]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for slice in slices {
-        for &byte in *slice {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-    }
-    !crc
-}
-
-/// Compute IEEE 802.3 CRC32 over a single byte slice.
+/// Compute IEEE 802.3 CRC32 over a single byte slice via [`crate::ingest::media_deflate::crc32`].
+#[inline]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    crc32_slices(&[data])
+    crc32(data)
 }
 
-/// Compute RFC 1950 Adler-32 checksum over `data`.
+/// Compute RFC 1950 Adler-32 checksum over `data` via [`crate::ingest::media_deflate::adler32`].
+#[inline]
 pub fn adler32(data: &[u8]) -> u32 {
-    const MOD_ADLER: u32 = 65_521;
-    let mut s1: u32 = 1;
-    let mut s2: u32 = 0;
-    for chunk in data.chunks(5552) {
-        for &b in chunk {
-            s1 += u32::from(b);
-            s2 += s1;
-        }
-        s1 %= MOD_ADLER;
-        s2 %= MOD_ADLER;
-    }
-    (s2 << 16) | s1
+    media_deflate::adler32(data)
 }
 
 /// Decoded `IHDR` metadata.
@@ -396,7 +377,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<PngImage, PngDecodeError> {
             bytes[data_end + 2],
             bytes[data_end + 3],
         ]);
-        let actual_crc = crc32_slices(&[&chunk_type, chunk_data]);
+        let actual_crc = crc32(&bytes[pos + 4..data_end]);
         if actual_crc != expected_crc {
             return Err(PngDecodeError::CrcMismatch {
                 chunk_type,
@@ -624,487 +605,51 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
 }
 
 // ============================================================================
-// Self-contained RFC 1950 Zlib + RFC 1951 DEFLATE Inflate
+// RFC 1950 Zlib + RFC 1951 DEFLATE Inflate (delegated to `media_deflate`)
 // ============================================================================
 
-/// Decompress an RFC 1950 Zlib stream with a hard upper bound `max_out` on inflated bytes.
+/// Map a shared [`DeflateError`] into a PNG-specific [`PngDecodeError`].
+fn map_deflate_error(err: DeflateError) -> PngDecodeError {
+    match err {
+        DeflateError::InvalidZlibHeader(_) => PngDecodeError::InvalidZlibHeader,
+        DeflateError::PresetDictionaryUnsupported => PngDecodeError::PresetDictionaryUnsupported,
+        DeflateError::OutputLimitExceeded { max_output_bytes } => {
+            PngDecodeError::InflateLimitExceeded {
+                limit: max_output_bytes,
+            }
+        }
+        DeflateError::ChecksumMismatch { expected, actual } => {
+            PngDecodeError::Adler32Mismatch { expected, actual }
+        }
+        DeflateError::UnexpectedEof => {
+            PngDecodeError::InvalidDeflateStream("unexpected end of deflate/zlib stream")
+        }
+        DeflateError::InvalidBlockType(_) => {
+            PngDecodeError::InvalidDeflateStream("reserved DEFLATE block type 3")
+        }
+        DeflateError::InvalidStoredLength { .. } => {
+            PngDecodeError::InvalidDeflateStream("stored block LEN/NLEN mismatch")
+        }
+        DeflateError::InvalidHuffmanTree(reason) => PngDecodeError::InvalidDeflateStream(reason),
+        DeflateError::InvalidHuffmanCode => {
+            PngDecodeError::InvalidDeflateStream("invalid Huffman code in bitstream")
+        }
+        DeflateError::InvalidSymbol(_) => {
+            PngDecodeError::InvalidDeflateStream("invalid reserved DEFLATE symbol")
+        }
+        DeflateError::InvalidDistance { .. } => PngDecodeError::InvalidDeflateStream(
+            "LZ77 distance exceeds output history or sliding window",
+        ),
+    }
+}
+
+/// Decompress an RFC 1950 Zlib stream with a hard upper bound `max_out` on inflated bytes
+/// by delegating to [`crate::ingest::media_deflate::inflate_zlib`].
 pub fn zlib_decompress(data: &[u8], max_out: usize) -> Result<Vec<u8>, PngDecodeError> {
     if data.len() < 6 {
         return Err(PngDecodeError::InvalidZlibHeader);
     }
-    let cmf = data[0];
-    let flg = data[1];
-
-    // CM must be 8 (DEFLATE), CINFO must be <= 7 (32 KiB max window).
-    let cm = cmf & 0x0F;
-    let cinfo = cmf >> 4;
-    if cm != 8 || cinfo > 7 {
-        return Err(PngDecodeError::InvalidZlibHeader);
-    }
-    let header_u16 = (u16::from(cmf) << 8) | u16::from(flg);
-    if header_u16 % 31 != 0 {
-        return Err(PngDecodeError::InvalidZlibHeader);
-    }
-    if (flg & 0x20) != 0 {
-        return Err(PngDecodeError::PresetDictionaryUnsupported);
-    }
-
-    let max_window = 1usize << (usize::from(cinfo) + 8);
-    let deflate_slice = &data[2..];
-    let mut reader = BitReader::new(deflate_slice);
-    let out = inflate_deflate(&mut reader, max_out, max_window)?;
-    reader.align_to_byte();
-
-    let adler_pos = reader.byte_pos;
-    if adler_pos
-        .checked_add(4)
-        .is_none_or(|end| end > deflate_slice.len())
-    {
-        return Err(PngDecodeError::InvalidDeflateStream(
-            "missing Zlib Adler-32 trailer",
-        ));
-    }
-    let expected_adler = u32::from_be_bytes([
-        deflate_slice[adler_pos],
-        deflate_slice[adler_pos + 1],
-        deflate_slice[adler_pos + 2],
-        deflate_slice[adler_pos + 3],
-    ]);
-    let actual_adler = adler32(&out);
-    if actual_adler != expected_adler {
-        return Err(PngDecodeError::Adler32Mismatch {
-            expected: expected_adler,
-            actual: actual_adler,
-        });
-    }
-
-    Ok(out)
-}
-
-/// LSB-first bitstream reader for RFC 1951 DEFLATE.
-struct BitReader<'a> {
-    data: &'a [u8],
-    byte_pos: usize,
-    bit_buf: u64,
-    bit_count: u32,
-}
-
-impl<'a> BitReader<'a> {
-    #[inline]
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte_pos: 0,
-            bit_buf: 0,
-            bit_count: 0,
-        }
-    }
-
-    #[inline]
-    fn ensure_bits(&mut self, n: u32) -> Result<(), PngDecodeError> {
-        while self.bit_count < n {
-            if self.byte_pos >= self.data.len() {
-                return Err(PngDecodeError::InvalidDeflateStream(
-                    "unexpected end of bitstream",
-                ));
-            }
-            self.bit_buf |= u64::from(self.data[self.byte_pos]) << self.bit_count;
-            self.byte_pos += 1;
-            self.bit_count += 8;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn read_bits(&mut self, n: u32) -> Result<u32, PngDecodeError> {
-        if n == 0 {
-            return Ok(0);
-        }
-        self.ensure_bits(n)?;
-        let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
-        self.bit_buf >>= n;
-        self.bit_count -= n;
-        Ok(val)
-    }
-
-    #[inline]
-    fn align_to_byte(&mut self) {
-        let drop = self.bit_count & 7;
-        self.bit_buf >>= drop;
-        self.bit_count -= drop;
-        let whole_bytes = (self.bit_count / 8) as usize;
-        self.byte_pos -= whole_bytes;
-        self.bit_buf = 0;
-        self.bit_count = 0;
-    }
-
-    #[inline]
-    fn read_u16_le_aligned(&mut self) -> Result<u16, PngDecodeError> {
-        if self.byte_pos + 2 > self.data.len() {
-            return Err(PngDecodeError::InvalidDeflateStream(
-                "truncated stored block header",
-            ));
-        }
-        let val = u16::from_le_bytes([self.data[self.byte_pos], self.data[self.byte_pos + 1]]);
-        self.byte_pos += 2;
-        Ok(val)
-    }
-}
-
-/// Compact canonical Huffman decoder (max 15 bits per RFC 1951).
-struct HuffmanTable {
-    counts: [u16; 16],
-    first_code: [u32; 16],
-    offsets: [u16; 16],
-    symbols: Vec<u16>,
-    max_bits: usize,
-}
-
-impl HuffmanTable {
-    fn from_code_lengths(lengths: &[u8]) -> Result<Self, PngDecodeError> {
-        let mut counts = [0u16; 16];
-        let mut max_bits = 0usize;
-        for &len in lengths {
-            if len > 15 {
-                return Err(PngDecodeError::InvalidDeflateStream(
-                    "Huffman code length exceeds 15",
-                ));
-            }
-            if len > 0 {
-                counts[len as usize] += 1;
-                if len as usize > max_bits {
-                    max_bits = len as usize;
-                }
-            }
-        }
-
-        if max_bits == 0 {
-            return Ok(Self {
-                counts,
-                first_code: [0; 16],
-                offsets: [0; 16],
-                symbols: Vec::new(),
-                max_bits: 0,
-            });
-        }
-
-        // Check for over-subscribed Huffman tree.
-        let mut left: i32 = 1;
-        for &count in &counts[1..=max_bits] {
-            left <<= 1;
-            left -= i32::from(count);
-            if left < 0 {
-                return Err(PngDecodeError::InvalidDeflateStream(
-                    "over-subscribed Huffman tree",
-                ));
-            }
-        }
-
-        let mut first_code = [0u32; 16];
-        let mut offsets = [0u16; 16];
-        let mut code: u32 = 0;
-        let mut total_symbols: u16 = 0;
-        for bits in 1..=max_bits {
-            code = (code + u32::from(counts[bits - 1])) << 1;
-            first_code[bits] = code;
-            offsets[bits] = total_symbols;
-            total_symbols += counts[bits];
-        }
-
-        let mut next_offset = offsets;
-        let mut symbols = vec![0u16; total_symbols as usize];
-        for (sym, &len) in lengths.iter().enumerate() {
-            if len > 0 {
-                let idx = next_offset[len as usize] as usize;
-                symbols[idx] = sym as u16;
-                next_offset[len as usize] += 1;
-            }
-        }
-
-        Ok(Self {
-            counts,
-            first_code,
-            offsets,
-            symbols,
-            max_bits,
-        })
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.max_bits == 0
-    }
-
-    #[inline]
-    fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, PngDecodeError> {
-        if self.max_bits == 0 {
-            return Err(PngDecodeError::InvalidDeflateStream(
-                "decoded symbol from empty Huffman tree",
-            ));
-        }
-        let mut code: u32 = 0;
-        for bits in 1..=self.max_bits {
-            code = (code << 1) | reader.read_bits(1)?;
-            let count = u32::from(self.counts[bits]);
-            if count > 0 && code >= self.first_code[bits] {
-                let diff = code - self.first_code[bits];
-                if diff < count {
-                    let idx = self.offsets[bits] as usize + diff as usize;
-                    return Ok(self.symbols[idx]);
-                }
-            }
-        }
-        Err(PngDecodeError::InvalidDeflateStream(
-            "invalid Huffman code in bitstream",
-        ))
-    }
-}
-
-const LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-    163, 195, 227, 258,
-];
-
-const LEN_EXTRA: [u32; 29] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-];
-
-const DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-
-const DIST_EXTRA: [u32; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13,
-];
-
-const CODE_LENGTH_ORDER: [usize; 19] = [
-    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-];
-
-fn build_fixed_huffman() -> Result<(HuffmanTable, HuffmanTable), PngDecodeError> {
-    let mut lit_lengths = [0u8; 288];
-    for len in &mut lit_lengths[0..=143] {
-        *len = 8;
-    }
-    for len in &mut lit_lengths[144..=255] {
-        *len = 9;
-    }
-    for len in &mut lit_lengths[256..=279] {
-        *len = 7;
-    }
-    for len in &mut lit_lengths[280..=287] {
-        *len = 8;
-    }
-    let dist_lengths = [5u8; 32];
-    Ok((
-        HuffmanTable::from_code_lengths(&lit_lengths)?,
-        HuffmanTable::from_code_lengths(&dist_lengths)?,
-    ))
-}
-
-fn read_dynamic_huffman(
-    reader: &mut BitReader<'_>,
-) -> Result<(HuffmanTable, HuffmanTable), PngDecodeError> {
-    let hlit = reader.read_bits(5)? as usize + 257;
-    let hdist = reader.read_bits(5)? as usize + 1;
-    let hclen = reader.read_bits(4)? as usize + 4;
-
-    if hlit > 286 || hdist > 32 {
-        return Err(PngDecodeError::InvalidDeflateStream(
-            "HLIT/HDIST out of RFC 1951 range",
-        ));
-    }
-
-    let mut cl_lengths = [0u8; 19];
-    for i in 0..hclen {
-        cl_lengths[CODE_LENGTH_ORDER[i]] = reader.read_bits(3)? as u8;
-    }
-    let cl_table = HuffmanTable::from_code_lengths(&cl_lengths)?;
-
-    let total = hlit + hdist;
-    let mut lengths = Vec::with_capacity(total);
-    while lengths.len() < total {
-        let sym = cl_table.decode(reader)?;
-        match sym {
-            0..=15 => lengths.push(sym as u8),
-            16 => {
-                let Some(&prev) = lengths.last() else {
-                    return Err(PngDecodeError::InvalidDeflateStream(
-                        "code length repeat 16 with no previous length",
-                    ));
-                };
-                let repeat = reader.read_bits(2)? as usize + 3;
-                if lengths.len() + repeat > total {
-                    return Err(PngDecodeError::InvalidDeflateStream(
-                        "code length repeat overflows HLIT+HDIST",
-                    ));
-                }
-                lengths.resize(lengths.len() + repeat, prev);
-            }
-            17 => {
-                let repeat = reader.read_bits(3)? as usize + 3;
-                if lengths.len() + repeat > total {
-                    return Err(PngDecodeError::InvalidDeflateStream(
-                        "zero repeat 17 overflows HLIT+HDIST",
-                    ));
-                }
-                lengths.resize(lengths.len() + repeat, 0);
-            }
-            18 => {
-                let repeat = reader.read_bits(7)? as usize + 11;
-                if lengths.len() + repeat > total {
-                    return Err(PngDecodeError::InvalidDeflateStream(
-                        "zero repeat 18 overflows HLIT+HDIST",
-                    ));
-                }
-                lengths.resize(lengths.len() + repeat, 0);
-            }
-            _ => {
-                return Err(PngDecodeError::InvalidDeflateStream(
-                    "invalid code length alphabet symbol",
-                ));
-            }
-        }
-    }
-
-    let lit_table = HuffmanTable::from_code_lengths(&lengths[..hlit])?;
-    let dist_table = HuffmanTable::from_code_lengths(&lengths[hlit..])?;
-    Ok((lit_table, dist_table))
-}
-
-fn inflate_deflate(
-    reader: &mut BitReader<'_>,
-    max_out: usize,
-    max_window: usize,
-) -> Result<Vec<u8>, PngDecodeError> {
-    let mut out = Vec::with_capacity(max_out.min(65_536));
-
-    loop {
-        let bfinal = reader.read_bits(1)?;
-        let btype = reader.read_bits(2)?;
-
-        match btype {
-            0 => {
-                // Uncompressed (stored) block.
-                reader.align_to_byte();
-                let len = reader.read_u16_le_aligned()?;
-                let nlen = reader.read_u16_le_aligned()?;
-                if len != !nlen {
-                    return Err(PngDecodeError::InvalidDeflateStream(
-                        "stored block LEN/NLEN mismatch",
-                    ));
-                }
-                let len_usize = usize::from(len);
-                if reader.byte_pos + len_usize > reader.data.len() {
-                    return Err(PngDecodeError::InvalidDeflateStream(
-                        "truncated stored block payload",
-                    ));
-                }
-                if out
-                    .len()
-                    .checked_add(len_usize)
-                    .is_none_or(|n| n > max_out)
-                {
-                    return Err(PngDecodeError::InflateLimitExceeded { limit: max_out });
-                }
-                out.extend_from_slice(&reader.data[reader.byte_pos..reader.byte_pos + len_usize]);
-                reader.byte_pos += len_usize;
-            }
-            1 | 2 => {
-                let (lit_table, dist_table) = if btype == 1 {
-                    build_fixed_huffman()?
-                } else {
-                    read_dynamic_huffman(reader)?
-                };
-                inflate_huffman_block(
-                    reader,
-                    &lit_table,
-                    &dist_table,
-                    &mut out,
-                    max_out,
-                    max_window,
-                )?;
-            }
-            _ => {
-                return Err(PngDecodeError::InvalidDeflateStream(
-                    "reserved DEFLATE block type 3",
-                ));
-            }
-        }
-
-        if bfinal != 0 {
-            break;
-        }
-    }
-
-    Ok(out)
-}
-
-fn inflate_huffman_block(
-    reader: &mut BitReader<'_>,
-    lit_table: &HuffmanTable,
-    dist_table: &HuffmanTable,
-    out: &mut Vec<u8>,
-    max_out: usize,
-    max_window: usize,
-) -> Result<(), PngDecodeError> {
-    loop {
-        let sym = lit_table.decode(reader)?;
-        match sym {
-            0..=255 => {
-                if out.len() >= max_out {
-                    return Err(PngDecodeError::InflateLimitExceeded { limit: max_out });
-                }
-                out.push(sym as u8);
-            }
-            256 => break,
-            257..=285 => {
-                let idx = (sym - 257) as usize;
-                let extra_len = reader.read_bits(LEN_EXTRA[idx])? as usize;
-                let match_len = usize::from(LEN_BASE[idx]) + extra_len;
-
-                if dist_table.is_empty() {
-                    return Err(PngDecodeError::InvalidDeflateStream(
-                        "back-reference with empty distance tree",
-                    ));
-                }
-                let dist_sym = dist_table.decode(reader)? as usize;
-                if dist_sym >= DIST_BASE.len() {
-                    return Err(PngDecodeError::InvalidDeflateStream(
-                        "invalid distance symbol",
-                    ));
-                }
-                let extra_dist = reader.read_bits(DIST_EXTRA[dist_sym])? as usize;
-                let dist = usize::from(DIST_BASE[dist_sym]) + extra_dist;
-
-                if dist == 0 || dist > max_window || dist > out.len() {
-                    return Err(PngDecodeError::InvalidDeflateStream(
-                        "LZ77 distance exceeds output history or sliding window",
-                    ));
-                }
-                if out
-                    .len()
-                    .checked_add(match_len)
-                    .is_none_or(|n| n > max_out)
-                {
-                    return Err(PngDecodeError::InflateLimitExceeded { limit: max_out });
-                }
-
-                for _ in 0..match_len {
-                    let b = out[out.len() - dist];
-                    out.push(b);
-                }
-            }
-            _ => {
-                return Err(PngDecodeError::InvalidDeflateStream(
-                    "invalid literal/length symbol",
-                ));
-            }
-        }
-    }
-    Ok(())
+    inflate_zlib(data, max_out).map_err(map_deflate_error)
 }
 
 #[cfg(test)]
