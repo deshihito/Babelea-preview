@@ -889,3 +889,260 @@ fn regression_140_7_sec_verify_proof_fails_closed_when_fact_lacks_span() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Build a RIFF/WAVE container with `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`) `fmt ` chunk (40 bytes).
+fn build_wav_extensible(
+    num_channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    cb_size: u16,
+    valid_bits_per_sample: u16,
+    subformat: [u8; 16],
+    data: &[u8],
+) -> Vec<u8> {
+    let block_align = num_channels * (bits_per_sample / 8);
+    let byte_rate = sample_rate * (block_align as u32);
+    let fmt_len = 40u32;
+    let riff_size = 4u32 + (8 + fmt_len) + (8 + data.len() as u32);
+    let mut buf = Vec::with_capacity(12 + 48 + 8 + data.len());
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    // fmt  chunk (WAVEFORMATEXTENSIBLE)
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&fmt_len.to_le_bytes());
+    buf.extend_from_slice(&0xFFFEu16.to_le_bytes());
+    buf.extend_from_slice(&num_channels.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+    buf.extend_from_slice(&cb_size.to_le_bytes());
+    buf.extend_from_slice(&valid_bits_per_sample.to_le_bytes());
+    buf.extend_from_slice(&0x0000_0004u32.to_le_bytes());
+    buf.extend_from_slice(&subformat);
+    // data chunk
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    buf.extend_from_slice(data);
+    buf
+}
+
+#[test]
+fn regression_140_r2_1_wav_format_extensible_pcm_float_and_reject_invalid_guid() {
+    const SUBTYPE_PCM: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+        0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+    ];
+    const SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+        0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+    ];
+
+    let raw_s16 = make_pcm_s16le(512, 16, 16_384);
+    let (_, ref_tokens) =
+        encode_media_bytes(&raw_s16, None, MediaModality::AudioPcm, None, None)
+            .expect("encode raw s16le");
+
+    // 1. Valid 24-bit WAVE_FORMAT_EXTENSIBLE PCM WAV must be accepted and match s16le tokens.
+    let mut data_24 = Vec::with_capacity(512 * 3);
+    for ch in raw_s16.chunks_exact(2) {
+        data_24.push(0u8);
+        data_24.push(ch[0]);
+        data_24.push(ch[1]);
+    }
+    let wav_ext_24 = build_wav_extensible(1, 16_000, 24, 22, 24, SUBTYPE_PCM, &data_24);
+    let (m_ext, toks_ext_24) =
+        encode_media_bytes(&wav_ext_24, None, MediaModality::Auto, None, None)
+            .expect("decode valid 24-bit WAVE_FORMAT_EXTENSIBLE PCM WAV");
+    assert_eq!(m_ext, MediaModality::AudioPcm);
+    assert_eq!(
+        toks_ext_24, ref_tokens,
+        "24-bit WAVE_FORMAT_EXTENSIBLE PCM WAV must decode identically to s16le"
+    );
+
+    // 2. Valid 32-bit WAVE_FORMAT_EXTENSIBLE IEEE Float WAV must also be accepted.
+    let mut data_f32 = Vec::with_capacity(512 * 4);
+    for ch in raw_s16.chunks_exact(2) {
+        let s = i16::from_le_bytes([ch[0], ch[1]]);
+        let f = (s as f32) / 32767.0;
+        data_f32.extend_from_slice(&f.to_le_bytes());
+    }
+    let wav_ext_f32 =
+        build_wav_extensible(1, 16_000, 32, 22, 32, SUBTYPE_IEEE_FLOAT, &data_f32);
+    let (_, toks_ext_f32) =
+        encode_media_bytes(&wav_ext_f32, None, MediaModality::AudioPcm, None, None)
+            .expect("decode valid 32-bit WAVE_FORMAT_EXTENSIBLE IEEE Float WAV");
+    assert_eq!(toks_ext_f32, ref_tokens);
+
+    // 3. Invalid SubFormat GUID must be rejected fail-closed.
+    let bad_guid = [0x99u8; 16];
+    let wav_bad_guid = build_wav_extensible(1, 16_000, 24, 22, 24, bad_guid, &data_24);
+    let err = encode_media_bytes(&wav_bad_guid, None, MediaModality::AudioPcm, None, None)
+        .expect_err("invalid WAVE_FORMAT_EXTENSIBLE SubFormat GUID must be rejected");
+    assert!(matches!(err, CliMediaError::InvalidInput(_)));
+
+    // 4. Invalid cbSize (< 22) and invalid valid_bits_per_sample (0 or > bits_per_sample) must fail.
+    let wav_bad_cb = build_wav_extensible(1, 16_000, 24, 10, 24, SUBTYPE_PCM, &data_24);
+    assert!(matches!(
+        encode_media_bytes(&wav_bad_cb, None, MediaModality::AudioPcm, None, None),
+        Err(CliMediaError::InvalidInput(_))
+    ));
+    let wav_zero_vbits = build_wav_extensible(1, 16_000, 24, 22, 0, SUBTYPE_PCM, &data_24);
+    assert!(matches!(
+        encode_media_bytes(&wav_zero_vbits, None, MediaModality::AudioPcm, None, None),
+        Err(CliMediaError::InvalidInput(_))
+    ));
+    let wav_over_vbits = build_wav_extensible(1, 16_000, 24, 22, 32, SUBTYPE_PCM, &data_24);
+    assert!(matches!(
+        encode_media_bytes(&wav_over_vbits, None, MediaModality::AudioPcm, None, None),
+        Err(CliMediaError::InvalidInput(_))
+    ));
+
+    // 5. Truncated extensible fmt chunk (only 16-byte header with format 0xFFFE) must fail.
+    let wav_trunc_ext = build_wav(0xFFFE, 1, 16_000, 24, &data_24);
+    assert!(matches!(
+        encode_media_bytes(&wav_trunc_ext, None, MediaModality::AudioPcm, None, None),
+        Err(CliMediaError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn regression_140_r2_2_bfmi_audio_frame0_exact_onset_vs_interior_slice() {
+    use babelea::tokenizer::acoustic_rvq::decode_acoustic_fingerprint;
+
+    let dir = temp_test_dir("reg_140_r2_2");
+    let tok = O200kTokenizer::new();
+
+    // Construct two 256-sample frames with identical (log_energy_q, zcr_q, band_tilt_q)
+    // and opposite onset_q: rising (silence -> loud) vs falling (loud -> silence).
+    let mut rising_pcm = Vec::with_capacity(256 * 2);
+    for _ in 0..128 {
+        rising_pcm.extend_from_slice(&0i16.to_le_bytes());
+    }
+    for _ in 0..128 {
+        rising_pcm.extend_from_slice(&16_000i16.to_le_bytes());
+    }
+
+    let mut falling_pcm = Vec::with_capacity(256 * 2);
+    for _ in 0..128 {
+        falling_pcm.extend_from_slice(&16_000i16.to_le_bytes());
+    }
+    for _ in 0..128 {
+        falling_pcm.extend_from_slice(&0i16.to_le_bytes());
+    }
+
+    // Confirm the two frames share energy/ZCR/tilt and differ only in onset_q.
+    let (_, rising_toks) =
+        encode_media_bytes(&rising_pcm, None, MediaModality::AudioPcm, None, None).unwrap();
+    let (_, falling_toks) =
+        encode_media_bytes(&falling_pcm, None, MediaModality::AudioPcm, None, None).unwrap();
+    let fp_rise = decode_acoustic_fingerprint(rising_toks[1]).expect("rising frame 0");
+    let fp_fall = decode_acoustic_fingerprint(falling_toks[1]).expect("falling frame 0");
+    assert_eq!(fp_rise.log_energy_q, fp_fall.log_energy_q);
+    assert_eq!(fp_rise.zcr_q, fp_fall.zcr_q);
+    assert_eq!(fp_rise.band_tilt_q, fp_fall.band_tilt_q);
+    assert_ne!(fp_rise.onset_q, fp_fall.onset_q);
+
+    // 1. Ingest the rising-onset frame (at stream frame 0 right after AUDIO_START).
+    let rising_path = dir.join("rising.pcm");
+    let falling_path = dir.join("falling.pcm");
+    let frame0_pack = dir.join("frame0.bpack");
+    std::fs::write(&rising_path, &rising_pcm).unwrap();
+    std::fs::write(&falling_path, &falling_pcm).unwrap();
+
+    let ingest_rise = run_ingest_media(
+        &tok,
+        &IngestMediaArgs {
+            input_path: rising_path.clone(),
+            pack_path: frame0_pack.clone(),
+            caption: None,
+            modality: MediaModality::AudioPcm,
+            width: None,
+            height: None,
+            store_raw_bsrc: true,
+            as_json: false,
+        },
+    )
+    .expect("ingest rising frame 0");
+
+    // Exact match with rising onset at frame 0 must succeed.
+    let rise_q = run_query_media(&QueryMediaArgs {
+        query_path: rising_path,
+        pack_path: frame0_pack.clone(),
+        modality: MediaModality::AudioPcm,
+        width: None,
+        height: None,
+        top_k: 5,
+        mode: QueryMediaMode::Bfmi,
+        verify_proof: true,
+        as_json: false,
+    })
+    .expect("query rising at frame 0");
+    assert_eq!(rise_q.hits.len(), 1);
+    assert_eq!(rise_q.hits[0].fact_id, ingest_rise.fact_id);
+
+    // Opposite (falling) onset at frame 0 MUST NOT falsely match via onset wildcarding.
+    let fall_q = run_query_media(&QueryMediaArgs {
+        query_path: falling_path.clone(),
+        pack_path: frame0_pack,
+        modality: MediaModality::AudioPcm,
+        width: None,
+        height: None,
+        top_k: 5,
+        mode: QueryMediaMode::Bfmi,
+        verify_proof: false,
+        as_json: false,
+    })
+    .expect("query falling against rising frame 0");
+    assert!(
+        fall_q.hits.is_empty(),
+        "BFMI onset wildcarding must NOT falsely match opposite onset at stream frame 0"
+    );
+
+    // 2. Sliced interior clip (preceded by an audio frame in the indexed stream) MUST still match.
+    let mut long_pcm = Vec::with_capacity(512 * 2);
+    for _ in 0..256 {
+        long_pcm.extend_from_slice(&0i16.to_le_bytes());
+    }
+    long_pcm.extend_from_slice(&falling_pcm);
+    let long_path = dir.join("long.pcm");
+    let long_pack = dir.join("long.bpack");
+    std::fs::write(&long_path, &long_pcm).unwrap();
+
+    let ingest_long = run_ingest_media(
+        &tok,
+        &IngestMediaArgs {
+            input_path: long_path,
+            pack_path: long_pack.clone(),
+            caption: None,
+            modality: MediaModality::AudioPcm,
+            width: None,
+            height: None,
+            store_raw_bsrc: true,
+            as_json: false,
+        },
+    )
+    .expect("ingest longer audio stream");
+
+    let interior_q = run_query_media(&QueryMediaArgs {
+        query_path: falling_path,
+        pack_path: long_pack,
+        modality: MediaModality::AudioPcm,
+        width: None,
+        height: None,
+        top_k: 5,
+        mode: QueryMediaMode::Bfmi,
+        verify_proof: true,
+        as_json: false,
+    })
+    .expect("query sliced interior falling clip");
+    assert_eq!(
+        interior_q.hits.len(),
+        1,
+        "sliced interior audio clip must still match in BFMI mode"
+    );
+    assert_eq!(interior_q.hits[0].fact_id, ingest_long.fact_id);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

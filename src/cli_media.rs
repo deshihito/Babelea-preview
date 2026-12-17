@@ -777,6 +777,19 @@ fn parse_vq_tokens_text(text: &str) -> Result<Vec<TokenId>, CliMediaError> {
     Ok(out)
 }
 
+/// RIFF/WAVE `WAVE_FORMAT_EXTENSIBLE` format tag (`0xFFFE`).
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+/// `KSDATAFORMAT_SUBTYPE_PCM` GUID (`00000001-0000-0010-8000-00aa00389b71`).
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` GUID (`00000003-0000-0010-8000-00aa00389b71`).
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
 /// Parsed RIFF/WAVE `fmt ` chunk metadata.
 #[derive(Clone, Copy, Debug)]
 struct WavFmt {
@@ -850,8 +863,39 @@ fn decode_wav_to_mono_i16(bytes: &[u8]) -> Result<Vec<i16>, CliMediaError> {
                     "RIFF/WAVE 'fmt ' chunk has 0 sample rate".to_string(),
                 ));
             }
-            let supported = (audio_format == 1 && matches!(bits_per_sample, 8 | 16 | 24))
-                || (audio_format == 3 && bits_per_sample == 32);
+            let effective_format = if audio_format == WAVE_FORMAT_EXTENSIBLE {
+                if chunk_len < 40 {
+                    return Err(CliMediaError::InvalidInput(format!(
+                        "RIFF/WAVE WAVE_FORMAT_EXTENSIBLE 'fmt ' chunk too short ({chunk_len} bytes, expected >= 40)"
+                    )));
+                }
+                let cb_size = u16::from_le_bytes([chunk_data[16], chunk_data[17]]);
+                if cb_size < 22 {
+                    return Err(CliMediaError::InvalidInput(format!(
+                        "RIFF/WAVE WAVE_FORMAT_EXTENSIBLE cbSize too small ({cb_size}, expected >= 22)"
+                    )));
+                }
+                let valid_bits_per_sample = u16::from_le_bytes([chunk_data[18], chunk_data[19]]);
+                if valid_bits_per_sample == 0 || valid_bits_per_sample > bits_per_sample {
+                    return Err(CliMediaError::InvalidInput(format!(
+                        "RIFF/WAVE WAVE_FORMAT_EXTENSIBLE valid_bits_per_sample ({valid_bits_per_sample}) must be in 1..={bits_per_sample}"
+                    )));
+                }
+                let subformat = &chunk_data[24..40];
+                if subformat == KSDATAFORMAT_SUBTYPE_PCM {
+                    1u16
+                } else if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                    3u16
+                } else {
+                    return Err(CliMediaError::InvalidInput(
+                        "unsupported RIFF/WAVE WAVE_FORMAT_EXTENSIBLE SubFormat GUID (supported: PCM and IEEE float)".to_string(),
+                    ));
+                }
+            } else {
+                audio_format
+            };
+            let supported = (effective_format == 1 && matches!(bits_per_sample, 8 | 16 | 24))
+                || (effective_format == 3 && bits_per_sample == 32);
             if !supported {
                 return Err(CliMediaError::InvalidInput(format!(
                     "unsupported RIFF/WAVE format: audio_format={audio_format}, bits_per_sample={bits_per_sample} (supported: 8/16/24-bit PCM and 32-bit IEEE float)"
@@ -875,7 +919,7 @@ fn decode_wav_to_mono_i16(bytes: &[u8]) -> Result<Vec<i16>, CliMediaError> {
                 )));
             }
             fmt = Some(WavFmt {
-                audio_format,
+                audio_format: effective_format,
                 num_channels,
                 block_align,
                 bits_per_sample,
@@ -1613,23 +1657,39 @@ pub fn run_query_media(args: &QueryMediaArgs) -> Result<QueryMediaReport, CliMed
             let mut dense_ids = bfmi.locate_u24_subsequence(pattern, args.top_k);
             // For sliced PCM audio clips, `encode_pcm_stream` computes frame 0's 5-bit `onset_q`
             // without a preceding frame (`prev_log_energy_q = None`), whereas the same frame inside
-            // a longer ingested stream used the previous frame's energy. When an exact full-sequence
-            // lookup finds no hits, probe the remaining 31 boundary `onset_q` values for frame 0
-            // while keeping exact subsequence verification across the entire clip.
-            if dense_ids.is_empty()
+            // a longer ingested stream used the previous frame's energy. Probe the remaining 31
+            // boundary `onset_q` values ONLY for interior stream positions that have a preceding
+            // acoustic frame (never stream frame 0 right after `AUDIO_START`, which must match
+            // `onset_q` exactly).
+            if dense_ids.len() < args.top_k
                 && resolved_modality == MediaModality::AudioPcm
                 && !pattern.is_empty()
             {
                 if let Some(fp0) = decode_acoustic_fingerprint(pattern[0]) {
                     let mut cand = pattern.to_vec();
-                    let mut seen = BTreeSet::new();
+                    let mut seen: BTreeSet<u32> = dense_ids.iter().copied().collect();
+                    let max_scan = (pack.num_facts() as usize).max(args.top_k);
                     for onset_q in 0u8..=31 {
                         if onset_q == fp0.onset_q {
                             continue;
                         }
                         cand[0] = pack_acoustic_fingerprint(AcousticFingerprint { onset_q, ..fp0 });
-                        for did in bfmi.locate_u24_subsequence(&cand, args.top_k) {
-                            if seen.insert(did) {
+                        for did in bfmi.locate_u24_subsequence(&cand, max_scan) {
+                            if seen.contains(&did) {
+                                continue;
+                            }
+                            let fact_toks = pack.fact_tokens(did);
+                            let is_interior = fact_toks.len() > cand.len()
+                                && fact_toks
+                                    .windows(cand.len())
+                                    .enumerate()
+                                    .skip(1)
+                                    .any(|(pos, win)| {
+                                        win == cand.as_slice()
+                                            && decode_acoustic_fingerprint(fact_toks[pos - 1])
+                                                .is_some()
+                                    });
+                            if is_interior && seen.insert(did) {
                                 dense_ids.push(did);
                                 if dense_ids.len() >= args.top_k {
                                     break;
