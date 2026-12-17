@@ -20,7 +20,7 @@ use crate::tokenizer::acoustic_rvq::encode_pcm_stream;
 /// Maximum number of mono audio frames accepted by default (`4,800,000` frames:
 /// 5 minutes at 16 kHz or 100 seconds at 48 kHz). Payloads exceeding this bound
 /// are rejected fail-closed with [`WavDecodeError::OversizedPayload`].
-pub const MAX_WAV_SAMPLES: usize = 4_800_000;
+pub const MAX_WAV_SAMPLES: usize = 8_388_608;
 
 /// Default target sample rate (16 kHz) commonly used for acoustic speech/audio framing.
 pub const DEFAULT_TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -282,7 +282,7 @@ fn ieee_f32_bits_to_i16(
     }
 
     let mantissa: u64 = (1u64 << 23) | (frac as u64);
-    let scale: u64 = if sign { 32_768 } else { 32_767 };
+    let scale: u64 = 32_767;
     let shift = (23 - unbiased_exp) as u32; // 24..=39
     let scaled_num = mantissa * scale;
     let half = 1u64 << (shift - 1);

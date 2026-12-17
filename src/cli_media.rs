@@ -905,7 +905,7 @@ fn resolve_rgb_dimensions(
 /// instead of silently falling back to raw `s16le` PCM.
 fn looks_like_vq_ndjson(text: &str) -> bool {
     let trimmed = text.trim_start();
-    trimmed.starts_with('{') && (trimmed.contains("\"encoder\"") || trimmed.contains("\"codes\""))
+    trimmed.starts_with('{') && trimmed.trim_end().ends_with('}')
 }
 
 fn detect_modality(
