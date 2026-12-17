@@ -392,8 +392,12 @@ pub fn compress_bpack_bytes_with_report(
     // Enforce the exact same decompressed size limit before cloning or validating raw_bpack.
     validate_raw_bpack_size(raw_bpack.len())?;
 
-    // Validate input .bpack fail-closed using the canonical reader.
+    // Validate input .bpack fail-closed using the canonical reader plus full Tag 21..=24 CRC-32 checks.
     let parsed = Bpack::from_bytes(raw_bpack.to_vec())
+        .and_then(|pack| {
+            pack.verify_infinite_sections()?;
+            Ok(pack)
+        })
         .map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))?;
 
     let num_sections = parsed.header().num_sections as usize;
@@ -864,8 +868,11 @@ fn decompress_bpack_to_validated_pack(input: &[u8]) -> Result<Bpack, BpackCompre
             }
         })?;
         copy.extend_from_slice(input);
-        return Bpack::from_bytes(copy)
-            .map_err(|e| BpackCompressError::InvalidBpack(e.to_string()));
+        let pack = Bpack::from_bytes(copy)
+            .map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))?;
+        pack.verify_infinite_sections()
+            .map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))?;
+        return Ok(pack);
     }
 
     if !is_compressed_bpack(input) {
@@ -950,9 +957,13 @@ fn decompress_bpack_to_validated_pack(input: &[u8]) -> Result<Bpack, BpackCompre
         });
     }
 
-    // Fail-closed validation of the reassembled `.bpack` directory, checksums, and any
-    // Phase 21 `Tag 21..=24` `InfiniteSectionHeader` envelopes.
-    Bpack::from_bytes(out).map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))
+    // Fail-closed validation of the reassembled `.bpack` directory, checksums, and full
+    // Phase 21 `Tag 21..=24` `InfiniteSectionHeader` + payload CRC-32 envelopes.
+    let pack = Bpack::from_bytes(out)
+        .map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))?;
+    pack.verify_infinite_sections()
+        .map_err(|e| BpackCompressError::InvalidBpack(e.to_string()))?;
+    Ok(pack)
 }
 
 /// Decompresses a `BPACKZ\x00\x01\x00` container back into exact original `.bpack` bytes,

@@ -78,12 +78,33 @@ const EXT_SPAN_LEN_RECORD_BYTES: usize = 12;
 // Phase 21 (#162): Optional Infinite Context `.bpack` v2 extension sections (`Tag 21..=24`).
 pub use crate::bpack_infinite_wire::{
     attach_framed_infinite_sections_to_bpack, attach_infinite_sections_to_bpack,
-    encode_infinite_section, BitemporalEpochSectionView, BitemporalEpochWindow,
+    encode_infinite_section, is_opaque_infinite_section_tag,
+    validate_infinite_section_envelope_for_pack, validate_infinite_section_header,
+    BitemporalEpochSectionView, BitemporalEpochView, BitemporalEpochWindow,
     InfiniteSectionBuilder, InfiniteSectionHeader, InfiniteSectionTag, InfiniteSectionView,
     PolarQjlSectionView, SuffixAutomatonSectionView, SummaryDagSectionView,
-    ALL_INFINITE_SECTION_TAGS, INFINITE_SECTION_HEADER_BYTES, TAG_BITEMPORAL_EPOCH,
-    TAG_POLAR_QJL_INDEX, TAG_SUFFIX_AUTOMATON, TAG_SUMMARY_DAG,
+    ALL_INFINITE_SECTION_TAGS, BITEMPORAL_EPOCH_RECORD_BYTES, INFINITE_SECTION_HEADER_BYTES,
+    OPAQUE_INFINITE_SECTION_TAGS, TAG_BITEMPORAL_EPOCH, TAG_POLAR_QJL_INDEX,
+    TAG_SUFFIX_AUTOMATON, TAG_SUMMARY_DAG,
 };
+
+/// Policy governing non-remappable opaque shard-global Infinite Context extension sections
+/// (`Tag 21, 23, 24`) during zero-retokenize binary `.bpack` merges when fact `dense_id`s change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpaqueExtensionMergePolicy {
+    /// Default fail-closed contract:
+    /// - Always remap `TAG_BITEMPORAL_EPOCH (22)` losslessly across surviving `dense_id`s.
+    /// - Preserve `Tag 21, 23, 24` verbatim when a single shard is compacted with zero deleted
+    ///   or remapped facts (identity bijection).
+    /// - Return [`io::ErrorKind::Unsupported`] before overwriting any output file whenever
+    ///   multi-shard merge, partitioning, or tombstone deletion would invalidate `Tag 21, 23, 24`.
+    #[default]
+    FailClosed,
+    /// Explicitly drop non-remappable opaque shard-global sections (`Tag 21, 23, 24`) when
+    /// `dense_id`s change (e.g. when rebuilding those indexes post-merge), while still
+    /// losslessly remapping `TAG_BITEMPORAL_EPOCH (22)`.
+    DropOpaqueWhenRemapped,
+}
 const SHARD_BLOOM_BYTES: usize = 8192; // 65,536-bit 2-hash shard Bloom filter
 const MAX_KIND_WEIGHT_F32: f32 = 1.25;
 
@@ -1067,6 +1088,7 @@ pub struct Bpack {
     header: BpackHeader,
     sections: HashMap<u32, (usize, usize)>,
     facet_names: Vec<(u8, String)>,
+    infinite_crc_status: [std::sync::OnceLock<Result<(), String>>; 4],
 }
 
 /// Alias for [`Bpack`] zero-copy view.
@@ -2531,7 +2553,17 @@ impl Bpack {
         Self::from_backing(backing, false)
     }
 
-    /// Construct a `Bpack` directly from owned bytes, verifying full header and payload integrity.
+    /// Open a `.bpack` file (v1 or v2) via read-only `mmap` and immediately run
+    /// [`Bpack::verify_integrity`] (verifying full-file FNV-1a and all `Tag 21..=24` payload CRCs).
+    pub fn open_verified(path: &Path) -> io::Result<Self> {
+        let pack = Self::open(path)?;
+        pack.verify_integrity()?;
+        Ok(pack)
+    }
+
+    /// Construct a `Bpack` directly from owned bytes, verifying outer `.bpack` header/payload
+    /// checksums and `O(1)` 16-byte `Tag 21..=24` `InfiniteSectionHeader` invariants (deferring
+    /// per-extension payload CRC-32 scans until first extension access or [`Bpack::verify_integrity`]).
     pub fn from_bytes(bytes: Vec<u8>) -> io::Result<Self> {
         Self::from_backing(Backing::Owned(bytes), true)
     }
@@ -2639,8 +2671,10 @@ impl Bpack {
             }
         }
 
-        // Phase 21 (#162): Fail-closed validation of optional Infinite Context sections (Tag 21..=24).
-        // Legacy v1/v2 shards without Tags 21..=24 skip this loop with zero page touches.
+        // Phase 21 (#162): O(1) header-only validation of optional Infinite Context sections (Tag 21..=24).
+        // Validates ONLY the 16-byte `InfiniteSectionHeader` (`BINF`, version, matching tag, bounds, and
+        // `TAG_BITEMPORAL_EPOCH` `record_count == num_facts` & `payload.len() == num_facts * 8`) without
+        // touching cold extension payload pages on `mmap` open.
         for tag in ALL_INFINITE_SECTION_TAGS {
             if let Some(&(off, len)) = sections.get(&tag) {
                 if header.version < BPACK_VERSION {
@@ -2649,9 +2683,19 @@ impl Bpack {
                         format!("infinite extension section tag {tag} is not valid in .bpack v1"),
                     ));
                 }
-                crate::bpack_infinite_wire::validate_infinite_section_envelope(
+                if len < INFINITE_SECTION_HEADER_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "truncated infinite section {tag} header: got {len} bytes, need at least {INFINITE_SECTION_HEADER_BYTES}"
+                        ),
+                    ));
+                }
+                crate::bpack_infinite_wire::validate_infinite_section_header(
                     tag,
-                    &buf[off..off + len],
+                    &buf[off..off + INFINITE_SECTION_HEADER_BYTES],
+                    len,
+                    Some(header.num_facts),
                 )?;
             }
         }
@@ -2686,10 +2730,54 @@ impl Bpack {
             header,
             sections,
             facet_names,
+            infinite_crc_status: std::array::from_fn(|_| std::sync::OnceLock::new()),
         })
     }
 
-    /// Explicitly verify both the $O(1)$ header checksum and full-file payload FNV-1a checksum.
+    /// Explicitly verify and cache IEEE CRC-32 payload envelopes for all present Infinite Context
+    /// extension sections (`Tag 21..=24`).
+    pub fn verify_infinite_sections(&self) -> io::Result<()> {
+        for tag in ALL_INFINITE_SECTION_TAGS {
+            self.verify_infinite_section_crc_once(tag)?;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if the IEEE CRC-32 payload check for Infinite Context section `tag` (`21..=24`)
+    /// has already been executed and cached on this [`Bpack`] instance (`false` while cold/unscanned).
+    #[inline]
+    pub fn is_infinite_section_crc_checked(&self, tag: u32) -> bool {
+        crate::bpack_infinite_wire::slot_for_tag(tag)
+            .is_some_and(|slot| self.infinite_crc_status[slot].get().is_some())
+    }
+
+    fn verify_infinite_section_crc_once(&self, tag: u32) -> io::Result<Option<&[u8]>> {
+        let Some(slot) = crate::bpack_infinite_wire::slot_for_tag(tag) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid infinite section tag {tag} (expected 21..=24)"),
+            ));
+        };
+        let Some(&(off, len)) = self.sections.get(&tag) else {
+            return Ok(None);
+        };
+        let sec = &self.backing.as_slice()[off..off + len];
+        let num_facts = self.header.num_facts;
+        let res = self.infinite_crc_status[slot].get_or_init(|| {
+            crate::bpack_infinite_wire::validate_infinite_section_envelope_for_pack(
+                tag, sec, num_facts,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        });
+        match res {
+            Ok(()) => Ok(Some(sec)),
+            Err(msg) => Err(io::Error::new(io::ErrorKind::InvalidData, msg.clone())),
+        }
+    }
+
+    /// Explicitly verify both the $O(1)$ header checksum, full-file payload FNV-1a checksum,
+    /// and all `Tag 21..=24` section payload IEEE CRC-32 checksums.
     pub fn verify_integrity(&self) -> io::Result<()> {
         let buf = self.backing.as_slice();
         if self.header.version == BPACK_VERSION_V1 {
@@ -2717,14 +2805,7 @@ impl Bpack {
                 "corrupted .bpack v2 payload checksum",
             ));
         }
-        for tag in ALL_INFINITE_SECTION_TAGS {
-            if let Some(&(off, len)) = self.sections.get(&tag) {
-                crate::bpack_infinite_wire::validate_infinite_section_envelope(
-                    tag,
-                    &buf[off..off + len],
-                )?;
-            }
-        }
+        self.verify_infinite_sections()?;
         Ok(())
     }
 
@@ -2862,130 +2943,261 @@ impl Bpack {
         self.sections.contains_key(&TAG_SUFFIX_AUTOMATON)
     }
 
-    /// Zero-copy raw section slice for `TAG_SUMMARY_DAG` (`tag = 21`), including its 16-byte
-    /// [`InfiniteSectionHeader`] (`&[]` on legacy v1/v2 shards without tag 21).
+    /// Checked zero-copy raw section slice (`[16B header | payload]`) for `tag` (`21..=24`),
+    /// verifying payload CRC-32 lazily once via `OnceLock` (`Ok(None)` when absent,
+    /// `Err(InvalidData)` if corrupted).
+    #[inline]
+    pub fn try_infinite_section_raw(&self, tag: u32) -> io::Result<Option<&[u8]>> {
+        self.verify_infinite_section_crc_once(tag)
+    }
+
+    /// Checked zero-copy inner payload slice (`&section[16..]`) for `tag` (`21..=24`),
+    /// verifying payload CRC-32 lazily once via `OnceLock` (`Ok(None)` when absent,
+    /// `Err(InvalidData)` if corrupted).
+    #[inline]
+    pub fn try_infinite_section_payload(&self, tag: u32) -> io::Result<Option<&[u8]>> {
+        Ok(self
+            .verify_infinite_section_crc_once(tag)?
+            .and_then(|sec| sec.get(INFINITE_SECTION_HEADER_BYTES..)))
+    }
+
+    /// Checked zero-copy raw section slice for `TAG_SUMMARY_DAG` (`21`).
+    #[inline]
+    pub fn try_summary_dag_section(&self) -> io::Result<Option<&[u8]>> {
+        self.try_infinite_section_raw(TAG_SUMMARY_DAG)
+    }
+
+    /// Checked zero-copy raw section slice for `TAG_BITEMPORAL_EPOCH` (`22`).
+    #[inline]
+    pub fn try_bitemporal_epoch_section(&self) -> io::Result<Option<&[u8]>> {
+        self.try_infinite_section_raw(TAG_BITEMPORAL_EPOCH)
+    }
+
+    /// Checked zero-copy raw section slice for `TAG_POLAR_QJL_INDEX` (`23`).
+    #[inline]
+    pub fn try_polar_qjl_section(&self) -> io::Result<Option<&[u8]>> {
+        self.try_infinite_section_raw(TAG_POLAR_QJL_INDEX)
+    }
+
+    /// Checked zero-copy raw section slice for `TAG_SUFFIX_AUTOMATON` (`24`).
+    #[inline]
+    pub fn try_suffix_automaton_section(&self) -> io::Result<Option<&[u8]>> {
+        self.try_infinite_section_raw(TAG_SUFFIX_AUTOMATON)
+    }
+
+    /// Checked zero-copy inner payload slice (`&section[16..]`) for `TAG_SUMMARY_DAG` (`21`).
+    #[inline]
+    pub fn try_summary_dag_payload(&self) -> io::Result<Option<&[u8]>> {
+        self.try_infinite_section_payload(TAG_SUMMARY_DAG)
+    }
+
+    /// Checked zero-copy inner payload slice (`&section[16..]`) for `TAG_BITEMPORAL_EPOCH` (`22`).
+    #[inline]
+    pub fn try_bitemporal_epoch_payload(&self) -> io::Result<Option<&[u8]>> {
+        self.try_infinite_section_payload(TAG_BITEMPORAL_EPOCH)
+    }
+
+    /// Checked zero-copy inner payload slice (`&section[16..]`) for `TAG_POLAR_QJL_INDEX` (`23`).
+    #[inline]
+    pub fn try_polar_qjl_payload(&self) -> io::Result<Option<&[u8]>> {
+        self.try_infinite_section_payload(TAG_POLAR_QJL_INDEX)
+    }
+
+    /// Checked zero-copy inner payload slice (`&section[16..]`) for `TAG_SUFFIX_AUTOMATON` (`24`).
+    #[inline]
+    pub fn try_suffix_automaton_payload(&self) -> io::Result<Option<&[u8]>> {
+        self.try_infinite_section_payload(TAG_SUFFIX_AUTOMATON)
+    }
+
+    /// Zero-copy raw section slice for `TAG_SUMMARY_DAG` (`tag = 21`), verifying payload CRC-32
+    /// once on first access and returning `&[]` if absent or corrupted.
     #[inline]
     pub fn summary_dag_section(&self) -> &[u8] {
-        self.section_slice(TAG_SUMMARY_DAG)
+        self.try_summary_dag_section()
+            .ok()
+            .flatten()
+            .unwrap_or(&[])
     }
 
-    /// Zero-copy raw section slice for `TAG_BITEMPORAL_EPOCH` (`tag = 22`), including its 16-byte
-    /// [`InfiniteSectionHeader`] (`&[]` on legacy v1/v2 shards without tag 22).
+    /// Zero-copy raw section slice for `TAG_BITEMPORAL_EPOCH` (`tag = 22`), verifying payload CRC-32
+    /// once on first access and returning `&[]` if absent or corrupted.
     #[inline]
     pub fn bitemporal_epoch_section(&self) -> &[u8] {
-        self.section_slice(TAG_BITEMPORAL_EPOCH)
+        self.try_bitemporal_epoch_section()
+            .ok()
+            .flatten()
+            .unwrap_or(&[])
     }
 
-    /// Zero-copy raw section slice for `TAG_POLAR_QJL_INDEX` (`tag = 23`), including its 16-byte
-    /// [`InfiniteSectionHeader`] (`&[]` on legacy v1/v2 shards without tag 23).
+    /// Zero-copy raw section slice for `TAG_POLAR_QJL_INDEX` (`tag = 23`), verifying payload CRC-32
+    /// once on first access and returning `&[]` if absent or corrupted.
     #[inline]
     pub fn polar_qjl_section(&self) -> &[u8] {
-        self.section_slice(TAG_POLAR_QJL_INDEX)
+        self.try_polar_qjl_section()
+            .ok()
+            .flatten()
+            .unwrap_or(&[])
     }
 
     /// Alias for [`Bpack::polar_qjl_section`] (`tag = 23`).
     #[inline]
     pub fn polar_qjl_index_section(&self) -> &[u8] {
-        self.section_slice(TAG_POLAR_QJL_INDEX)
+        self.polar_qjl_section()
     }
 
-    /// Zero-copy raw section slice for `TAG_SUFFIX_AUTOMATON` (`tag = 24`), including its 16-byte
-    /// [`InfiniteSectionHeader`] (`&[]` on legacy v1/v2 shards without tag 24).
+    /// Zero-copy raw section slice for `TAG_SUFFIX_AUTOMATON` (`tag = 24`), verifying payload CRC-32
+    /// once on first access and returning `&[]` if absent or corrupted.
     #[inline]
     pub fn suffix_automaton_section(&self) -> &[u8] {
-        self.section_slice(TAG_SUFFIX_AUTOMATON)
+        self.try_suffix_automaton_section()
+            .ok()
+            .flatten()
+            .unwrap_or(&[])
     }
 
     /// Zero-copy inner payload slice (`&section[16..]`) for `TAG_SUMMARY_DAG` (`tag = 21`),
-    /// returning `&[]` on legacy v1/v2 shards without tag 21.
+    /// verifying payload CRC-32 once on first access and returning `&[]` if absent or corrupted.
     #[inline]
     pub fn summary_dag_payload(&self) -> &[u8] {
-        self.section_slice(TAG_SUMMARY_DAG)
-            .get(INFINITE_SECTION_HEADER_BYTES..)
+        self.try_summary_dag_payload()
+            .ok()
+            .flatten()
             .unwrap_or(&[])
     }
 
     /// Zero-copy inner payload slice (`&section[16..]`) for `TAG_BITEMPORAL_EPOCH` (`tag = 22`),
-    /// returning `&[]` on legacy v1/v2 shards without tag 22.
+    /// verifying payload CRC-32 once on first access and returning `&[]` if absent or corrupted.
     #[inline]
     pub fn bitemporal_epoch_payload(&self) -> &[u8] {
-        self.section_slice(TAG_BITEMPORAL_EPOCH)
-            .get(INFINITE_SECTION_HEADER_BYTES..)
+        self.try_bitemporal_epoch_payload()
+            .ok()
+            .flatten()
             .unwrap_or(&[])
     }
 
     /// Zero-copy inner payload slice (`&section[16..]`) for `TAG_POLAR_QJL_INDEX` (`tag = 23`),
-    /// returning `&[]` on legacy v1/v2 shards without tag 23.
+    /// verifying payload CRC-32 once on first access and returning `&[]` if absent or corrupted.
     #[inline]
     pub fn polar_qjl_payload(&self) -> &[u8] {
-        self.section_slice(TAG_POLAR_QJL_INDEX)
-            .get(INFINITE_SECTION_HEADER_BYTES..)
+        self.try_polar_qjl_payload()
+            .ok()
+            .flatten()
             .unwrap_or(&[])
     }
 
     /// Zero-copy inner payload slice (`&section[16..]`) for `TAG_SUFFIX_AUTOMATON` (`tag = 24`),
-    /// returning `&[]` on legacy v1/v2 shards without tag 24.
+    /// verifying payload CRC-32 once on first access and returning `&[]` if absent or corrupted.
     #[inline]
     pub fn suffix_automaton_payload(&self) -> &[u8] {
-        self.section_slice(TAG_SUFFIX_AUTOMATON)
-            .get(INFINITE_SECTION_HEADER_BYTES..)
+        self.try_suffix_automaton_payload()
+            .ok()
+            .flatten()
             .unwrap_or(&[])
     }
 
-    /// Zero-copy validated [`InfiniteSectionView`] for `tag` (`21..=24`), or `None` if absent.
+    /// Checked zero-copy validated [`InfiniteSectionView`] for `tag` (`21..=24`), verifying
+    /// payload CRC-32 once via `OnceLock` (`Ok(None)` if absent, `Err(InvalidData)` if corrupted).
     #[inline]
-    pub fn infinite_section_view(&self, tag: u32) -> Option<InfiniteSectionView<'_>> {
+    pub fn try_infinite_section_view(&self, tag: u32) -> io::Result<Option<InfiniteSectionView<'_>>> {
         if !crate::bpack_infinite_wire::is_infinite_section_tag(tag) {
-            return None;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid infinite section tag {tag} (expected 21..=24)"),
+            ));
         }
-        let sec = self.section_slice(tag);
-        if sec.is_empty() {
-            return None;
-        }
-        InfiniteSectionView::from_prevalidated(tag, sec)
+        let Some(sec) = self.verify_infinite_section_crc_once(tag)? else {
+            return Ok(None);
+        };
+        InfiniteSectionView::from_prevalidated(tag, sec, self.header.num_facts)
+            .map(Some)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid infinite section {tag} header"),
+                )
+            })
     }
 
-    /// Zero-copy typed view over `TAG_SUMMARY_DAG` (`21`), or `None` on legacy packs.
+    /// Zero-copy validated [`InfiniteSectionView`] for `tag` (`21..=24`), or `None` if absent
+    /// or if payload CRC-32 verification fails.
+    #[inline]
+    pub fn infinite_section_view(&self, tag: u32) -> Option<InfiniteSectionView<'_>> {
+        self.try_infinite_section_view(tag).ok().flatten()
+    }
+
+    /// Checked zero-copy typed view over `TAG_SUMMARY_DAG` (`21`).
+    #[inline]
+    pub fn try_summary_dag_view(&self) -> io::Result<Option<SummaryDagSectionView<'_>>> {
+        SummaryDagSectionView::try_from_bpack(self)
+    }
+
+    /// Checked zero-copy typed view over `TAG_BITEMPORAL_EPOCH` (`22`).
+    #[inline]
+    pub fn try_bitemporal_epoch_view(&self) -> io::Result<Option<BitemporalEpochSectionView<'_>>> {
+        BitemporalEpochSectionView::try_from_bpack(self)
+    }
+
+    /// Checked zero-copy typed view over `TAG_POLAR_QJL_INDEX` (`23`).
+    #[inline]
+    pub fn try_polar_qjl_view(&self) -> io::Result<Option<PolarQjlSectionView<'_>>> {
+        PolarQjlSectionView::try_from_bpack(self)
+    }
+
+    /// Checked zero-copy typed view over `TAG_SUFFIX_AUTOMATON` (`24`).
+    #[inline]
+    pub fn try_suffix_automaton_view(&self) -> io::Result<Option<SuffixAutomatonSectionView<'_>>> {
+        SuffixAutomatonSectionView::try_from_bpack(self)
+    }
+
+    /// Zero-copy typed view over `TAG_SUMMARY_DAG` (`21`), or `None` on legacy packs / CRC failure.
     #[inline]
     pub fn summary_dag_view(&self) -> Option<SummaryDagSectionView<'_>> {
         SummaryDagSectionView::from_bpack(self)
     }
 
-    /// Zero-copy typed view over `TAG_BITEMPORAL_EPOCH` (`22`), or `None` on legacy packs.
+    /// Zero-copy typed view over `TAG_BITEMPORAL_EPOCH` (`22`), or `None` on legacy packs / CRC failure.
     #[inline]
     pub fn bitemporal_epoch_view(&self) -> Option<BitemporalEpochSectionView<'_>> {
         BitemporalEpochSectionView::from_bpack(self)
     }
 
-    /// Zero-copy typed view over `TAG_POLAR_QJL_INDEX` (`23`), or `None` on legacy packs.
+    /// Zero-copy typed view over `TAG_POLAR_QJL_INDEX` (`23`), or `None` on legacy packs / CRC failure.
     #[inline]
     pub fn polar_qjl_view(&self) -> Option<PolarQjlSectionView<'_>> {
         PolarQjlSectionView::from_bpack(self)
     }
 
-    /// Zero-copy typed view over `TAG_SUFFIX_AUTOMATON` (`24`), or `None` on legacy packs.
+    /// Zero-copy typed view over `TAG_SUFFIX_AUTOMATON` (`24`), or `None` on legacy packs / CRC failure.
     #[inline]
     pub fn suffix_automaton_view(&self) -> Option<SuffixAutomatonSectionView<'_>> {
         SuffixAutomatonSectionView::from_bpack(self)
     }
 
-    /// $O(1)$ lookup of a fact's bi-temporal validity window `[valid_from, invalid_at)`,
-    /// returning [`BitemporalEpochWindow::default`] (`[0, u32::MAX)`) transparently for
-    /// legacy `.bpack` v1/v2 shards without `TAG_BITEMPORAL_EPOCH` (`22`).
+    /// $O(1)$ lookup of a fact's bi-temporal validity window `[valid_from, invalid_at)`:
+    /// - Returns `None` if `dense_id >= num_facts`.
+    /// - Returns [`BitemporalEpochWindow::default`] (`[0, u32::MAX)`) **only** when
+    ///   `!self.has_bitemporal_epoch()` (legacy `.bpack` v1/v2 shards without `Tag 22`).
+    /// - When `TAG_BITEMPORAL_EPOCH` (`22`) is present, verifies payload CRC-32 once and
+    ///   returns `None` if CRC verification or row lookup fails (never misclassifying missing
+    ///   or corrupted entries as `[0, u32::MAX)`).
+    #[inline]
+    pub fn fact_bitemporal_window(&self, dense_id: u32) -> Option<BitemporalEpochWindow> {
+        if dense_id >= self.header.num_facts {
+            return None;
+        }
+        if !self.has_bitemporal_epoch() {
+            return Some(BitemporalEpochWindow::default());
+        }
+        self.bitemporal_epoch_view()?.dense_window_8b(dense_id)
+    }
+
+    /// Alias for [`Bpack::fact_bitemporal_window`].
     #[inline]
     pub fn fact_bitemporal_window_or_default(
         &self,
         dense_id: u32,
     ) -> Option<BitemporalEpochWindow> {
-        if dense_id >= self.header.num_facts {
-            return None;
-        }
-        if let Some(view) = self.bitemporal_epoch_view() {
-            if let Some(win) = view.dense_window_8b(dense_id) {
-                return Some(win);
-            }
-        }
-        Some(BitemporalEpochWindow::default())
+        self.fact_bitemporal_window(dense_id)
     }
 
     /// $O(1)$ zero-false-negative check whether `token` may exist in this shard's `TokenDict`.
@@ -4957,12 +5169,35 @@ fn merge_bpacks_core(
     inputs: &[(&Bpack, Option<&Tombstone>)],
     v1_decode_fn: Option<V1DecodeFn<'_>>,
     opts: &BuildOptions,
+    opaque_policy: OpaqueExtensionMergePolicy,
 ) -> io::Result<Vec<u8>> {
     if inputs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "merge_bpacks requires at least one input .bpack",
         ));
+    }
+
+    // Validate and stage Phase 21 Infinite Context extension sections (Tags 21..=24) up front
+    // so corrupted envelopes or non-remappable opaque extensions fail closed before any write.
+    let mut shard_epoch_views: Vec<Option<BitemporalEpochSectionView<'_>>> =
+        Vec::with_capacity(inputs.len());
+    let mut any_bitemporal_epoch = false;
+    let mut merged_epoch_flags: u16 = 0;
+    let mut opaque_owners: Vec<(usize, u32, InfiniteSectionView<'_>)> = Vec::new();
+    for (s_idx, &(pack, _)) in inputs.iter().enumerate() {
+        if let Some(view) = pack.try_bitemporal_epoch_view()? {
+            any_bitemporal_epoch = true;
+            merged_epoch_flags |= view.flags();
+            shard_epoch_views.push(Some(view));
+        } else {
+            shard_epoch_views.push(None);
+        }
+        for tag in OPAQUE_INFINITE_SECTION_TAGS {
+            if let Some(view) = pack.try_infinite_section_view(tag)? {
+                opaque_owners.push((s_idx, tag, view));
+            }
+        }
     }
 
     let mut non_empty_tok_hash: Option<u64> = None;
@@ -5087,6 +5322,7 @@ fn merge_bpacks_core(
     let mut token_arena: Vec<u8> = Vec::new();
     let mut fact_metas: Vec<u8> = Vec::new();
     let mut span_scope_bytes: Vec<u8> = Vec::new();
+    let mut bitemporal_epoch_bytes: Vec<u8> = Vec::new();
     let mut ext_span_lens: Vec<(u32, u64)> = Vec::new();
     let mut fact_kind_weights: Vec<f32> = Vec::new();
     let mut alias_offsets: Vec<u64> = Vec::new();
@@ -5148,6 +5384,25 @@ fn merge_bpacks_core(
         match src_pack.raw_span_scope_record_bytes(winner.dense_id) {
             Some(rec_bytes) => span_scope_bytes.extend_from_slice(rec_bytes),
             None => span_scope_bytes.extend_from_slice(&[0u8; SPAN_SCOPE_RECORD_BYTES]),
+        }
+
+        // Stream-remap 8B TAG_BITEMPORAL_EPOCH record (filling `[0, u32::MAX)` default for legacy
+        // shards without Tag 22 when merging mixed shards).
+        if any_bitemporal_epoch {
+            let win = match shard_epoch_views[winner.shard_idx] {
+                Some(ref view) => view.dense_window_8b(winner.dense_id).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "missing TAG_BITEMPORAL_EPOCH row for shard {} dense_id {}",
+                            winner.shard_idx, winner.dense_id
+                        ),
+                    )
+                })?,
+                None => BitemporalEpochWindow::default(),
+            };
+            bitemporal_epoch_bytes.extend_from_slice(&win.valid_from.to_le_bytes());
+            bitemporal_epoch_bytes.extend_from_slice(&win.invalid_at.to_le_bytes());
         }
 
         // Direct binary copy of TokenArena slice (zero BPE decode).
@@ -5342,6 +5597,49 @@ fn merge_bpacks_core(
     let new_num_facts = next_new_dense;
     let new_doc_count = new_num_facts as u64;
 
+    // Resolve opaque Infinite Context sections (Tags 21, 23, 24):
+    // - Single-owner lossless identity compaction (0 deleted/remapped facts, unchanged arena width)
+    //   preserves the verified framed sections verbatim.
+    // - Multi-shard merge or tombstone/supersession deletion fails closed with `Unsupported`
+    //   (before touching any output file) unless `DropOpaqueWhenRemapped` was explicitly opted into.
+    let mut preserved_opaque: [Option<Vec<u8>>; 4] = [None, None, None, None];
+    if !opaque_owners.is_empty() {
+        let first_owner = opaque_owners[0].0;
+        let single_owner = opaque_owners.iter().all(|&(s, _, _)| s == first_owner);
+        let owner_pack = inputs[first_owner].0;
+        let identity_facts = single_owner
+            && new_num_facts == owner_pack.num_facts()
+            && owner_pack.is_u24_arena() == use_u24
+            && remap[first_owner]
+                .iter()
+                .enumerate()
+                .all(|(old_d, &new_d)| new_d as usize == old_d);
+
+        if identity_facts {
+            for &(_s, tag, view) in &opaque_owners {
+                if let Some(slot) = crate::bpack_infinite_wire::slot_for_tag(tag) {
+                    preserved_opaque[slot] = Some(view.raw_section().to_vec());
+                }
+            }
+        } else if opaque_policy == OpaqueExtensionMergePolicy::FailClosed {
+            let desc: Vec<String> = opaque_owners
+                .iter()
+                .map(|&(s, tag, _)| {
+                    let name = crate::bpack_infinite_wire::infinite_section_tag_name(tag)
+                        .unwrap_or("INFINITE_EXT");
+                    format!("shard#{s}:{name}(tag={tag})")
+                })
+                .collect();
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "cannot losslessly binary-merge opaque Infinite Context extension section(s) [{}] across remapped or deleted dense_ids without re-indexing; rebuild extension sections or explicitly opt into OpaqueExtensionMergePolicy::DropOpaqueWhenRemapped",
+                    desc.join(", ")
+                ),
+            ));
+        }
+    }
+
     let (tok_dict, tok_post, _) = merge_posting_channel_streaming(
         inputs,
         &remap,
@@ -5502,6 +5800,24 @@ fn merge_bpacks_core(
     if !ext_span_lens.is_empty() {
         sections_data.push((TAG_EXT_SPAN_LEN, encode_ext_span_len_section(&ext_span_lens)));
     }
+    if let Some(sec21) = preserved_opaque[0].take() {
+        sections_data.push((TAG_SUMMARY_DAG, sec21));
+    }
+    if any_bitemporal_epoch {
+        let framed_epoch = encode_infinite_section(
+            TAG_BITEMPORAL_EPOCH,
+            merged_epoch_flags,
+            new_num_facts,
+            &bitemporal_epoch_bytes,
+        )?;
+        sections_data.push((TAG_BITEMPORAL_EPOCH, framed_epoch));
+    }
+    if let Some(sec23) = preserved_opaque[2].take() {
+        sections_data.push((TAG_POLAR_QJL_INDEX, sec23));
+    }
+    if let Some(sec24) = preserved_opaque[3].take() {
+        sections_data.push((TAG_SUFFIX_AUTOMATON, sec24));
+    }
 
     let num_sections = sections_data.len() as u32;
     let dir_end = 64 + sections_data.len() * 24;
@@ -5564,7 +5880,37 @@ pub fn merge_bpacks_to_bytes(
     inputs: &[(&Bpack, Option<&Tombstone>)],
     opts: &BuildOptions,
 ) -> io::Result<Vec<u8>> {
-    merge_bpacks_core(inputs, None, opts)
+    merge_bpacks_core(inputs, None, opts, OpaqueExtensionMergePolicy::FailClosed)
+}
+
+/// Zero-retokenize K-way binary merge of `inputs` with explicit [`OpaqueExtensionMergePolicy`].
+pub fn merge_bpacks_to_bytes_with_policy<T: Tokenizer>(
+    inputs: &[(&Bpack, Option<&Tombstone>)],
+    tokenizer: Option<&T>,
+    opts: &BuildOptions,
+    opaque_policy: OpaqueExtensionMergePolicy,
+) -> io::Result<Vec<u8>> {
+    match tokenizer {
+        Some(tok) => {
+            let dec = |toks: &[TokenId]| tok.decode(toks);
+            merge_bpacks_core(inputs, Some(&dec), opts, opaque_policy)
+        }
+        None => merge_bpacks_core(inputs, None, opts, opaque_policy),
+    }
+}
+
+/// Zero-retokenize K-way binary merge of `inputs` written atomically to `out_path` with explicit
+/// [`OpaqueExtensionMergePolicy`].
+pub fn merge_bpacks_with_policy<T: Tokenizer>(
+    inputs: &[(&Bpack, Option<&Tombstone>)],
+    out_path: &Path,
+    tokenizer: Option<&T>,
+    opts: &BuildOptions,
+    opaque_policy: OpaqueExtensionMergePolicy,
+) -> io::Result<usize> {
+    let bytes = merge_bpacks_to_bytes_with_policy(inputs, tokenizer, opts, opaque_policy)?;
+    write_atomic_bytes(out_path, &bytes)?;
+    Ok(bytes.len())
 }
 
 /// Zero-retokenize K-way binary merge of `inputs` written atomically to `out_path` (no `Tokenizer` required).
@@ -5573,7 +5919,7 @@ pub fn merge_bpacks(
     out_path: &Path,
     opts: &BuildOptions,
 ) -> io::Result<usize> {
-    let bytes = merge_bpacks_core(inputs, None, opts)?;
+    let bytes = merge_bpacks_core(inputs, None, opts, OpaqueExtensionMergePolicy::FailClosed)?;
     write_atomic_bytes(out_path, &bytes)?;
     Ok(bytes.len())
 }
@@ -5586,13 +5932,12 @@ pub fn merge_bpacks_to_bytes_with_tokenizer<T: Tokenizer>(
     tokenizer: Option<&T>,
     opts: &BuildOptions,
 ) -> io::Result<Vec<u8>> {
-    match tokenizer {
-        Some(tok) => {
-            let dec = |toks: &[TokenId]| tok.decode(toks);
-            merge_bpacks_core(inputs, Some(&dec), opts)
-        }
-        None => merge_bpacks_core(inputs, None, opts),
-    }
+    merge_bpacks_to_bytes_with_policy(
+        inputs,
+        tokenizer,
+        opts,
+        OpaqueExtensionMergePolicy::FailClosed,
+    )
 }
 
 /// Zero-retokenize K-way binary merge written atomically to `out_path` (`.bpack` v2 shards incur
@@ -6105,6 +6450,24 @@ pub fn merge_bpacks_partitioned_with_tokenizer<T: Tokenizer>(
         )?]);
     }
 
+    // Splitting across >= 2 output shards remaps dense_ids across partitions; fail closed before
+    // partitioning if any input shard carries opaque global sections (Tags 21, 23, 24).
+    for (s_idx, &(pack, _)) in inputs.iter().enumerate() {
+        for tag in OPAQUE_INFINITE_SECTION_TAGS {
+            if pack.has_infinite_section(tag) {
+                pack.try_infinite_section_view(tag)?;
+                let name = crate::bpack_infinite_wire::infinite_section_tag_name(tag)
+                    .unwrap_or("INFINITE_EXT");
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "cannot split shard#{s_idx}:{name}(tag={tag}) across multiple size-capped .bpack partitions without invalidating shard-global extension references"
+                    ),
+                ));
+            }
+        }
+    }
+
     let mut partitions = Vec::new();
     for chunk in winners.chunks(cap as usize) {
         let mut part_tombs: Vec<Tombstone> = inputs
@@ -6568,6 +6931,25 @@ impl<F: crate::tokenizer::paged_backing::PageFetcher> PagedBpackEdgeView<F> {
                         io::ErrorKind::InvalidData,
                         format!("invalid or truncated infinite section {tag} in paged .bpack"),
                     ));
+                }
+                if tag == TAG_BITEMPORAL_EPOCH {
+                    let expected_len = (header.num_facts as usize)
+                        .checked_mul(BITEMPORAL_EPOCH_RECORD_BYTES)
+                        .and_then(|p| p.checked_add(INFINITE_SECTION_HEADER_BYTES))
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "TAG_BITEMPORAL_EPOCH length overflow in paged .bpack",
+                            )
+                        })?;
+                    if len != expected_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "TAG_BITEMPORAL_EPOCH length {len} != 16 + num_facts * {BITEMPORAL_EPOCH_RECORD_BYTES} ({expected_len}) in paged .bpack"
+                            ),
+                        ));
+                    }
                 }
             }
         }

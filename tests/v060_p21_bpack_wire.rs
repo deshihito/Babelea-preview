@@ -701,6 +701,9 @@ fn corrupt_or_truncated_infinite_sections_fail_closed_across_bpack_and_bpackz() 
         io::ErrorKind::InvalidData
     );
 
+    let base_n_facts = Bpack::from_bytes(base_v2.clone()).unwrap().num_facts();
+    let valid_epoch_bytes = vec![0u8; (base_n_facts as usize) * 8];
+
     // Build a valid 4-tag .bpack v2 image to mutate adversarially.
     let valid_ext = attach_infinite_sections_to_bpack(
         &base_v2,
@@ -711,7 +714,13 @@ fn corrupt_or_truncated_infinite_sections_fail_closed_across_bpack_and_bpackz() 
             ),
             (
                 TAG_BITEMPORAL_EPOCH,
-                &encode_infinite_section(TAG_BITEMPORAL_EPOCH, 0, 2, &[0u8; 16]).unwrap(),
+                &encode_infinite_section(
+                    TAG_BITEMPORAL_EPOCH,
+                    0,
+                    base_n_facts,
+                    &valid_epoch_bytes,
+                )
+                .unwrap(),
             ),
             (
                 TAG_POLAR_QJL_INDEX,
@@ -792,6 +801,73 @@ fn corrupt_or_truncated_infinite_sections_fail_closed_across_bpack_and_bpackz() 
         assert_rejected_everywhere(bad, "cross_tag_mismatch_tag23");
     }
 
+    // Helper for inner payload CRC-32 corruptions (where the 16B `BINF` header structure is
+    // syntactically valid): lazy `Bpack::open` / `Bpack::from_bytes` skip full extension CRC
+    // scans on open, while `Bpack::open_verified`, `verify_integrity`, `compress_bpack`,
+    // `decompress_bpack`, and section payload/view getters fail closed without leaking bytes.
+    let assert_lazy_crc_rejected_on_verify_and_access =
+        |mutated: Vec<u8>, corrupt_tag: u32, label: &str| {
+            assert!(
+                matches!(
+                    compress_bpack(&mutated),
+                    Err(BpackCompressError::InvalidBpack(_))
+                ),
+                "{label}: compress_bpack must reject invalid Tag {corrupt_tag} payload CRC"
+            );
+            assert!(
+                matches!(
+                    decompress_bpack(&mutated),
+                    Err(BpackCompressError::InvalidBpack(_))
+                ),
+                "{label}: decompress_bpack passthrough must reject invalid Tag {corrupt_tag} payload CRC"
+            );
+
+            let disk_path = unique_temp_path(label, "bpack");
+            fs::write(&disk_path, &mutated).unwrap();
+            assert_eq!(
+                Bpack::open_verified(&disk_path).err().unwrap().kind(),
+                io::ErrorKind::InvalidData,
+                "{label}: Bpack::open_verified must reject corrupted extension CRC"
+            );
+
+            let lazy_mmap = Bpack::open(&disk_path).expect("lazy mmap open skips cold CRC scan");
+            assert!(!lazy_mmap.is_infinite_section_crc_checked(corrupt_tag));
+            assert_eq!(
+                lazy_mmap
+                    .try_infinite_section_view(corrupt_tag)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                lazy_mmap
+                    .try_infinite_section_payload(corrupt_tag)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(lazy_mmap.infinite_section_view(corrupt_tag).is_none());
+            assert_eq!(
+                lazy_mmap.verify_integrity().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let _ = fs::remove_file(&disk_path);
+
+            let lazy_mem = Bpack::from_bytes(mutated).expect("from_bytes validates header O(1)");
+            assert!(!lazy_mem.is_infinite_section_crc_checked(corrupt_tag));
+            assert_eq!(
+                lazy_mem
+                    .try_infinite_section_view(corrupt_tag)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                lazy_mem.verify_integrity().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        };
+
     // 2d. 1-bit payload corruption inside Tag 24 (with recomputed outer v2 FNV-1a checksums!).
     {
         let mut bad = valid_ext.clone();
@@ -799,7 +875,11 @@ fn corrupt_or_truncated_infinite_sections_fail_closed_across_bpack_and_bpackz() 
         assert!(len > 16);
         bad[off + 16] ^= 0x01;
         recompute_outer_bpack_v2_checksums(&mut bad);
-        assert_rejected_everywhere(bad, "payload_bitflip_tag24");
+        assert_lazy_crc_rejected_on_verify_and_access(
+            bad,
+            TAG_SUFFIX_AUTOMATON,
+            "payload_bitflip_tag24",
+        );
     }
 
     // 2e. 1-bit CRC-32 header field corruption inside Tag 21.
@@ -808,7 +888,11 @@ fn corrupt_or_truncated_infinite_sections_fail_closed_across_bpack_and_bpackz() 
         let (_, off, _) = find_raw_section_entry(&bad, TAG_SUMMARY_DAG).unwrap();
         bad[off + 12] ^= 0x80;
         recompute_outer_bpack_v2_checksums(&mut bad);
-        assert_rejected_everywhere(bad, "crc_field_flip_tag21");
+        assert_lazy_crc_rejected_on_verify_and_access(
+            bad,
+            TAG_SUMMARY_DAG,
+            "crc_field_flip_tag21",
+        );
     }
 
     // 2f. Truncated section directory length (`15` bytes < `16` bytes) on Tag 23.
@@ -1048,13 +1132,597 @@ fn mixed_legacy_v1_v2_and_infinite_shards_multi_shard_wand_and_merge_interop() {
     assert_eq!(mstats.shards_evaluated, 3);
     assert_eq!(hits.len(), 3);
 
-    // K-way zero-retokenize merge across [v1, legacy v2, Tag 21..=24 v2] succeeds cleanly.
-    let merged_bytes = merge_bpacks_to_bytes(
+    // Default K-way merge across [v1, legacy v2, opaque Tag 21+23 v2] fails closed with
+    // `Unsupported` so opaque shard-global extensions are NEVER silently dropped!
+    let merge_err = merge_bpacks_to_bytes(
         &[(&p0, None), (&p1, None), (&p2, None)],
         &BuildOptions::default(),
     )
-    .expect("merge mixed v1 + v2 + Tag 21..=24 shards");
+    .expect_err("default merge must fail closed rather than silently dropping Tags 21 & 23");
+    assert_eq!(merge_err.kind(), io::ErrorKind::Unsupported);
+
+    // Explicit opt-in `DropOpaqueWhenRemapped` allows merging when caller rebuilds opaque indexes.
+    let merged_bytes = babelea::bpack::merge_bpacks_to_bytes_with_policy::<O200kTokenizer>(
+        &[(&p0, None), (&p1, None), (&p2, None)],
+        None,
+        &BuildOptions::default(),
+        babelea::bpack::OpaqueExtensionMergePolicy::DropOpaqueWhenRemapped,
+    )
+    .expect("opt-in merge dropping opaque extensions");
     let merged = Bpack::from_bytes(merged_bytes).expect("open merged");
-    assert_eq!(merged.num_facts(), p0.num_facts() + p1.num_facts() + p2.num_facts());
+    assert_eq!(
+        merged.num_facts(),
+        p0.num_facts() + p1.num_facts() + p2.num_facts()
+    );
+    assert!(!merged.has_summary_dag());
+    assert!(!merged.has_polar_qjl_index());
     merged.verify_integrity().expect("merged integrity");
+}
+
+#[test]
+fn devin_finding1_overlay_compaction_preserves_extensions_or_fails_closed_before_overwrite() {
+    use babelea::bpack::{
+        merge_bpacks, merge_bpacks_partitioned_with_tokenizer, OpaqueExtensionMergePolicy,
+        Tombstone,
+    };
+    use babelea::OverlayEngine;
+
+    let (store, index, tok, _) = build_multi_domain_corpus();
+    let base_bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let base_pack = Bpack::from_bytes(base_bytes).unwrap();
+    let n_facts = base_pack.num_facts();
+
+    let mut epoch_payload = Vec::with_capacity((n_facts as usize) * 8);
+    for d in 0..n_facts {
+        let vf = 10 + d;
+        let ia = 100 + d * 2;
+        epoch_payload.extend_from_slice(&vf.to_le_bytes());
+        epoch_payload.extend_from_slice(&ia.to_le_bytes());
+    }
+    let inf_opts = BuildOptions::default()
+        .with_summary_dag(
+            encode_infinite_section(TAG_SUMMARY_DAG, 0x11, 5, b"compaction-preserved-dag").unwrap(),
+        )
+        .with_bitemporal_epoch(
+            encode_infinite_section(TAG_BITEMPORAL_EPOCH, 0x22, n_facts, &epoch_payload).unwrap(),
+        )
+        .with_polar_qjl_index(
+            encode_infinite_section(TAG_POLAR_QJL_INDEX, 0x33, 9, b"compaction-preserved-polar")
+                .unwrap(),
+        )
+        .with_suffix_automaton(
+            encode_infinite_section(TAG_SUFFIX_AUTOMATON, 0x44, 12, b"compaction-preserved-sam")
+                .unwrap(),
+        );
+    let ext_bytes = compile_to_bytes_with_infinite(&store, &index, &tok, &inf_opts).unwrap();
+
+    // 1. Single-shard identity compaction via OverlayEngine::compact preserves ALL Tags 21..=24!
+    let pack_path = unique_temp_path("compact_identity", "bpack");
+    fs::write(&pack_path, &ext_bytes).unwrap();
+    {
+        let mut eng = OverlayEngine::open(&pack_path, None).expect("open OverlayEngine");
+        eng.compact_to_path(&tok, &pack_path)
+            .expect("single-shard identity compact must preserve Tags 21..=24");
+    }
+    let reopened = Bpack::open_verified(&pack_path).expect("reopen compacted pack");
+    assert_eq!(reopened.num_facts(), n_facts);
+    assert!(reopened.has_summary_dag());
+    assert!(reopened.has_bitemporal_epoch());
+    assert!(reopened.has_polar_qjl_index());
+    assert!(reopened.has_suffix_automaton());
+    assert_eq!(reopened.summary_dag_payload(), b"compaction-preserved-dag");
+    assert_eq!(reopened.polar_qjl_payload(), b"compaction-preserved-polar");
+    assert_eq!(reopened.suffix_automaton_payload(), b"compaction-preserved-sam");
+    assert_eq!(reopened.summary_dag_view().unwrap().flags(), 0x11);
+    assert_eq!(reopened.bitemporal_epoch_view().unwrap().flags(), 0x22);
+    assert_eq!(reopened.polar_qjl_view().unwrap().flags(), 0x33);
+    assert_eq!(reopened.suffix_automaton_view().unwrap().flags(), 0x44);
+    for d in 0..n_facts {
+        assert_eq!(
+            reopened.fact_bitemporal_window(d),
+            Some(BitemporalEpochWindow {
+                valid_from: 10 + d,
+                invalid_at: 100 + d * 2,
+            })
+        );
+    }
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_file(pack_path.with_extension("btomb"));
+    let _ = fs::remove_file(pack_path.with_extension("bmanifest"));
+
+    // 2. Tombstone deletion on a pack carrying opaque Tags 21/23/24 fails closed BEFORE overwriting!
+    let guarded_path = unique_temp_path("compact_guarded_tomb", "bpack");
+    fs::write(&guarded_path, &ext_bytes).unwrap();
+    let before_bytes = fs::read(&guarded_path).unwrap();
+    let opened_guard = Bpack::open(&guarded_path).unwrap();
+    let mut tomb = Tombstone::new(n_facts);
+    tomb.mark_dead(0);
+    let err = merge_bpacks(
+        &[(&opened_guard, Some(&tomb))],
+        &guarded_path,
+        &BuildOptions::default(),
+    )
+    .expect_err("tombstone merge on opaque tags must fail closed before writing");
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    drop(opened_guard);
+    assert_eq!(
+        fs::read(&guarded_path).unwrap(),
+        before_bytes,
+        "source .bpack on disk must remain byte-for-byte untouched when merge fails closed"
+    );
+
+    // 3. OverlayEngine::compact with new delta facts on an opaque-extension pack ALSO fails closed
+    //    BEFORE overwriting the anchor .bpack on disk!
+    {
+        let mut eng = OverlayEngine::open(&guarded_path, None).expect("open guarded overlay");
+        eng.upsert_fact(
+            &tok,
+            "Delta overlay ingestion adds a brand new post-index fact.",
+            "delta-pack",
+            None,
+            vec![],
+            None,
+        )
+        .expect("upsert delta fact");
+        let compact_err = eng
+            .compact_to_path(&tok, &guarded_path)
+            .expect_err("OverlayEngine::compact_to_path with delta facts + opaque tags must fail closed");
+        assert_eq!(compact_err.kind(), io::ErrorKind::Unsupported);
+    }
+    assert_eq!(
+        fs::read(&guarded_path).unwrap(),
+        before_bytes,
+        "OverlayEngine::compact must not overwrite anchor .bpack when failing closed"
+    );
+    let still_intact = Bpack::open_verified(&guarded_path).unwrap();
+    assert!(still_intact.has_summary_dag());
+    assert_eq!(
+        still_intact.summary_dag_payload(),
+        b"compaction-preserved-dag"
+    );
+
+    // 4. Size-capped multi-partition split also fails closed when opaque tags are present.
+    let part_err = merge_bpacks_partitioned_with_tokenizer(
+        &[(&still_intact, None)],
+        4, // forces n_facts >= 24 to split into multiple partitions
+        Some(&tok),
+        &BuildOptions::default(),
+    )
+    .expect_err("multi-partition split must fail closed on opaque tags");
+    assert_eq!(part_err.kind(), io::ErrorKind::Unsupported);
+
+    // 5. Explicit DropOpaqueWhenRemapped drops 21/23/24 on tombstone compaction while STILL
+    //    losslessly remapping TAG_BITEMPORAL_EPOCH (22)!
+    let remapped_bytes = babelea::bpack::merge_bpacks_to_bytes_with_policy::<O200kTokenizer>(
+        &[(&still_intact, Some(&tomb))],
+        None,
+        &BuildOptions::default(),
+        OpaqueExtensionMergePolicy::DropOpaqueWhenRemapped,
+    )
+    .expect("opt-in tombstone merge remaps Tag 22 and drops opaque 21/23/24");
+    let remapped_pack = Bpack::from_bytes(remapped_bytes).unwrap();
+    remapped_pack.verify_integrity().unwrap();
+    assert_eq!(remapped_pack.num_facts(), n_facts - 1);
+    assert!(!remapped_pack.has_summary_dag());
+    assert!(!remapped_pack.has_polar_qjl_index());
+    assert!(!remapped_pack.has_suffix_automaton());
+    assert!(remapped_pack.has_bitemporal_epoch());
+    for new_d in 0..(n_facts - 1) {
+        let old_d = new_d + 1;
+        assert_eq!(
+            remapped_pack.fact_bitemporal_window(new_d),
+            Some(BitemporalEpochWindow {
+                valid_from: 10 + old_d,
+                invalid_at: 100 + old_d * 2,
+            })
+        );
+    }
+
+    let _ = fs::remove_file(&guarded_path);
+}
+
+#[test]
+fn devin_finding1_bitemporal_epoch_tag22_remaps_across_mixed_merges_collisions_and_partitions() {
+    use babelea::bpack::{
+        merge_bpacks_partitioned_with_tokenizer, merge_bpacks_to_bytes, Tombstone,
+    };
+    use babelea::OverlayEngine;
+
+    let tok = O200kTokenizer::default();
+    let atom = SentenceAtomizer;
+
+    // Shard A (older, has Tag 22): 2 facts ("alpha", "shared"). We will tombstone or supersede!
+    let mut s_a = Store::new();
+    let mut i_a = Index::new();
+    ingest_with_title(
+        &mut s_a,
+        &mut i_a,
+        &atom,
+        &tok,
+        "Alpha node maintains epoch ten consensus quorum. Shared service listens on port eighty.",
+        "Shared Doc",
+        "cluster",
+        20_100,
+    );
+    let raw_a = compile_to_bytes(&s_a, &i_a, &tok, &BuildOptions::default());
+    let bp_a_base = Bpack::from_bytes(raw_a.clone()).unwrap();
+    assert_eq!(bp_a_base.num_facts(), 2);
+    let mut fid_to_expected: HashMap<u64, BitemporalEpochWindow> = HashMap::new();
+    let mut ep_a = Vec::new();
+    for d in 0..bp_a_base.num_facts() {
+        let fid = bp_a_base.fact_meta_v2(d).unwrap().fact_id_hash;
+        let win = BitemporalEpochWindow {
+            valid_from: 10 + d * 5,
+            invalid_at: 50 + d * 5,
+        };
+        fid_to_expected.insert(fid, win);
+        ep_a.extend_from_slice(&win.valid_from.to_le_bytes());
+        ep_a.extend_from_slice(&win.invalid_at.to_le_bytes());
+    }
+    let bp_a = Bpack::from_bytes(
+        attach_infinite_sections_to_bpack(&raw_a, &[(TAG_BITEMPORAL_EPOCH, &ep_a)]).unwrap(),
+    )
+    .unwrap();
+
+    // Shard B (middle, legacy v2 WITHOUT Tag 22): 1 fact -> should receive default `[0, u32::MAX)`.
+    let mut s_b = Store::new();
+    let mut i_b = Index::new();
+    ingest_with_title(
+        &mut s_b,
+        &mut i_b,
+        &atom,
+        &tok,
+        "Legacy beta storage node operates without explicit epoch metadata.",
+        "Shard B",
+        "cluster",
+        20_101,
+    );
+    let bp_b =
+        Bpack::from_bytes(compile_to_bytes(&s_b, &i_b, &tok, &BuildOptions::default())).unwrap();
+    assert_eq!(bp_b.num_facts(), 1);
+    let fid_b = bp_b.fact_meta_v2(0).unwrap().fact_id_hash;
+    fid_to_expected.insert(fid_b, BitemporalEpochWindow::default());
+
+    // Shard C (newest, has Tag 22): re-states "Shared service listens on port eighty." (same FactId!)
+    // with a newer window `[200, u32::MAX)`, plus adds "Gamma gateway enforces TLS."
+    let mut s_c = Store::new();
+    let mut i_c = Index::new();
+    ingest_with_title(
+        &mut s_c,
+        &mut i_c,
+        &atom,
+        &tok,
+        "Shared service listens on port eighty. Gamma gateway enforces strict mutual TLS.",
+        "Shared Doc",
+        "cluster",
+        20_102,
+    );
+    let raw_c = compile_to_bytes(&s_c, &i_c, &tok, &BuildOptions::default());
+    let bp_c_base = Bpack::from_bytes(raw_c.clone()).unwrap();
+    assert_eq!(bp_c_base.num_facts(), 2);
+    let mut ep_c = Vec::new();
+    for d in 0..bp_c_base.num_facts() {
+        let fid = bp_c_base.fact_meta_v2(d).unwrap().fact_id_hash;
+        let win = BitemporalEpochWindow {
+            valid_from: 200 + d * 10,
+            invalid_at: u32::MAX,
+        };
+        // Newer Shard C overwrites any colliding FactId from Shard A!
+        fid_to_expected.insert(fid, win);
+        ep_c.extend_from_slice(&win.valid_from.to_le_bytes());
+        ep_c.extend_from_slice(&win.invalid_at.to_le_bytes());
+    }
+    let bp_c = Bpack::from_bytes(
+        attach_infinite_sections_to_bpack(
+            &raw_c,
+            &[(
+                TAG_BITEMPORAL_EPOCH,
+                &encode_infinite_section(TAG_BITEMPORAL_EPOCH, 0x05, 2, &ep_c).unwrap(),
+            )],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Tombstone the non-colliding fact in Shard A to exercise tombstone filtering simultaneously!
+    let shared_fid = (0..2)
+        .map(|d| bp_a.fact_meta_v2(d).unwrap().fact_id_hash)
+        .find(|&fid| bp_c.contains_fact_id(fid))
+        .expect("Shared service sentence must collide on FactId");
+    let dead_d_in_a = (0..2)
+        .find(|&d| bp_a.fact_meta_v2(d).unwrap().fact_id_hash != shared_fid)
+        .unwrap();
+    let removed_fid = bp_a.fact_meta_v2(dead_d_in_a).unwrap().fact_id_hash;
+    fid_to_expected.remove(&removed_fid);
+    let mut tomb_a = Tombstone::new(bp_a.num_facts());
+    tomb_a.mark_dead(dead_d_in_a);
+
+    let merged_bytes = merge_bpacks_to_bytes(
+        &[(&bp_a, Some(&tomb_a)), (&bp_b, None), (&bp_c, None)],
+        &BuildOptions::default(),
+    )
+    .expect("K-way merge with Tag 22 + legacy + tombstone + collision");
+    let merged = Bpack::from_bytes(merged_bytes).unwrap();
+    merged.verify_integrity().unwrap();
+    assert_eq!(merged.num_facts(), 3);
+    assert!(merged.has_bitemporal_epoch());
+    assert_eq!(merged.bitemporal_epoch_view().unwrap().flags(), 0x05);
+    assert_eq!(merged.bitemporal_epoch_view().unwrap().record_count(), 3);
+
+    for d in 0..merged.num_facts() {
+        let fid = merged.fact_meta_v2(d).unwrap().fact_id_hash;
+        assert_eq!(
+            merged.fact_bitemporal_window(d),
+            Some(fid_to_expected[&fid]),
+            "merged dense_id {d} window mismatch"
+        );
+    }
+
+    // Partitioned merge (`max_facts_per_shard = 2` -> splits 3 surviving facts into 2 partitions)
+    // must ALSO emit valid per-partition Tag 22 tables!
+    let parts = merge_bpacks_partitioned_with_tokenizer(
+        &[(&bp_a, Some(&tomb_a)), (&bp_b, None), (&bp_c, None)],
+        2,
+        Some(&tok),
+        &BuildOptions::default(),
+    )
+    .expect("partitioned Tag 22 merge");
+    assert_eq!(parts.len(), 2);
+    let mut seen_across_parts = 0u32;
+    for part_raw in parts {
+        let p = Bpack::from_bytes(part_raw).unwrap();
+        p.verify_integrity().unwrap();
+        assert!(p.has_bitemporal_epoch());
+        assert_eq!(p.bitemporal_epoch_view().unwrap().record_count(), p.num_facts());
+        for d in 0..p.num_facts() {
+            let fid = p.fact_meta_v2(d).unwrap().fact_id_hash;
+            assert_eq!(p.fact_bitemporal_window(d), Some(fid_to_expected[&fid]));
+            seen_across_parts += 1;
+        }
+    }
+    assert_eq!(seen_across_parts, 3);
+
+    // OverlayEngine::compact on a Tag-22-only pack WITH delta ingestion succeeds and fills `[0, u32::MAX)`
+    // for new delta facts while preserving existing Tag-22 fact windows!
+    let ov_path = unique_temp_path("overlay_tag22_delta", "bpack");
+    fs::write(
+        &ov_path,
+        attach_infinite_sections_to_bpack(&raw_c, &[(TAG_BITEMPORAL_EPOCH, &ep_c)]).unwrap(),
+    )
+    .unwrap();
+    {
+        let mut eng = OverlayEngine::open(&ov_path, None).unwrap();
+        eng.upsert_fact(
+            &tok,
+            "Delta omega node joins the cluster at open-ended default epoch.",
+            "cluster",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
+        eng.compact_to_path(&tok, &ov_path)
+            .expect("OverlayEngine::compact_to_path must remap Tag 22 cleanly with new delta facts");
+    }
+    let compacted_ov = Bpack::open_verified(&ov_path).unwrap();
+    assert_eq!(compacted_ov.num_facts(), 3);
+    assert!(compacted_ov.has_bitemporal_epoch());
+    for d in 0..compacted_ov.num_facts() {
+        let fid = compacted_ov.fact_meta_v2(d).unwrap().fact_id_hash;
+        let expected = fid_to_expected
+            .get(&fid)
+            .copied()
+            .unwrap_or_else(BitemporalEpochWindow::default);
+        assert_eq!(compacted_ov.fact_bitemporal_window(d), Some(expected));
+    }
+    let _ = fs::remove_file(&ov_path);
+    let _ = fs::remove_file(ov_path.with_extension("btomb"));
+    let _ = fs::remove_file(ov_path.with_extension("bmanifest"));
+}
+
+#[test]
+fn devin_finding2_incomplete_bitemporal_epoch_table_fails_closed_and_never_defaults_missing_rows() {
+    let tok = O200kTokenizer::default();
+    let atom = SentenceAtomizer;
+    let mut store = Store::new();
+    let mut index = Index::new();
+    ingest_with_title(
+        &mut store,
+        &mut index,
+        &atom,
+        &tok,
+        "Fact zero runs first. Fact one runs second. Fact two runs third.",
+        "Three Facts",
+        "epoch-test",
+        20_300,
+    );
+    let base_v2 = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let base_pack = Bpack::from_bytes(base_v2.clone()).unwrap();
+    assert_eq!(base_pack.num_facts(), 3);
+
+    // 1. Attaching a 2-row Tag 22 table (`record_count = 2`, 16B) to a 3-fact pack fails closed!
+    let short_framed = encode_infinite_section(TAG_BITEMPORAL_EPOCH, 0, 2, &[0u8; 16]).unwrap();
+    assert_eq!(
+        attach_infinite_sections_to_bpack(&base_v2, &[(TAG_BITEMPORAL_EPOCH, &short_framed)])
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    // Unframed 16B raw table on 3-fact pack -> rejected!
+    assert_eq!(
+        attach_infinite_sections_to_bpack(&base_v2, &[(TAG_BITEMPORAL_EPOCH, &[0u8; 16])])
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    // Unframed 25B non-8B-multiple raw table -> rejected!
+    assert_eq!(
+        attach_infinite_sections_to_bpack(&base_v2, &[(TAG_BITEMPORAL_EPOCH, &[0u8; 25])])
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // 2. Unframed 24B (`3 * 8`) raw table auto-sets `record_count = 3` and roundtrips cleanly!
+    let mut raw_24 = Vec::with_capacity(24);
+    for d in 0..3u32 {
+        raw_24.extend_from_slice(&(d + 1).to_le_bytes());
+        raw_24.extend_from_slice(&(d + 10).to_le_bytes());
+    }
+    let valid_3 =
+        attach_infinite_sections_to_bpack(&base_v2, &[(TAG_BITEMPORAL_EPOCH, &raw_24)]).unwrap();
+    let p_valid = Bpack::from_bytes(valid_3.clone()).unwrap();
+    assert_eq!(p_valid.bitemporal_epoch_view().unwrap().record_count(), 3);
+    for d in 0..3u32 {
+        assert_eq!(
+            p_valid.fact_bitemporal_window(d),
+            Some(BitemporalEpochWindow {
+                valid_from: d + 1,
+                invalid_at: d + 10,
+            })
+        );
+    }
+    assert_eq!(p_valid.fact_bitemporal_window(3), None);
+
+    // 3. Forged raw .bpack on disk where Tag 22 has `record_count = 2` & length `16 + 16 = 32`
+    //    on a 3-fact pack (even with freshly recomputed outer v2 checksums!) must fail closed
+    //    on `Bpack::from_bytes`, `Bpack::open`, `open_bpack_auto`, AND `PagedBpackEdgeView::open`!
+    let mut forged_short = valid_3.clone();
+    let (dir_off, sec_off, _) = find_raw_section_entry(&forged_short, TAG_BITEMPORAL_EPOCH).unwrap();
+    forged_short[dir_off + 16..dir_off + 24].copy_from_slice(&32u64.to_le_bytes());
+    let forged_hdr = InfiniteSectionHeader::new(TAG_BITEMPORAL_EPOCH, 0, 2, &raw_24[..16]).unwrap();
+    forged_short[sec_off..sec_off + 16].copy_from_slice(&forged_hdr.to_bytes());
+    recompute_outer_bpack_v2_checksums(&mut forged_short);
+
+    assert_eq!(
+        Bpack::from_bytes(forged_short.clone()).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    let p_short = unique_temp_path("forged_short_tag22", "bpack");
+    fs::write(&p_short, &forged_short).unwrap();
+    assert_eq!(
+        Bpack::open(&p_short).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(open_bpack_auto(&p_short).is_err());
+    let _ = fs::remove_file(&p_short);
+
+    let hashes: Vec<u64> = forged_short.chunks(PAGE_SIZE).map(fnv1a).collect();
+    let paged_res = PagedBpackEdgeView::open_with_wasm32_budget(
+        VirtualByteFetcher::new(forged_short),
+        hashes,
+    );
+    assert!(paged_res.is_err());
+
+    // 4. Forged raw .bpack where Tag 22 has corrupted payload CRC-32: lazy `Bpack::open` succeeds,
+    //    and `fact_bitemporal_window(d)` / `fact_bitemporal_window_or_default(d)` MUST return `None`
+    //    (NEVER falling back to `[0, u32::MAX)`)!
+    let mut corrupt_crc_22 = valid_3;
+    let (_, off22, _) = find_raw_section_entry(&corrupt_crc_22, TAG_BITEMPORAL_EPOCH).unwrap();
+    corrupt_crc_22[off22 + 16] ^= 0x55;
+    recompute_outer_bpack_v2_checksums(&mut corrupt_crc_22);
+    let p_corrupt22 = unique_temp_path("corrupt_crc_tag22", "bpack");
+    fs::write(&p_corrupt22, &corrupt_crc_22).unwrap();
+    let lazy_p22 = Bpack::open(&p_corrupt22).expect("lazy open skips Tag 22 payload scan");
+    assert!(lazy_p22.has_bitemporal_epoch());
+    for d in 0..3u32 {
+        assert_eq!(
+            lazy_p22.fact_bitemporal_window(d),
+            None,
+            "corrupted Tag 22 must return None, never default [0, u32::MAX)"
+        );
+        assert_eq!(lazy_p22.fact_bitemporal_window_or_default(d), None);
+    }
+    let _ = fs::remove_file(&p_corrupt22);
+}
+
+#[test]
+fn devin_finding3_lazy_mmap_open_skips_extension_crc_scan_during_normal_keyword_queries() {
+    let (store, index, tok, _) = build_multi_domain_corpus();
+    let base_v2 = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let n_facts = Bpack::from_bytes(base_v2.clone()).unwrap().num_facts();
+
+    let polar_82kb = splitmix64_bytes(0xDEAD_BEEF_CAFE_0023, 82_000);
+    let sam_98kb = splitmix64_bytes(0xDEAD_BEEF_CAFE_0024, 98_304);
+    let epoch_bytes = vec![0u8; (n_facts as usize) * 8];
+    let ext_bpack = attach_infinite_sections_to_bpack(
+        &base_v2,
+        &[
+            (TAG_SUMMARY_DAG, b"small-summary-dag"),
+            (TAG_BITEMPORAL_EPOCH, &epoch_bytes),
+            (TAG_POLAR_QJL_INDEX, &polar_82kb),
+            (TAG_SUFFIX_AUTOMATON, &sam_98kb),
+        ],
+    )
+    .unwrap();
+
+    // 1. Valid pack on disk: `Bpack::open` + `search_block_max_wand` leaves ALL 4 extension
+    //    CRC `OnceLock` slots completely cold/unchecked!
+    let path = unique_temp_path("lazy_mmap_valid", "bpack");
+    fs::write(&path, &ext_bpack).unwrap();
+    let pack = Bpack::open(&path).expect("mmap open");
+    for tag in ALL_INFINITE_SECTION_TAGS {
+        assert!(
+            !pack.is_infinite_section_crc_checked(tag),
+            "tag {tag} must NOT be CRC-scanned during Bpack::open"
+        );
+    }
+
+    let q_toks = tok.encode_text("Walsh-Hadamard PolarQuant Johnson-Lindenstrauss popcount");
+    let (hits, _) = pack.search_block_max_wand(&q_toks, None, None, 5);
+    assert!(!hits.is_empty());
+    for tag in ALL_INFINITE_SECTION_TAGS {
+        assert!(
+            !pack.is_infinite_section_crc_checked(tag),
+            "tag {tag} must remain cold/unscanned across normal Block-Max WAND keyword search"
+        );
+    }
+
+    // Accessing ONLY Tag 21 checks ONLY Tag 21, leaving the 82 KB Tag 23 & 98 KB Tag 24 cold!
+    assert_eq!(
+        pack.try_summary_dag_payload().unwrap(),
+        Some(b"small-summary-dag".as_slice())
+    );
+    assert!(pack.is_infinite_section_crc_checked(TAG_SUMMARY_DAG));
+    assert!(!pack.is_infinite_section_crc_checked(TAG_BITEMPORAL_EPOCH));
+    assert!(!pack.is_infinite_section_crc_checked(TAG_POLAR_QJL_INDEX));
+    assert!(!pack.is_infinite_section_crc_checked(TAG_SUFFIX_AUTOMATON));
+    drop(pack);
+    let _ = fs::remove_file(&path);
+
+    // 2. Corrupt a deep interior byte (+65,536) inside the 82 KB Tag 23 payload WITHOUT touching
+    //    the 64B header, directory, or Tag 21: `Bpack::open` + keyword search + Tag 21 read all
+    //    succeed cleanly, while Tag 23 access & `verify_integrity` fail closed!
+    let mut deep_corrupt = ext_bpack;
+    let (_, off23, len23) = find_raw_section_entry(&deep_corrupt, TAG_POLAR_QJL_INDEX).unwrap();
+    assert!(len23 > 65_600);
+    deep_corrupt[off23 + 65_536] ^= 0xFF;
+
+    let corrupt_path = unique_temp_path("lazy_mmap_deep_corrupt", "bpack");
+    fs::write(&corrupt_path, &deep_corrupt).unwrap();
+    let lazy_pack = Bpack::open(&corrupt_path).expect("O(1) mmap open skips 82KB Tag 23 payload");
+    let (hits2, _) = lazy_pack.search_block_max_wand(&q_toks, None, None, 5);
+    assert_eq!(hits.len(), hits2.len());
+    assert!(!lazy_pack.is_infinite_section_crc_checked(TAG_POLAR_QJL_INDEX));
+    assert_eq!(
+        lazy_pack.try_summary_dag_payload().unwrap(),
+        Some(b"small-summary-dag".as_slice())
+    );
+
+    // Now access Tag 23 -> fails closed and never leaks corrupt bytes!
+    assert_eq!(
+        lazy_pack.try_polar_qjl_payload().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(lazy_pack.is_infinite_section_crc_checked(TAG_POLAR_QJL_INDEX));
+    assert!(lazy_pack.polar_qjl_payload().is_empty());
+    assert!(lazy_pack.polar_qjl_section().is_empty());
+    assert!(lazy_pack.polar_qjl_view().is_none());
+    assert_eq!(
+        lazy_pack.verify_integrity().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    drop(lazy_pack);
+    assert!(Bpack::open_verified(&corrupt_path).is_err());
+    let _ = fs::remove_file(&corrupt_path);
 }

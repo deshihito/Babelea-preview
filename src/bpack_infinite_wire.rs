@@ -51,6 +51,17 @@ pub const ALL_INFINITE_SECTION_TAGS: [u32; 4] = [
     TAG_SUFFIX_AUTOMATON,
 ];
 
+/// Canonical ascending list of shard-global opaque Infinite Context extension tags (`21, 23, 24`)
+/// whose internal structure cannot be remapped across changing `dense_id`s without re-indexing.
+pub const OPAQUE_INFINITE_SECTION_TAGS: [u32; 3] = [
+    TAG_SUMMARY_DAG,
+    TAG_POLAR_QJL_INDEX,
+    TAG_SUFFIX_AUTOMATON,
+];
+
+/// Fixed byte stride (`8` bytes: `(valid_from: u32, invalid_at: u32)`) per `dense_id` row in [`TAG_BITEMPORAL_EPOCH`].
+pub const BITEMPORAL_EPOCH_RECORD_BYTES: usize = 8;
+
 /// 4-byte ASCII magic prefix at offset `0..4` of every `Tag 21..=24` section envelope.
 pub const INFINITE_SECTION_MAGIC: [u8; 4] = *b"BINF";
 
@@ -78,6 +89,16 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 #[must_use]
 pub const fn is_infinite_section_tag(tag: u32) -> bool {
     tag >= INFINITE_SECTION_TAG_MIN && tag <= INFINITE_SECTION_TAG_MAX
+}
+
+/// Returns `true` iff `tag` is an opaque shard-global Infinite Context section (`21, 23, 24`).
+#[inline]
+#[must_use]
+pub const fn is_opaque_infinite_section_tag(tag: u32) -> bool {
+    matches!(
+        tag,
+        TAG_SUMMARY_DAG | TAG_POLAR_QJL_INDEX | TAG_SUFFIX_AUTOMATON
+    )
 }
 
 /// Returns the canonical human-readable section label for an Infinite Context tag (`21..=24`).
@@ -354,14 +375,15 @@ pub fn encode_infinite_section(
     Ok(out)
 }
 
-/// Validates that `section_bytes` contains a well-formed 16-byte [`InfiniteSectionHeader`]
-/// matching `expected_tag` (`21..=24`) and that its payload matches `payload_crc32`.
-///
-/// Fails closed with [`io::ErrorKind::InvalidData`] on truncation, wrong magic, unsupported
-/// version, tag mismatch, or payload CRC-32 corruption.
-pub fn validate_infinite_section_envelope(
+/// Validates ONLY the 16-byte [`InfiniteSectionHeader`] prefix (`magic == BINF`, `version == 1`,
+/// `tag_u8 == expected_tag`), total section bounds, and—when `expected_tag == TAG_BITEMPORAL_EPOCH (22)`—that
+/// `record_count * 8 == total_section_len - 16` (and `record_count == num_facts` when
+/// `expected_num_facts` is provided), in $O(1)$ without touching or CRC-scanning payload bytes.
+pub fn validate_infinite_section_header(
     expected_tag: u32,
-    section_bytes: &[u8],
+    header_prefix: &[u8],
+    total_section_len: usize,
+    expected_num_facts: Option<u32>,
 ) -> io::Result<InfiniteSectionHeader> {
     if !is_infinite_section_tag(expected_tag) {
         return Err(io::Error::new(
@@ -369,7 +391,20 @@ pub fn validate_infinite_section_envelope(
             format!("expected_tag {expected_tag} is outside infinite tag range 21..=24"),
         ));
     }
-    let header = InfiniteSectionHeader::from_bytes(section_bytes)?;
+    if total_section_len < INFINITE_SECTION_HEADER_BYTES
+        || header_prefix.len() < INFINITE_SECTION_HEADER_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "truncated infinite section {expected_tag} header: got {} bytes, need at least {}",
+                total_section_len.min(header_prefix.len()),
+                INFINITE_SECTION_HEADER_BYTES
+            ),
+        ));
+    }
+    let header =
+        InfiniteSectionHeader::from_bytes(&header_prefix[..INFINITE_SECTION_HEADER_BYTES])?;
     if u32::from(header.tag_u8) != expected_tag {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -379,6 +414,74 @@ pub fn validate_infinite_section_envelope(
             ),
         ));
     }
+    if expected_tag == TAG_BITEMPORAL_EPOCH {
+        let payload_len = total_section_len - INFINITE_SECTION_HEADER_BYTES;
+        let expected_payload_len = (header.record_count as usize)
+            .checked_mul(BITEMPORAL_EPOCH_RECORD_BYTES)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TAG_BITEMPORAL_EPOCH byte length overflow",
+                )
+            })?;
+        if payload_len != expected_payload_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "TAG_BITEMPORAL_EPOCH payload length {payload_len} != record_count * {BITEMPORAL_EPOCH_RECORD_BYTES} ({expected_payload_len})"
+                ),
+            ));
+        }
+        if let Some(num_facts) = expected_num_facts {
+            if header.record_count != num_facts {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "TAG_BITEMPORAL_EPOCH record_count {} != num_facts ({num_facts})",
+                        header.record_count
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(header)
+}
+
+/// Validates that `section_bytes` contains a well-formed 16-byte [`InfiniteSectionHeader`]
+/// matching `expected_tag` (`21..=24`), satisfies any tag-specific row-count invariant, and
+/// matches `payload_crc32`.
+///
+/// Fails closed with [`io::ErrorKind::InvalidData`] on truncation, wrong magic, unsupported
+/// version, tag mismatch, `TAG_BITEMPORAL_EPOCH` row-count mismatch, or payload CRC-32 corruption.
+pub fn validate_infinite_section_envelope(
+    expected_tag: u32,
+    section_bytes: &[u8],
+) -> io::Result<InfiniteSectionHeader> {
+    validate_infinite_section_envelope_with_facts(expected_tag, section_bytes, None)
+}
+
+/// Validates `section_bytes` against `expected_tag` (`21..=24`), full payload CRC-32, and
+/// pack-level `num_facts` (enforcing `record_count == num_facts` and `payload.len() == num_facts * 8`
+/// for [`TAG_BITEMPORAL_EPOCH`]).
+pub fn validate_infinite_section_envelope_for_pack(
+    expected_tag: u32,
+    section_bytes: &[u8],
+    num_facts: u32,
+) -> io::Result<InfiniteSectionHeader> {
+    validate_infinite_section_envelope_with_facts(expected_tag, section_bytes, Some(num_facts))
+}
+
+fn validate_infinite_section_envelope_with_facts(
+    expected_tag: u32,
+    section_bytes: &[u8],
+    expected_num_facts: Option<u32>,
+) -> io::Result<InfiniteSectionHeader> {
+    let header = validate_infinite_section_header(
+        expected_tag,
+        section_bytes,
+        section_bytes.len(),
+        expected_num_facts,
+    )?;
     let payload = &section_bytes[INFINITE_SECTION_HEADER_BYTES..];
     let actual_crc = crc32_ieee(payload);
     if actual_crc != header.payload_crc32 {
@@ -404,10 +507,11 @@ pub fn decode_infinite_section(
 
 /// Normalizes caller-supplied section bytes for `tag` (`21..=24`):
 /// - If `input` begins with `b"BINF"`, validates it strictly as a pre-framed
-///   [`InfiniteSectionHeader`] envelope (failing closed on truncation, tag mismatch, or bad CRC-32)
-///   and returns it verbatim without double-framing.
+///   [`InfiniteSectionHeader`] envelope (failing closed on truncation, tag mismatch, row-count
+///   mismatch, or bad CRC-32) and returns it verbatim without double-framing.
 /// - Otherwise wraps `input` as raw payload bytes in a canonical [`InfiniteSectionHeader`]
-///   (`flags = 0`, `record_count = 0`, `payload_crc32 = crc32_ieee(input)`).
+///   (`flags = 0`, `record_count = (input.len() / 8) as u32` for [`TAG_BITEMPORAL_EPOCH`] or `0`
+///   for other tags, `payload_crc32 = crc32_ieee(input)`).
 pub fn normalize_infinite_section_bytes(tag: u32, input: &[u8]) -> io::Result<Vec<u8>> {
     if !is_infinite_section_tag(tag) {
         return Err(io::Error::new(
@@ -418,6 +522,25 @@ pub fn normalize_infinite_section_bytes(tag: u32, input: &[u8]) -> io::Result<Ve
     if input.starts_with(&INFINITE_SECTION_MAGIC) {
         validate_infinite_section_envelope(tag, input)?;
         return Ok(input.to_vec());
+    }
+    if tag == TAG_BITEMPORAL_EPOCH {
+        if input.len() % BITEMPORAL_EPOCH_RECORD_BYTES != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unframed TAG_BITEMPORAL_EPOCH payload length {} is not a multiple of {BITEMPORAL_EPOCH_RECORD_BYTES}",
+                    input.len()
+                ),
+            ));
+        }
+        let record_count =
+            u32::try_from(input.len() / BITEMPORAL_EPOCH_RECORD_BYTES).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TAG_BITEMPORAL_EPOCH record_count exceeds u32::MAX",
+                )
+            })?;
+        return encode_infinite_section(tag, 0, record_count, input);
     }
     encode_infinite_section(tag, 0, 0, input)
 }
@@ -452,16 +575,24 @@ impl<'a> InfiniteSectionView<'a> {
         Self::parse(u32::from(header.tag_u8), section_bytes)
     }
 
-    /// Constructs a view without re-scanning payload CRC-32 for an already-validated [`Bpack`] slice.
+    /// Constructs a view without re-scanning payload CRC-32 for a [`Bpack`] slice whose CRC-32
+    /// has already been verified and cached via `OnceLock`.
     #[inline]
-    pub(crate) fn from_prevalidated(expected_tag: u32, section_bytes: &'a [u8]) -> Option<Self> {
+    pub(crate) fn from_prevalidated(
+        expected_tag: u32,
+        section_bytes: &'a [u8],
+        num_facts: u32,
+    ) -> Option<Self> {
         if section_bytes.len() < INFINITE_SECTION_HEADER_BYTES {
             return None;
         }
-        let header = InfiniteSectionHeader::from_bytes(section_bytes).ok()?;
-        if u32::from(header.tag_u8) != expected_tag {
-            return None;
-        }
+        let header = validate_infinite_section_header(
+            expected_tag,
+            &section_bytes[..INFINITE_SECTION_HEADER_BYTES],
+            section_bytes.len(),
+            Some(num_facts),
+        )
+        .ok()?;
         let tag = InfiniteSectionTag::from_u8(header.tag_u8)?;
         Some(Self {
             header,
@@ -541,12 +672,20 @@ macro_rules! define_typed_infinite_view {
                 InfiniteSectionView::parse($tag_const, section_bytes).map(Self)
             }
 
-            /// Borrows a zero-copy typed view from an already-validated [`Bpack`], returning `None`
-            /// on legacy v1/v2 shards where this section is absent.
+            /// Borrows a zero-copy CRC-verified typed view from `pack`, returning `None`
+            /// on legacy v1/v2 shards where this section is absent (or if payload CRC-32 fails).
             #[inline]
             #[must_use]
             pub fn from_bpack(pack: &'a Bpack) -> Option<Self> {
                 pack.infinite_section_view($tag_const).map(Self)
+            }
+
+            /// Fallibly borrows a zero-copy CRC-verified typed view from `pack`, returning
+            /// `Ok(None)` when absent and `Err(InvalidData)` if payload CRC-32 fails.
+            #[inline]
+            pub fn try_from_bpack(pack: &'a Bpack) -> io::Result<Option<Self>> {
+                pack.try_infinite_section_view($tag_const)
+                    .map(|opt| opt.map(Self))
             }
 
             /// Underlying generic [`InfiniteSectionView`].
@@ -622,16 +761,27 @@ define_typed_infinite_view!(
     "Zero-copy typed view over `TAG_SUFFIX_AUTOMATON` (`24`)."
 );
 
+/// Type alias for [`BitemporalEpochSectionView`].
+pub type BitemporalEpochView<'a> = BitemporalEpochSectionView<'a>;
+
 impl<'a> BitemporalEpochSectionView<'a> {
     /// Zero-copy $O(1)$ read of an 8-byte `(valid_from: u32, invalid_at: u32)` record at `dense_id`
-    /// when `payload` stores a dense 8-byte-stride epoch table (`record_count * 8 == payload.len()`).
+    /// strictly bounded by `dense_id < self.record_count()` and `record_count * 8 == payload.len()`.
     #[inline]
     #[must_use]
     pub fn dense_window_8b(&self, dense_id: u32) -> Option<BitemporalEpochWindow> {
+        if dense_id >= self.record_count() {
+            return None;
+        }
         let payload = self.payload();
+        let expected_len = (self.record_count() as usize)
+            .checked_mul(BITEMPORAL_EPOCH_RECORD_BYTES)?;
+        if payload.len() != expected_len {
+            return None;
+        }
         let idx = dense_id as usize;
-        let off = idx.checked_mul(8)?;
-        let end = off.checked_add(8)?;
+        let off = idx.checked_mul(BITEMPORAL_EPOCH_RECORD_BYTES)?;
+        let end = off.checked_add(BITEMPORAL_EPOCH_RECORD_BYTES)?;
         if end > payload.len() {
             return None;
         }
@@ -685,6 +835,7 @@ impl InfiniteSectionBuilder {
             ));
         };
         let framed = encode_infinite_section(tag, flags, record_count, payload)?;
+        validate_infinite_section_envelope(tag, &framed)?;
         self.framed_by_slot[slot] = Some(framed);
         Ok(self)
     }
@@ -715,7 +866,7 @@ impl InfiniteSectionBuilder {
 }
 
 #[inline]
-const fn slot_for_tag(tag: u32) -> Option<usize> {
+pub(crate) const fn slot_for_tag(tag: u32) -> Option<usize> {
     if is_infinite_section_tag(tag) {
         Some((tag - INFINITE_SECTION_TAG_MIN) as usize)
     } else {
@@ -729,13 +880,15 @@ const fn slot_for_tag(tag: u32) -> Option<usize> {
 ///
 /// Each `(tag, bytes)` entry in `sections` may be either:
 /// - A pre-framed `BINF` envelope produced by [`encode_infinite_section`] (strictly validated
-///   for tag match and payload CRC-32), or
+///   for tag match, `TAG_BITEMPORAL_EPOCH` row-count parity with `num_facts`, and payload CRC-32), or
 /// - Raw unframed codec payload bytes (automatically wrapped in a canonical v1 `BINF` envelope
-///   with `flags = 0`, `record_count = 0`, and `payload_crc32 = crc32_ieee(bytes)`).
+///   with `flags = 0`, `record_count = num_facts` for `TAG_BITEMPORAL_EPOCH` or `0` for other tags,
+///   and `payload_crc32 = crc32_ieee(bytes)`).
 ///
 /// Fails closed with [`io::ErrorKind::InvalidData`] if `raw_bpack` is malformed or v1, if any
-/// `tag` is outside `21..=24`, if `sections` contains duplicate tags, or if a `BINF`-prefixed
-/// input has a truncated header, wrong version/tag, or mismatched payload CRC-32.
+/// `tag` is outside `21..=24`, if `sections` contains duplicate tags, if a `TAG_BITEMPORAL_EPOCH`
+/// table does not match `num_facts * 8` bytes, or if a `BINF`-prefixed input has a truncated
+/// header, wrong version/tag, or mismatched payload CRC-32.
 pub fn attach_infinite_sections_to_bpack(
     raw_bpack: &[u8],
     sections: &[(u32, &[u8])],
@@ -764,6 +917,7 @@ fn attach_sections_impl(
             "infinite extension sections (Tags 21..=24) require .bpack v2",
         ));
     }
+    let num_facts = parsed.num_facts();
 
     let mut staged: [Option<Vec<u8>>; 4] = [None, None, None, None];
     for &(tag, data) in sections {
@@ -780,10 +934,12 @@ fn attach_sections_impl(
             ));
         }
         let framed = if require_preframed {
-            validate_infinite_section_envelope(tag, data)?;
+            validate_infinite_section_envelope_for_pack(tag, data, num_facts)?;
             data.to_vec()
         } else {
-            normalize_infinite_section_bytes(tag, data)?
+            let norm = normalize_infinite_section_bytes(tag, data)?;
+            validate_infinite_section_envelope_for_pack(tag, &norm, num_facts)?;
+            norm
         };
         staged[slot] = Some(framed);
     }
@@ -798,6 +954,7 @@ fn attach_sections_impl(
                 merged_sections.push((tag, replacement.as_slice()));
                 emitted_slot[slot] = true;
             } else {
+                validate_infinite_section_envelope_for_pack(tag, slice, num_facts)?;
                 merged_sections.push((tag, slice));
                 emitted_slot[slot] = true;
             }
@@ -843,9 +1000,11 @@ mod tests {
     }
 
     #[test]
-    fn invalid_headers_fail_closed() {
+    fn invalid_headers_and_incomplete_bitemporal_tables_fail_closed() {
         assert_eq!(
-            InfiniteSectionHeader::from_bytes(&[0u8; 15]).unwrap_err().kind(),
+            InfiniteSectionHeader::from_bytes(&[0u8; 15])
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidData
         );
         let mut bad = encode_infinite_section(TAG_SUFFIX_AUTOMATON, 0, 1, b"abc").unwrap();
@@ -856,5 +1015,32 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+
+        // TAG_BITEMPORAL_EPOCH enforces record_count * 8 == payload.len() and caps row reads.
+        let mismatch = encode_infinite_section(TAG_BITEMPORAL_EPOCH, 0, 3, &[0u8; 16]).unwrap();
+        assert_eq!(
+            validate_infinite_section_header(TAG_BITEMPORAL_EPOCH, &mismatch[..16], mismatch.len(), Some(3))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            BitemporalEpochSectionView::parse(&mismatch)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let valid2 = encode_infinite_section(TAG_BITEMPORAL_EPOCH, 0, 2, &[0u8; 16]).unwrap();
+        assert_eq!(
+            validate_infinite_section_header(TAG_BITEMPORAL_EPOCH, &valid2[..16], valid2.len(), Some(3))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let view2 = BitemporalEpochSectionView::parse(&valid2).unwrap();
+        assert!(view2.dense_window_8b(0).is_some());
+        assert!(view2.dense_window_8b(1).is_some());
+        assert!(view2.dense_window_8b(2).is_none());
     }
 }
