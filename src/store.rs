@@ -8,6 +8,7 @@
 
 use crate::fact::{Fact, FactId, FactKind, RelationKind};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// Key of the supersession candidate index: the (subject,
 /// predicate signature, kind) triple that automatic supersession
@@ -26,9 +27,17 @@ fn supersession_key(fact: &Fact) -> Option<SupersessionKey> {
         .map(|s| (s, fact.predicate.clone(), fact.kind))
 }
 
+// Only overlay searches that actually reach the phonetic fallback need
+// this cache. Initialize individual entries after trust and facet filtering.
+struct PhoneticCache {
+    tokenizer_id: String,
+    entries: HashMap<FactId, OnceLock<Vec<crate::reasoning::PhoneticToken>>>,
+}
+
 #[derive(Default)]
 pub struct Store {
     facts: HashMap<FactId, Fact>,
+    phonetics: OnceLock<PhoneticCache>,
     supersession_index: HashMap<SupersessionKey, HashSet<FactId>>,
     /// Relation indexes for write-time derivation (SPEC §9.3):
     /// active relation-typed facts by object surface (every kind)
@@ -76,6 +85,25 @@ impl Store {
 
     pub fn get(&self, id: FactId) -> Option<&Fact> {
         self.facts.get(&id)
+    }
+
+    pub(crate) fn phonetic_hits<T: crate::tokenizer::Tokenizer>(
+        &self,
+        tokenizer: &T,
+        fact: &Fact,
+        query: &[crate::reasoning::PhoneticToken],
+    ) -> usize {
+        use crate::reasoning::{count_cross_script_phonetic_hits, extract_phonetic_tokens};
+
+        let cache = self.phonetics.get_or_init(|| PhoneticCache {
+            tokenizer_id: tokenizer.id().to_owned(),
+            entries: self.facts.keys().map(|&id| (id, OnceLock::new())).collect(),
+        });
+        let extract = || extract_phonetic_tokens(&tokenizer.decode(&fact.block.tokens));
+        if cache.tokenizer_id != tokenizer.id() {
+            return count_cross_script_phonetic_hits(query, &extract());
+        }
+        count_cross_script_phonetic_hits(query, cache.entries[&fact.id].get_or_init(extract))
     }
 
     /// Add `fact` to the supersession candidate index if it is
@@ -190,6 +218,9 @@ impl Store {
             self.index_remove_stored(&old);
         }
         self.index_add(&fact);
+        if let Some(cache) = self.phonetics.get_mut() {
+            cache.entries.insert(fact.id, OnceLock::new());
+        }
         self.facts.insert(fact.id, fact);
         self.version += 1;
     }
@@ -199,6 +230,13 @@ impl Store {
     /// fields the indexes key on (subject, predicate, kind,
     /// relation, superseded_by) through this handle.
     pub fn fact_mut(&mut self, id: FactId) -> Option<&mut Fact> {
+        if let Some(slot) = self
+            .phonetics
+            .get_mut()
+            .and_then(|c| c.entries.get_mut(&id))
+        {
+            slot.take();
+        }
         self.facts.get_mut(&id)
     }
 
@@ -246,6 +284,9 @@ impl Store {
     pub fn remove(&mut self, id: FactId) -> Option<Fact> {
         let removed = self.facts.remove(&id);
         if let Some(fact) = &removed {
+            if let Some(cache) = self.phonetics.get_mut() {
+                cache.entries.remove(&id);
+            }
             self.index_remove_stored(fact);
             self.version += 1;
         }
@@ -412,6 +453,35 @@ mod tests {
             derived_from: Vec::new(),
             derivation_depth: 0,
         }
+    }
+
+    #[test]
+    fn phonetic_entries_follow_replacement_removal_and_tokenizer_identity() {
+        use crate::reasoning::extract_phonetic_tokens;
+        use crate::tokenizer::{NaiveTokenizer, O200kTokenizer, Tokenizer};
+
+        let tok = O200kTokenizer::new();
+        let query = extract_phonetic_tokens("ストライプ");
+        let mut store = Store::new();
+        let mut f = mk_fact("billing", 1, None);
+        f.block = tok.encode_fact("Stripe");
+        let id = f.id;
+        store.insert(f.clone());
+        let hits = |store: &Store| store.phonetic_hits(&tok, store.get(id).unwrap(), &query);
+        assert!(hits(&store) > 0);
+        assert_eq!(
+            store.phonetic_hits(&NaiveTokenizer, store.get(id).unwrap(), &query),
+            0
+        );
+        assert!(hits(&store) > 0);
+
+        f.block = tok.encode_fact("October");
+        store.insert(f);
+        assert_eq!(hits(&store), 0);
+        store.fact_mut(id).unwrap().block = tok.encode_fact("Stripe");
+        assert!(hits(&store) > 0);
+        store.remove(id);
+        assert!(!store.phonetics.get().unwrap().entries.contains_key(&id));
     }
 
     #[test]

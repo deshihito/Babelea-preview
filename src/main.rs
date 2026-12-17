@@ -1097,53 +1097,103 @@ fn sync_dir_inner<T: Tokenizer>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SyncManifest::default(),
         Err(e) => return Err(format!("cannot load manifest {manifest_path}: {e}")),
     };
+    let pack_p = Path::new(pack_path);
+    let initial = !pack_p.exists();
+    let mut known = std::collections::HashSet::new();
+    // Bound retained source bytes independently of repository size.
+    const SOURCE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+    let mut remaining = SOURCE_CACHE_BYTES;
+    let mut sources = std::collections::HashMap::new();
     let (diff, new_manifest) = old_manifest
-        .diff_directory(root)
+        .diff_directory_with_contents(root, |rel, bytes| {
+            // A fresh build always needs symbols. Scan them while the bytes
+            // are hot, even for files too large to retain. Invalid UTF-8 is
+            // reported by load_facts before the pack is written.
+            if initial {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    collect_file_symbols_for_sync(rel, text, &mut known);
+                }
+            }
+            if !bytes.is_empty() && bytes.capacity() <= remaining {
+                remaining -= bytes.capacity();
+                sources.insert(rel.to_owned(), bytes);
+            }
+        })
         .map_err(|e| format!("cannot scan {dir_path}: {e}"))?;
 
-    let pack_p = Path::new(pack_path);
     let rec_day = today();
-
-    let needs_ingest = !pack_p.exists() || !diff.added.is_empty() || !diff.modified.is_empty();
-    let mut known = std::collections::HashSet::new();
-    if needs_ingest {
-        for rel in new_manifest.files.keys() {
-            let full = root.join(rel);
-            let content = std::fs::read_to_string(&full)
-                .map_err(|e| format!("cannot read {}: {e}", full.display()))?;
-            collect_file_symbols_for_sync(rel, &content, &mut known);
+    if !initial {
+        // A no-op or deletion-only sync needs no call graph. Otherwise
+        // collect symbols from unchanged files too, without hashing twice.
+        if diff.added.is_empty() && diff.modified.is_empty() {
+            sources.clear();
+        } else {
+            for (rel, hash) in &new_manifest.files {
+                let uncached;
+                let text = if let Some(bytes) = sources.get(rel) {
+                    std::str::from_utf8(bytes).map_err(|e| format!("cannot read {rel}: {e}"))?
+                } else {
+                    uncached = std::fs::read_to_string(root.join(rel))
+                        .map_err(|e| format!("cannot read {rel}: {e}"))?;
+                    &uncached
+                };
+                collect_file_symbols_for_sync(rel, text, &mut known);
+                if old_manifest.files.get(rel) == Some(hash) {
+                    sources.remove(rel);
+                }
+            }
         }
     }
 
-    if !pack_p.exists() {
+    let mut load_facts = |rel: &str| -> std::io::Result<Vec<RawFact>> {
+        let Some(&expected_hash) = new_manifest.files.get(rel) else {
+            return Ok(Vec::new()); // Deleted file.
+        };
+        let content = if let Some(bytes) = sources.remove(rel) {
+            String::from_utf8(bytes).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{rel}: {e}"))
+            })?
+        } else {
+            let text = std::fs::read_to_string(root.join(rel))?;
+            if babelea::fact::fnv1a(text.as_bytes()) != expected_hash {
+                return Err(std::io::Error::other(format!("{rel} changed during sync")));
+            }
+            text
+        };
+        let mut raws = atomize_source_auto(rel, &content);
+        let edges = extract_call_edges(rel, &content, &known);
+        raws.extend(call_edges_to_raw_facts(&edges));
+        if raws.is_empty() {
+            raws = SentenceAtomizer.atomize(&content);
+        }
+        if trust_tier <= babelea::ingest::biba_manifest::TrustTier::L0Staging {
+            raws.retain_mut(
+                |raw| match babelea::ingest::ingest_gate::quarantine_untrusted_statement(
+                    &raw.statement,
+                ) {
+                    babelea::ingest::ingest_gate::QuarantineVerdict::CleanData(clean) => {
+                        raw.statement = clean;
+                        true
+                    }
+                    babelea::ingest::ingest_gate::QuarantineVerdict::QuarantinedDirective {
+                        ..
+                    } => false,
+                },
+            );
+        }
+        for raw in &mut raws {
+            if raw.title.is_none() {
+                raw.title = Some(rel.to_owned());
+            }
+        }
+        Ok(raws)
+    };
+
+    if initial {
         let mut store = Store::new();
         let mut index = Index::new();
         for rel in new_manifest.files.keys() {
-            let full = root.join(rel);
-            let content = std::fs::read_to_string(&full)
-                .map_err(|e| format!("cannot read {}: {e}", full.display()))?;
-            let mut raws = atomize_source_auto(rel, &content);
-            let edges = extract_call_edges(rel, &content, &known);
-            raws.extend(call_edges_to_raw_facts(&edges));
-            if raws.is_empty() {
-                raws = SentenceAtomizer.atomize(&content);
-            }
-            if trust_tier <= babelea::ingest::biba_manifest::TrustTier::L0Staging {
-                raws.retain_mut(|raw| {
-                    match babelea::ingest::ingest_gate::quarantine_untrusted_statement(&raw.statement) {
-                        babelea::ingest::ingest_gate::QuarantineVerdict::CleanData(clean) => {
-                            raw.statement = clean;
-                            true
-                        }
-                        babelea::ingest::ingest_gate::QuarantineVerdict::QuarantinedDirective { .. } => false,
-                    }
-                });
-            }
-            for raw in &mut raws {
-                if raw.title.is_none() {
-                    raw.title = Some(rel.clone());
-                }
-            }
+            let raws = load_facts(rel).map_err(|e| format!("cannot read {rel}: {e}"))?;
             ingest_raw_facts(&mut store, &mut index, tok, &raws, rel, rec_day);
         }
         write_bpack(pack_p, &store, &index, tok, &BuildOptions::default())
@@ -1163,39 +1213,15 @@ fn sync_dir_inner<T: Tokenizer>(
         };
         let mut eng = OverlayEngine::open_with_wal(pack_p, tomb_opt, wal_opt, tok)
             .map_err(|e| format!("cannot open {pack_path}: {e}"))?;
-        for rel in &diff.deleted {
-            eng.refresh_file_raw_facts(tok, rel, rel, &[])
-                .map_err(|e| format!("cannot remove facts for {rel}: {e}"))?;
-        }
-        for rel in diff.added.iter().chain(diff.modified.iter()) {
-            let full = root.join(rel);
-            let content = std::fs::read_to_string(&full)
-                .map_err(|e| format!("cannot read {}: {e}", full.display()))?;
-            let mut raws = atomize_source_auto(rel, &content);
-            let edges = extract_call_edges(rel, &content, &known);
-            raws.extend(call_edges_to_raw_facts(&edges));
-            if raws.is_empty() {
-                raws = SentenceAtomizer.atomize(&content);
-            }
-            if trust_tier <= babelea::ingest::biba_manifest::TrustTier::L0Staging {
-                raws.retain_mut(|raw| {
-                    match babelea::ingest::ingest_gate::quarantine_untrusted_statement(&raw.statement) {
-                        babelea::ingest::ingest_gate::QuarantineVerdict::CleanData(clean) => {
-                            raw.statement = clean;
-                            true
-                        }
-                        babelea::ingest::ingest_gate::QuarantineVerdict::QuarantinedDirective { .. } => false,
-                    }
-                });
-            }
-            for raw in &mut raws {
-                if raw.title.is_none() {
-                    raw.title = Some(rel.clone());
-                }
-            }
-            eng.refresh_file_raw_facts(tok, rel, rel, &raws)
-                .map_err(|e| format!("cannot refresh facts for {rel}: {e}"))?;
-        }
+        let paths: Vec<_> = diff
+            .deleted
+            .iter()
+            .chain(&diff.added)
+            .chain(&diff.modified)
+            .map(String::as_str)
+            .collect();
+        eng.refresh_source_files(tok, &paths, load_facts)
+            .map_err(|e| format!("cannot refresh source files: {e}"))?;
         eng.compact_to_path(tok, pack_p)
             .map_err(|e| format!("cannot compact {pack_path}: {e}"))?;
     }
@@ -3916,6 +3942,54 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_batch_handles_add_modify_delete_and_preserves_unchanged_sources() {
+        let tok = O200kTokenizer::new();
+        let dir = temp_test_dir("sync_batch");
+        let root = dir.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let pack = dir.join("repo.bpack");
+        let manifest = dir.join("repo.bsync");
+        let sync = || {
+            sync_dir_inner(
+                &tok,
+                root.to_str().unwrap(),
+                pack.to_str().unwrap(),
+                manifest.to_str().unwrap(),
+                babelea::ingest::biba_manifest::TrustTier::L2Verified,
+            )
+            .unwrap()
+        };
+        for name in ["north", "east", "west", "south", "center"] {
+            std::fs::write(
+                root.join(format!("{name}.txt")),
+                format!("{name} original."),
+            )
+            .unwrap();
+        }
+        assert_eq!(sync(), (5, 0, 0, 5));
+        std::fs::remove_file(root.join("north.txt")).unwrap();
+        for name in ["east", "west", "island"] {
+            std::fs::write(
+                root.join(format!("{name}.txt")),
+                format!("{name} replacement."),
+            )
+            .unwrap();
+        }
+        assert_eq!(sync(), (1, 2, 1, 5));
+        assert_eq!(sync(), (0, 0, 0, 5));
+        {
+            let bp = Bpack::open(&pack).unwrap();
+            assert_eq!(bp.num_facts(), 5);
+            for d in 0..bp.num_facts() {
+                let title = bp.fact_title(d).unwrap();
+                let text = std::fs::read_to_string(root.join(title)).unwrap();
+                assert_eq!(tok.decode(&bp.fact_tokens(d)), text);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

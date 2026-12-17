@@ -3454,8 +3454,18 @@ impl SyncManifest {
     /// Scan `root` recursively for supported source/text files (`.rs`, `.py`, `.ts`, `.tsx`,
     /// `.js`, `.jsx`, `.go`, `.md`, `.txt`) and compute `(SyncDiff, new_manifest)`.
     pub fn diff_directory(&self, root: &std::path::Path) -> std::io::Result<(SyncDiff, Self)> {
+        self.diff_directory_with_contents(root, |_, _| {})
+    }
+
+    /// Like [Self::diff_directory], handing the caller the exact bytes hashed for
+    /// each file so ingestion can reuse them without another filesystem read.
+    pub fn diff_directory_with_contents(
+        &self,
+        root: &std::path::Path,
+        mut on_file: impl FnMut(&str, Vec<u8>),
+    ) -> std::io::Result<(SyncDiff, Self)> {
         let mut current = std::collections::BTreeMap::new();
-        collect_sync_files(root, root, 0, &mut current)?;
+        collect_sync_files(root, root, 0, &mut current, &mut on_file)?;
 
         let mut diff = SyncDiff::default();
         for (rel, &hash) in &current {
@@ -3481,6 +3491,7 @@ fn collect_sync_files(
     dir: &std::path::Path,
     depth: usize,
     out: &mut std::collections::BTreeMap<String, u64>,
+    on_file: &mut impl FnMut(&str, Vec<u8>),
 ) -> std::io::Result<()> {
     if depth >= MAX_SYNC_DEPTH {
         return Ok(());
@@ -3498,7 +3509,7 @@ fn collect_sync_files(
             continue;
         }
         if ft.is_dir() {
-            collect_sync_files(root, &path, depth + 1, out)?;
+            collect_sync_files(root, &path, depth + 1, out, on_file)?;
         } else if ft.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             if matches!(ext, "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "md" | "txt") {
@@ -3508,7 +3519,9 @@ fn collect_sync_files(
                         .unwrap_or(&path)
                         .to_string_lossy()
                         .to_string();
-                    out.insert(rel, crate::fact::fnv1a(&bytes));
+                    let hash = crate::fact::fnv1a(&bytes);
+                    on_file(&rel, bytes);
+                    out.insert(rel, hash);
                 }
             }
         }
