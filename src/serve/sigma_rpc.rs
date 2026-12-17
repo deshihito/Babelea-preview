@@ -609,7 +609,7 @@ pub fn is_sigma_rpc_method(method: &str) -> bool {
             | "babelea/sigma_capabilities"
             | "babelea_sigma_bench"
             | "babelea/sigma_bench"
-    )
+    ) || super::media_rpc::is_media_rpc_method(method)
 }
 
 /// Dispatch helper used by `src/serve.rs` fallback routing (`None` if `method` is not a Sigma method).
@@ -619,6 +619,9 @@ pub fn try_dispatch_sigma_tool<T: Tokenizer>(
     method: &str,
     args: &JsonVal,
 ) -> Option<Result<JsonVal, String>> {
+    if let Some(res) = super::media_rpc::try_dispatch_media_tool(engine, tokenizer, method, args) {
+        return Some(res);
+    }
     if !is_sigma_rpc_method(method) {
         return None;
     }
@@ -648,6 +651,9 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
     method: &str,
     args: &JsonVal,
 ) -> Result<JsonVal, String> {
+    if super::media_rpc::is_media_rpc_method(method) {
+        return super::media_rpc::handle_media_rpc_method(engine, tokenizer, method, args);
+    }
     let effective_toggles = base_toggles.with_json_overrides(args.get("toggles"))?;
 
     match method {
