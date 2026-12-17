@@ -4927,10 +4927,25 @@ impl OverlayEngine {
                 self.manifest_generation = prev_gen;
                 self.next_shard_id = base_sid.saturating_add(1);
             } else {
+                // One shard per trust tier, with `L2Verified` as the anchor when present.
+                let mut tiers: Vec<TrustTier> = self.shards.iter().map(|s| s.trust_tier).collect();
+                tiers.sort_unstable_by_key(|&t| (t != TrustTier::L2Verified, t));
+                tiers.dedup();
+                let mut targets = vec![anchor_path.to_path_buf()];
+                for sid in 1..tiers.len() as u64 {
+                    targets.push(dir.join(shard_bpack_rel(anchor_path, sid)?));
+                }
                 if self.shards.len() == 1 && self.shards[0].tombstone.dead_count() == 0 {
                     if let Some(ref src_bp) = self.shards[0].bpack_path {
                         if src_bp.exists() && !paths_refer_to_same_file(src_bp, anchor_path) {
                             copy_file_atomic_synced(src_bp, anchor_path)?;
+                        } else if !src_bp.exists() {
+                            merge_bpacks_with_tokenizer(
+                                &[(&self.shards[0].bpack, None)],
+                                anchor_path,
+                                Some(tokenizer),
+                                &opts,
+                            )?;
                         }
                     } else {
                         merge_bpacks_with_tokenizer(
@@ -4941,12 +4956,15 @@ impl OverlayEngine {
                         )?;
                     }
                 } else {
-                    let inputs: Vec<(&Bpack, Option<&Tombstone>)> = self
-                        .shards
-                        .iter()
-                        .map(|s| (s.bpack.as_ref(), Some(&s.tombstone)))
-                        .collect();
-                    merge_bpacks_with_tokenizer(&inputs, anchor_path, Some(tokenizer), &opts)?;
+                    for (&tier, target) in tiers.iter().zip(&targets) {
+                        let inputs: Vec<(&Bpack, Option<&Tombstone>)> = self
+                            .shards
+                            .iter()
+                            .filter(|s| s.trust_tier == tier)
+                            .map(|s| (s.bpack.as_ref(), Some(&s.tombstone)))
+                            .collect();
+                        merge_bpacks_with_tokenizer(&inputs, target, Some(tokenizer), &opts)?;
+                    }
                 }
 
                 if !self.mem_shards.is_empty() {
@@ -4965,38 +4983,46 @@ impl OverlayEngine {
                     }];
                 }
 
-                let reopened = std::sync::Arc::new(Bpack::open(anchor_path)?);
-                let nfacts = reopened.num_facts();
-                let clean_tomb = Tombstone::new(nfacts);
-                let new_tomb_path = if self.tombstone_path.is_some() {
-                    let tp = anchor_path.with_extension("btomb");
-                    clean_tomb.save_to_path(&tp)?;
-                    Some(tp)
-                } else {
-                    None
-                };
-                let (migrated_tier, migrated_bloom) =
-                    merged_shard_trust_and_bloom(&self.shards, false);
-                self.tombstone_path = new_tomb_path.clone();
-                self.shards = vec![OverlayShard {
-                    shard_id: 0,
-                    level: 2,
-                    trust_tier: migrated_tier,
-                    origin_domain_bloom: migrated_bloom,
-                    bpack: reopened,
-                    bpack_path: Some(anchor_path.to_path_buf()),
-                    tombstone: clean_tomb,
-                    tombstone_path: new_tomb_path.clone(),
-                    mirror_tombstone_path: None,
-                    last_bpack_sig: file_signature(anchor_path),
-                    last_tomb_sig: new_tomb_path.as_deref().and_then(file_signature),
-                    last_mirror_tomb_sig: None,
-                    phonetic_index: std::sync::OnceLock::new(),
-                }];
+                let mut migrated = Vec::with_capacity(tiers.len());
+                for (sid, (tier, target)) in (0u64..).zip(tiers.into_iter().zip(targets)) {
+                    let reopened = std::sync::Arc::new(Bpack::open(&target)?);
+                    let clean_tomb = Tombstone::new(reopened.num_facts());
+                    let new_tomb_path = if sid > 0 {
+                        Some(dir.join(shard_btomb_rel(anchor_path, sid)?))
+                    } else if self.tombstone_path.is_some() {
+                        Some(anchor_path.with_extension("btomb"))
+                    } else {
+                        None
+                    };
+                    if let Some(ref tp) = new_tomb_path {
+                        clean_tomb.save_to_path(tp)?;
+                    }
+                    migrated.push(OverlayShard {
+                        shard_id: sid,
+                        level: 2,
+                        trust_tier: tier,
+                        origin_domain_bloom: self
+                            .shards
+                            .iter()
+                            .filter(|s| s.trust_tier == tier)
+                            .fold(0, |acc, s| acc | s.origin_domain_bloom),
+                        bpack: reopened,
+                        bpack_path: Some(target.clone()),
+                        tombstone: clean_tomb,
+                        tombstone_path: new_tomb_path.clone(),
+                        mirror_tombstone_path: None,
+                        last_bpack_sig: file_signature(&target),
+                        last_tomb_sig: new_tomb_path.as_deref().and_then(file_signature),
+                        last_mirror_tomb_sig: None,
+                        phonetic_index: std::sync::OnceLock::new(),
+                    });
+                }
+                self.tombstone_path = migrated[0].tombstone_path.clone();
+                self.next_shard_id = migrated.len() as u64;
+                self.shards = migrated;
                 self.bpack_path = Some(anchor_path.to_path_buf());
                 self.manifest_path = Some(target_mpath);
                 self.manifest_generation = 0;
-                self.next_shard_id = 1;
                 self.next_mem_shard_id = 1;
             }
         }
@@ -9536,6 +9562,47 @@ mod tests {
         let (gamma_hits, _) = reopened.search(&tok, "Gamma emerald observatory", &[], None, 4);
         assert!(!gamma_hits.is_empty(), "new gamma fact must be present");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anchor_migration_keeps_each_trust_tier() {
+        let dir = std::env::temp_dir().join(format!("babelea_migrate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok = O200kTokenizer::new();
+        let base = make_temp_bpack(&dir, &["Redis listens on port 6379."]);
+        let moved = dir.join("moved.bpack");
+        let mut eng = OverlayEngine::open(&base, None).unwrap();
+        eng.upsert_fact_with_biba_policy(
+            &tok,
+            "Staging rumor claims MD5 checksums.",
+            "web",
+            None,
+            vec![],
+            TrustTier::L0Staging,
+        )
+        .unwrap();
+        eng.flush_delta_shard(&tok).unwrap();
+        eng.shards[1].origin_domain_bloom = 0b11;
+        eng.set_auto_compact(1, moved.clone());
+        eng.upsert_fact(&tok, "Audit rotation runs hourly.", "ops", None, vec![], None).unwrap();
+
+        for eng in [&eng, &OverlayEngine::open(&moved, None).unwrap()] {
+            assert_eq!(
+                eng.shard_trust_tiers(),
+                [TrustTier::L2Verified, TrustTier::L0Staging, TrustTier::L2Verified]
+            );
+            assert_eq!(eng.shard_origin_domain_blooms(), [0, 0b11, 0]);
+            let texts = |query: &str, mask: u8| -> Vec<String> {
+                let (hits, _) = eng.search_with_trust_mask(&tok, query, &[], None, mask, 5);
+                hits.iter().map(|h| eng.hit_text(&tok, h)).collect()
+            };
+            let verified = TRUST_MASK_VERIFIED_DEFAULT;
+            assert_eq!(texts("Redis port", verified), ["Redis listens on port 6379."]);
+            assert!(texts("MD5 checksums", verified).is_empty());
+            assert_eq!(texts("MD5 checksums", u8::MAX), ["Staging rumor claims MD5 checksums."]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
