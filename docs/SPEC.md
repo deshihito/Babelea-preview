@@ -76,3 +76,58 @@ Since `v0.1.1`, all 64-bit `fact_id` values in MCP tool responses (including `fa
 - **`.bproof` Integrity Certificates (`src/serve/bproof.rs`)**: Pure-Rust FIPS 180-4 SHA-256 and 4 KiB-page binary Merkle inclusion proofs (`BPRF\x00\x01\x00\x00`) with `(fact_id, span)` and envelope hash commitments. Note: `.bproof` v1 certificates provide SHA-256 Merkle integrity commitments only and do not yet carry asymmetric digital signatures (such as Ed25519); verify against an externally pinned `expected_merkle_root` / `expected_commitment_digest` or live engine state.
 - **Localhost RustXNG Web Bridge (`src/web/`)**: Loopback-only HTTP client (`127.0.0.1:29483` default), non-redirecting fetch, heuristic prompt-injection quarantine, and `.bpack`/`.bsrc`/`.bproof` TTL cache (`babelea web-search`, `babelea web-sync`, `babelea_web_search`).
 - **C-ABI FFI & WASM32 (`src/ffi.rs`, `include/babelea.h`)**: Zero-allocation C11 interface for speculative continuation draft trees (`babelea_draft_propose`) and 25 KB `o200k` vocabulary bitmask DFAs (`babelea_dfa_vocab_mask`), alongside `wasm32-unknown-unknown` builds.
+
+## 9. Infinite Context Core & `MTP × Babelea` Dual-Drafter Architecture (`v0.6.0`)
+
+`v0.6.0` extends the deterministic `.bpack` / `BPACKZ` knowledge layer to multi-hundred-turn, multi-million-token engineering sessions while pairing model-internal short-horizon Multi-Token Prediction (`MTP`) with zero-training, bi-temporally masked long-range `u24` suffix drafting.
+
+### 9.1 `.bpack` Extension Section Tags `21..=24` & `BPACKZ` Wire Compatibility
+
+Building directly after Phase 18's `TAG_COMPRESSED_SECTION_TABLE = 20`, `v0.6.0` reserves four little-endian, CRC-32-verified `.bpack` extension sections:
+
+| Tag | Constant | Purpose & Wire Contract |
+|---:|---|---|
+| `21` | `TAG_SUMMARY_DAG` | Zero-LLM hierarchical lossless summary DAG nodes, convergence levels (`1..=3`), embedded `LosslessSpanPtr` records (`.bsrc` 64-bit byte offset, `byte_len`, `TokenArena` span, 8-byte SHA-256 commitment prefix), and `.bproof` page-inclusion certificates. |
+| `22` | `TAG_BITEMPORAL_EPOCH` | Columnar bi-temporal interaction-epoch validity intervals `[valid_from, invalid_at)` (`u32::MAX` = currently active), Q16.16 fixed-point static survival scores (`omega_q16`), Biba trust tiers, and non-destructive Sigma MUC invalidation witness IDs. |
+| `23` | `TAG_POLAR_QJL_INDEX` | Zero-dependency 3-bit PolarQuant + 1-bit QJL compressed associative subspace index (`SplitMix64` seed, power-of-two padded dimension `D`, global `f32` norm, residual `f32` norm, packed 3-bit recursive polar angles, and 64-bit-packed 1-bit QJL sign words). |
+| `24` | `TAG_SUFFIX_AUTOMATON` | Pre-indexed `u24` `TokenArena` infinite-context suffix automaton / suffix arena (`BSFX` v1, including lossless 20-byte empty `0`-span / `0`-token wire round-trip with CRC-32 validation) with `dense_id` provenance bindings for bi-temporal and Biba `L0Staging` draft masking. |
+
+- **100% Backward Compatibility**: Legacy `.bpack` v1 / v2 shards without Tags `21..=24` open transparently with zero migration steps (defaulting every alive fact to `valid_from = 0, invalid_at = u32::MAX`).
+- **Deterministic `BPACKZ` Transport**: All extension sections `21..=24` round-trip bit-for-bit through `BPACKZ` (`BPACKZ\x00\x01\x00`, per-64-KiB-chunk RFC 1951 Fixed-Huffman Deflate / Raw codec selection with per-chunk CRC-32 and full-container CRC-32 + FNV-1a verification), failing closed on any header, section-length, or 1-bit payload corruption.
+
+### 9.2 Zero-LLM Lossless Hierarchical Summary DAG (`TAG_SUMMARY_DAG = 21`)
+
+- **Deterministic 3-Stage Budget Convergence (`0` Generative LLM Calls)**: Compacts historical dialogue and code-evolution turns strictly within `(tau_soft, tau_hard)` token thresholds measured directly against the active `Tokenizer`:
+  1. **Level 1 (Structural Skeleton)**: Retains AST/heading scope (`SpanScopeRecord`), symbol signatures, relational edges, and explicit constraint/correction tokens.
+  2. **Level 2 (Salient Signature & SPO)**: Prunes prose wrappers down to high-salience `subject -> predicate/value` triples and function/type signatures whenever Level 1 exceeds `tau_soft`.
+  3. **Level 3 (Hard Token-Bounded Slice)**: Enforces deterministic boundary-aligned truncation so the converged rollup satisfies `compacted_tokens <= tau_hard` with mathematical certainty.
+- **Reversible `.bsrc` Provenance & Isolated Sub-Context Expansion**: Every summary node stores a 36-byte `LosslessSpanPtr` alongside a `.bproof` Merkle inclusion certificate. Sub-task expansion (`babelea_expand` / `expand_node_isolated`) verifies `verify_bproof_offline` (or light-client $O(k \log N)$ `verify_bproof_excerpt_pages`) and the 8-byte SHA-256 span commitment fail-closed before returning the bit-exact original `.bsrc` UTF-8 excerpt in an isolated sub-context—preventing main-loop context flooding.
+
+### 9.3 Bi-Temporal Epoch CSR & Non-Destructive Sigma MUC Invalidation (`TAG_BITEMPORAL_EPOCH = 22`)
+
+- **Monotonic Interaction Epochs (`ActiveEpochFilter`)**: Tracks temporal state over monotonic interaction epochs `e: u32` via half-open intervals `[valid_from, invalid_at)` (`valid_from <= at_epoch && at_epoch < invalid_at`).
+- **Cross-OS Q16.16 Fixed-Point Inertia Decay**: Computes effective survival score $\Omega_{\text{eff}}(\Delta e)$ from static Q16.16 salience $\Omega \in [0, 65536]$ using integer binary exponentiation with inertia modulation $\mu(\Omega) = 1 - \eta \Omega$ (zero IEEE-754 `exp` drift across `x86_64`, `aarch64`, and `wasm32-unknown-unknown`), extending the half-life of explicit architectural constraints and user corrections far beyond low-salience conversational turns.
+- **Sigma MUC Non-Destructive Invalidation**: When incoming epoch-`e` facts and active facts form an unsatisfiable functional interval clash or `DifferenceConstraint` negative cycle in `unsat_engine` / `extract_minimal_unsat_core`, contradicted older-epoch (or lower-trust-tier) facts in the verified 1-minimal `MinimalUnsatCore` are **never physically deleted**; instead they transition to `invalid_at = current_epoch` with an attached `[UNSAT #sA vs #sB]` witness trace. Both historical `as_of_epoch` time-travel audits and latest `current_epoch` queries remain simultaneously satisfiable (`SatResult::Sat`).
+
+### 9.4 Pure-Rust 3-bit PolarQuant + 1-bit QJL Subspace Index (`TAG_POLAR_QJL_INDEX = 23`)
+
+- **Data-Oblivious Orthogonal Isotropization**: Applies deterministic `SplitMix64` $\pm 1$ sign flips followed by an $O(D \log D)$ normalized Fast Walsh-Hadamard Transform (FWHT) over power-of-two padded dimension `D`, eliminating codebook training.
+- **Zero-Block-Scale 3-bit Recursive Polar Tree**: Converts rotated coordinate pairs recursively into `(radius, angle)` hierarchy levels, storing a single global `f32` vector norm plus $D - 1$ packed 3-bit angles (`[-π, π)` at the leaf level, `[0, π/2]` across non-negative upper levels)—eliminating per-block FP16 normalization constants and achieving `>= 6.5x` memory compression vs. raw FP32 vectors.
+- **1-bit QJL `popcnt` Residual Bias Correction**: Projects the Stage-1 reconstruction residual through an independent orthogonal FWHT into `u64`-packed 1-bit signs. Query-time Top-K scanning evaluates `(!(e_word ^ q_word)).count_ones()` (`popcnt`) into a precomputed arcsine lookup table (`0` transcendental calls in the inner scan loop) while filtering candidates through `ActiveEpochFilter`.
+
+### 9.5 3-Tier Prefix-Stable Epoch Packer (`Frozen / EpochWarm / AppendTail`)
+
+- **Three Canonical KV-Cache Tiers (`EpochFrameLayout`)**:
+  1. **`Frozen` (`0..frozen_byte_end`)**: System invariants, schema contracts, and `L2+` root anchors. Byte-for-byte immutable across **all turns and all rollover generations**.
+  2. **`EpochWarm` (`frozen_byte_end..warm_byte_end`)**: Converged `LosslessSummaryDag` rollup plus canonicalized active CSR facts causally ingested through `current_turn` (excluding only invalidations that occurred at or before `current_turn`). Byte-for-byte immutable across every intra-frame turn within rollover generation `packer_rollover_gen`.
+  3. **`AppendTail` (`warm_byte_end..total_byte_len`)**: Strictly append-only intra-frame turn delta frames (`KvMonotonicSessionLedger`). Every non-rollover transition $(t - 1) \to t$ preserves `Frozen + EpochWarm + prior AppendTail` **100.00% byte-identically from byte 0** (`0` intra-epoch KV-cache invalidations).
+- **Decoupled Rollover Generation & Biba `L0Staging` Guard**: Only when appending turn `t` would push real tokenized length past `tau_hard` does the packer advance `packer_rollover_gen -> packer_rollover_gen + 1` (used strictly for `[EPOCH_WARM gen=N]` frame identification, completely decoupled from historical timeline epochs) and re-materialize `EpochWarm` from facts and MUC invalidations causally observed through turn `t`. Untrusted or MUC-quarantined `L0Staging` (`TRUST_TIER_L0_UNTRUSTED` / `ColdArchive`) records are physically blocked from promoting into `Frozen` or `EpochWarm`.
+
+### 9.6 `MTP × Babelea` Dual-Drafter Lookahead Tree Grafting (`TAG_SUFFIX_AUTOMATON = 24`)
+
+- **Dual-Drafter Composition (`<= 128` Nodes)**: Combines a model's built-in short-horizon `MtpShortBranch` (`1..=4` tokens + Q8 fixed-point log-probabilities) with Babelea's zero-model `u24` suffix drafter (`ContinuationDraftTree`):
+  - **Threshold Fallback**: On high-entropy or novel free-prose steps where corpus suffix support falls below threshold, MTP branches are preserved intact so speculative decoding never regresses below standalone MTP.
+  - **MTP Lookahead Concatenation Grafting**: Virtually concatenates the active generation tail with MTP's `1..=2` lookahead tokens (`[prefix_tail.., mtp_0, mtp_1]`), probes the epoch-filtered suffix index, and grafts matching long-range identifier, signature, or schema subtrees directly onto the MTP tip node while automatically deduplicating shared prefix children.
+  - **Bi-Temporal & Biba Draft Masking (`0%` Stale Leakage)**: Masks out all MUC-invalidated pre-refactor facts (`invalid_at <= current_epoch`) and Biba `L0Staging` quarantined spans prior to draft tree emission, preventing refactored or deprecated API names from ever entering speculative draft trees.
+  - **128-bit Topological Causal Masks & `ModalityPlane` Isolation**: Enforces strict topological node ordering (`parent < node_idx`), emits exact 128-bit ancestor attention masks (`mask(node) == mask(parent) | (1u128 << node_idx)`) compatible with zero-allocation C-ABI verification (`babelea_mtp_graft_propose`), and blocks illegal cross-plane grafting between text BPE (`0x00_0000..=0x0F_FFFF`) and multimodal `u24` VQ planes (`0x10_0000..=0xFF_FFFF`).
+  - **4D Deterministic Quality Gate (`infinite_audit`)**: Continuously verified alongside the 7D `sigma-bench` suite across Dimensions `I1` (100-Turn Lossless Compaction & `.bproof` Audit), `I2` (Bi-Temporal Sigma MUC Invalidation & Time-Travel Precision), `I3` (Intra-Epoch Prefix Byte-Identity & Biba `L0Staging` Quarantine), and `I4` (`0%` Stale-Symbol Leakage & $\tau_{\text{graft}} > \max(\tau_{\text{mtp}}, \tau_{\text{suffix}})$).
