@@ -2453,43 +2453,74 @@ fn load_cli_pack_tombstone(
 
     let mut merged = Tombstone::new(num_facts);
     let mut found_any = false;
-    for cand in [
-        &cand_bpack_btomb,
-        &cand_stem_btomb,
-        &cand_bpack_tomb,
-        &cand_stem_tomb,
-    ] {
-        if cand.is_file() {
-            let loaded = Tombstone::load_from_path(cand)
-                .map_err(|e| format!("cannot read auto-detected tombstone '{}': {e}", cand.display()))?;
-            merge_cli_tombstone_into(&mut merged, &loaded, num_facts);
-            found_any = true;
+    // Full-filename sidecars (`<pack_path>.btomb` / `<pack_path>.tomb`) are pack-specific and take
+    // authoritative precedence over stem-fallback (`<stem>.btomb` / `<stem>.tomb`) so two packs
+    // sharing a stem (e.g. `notes.bpack` and `notes.bpackz`, or `export.bpack` when another pack's
+    // manifest owns `export.btomb`) never cross-contaminate tombstones.
+    let has_full_sidecar = cand_bpack_btomb.is_file() || cand_bpack_tomb.is_file();
+    if has_full_sidecar {
+        for cand in [&cand_bpack_btomb, &cand_bpack_tomb] {
+            if cand.is_file() {
+                let loaded = Tombstone::load_from_path(cand).map_err(|e| {
+                    format!("cannot read auto-detected tombstone '{}': {e}", cand.display())
+                })?;
+                merge_cli_tombstone_into(&mut merged, &loaded, num_facts);
+                found_any = true;
+            }
+        }
+    } else {
+        for cand in [&cand_stem_btomb, &cand_stem_tomb] {
+            if cand.is_file() {
+                let loaded = Tombstone::load_from_path(cand).map_err(|e| {
+                    format!("cannot read auto-detected tombstone '{}': {e}", cand.display())
+                })?;
+                merge_cli_tombstone_into(&mut merged, &loaded, num_facts);
+                found_any = true;
+            }
         }
     }
 
-    let mpath = manifest_path_for(pack_path);
-    if mpath.is_file() {
+    let parent_dir = pack_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let primary_mpath = manifest_path_for(pack_path);
+    let mut manifest_files: Vec<std::path::PathBuf> = Vec::new();
+    if primary_mpath.is_file() {
+        manifest_files.push(primary_mpath);
+    }
+    if let Ok(rd) = std::fs::read_dir(parent_dir) {
+        for dent in rd.flatten() {
+            let p = dent.path();
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("bmanifest"))
+                && p.is_file()
+                && !manifest_files.iter().any(|m| cli_paths_alias(m, &p))
+            {
+                manifest_files.push(p);
+            }
+        }
+    }
+    for mpath in manifest_files {
         if let Ok(manifest) = BmanifestV3::load_from_path(&mpath) {
-            if let Some(parent) = pack_path.parent() {
-                let pack_canon = std::fs::canonicalize(pack_path).ok();
-                for entry in &manifest.entries {
-                    if entry.btomb_rel.is_empty() {
-                        continue;
-                    }
-                    let entry_pack = parent.join(&entry.bpack_rel);
-                    let matches_pack = match (&pack_canon, std::fs::canonicalize(&entry_pack).ok()) {
-                        (Some(a), Some(b)) => a == &b,
-                        _ => entry_pack == pack_path,
-                    };
-                    if matches_pack {
-                        let tp = parent.join(&entry.btomb_rel);
-                        if tp.is_file() {
-                            let loaded = Tombstone::load_from_path(&tp).map_err(|e| {
-                                format!("cannot read manifest tombstone '{}': {e}", tp.display())
-                            })?;
-                            merge_cli_tombstone_into(&mut merged, &loaded, num_facts);
-                            found_any = true;
-                        }
+            let mdir = mpath
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            for entry in &manifest.entries {
+                if entry.btomb_rel.is_empty() {
+                    continue;
+                }
+                let entry_pack = mdir.join(&entry.bpack_rel);
+                if cli_paths_alias(&entry_pack, pack_path) {
+                    let tp = mdir.join(&entry.btomb_rel);
+                    if tp.is_file() {
+                        let loaded = Tombstone::load_from_path(&tp).map_err(|e| {
+                            format!("cannot read manifest tombstone '{}': {e}", tp.display())
+                        })?;
+                        merge_cli_tombstone_into(&mut merged, &loaded, num_facts);
+                        found_any = true;
                     }
                 }
             }
@@ -2635,27 +2666,90 @@ fn remove_stale_cli_sidecar(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn collect_cli_manifest_referenced_paths_in_dir(
+    dir: &std::path::Path,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    use babelea::ingest::biba_manifest::BmanifestV3;
+
+    let eff_dir = if dir.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        dir
+    };
+    let Ok(rd) = std::fs::read_dir(eff_dir) else {
+        return;
+    };
+    for dent in rd.flatten() {
+        let mpath = dent.path();
+        if !mpath
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("bmanifest"))
+        {
+            continue;
+        }
+        if !mpath.is_file() {
+            continue;
+        }
+        if !out.iter().any(|p| cli_paths_alias(p, &mpath)) {
+            out.push(mpath.clone());
+        }
+        if let Ok(manifest) = BmanifestV3::load_from_path(&mpath) {
+            for entry in &manifest.entries {
+                if !entry.bpack_rel.is_empty() {
+                    let bp = eff_dir.join(&entry.bpack_rel);
+                    if !out.iter().any(|p| cli_paths_alias(p, &bp)) {
+                        out.push(bp);
+                    }
+                }
+                if !entry.btomb_rel.is_empty() {
+                    let tp = eff_dir.join(&entry.btomb_rel);
+                    if !out.iter().any(|p| cli_paths_alias(p, &tp)) {
+                        out.push(tp);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_cli_pack_protected_paths(
     pack_path: &std::path::Path,
     bsrc_path: &std::path::Path,
     tomb_override: Option<&std::path::Path>,
     extra_input: Option<&std::path::Path>,
 ) -> Vec<std::path::PathBuf> {
-    let mut protected = vec![
-        pack_path.to_path_buf(),
-        bsrc_path.to_path_buf(),
+    let mut protected = vec![pack_path.to_path_buf(), bsrc_path.to_path_buf()];
+    let primary_manifest = babelea::overlay::manifest_path_for(pack_path);
+    if std::fs::symlink_metadata(&primary_manifest).is_ok() {
+        protected.push(primary_manifest);
+    }
+    // Only add implicit input sidecars when they actually exist on disk so same-stem exports
+    // (e.g. `compact-dag notes.bpack --out notes.bpackz` with no `notes.btomb`) are not blocked
+    // by a hypothetical non-existent stem sidecar.
+    for implicit_sidecar in [
         std::path::PathBuf::from(format!("{}.btomb", pack_path.display())),
         pack_path.with_extension("btomb"),
         std::path::PathBuf::from(format!("{}.tomb", pack_path.display())),
         pack_path.with_extension("tomb"),
-        babelea::overlay::manifest_path_for(pack_path),
-    ];
+    ] {
+        if std::fs::symlink_metadata(&implicit_sidecar).is_ok() {
+            protected.push(implicit_sidecar);
+        }
+    }
     if let Some(tp) = tomb_override {
         protected.push(tp.to_path_buf());
     }
     if let Some(ep) = extra_input {
         protected.push(ep.to_path_buf());
     }
+    let in_dir = pack_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    collect_cli_manifest_referenced_paths_in_dir(in_dir, &mut protected);
     protected
 }
 
@@ -2785,9 +2879,33 @@ fn run_compact_dag_cmd(cli_args: &[String]) {
     }
 
     let bsrc_path = bsrc_override.unwrap_or_else(|| derive_sibling_bsrc_path(&pack_path));
-    let protected_inputs =
+    let mut protected_inputs =
         collect_cli_pack_protected_paths(&pack_path, &bsrc_path, tomb_override.as_deref(), None);
     if let Some(op) = &out_path {
+        let out_dir = op
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut out_dir_manifest_paths = Vec::new();
+        collect_cli_manifest_referenced_paths_in_dir(out_dir, &mut out_dir_manifest_paths);
+        for mp in out_dir_manifest_paths {
+            // Do not block overwriting an existing `--out` pack merely because its own manifest
+            // lists it, UNLESS it aliases an input pack/bsrc/tombstone; DO protect every `.btomb`
+            // and `.bmanifest` referenced in `out_dir`!
+            let is_tomb_or_man = mp
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "btomb" | "tomb" | "bmanifest"
+                    )
+                });
+            if is_tomb_or_man && !protected_inputs.iter().any(|p| cli_paths_alias(p, &mp)) {
+                protected_inputs.push(mp);
+            }
+        }
+
         if let Err(e) = ensure_safe_cli_regular_output_target(op, "--out") {
             eprintln!("compact-dag error: {e}");
             std::process::exit(1);
@@ -2795,7 +2913,7 @@ fn run_compact_dag_cmd(cli_args: &[String]) {
         for prot in &protected_inputs {
             if cli_paths_alias(op, prot) {
                 eprintln!(
-                    "compact-dag error: refusing --out '{}' aliasing input '{}'",
+                    "compact-dag error: refusing --out '{}' aliasing protected file '{}'",
                     op.display(),
                     prot.display()
                 );
@@ -2930,25 +3048,50 @@ fn run_compact_dag_cmd(cli_args: &[String]) {
             let out_stem_btomb = op.with_extension("btomb");
             let out_bpack_tomb = PathBuf::from(format!("{}.tomb", op.display()));
             let out_stem_tomb = op.with_extension("tomb");
-            let sidecars = [
-                &out_bpack_btomb,
-                &out_stem_btomb,
-                &out_bpack_tomb,
-                &out_stem_tomb,
-            ];
-            for sc in sidecars {
-                if let Err(e) = ensure_safe_cli_regular_output_target(sc, "companion tombstone") {
+
+            // Dedicated full-filename sidecars (`<op>.btomb`, `<op>.tomb`) belong strictly to `op`
+            // and must never alias any protected input or manifest-referenced tombstone.
+            for dedicated_sc in [&out_bpack_btomb, &out_bpack_tomb] {
+                if let Err(e) =
+                    ensure_safe_cli_regular_output_target(dedicated_sc, "companion tombstone")
+                {
                     eprintln!("compact-dag error: {e}");
                     std::process::exit(1);
                 }
                 for prot in &protected_inputs {
-                    if cli_paths_alias(sc, prot) {
+                    if cli_paths_alias(dedicated_sc, prot) {
                         eprintln!(
-                            "compact-dag error: refusing --out '{}' whose tombstone sidecar '{}' aliases input '{}'",
+                            "compact-dag error: refusing --out '{}' whose tombstone sidecar '{}' aliases protected file '{}'",
                             op.display(),
-                            sc.display(),
+                            dedicated_sc.display(),
                             prot.display()
                         );
+                        std::process::exit(1);
+                    }
+                }
+            }
+
+            // Stem-level sidecars (`<stem>.btomb`, `<stem>.tomb`) may be owned by an input pack
+            // (`notes.bpack` when exporting `notes.bpackz`), referenced by a `.bmanifest`
+            // (`source.bmanifest` referencing `export.btomb`), or shared with another existing
+            // sibling pack (`export.bpackz` alongside `export.bpack`). Never delete or clobber
+            // `<stem>.btomb` / `<stem>.tomb` when shared or protected!
+            let sibling_bpack = op.with_extension("bpack");
+            let sibling_bpackz = op.with_extension("bpackz");
+            let has_other_sibling_pack = [&sibling_bpack, &sibling_bpackz].into_iter().any(|sib| {
+                std::fs::symlink_metadata(sib).is_ok() && !cli_paths_alias(sib, op)
+            });
+            let stem_is_protected_or_shared = has_other_sibling_pack
+                || protected_inputs.iter().any(|prot| {
+                    cli_paths_alias(&out_stem_btomb, prot) || cli_paths_alias(&out_stem_tomb, prot)
+                });
+
+            if !stem_is_protected_or_shared {
+                for stem_sc in [&out_stem_btomb, &out_stem_tomb] {
+                    if let Err(e) =
+                        ensure_safe_cli_regular_output_target(stem_sc, "companion tombstone")
+                    {
+                        eprintln!("compact-dag error: {e}");
                         std::process::exit(1);
                     }
                 }
@@ -2974,6 +3117,13 @@ fn run_compact_dag_cmd(cli_args: &[String]) {
                 std::process::exit(1);
             });
 
+            if !cli_paths_alias(&out_bpack_tomb, &out_bpack_btomb) {
+                if let Err(e) = remove_stale_cli_sidecar(&out_bpack_tomb) {
+                    eprintln!("compact-dag error: {e}");
+                    std::process::exit(1);
+                }
+            }
+
             if let Some(tomb) = tomb_opt.as_ref().filter(|t| t.dead_count() > 0) {
                 tomb.save_to_path(&out_bpack_btomb).unwrap_or_else(|e| {
                     eprintln!(
@@ -2982,19 +3132,42 @@ fn run_compact_dag_cmd(cli_args: &[String]) {
                     );
                     std::process::exit(1);
                 });
-                for alt in [&out_stem_btomb, &out_bpack_tomb, &out_stem_tomb] {
-                    if !cli_paths_alias(alt, &out_bpack_btomb) {
-                        if let Err(e) = remove_stale_cli_sidecar(alt) {
-                            eprintln!("compact-dag error: {e}");
-                            std::process::exit(1);
+                if !stem_is_protected_or_shared {
+                    for alt in [&out_stem_btomb, &out_stem_tomb] {
+                        if !cli_paths_alias(alt, &out_bpack_btomb) {
+                            if let Err(e) = remove_stale_cli_sidecar(alt) {
+                                eprintln!("compact-dag error: {e}");
+                                std::process::exit(1);
+                            }
                         }
                     }
                 }
+            } else if stem_is_protected_or_shared
+                && (std::fs::symlink_metadata(&out_stem_btomb).is_ok()
+                    || std::fs::symlink_metadata(&out_stem_tomb).is_ok())
+            {
+                // A shared/protected `<stem>.btomb` exists on disk for another pack, while `op`
+                // itself has 0 dead facts: write an explicit 0-dead `<op>.btomb` so `op` overrides
+                // the stem fallback without deleting the other pack's `<stem>.btomb`!
+                let clean_tomb = Tombstone::new(pack.num_facts());
+                clean_tomb.save_to_path(&out_bpack_btomb).unwrap_or_else(|e| {
+                    eprintln!(
+                        "compact-dag error: failed to write clean companion tombstone '{}': {e}",
+                        out_bpack_btomb.display()
+                    );
+                    std::process::exit(1);
+                });
             } else {
-                for sc in sidecars {
-                    if let Err(e) = remove_stale_cli_sidecar(sc) {
-                        eprintln!("compact-dag error: {e}");
-                        std::process::exit(1);
+                if let Err(e) = remove_stale_cli_sidecar(&out_bpack_btomb) {
+                    eprintln!("compact-dag error: {e}");
+                    std::process::exit(1);
+                }
+                if !stem_is_protected_or_shared {
+                    for stem_sc in [&out_stem_btomb, &out_stem_tomb] {
+                        if let Err(e) = remove_stale_cli_sidecar(stem_sc) {
+                            eprintln!("compact-dag error: {e}");
+                            std::process::exit(1);
+                        }
                     }
                 }
             }

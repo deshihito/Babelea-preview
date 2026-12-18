@@ -83,6 +83,17 @@ fn in_memory_session_ledgers() -> &'static Mutex<BTreeMap<String, KvMonotonicSes
     MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+#[derive(Clone, Default)]
+struct SessionOriginMeta {
+    origin_key: Option<String>,
+    fact_slots: HashMap<FactId, (String, String)>,
+}
+
+fn in_memory_session_origin_meta() -> &'static Mutex<BTreeMap<String, SessionOriginMeta>> {
+    static META_MAP: OnceLock<Mutex<BTreeMap<String, SessionOriginMeta>>> = OnceLock::new();
+    META_MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 fn session_ledger_cache_key(engine: &OverlayEngine, session_id: &str) -> String {
     let scope = engine
         .bpack_path()
@@ -729,7 +740,11 @@ pub fn resolve_confined_infinite_path(
     let ext_ok = normalized
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext));
+        .is_some_and(|e| match expected_ext {
+            "bpack" => e.eq_ignore_ascii_case("bpack") || e.eq_ignore_ascii_case("bpackz"),
+            "bsrc" => e.eq_ignore_ascii_case("bsrc") || e.eq_ignore_ascii_case("bsrcz"),
+            _ => e.eq_ignore_ascii_case(expected_ext),
+        });
     if !ext_ok {
         return Err(format!(
             "refusing '{field_name}': expected '.{expected_ext}' extension"
@@ -825,18 +840,33 @@ fn open_confined_pack_context(
         }
     }
 
-    // 2. Discover sidecar `.btomb` files (`<file>.bpack.btomb` and `<stem>.btomb`).
+    // 2. Discover sidecar `.btomb` files (`<file>.bpack.btomb` takes authoritative precedence
+    //    over stem-fallback `<stem>.btomb` when `<file>.bpack.btomb` exists on disk).
     let cand1 = PathBuf::from(format!("{}.btomb", pack_norm.display()));
     let cand2 = pack_norm.with_extension("btomb");
-    for cand in [&cand1, &cand2] {
-        if let Ok(meta) = std::fs::symlink_metadata(cand) {
-            if meta.file_type().is_symlink() {
+    let mut loaded_full_sidecar = false;
+    if let Ok(meta1) = std::fs::symlink_metadata(&cand1) {
+        if meta1.file_type().is_symlink() {
+            return Err("refusing 'tombstone': symlink paths are forbidden".to_string());
+        }
+        if meta1.is_file() {
+            reject_symlink_in_chain(&cand1, &root_norm, "tombstone")?;
+            let loaded = Tombstone::load_from_path(&cand1)
+                .map_err(|e| format!("failed to load tombstone '{}': {e}", cand1.display()))?;
+            has_any_tomb = true;
+            loaded_full_sidecar = true;
+            let _ = merge_tombstone_into(&mut merged_tomb, &loaded, num_facts);
+        }
+    }
+    if !loaded_full_sidecar {
+        if let Ok(meta2) = std::fs::symlink_metadata(&cand2) {
+            if meta2.file_type().is_symlink() {
                 return Err("refusing 'tombstone': symlink paths are forbidden".to_string());
             }
-            if meta.is_file() {
-                reject_symlink_in_chain(cand, &root_norm, "tombstone")?;
-                let loaded = Tombstone::load_from_path(cand)
-                    .map_err(|e| format!("failed to load tombstone '{}': {e}", cand.display()))?;
+            if meta2.is_file() {
+                reject_symlink_in_chain(&cand2, &root_norm, "tombstone")?;
+                let loaded = Tombstone::load_from_path(&cand2)
+                    .map_err(|e| format!("failed to load tombstone '{}': {e}", cand2.display()))?;
                 has_any_tomb = true;
                 let _ = merge_tombstone_into(&mut merged_tomb, &loaded, num_facts);
             }
@@ -977,13 +1007,16 @@ fn resolve_pack_fact_trust_tier(
     TrustTier::L0Staging
 }
 
+fn engine_contains_fact_anywhere(engine: &OverlayEngine, fact_id: FactId) -> bool {
+    engine.delta_store().get(fact_id).is_some()
+        || engine
+            .shards()
+            .iter()
+            .any(|sh| sh.bpack.contains_fact_id(fact_id))
+}
+
 fn is_fact_dead_in_engine(engine: &OverlayEngine, fact_id: FactId) -> bool {
-    let known_in_shards = engine
-        .shards()
-        .iter()
-        .any(|sh| sh.bpack.contains_fact_id(fact_id));
-    let known_in_delta = engine.delta_store().get(fact_id).is_some();
-    (known_in_shards || known_in_delta) && !engine.is_fact_alive(fact_id)
+    engine_contains_fact_anywhere(engine, fact_id) && !engine.is_fact_alive(fact_id)
 }
 
 /// Inclusive bi-temporal validity check (`valid_from <= as_of_day <= valid_to` with `valid_from <= valid_to`),
@@ -1012,6 +1045,108 @@ fn is_bitemporal_window_active(
     true
 }
 
+fn canonical_bsrc_stem(path: &Path) -> Option<String> {
+    let fname = path.file_name()?.to_str()?;
+    let lower = fname.to_ascii_lowercase();
+    let stem = if lower.ends_with(".bsrc") {
+        &fname[..fname.len() - 5]
+    } else if lower.ends_with(".bsrcz") {
+        &fname[..fname.len() - 6]
+    } else {
+        return None;
+    };
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+fn bpack_matches_bsrc_stem(
+    bpack_path: &Path,
+    bsrc_dir_norm: Option<&Path>,
+    bsrc_stem: &str,
+) -> bool {
+    if let Some(bdir) = bsrc_dir_norm {
+        let pdir = bpack_path.parent().and_then(normalize_for_compare);
+        if pdir.as_deref() != Some(bdir) {
+            return false;
+        }
+    }
+    let Some(fname) = bpack_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = fname.to_ascii_lowercase();
+    let pack_stem = if lower.ends_with(".bpack") {
+        &fname[..fname.len() - 6]
+    } else if lower.ends_with(".bpackz") {
+        &fname[..fname.len() - 7]
+    } else {
+        return false;
+    };
+    if pack_stem == bsrc_stem {
+        return true;
+    }
+    // Match LSM shard filenames `<bsrc_stem>.s<hex_shard_id>.bpack` (`overlay.rs:203`).
+    pack_stem
+        .strip_prefix(bsrc_stem)
+        .and_then(|rest| rest.strip_prefix(".s"))
+        .is_some_and(|hex| !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn verify_pack_fact_bsrc_provenance<T: Tokenizer>(
+    pack: &Bpack,
+    dense_id: u32,
+    bsrc_bytes: &[u8],
+    fs: usize,
+    fe: usize,
+    tokenizer: &T,
+    fallback_day: i64,
+) -> Result<(), String> {
+    if fe <= fs || fe > bsrc_bytes.len() {
+        return Err(format!(
+            "refusing raw byte-range expansion: covering fact span ({fs}..{fe}) is out of bounds for target .bsrc ({} bytes)",
+            bsrc_bytes.len()
+        ));
+    }
+    let span_str = std::str::from_utf8(&bsrc_bytes[fs..fe]).map_err(|_| {
+        "refusing raw byte-range expansion: covering fact span in target .bsrc is not valid UTF-8"
+            .to_string()
+    })?;
+    let pack_toks = pack.fact_tokens(dense_id);
+    let pack_decoded = tokenizer.decode(&pack_toks);
+
+    fn collapse_ws(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    let raw_collapsed = collapse_ws(span_str);
+    let pack_collapsed = collapse_ws(&pack_decoded);
+    if raw_collapsed == pack_collapsed {
+        return Ok(());
+    }
+
+    let rec_day = pack
+        .fact_meta_v2(dense_id)
+        .map(|m| i64::from(m.recorded_at))
+        .or_else(|| pack.fact_meta(dense_id).map(|m| i64::from(m.recorded_at)))
+        .unwrap_or(fallback_day);
+    let norm_span = crate::normalize::normalize_text(span_str, rec_day);
+    if collapse_ws(&norm_span) == pack_collapsed {
+        return Ok(());
+    }
+    if tokenizer.encode_fact(span_str).tokens == pack_toks
+        || tokenizer.encode_fact(&norm_span).tokens == pack_toks
+    {
+        return Ok(());
+    }
+
+    Err(
+        "refusing raw byte-range expansion: target .bsrc content does not match authorizing .bpack fact provenance"
+            .to_string(),
+    )
+}
+
 fn gather_authorizing_pack_contexts_for_bsrc(
     engine: &OverlayEngine,
     allowed_root: &Path,
@@ -1031,6 +1166,11 @@ fn gather_authorizing_pack_contexts_for_bsrc(
     }
 
     let bsrc_norm = normalize_for_compare(bsrc_path);
+    let bsrc_dir_norm = bsrc_norm
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let bsrc_stem_opt = canonical_bsrc_stem(bsrc_path);
     let mut candidate_paths: Vec<PathBuf> = Vec::new();
 
     if explicit_pack_specified {
@@ -1041,62 +1181,49 @@ fn gather_authorizing_pack_contexts_for_bsrc(
         }
     }
 
-    // If `bsrc_path` has a direct sibling `<stem>.bpack` inside `allowed_root`, always include it
+    // Always inspect direct sibling `<stem>.bpack` and `<stem>.bpackz` in the same directory
     // so callers cannot pair an L2 `pack_path` with an `L0Staging` or tombstoned `.bsrc`!
-    let sibling_bpack = bsrc_path.with_extension("bpack");
-    if std::fs::symlink_metadata(&sibling_bpack).is_ok() {
-        let confined_sib = resolve_confined_infinite_path(
-            allowed_root,
-            &sibling_bpack.to_string_lossy(),
-            "pack_path",
-            "bpack",
-        )?;
-        if confined_sib.is_file() {
-            push_unique_path(&mut candidate_paths, confined_sib);
-        }
-    }
-
-    // Include every bound shard in `engine.shards()` whose sibling `.bsrc` matches `bsrc_path`.
-    let mut matched_any_bound_bsrc = false;
-    for sh in engine.shards() {
-        if let Some(sp) = &sh.bpack_path {
-            let sh_bsrc = sp.with_extension("bsrc");
-            if bsrc_norm.is_some() && normalize_for_compare(&sh_bsrc) == bsrc_norm {
-                if let Ok(confined_sp) = resolve_confined_infinite_path(
-                    allowed_root,
-                    &sp.to_string_lossy(),
-                    "pack_path",
-                    "bpack",
-                ) {
-                    if confined_sp.is_file() {
-                        matched_any_bound_bsrc = true;
-                        push_unique_path(&mut candidate_paths, confined_sp);
-                    }
-                }
+    for ext in ["bpack", "bpackz"] {
+        let sibling_bpack = bsrc_path.with_extension(ext);
+        if std::fs::symlink_metadata(&sibling_bpack).is_ok() {
+            let confined_sib = resolve_confined_infinite_path(
+                allowed_root,
+                &sibling_bpack.to_string_lossy(),
+                "pack_path",
+                "bpack",
+            )?;
+            if confined_sib.is_file() {
+                push_unique_path(&mut candidate_paths, confined_sib);
             }
         }
     }
 
-    // If `pack_path` was omitted and `bsrc_path` had no direct `<stem>.bpack` (e.g. a compressed
-    // `.bsrcz` mirror of the bound engine's `.bsrc`), inspect ALL bound shards in `engine.shards()`!
-    if !explicit_pack_specified && !matched_any_bound_bsrc && candidate_paths.is_empty() {
+    // Include ONLY bound shards in `engine.shards()` (and `engine.bpack_path()`) whose canonical
+    // stem matches `bsrc_path` (`<stem>.bpack`, `<stem>.bpackz`, or LSM shard `<stem>.s<hex>.bpack`).
+    // NEVER fall back to unrelated bound shards (`#4971359363`)!
+    if let Some(bsrc_stem) = &bsrc_stem_opt {
         for sh in engine.shards() {
             if let Some(sp) = &sh.bpack_path {
-                if let Ok(confined_sp) = resolve_confined_infinite_path(
-                    allowed_root,
-                    &sp.to_string_lossy(),
-                    "pack_path",
-                    "bpack",
-                ) {
-                    if confined_sp.is_file() {
-                        push_unique_path(&mut candidate_paths, confined_sp);
+                if bpack_matches_bsrc_stem(sp, bsrc_dir_norm.as_deref(), bsrc_stem) {
+                    if let Ok(confined_sp) = resolve_confined_infinite_path(
+                        allowed_root,
+                        &sp.to_string_lossy(),
+                        "pack_path",
+                        "bpack",
+                    ) {
+                        if confined_sp.is_file() {
+                            push_unique_path(&mut candidate_paths, confined_sp);
+                        }
                     }
                 }
             }
         }
-        if let Some(pp) = primary_pack_path_opt {
-            if pp.is_file() {
-                push_unique_path(&mut candidate_paths, pp.to_path_buf());
+        if !explicit_pack_specified {
+            if let Some(pp) = primary_pack_path_opt {
+                if pp.is_file() && bpack_matches_bsrc_stem(pp, bsrc_dir_norm.as_deref(), bsrc_stem)
+                {
+                    push_unique_path(&mut candidate_paths, pp.to_path_buf());
+                }
             }
         }
     }
@@ -1489,6 +1616,15 @@ fn resolve_expansion_plan<T: Tokenizer>(
                     Some(effective_day),
                     allow_revoked,
                 )?;
+                verify_pack_fact_bsrc_provenance(
+                    &auth_ctx.pack,
+                    d,
+                    bsrc_bytes,
+                    fs,
+                    fe,
+                    tokenizer,
+                    effective_day,
+                )?;
                 active_intervals.push((fs, fe));
                 covering.push(validated);
             }
@@ -1517,7 +1653,28 @@ fn resolve_expansion_plan<T: Tokenizer>(
                         df.id
                     ));
                 }
+                if fe > bsrc_bytes.len() {
+                    return Err(format!(
+                        "refusing raw byte-range expansion: delta fact_id {} span ({fs}..{fe}) exceeds target .bsrc length",
+                        df.id
+                    ));
+                }
+                let span_str = std::str::from_utf8(&bsrc_bytes[fs..fe]).map_err(|_| {
+                    "refusing raw byte-range expansion: delta fact span in target .bsrc is not valid UTF-8"
+                        .to_string()
+                })?;
                 let txt = tokenizer.decode(&df.block.tokens);
+                let norm_span = crate::normalize::normalize_text(span_str, df.recorded_at);
+                if span_str.split_whitespace().collect::<Vec<_>>()
+                    != txt.split_whitespace().collect::<Vec<_>>()
+                    && norm_span.split_whitespace().collect::<Vec<_>>()
+                        != txt.split_whitespace().collect::<Vec<_>>()
+                {
+                    return Err(
+                        "refusing raw byte-range expansion: target .bsrc content does not match delta fact provenance"
+                            .to_string(),
+                    );
+                }
                 let tier = detect_engine_fact_trust_tier(engine, tokenizer, df.id, &txt, &l0_delta);
                 active_intervals.push((fs, fe));
                 covering.push(ResolvedMemberSpan {
@@ -2007,6 +2164,35 @@ fn handle_expand_in_root<T: Tokenizer>(
 
     let bproof_json = if is_external_proof || include_bproof {
         let required_min_tier_u8 = trust_tier_to_bproof_u8(min_trust_tier);
+        let check_ctxs: Vec<&ConfinedPackContext> = if !raw_auth_pack_ctxs.is_empty() {
+            raw_auth_pack_ctxs.iter().collect()
+        } else {
+            pack_ctx_opt.iter().collect()
+        };
+
+        let mut revoked_ids: Vec<FactId> = Vec::new();
+        let mut live_tier_map: BTreeMap<FactId, u8> = BTreeMap::new();
+
+        for m in &plan.member_spans {
+            if m.fact_id != 0 {
+                let mut t_u8 = trust_tier_to_bproof_u8(m.trust_tier);
+                for pctx in &check_ctxs {
+                    if let Some(d) = pctx.pack.find_dense_id(m.fact_id) {
+                        t_u8 = t_u8.min(trust_tier_to_bproof_u8(resolve_pack_fact_trust_tier(
+                            engine, pctx, d, m.fact_id,
+                        )));
+                    }
+                }
+                live_tier_map
+                    .entry(m.fact_id)
+                    .and_modify(|prev| *prev = (*prev).min(t_u8))
+                    .or_insert(t_u8);
+                if is_fact_dead_in_engine(engine, m.fact_id) && !revoked_ids.contains(&m.fact_id) {
+                    revoked_ids.push(m.fact_id);
+                }
+            }
+        }
+
         let cert = if let Some((field_name, cert_hex_val)) = cert_hex_arg {
             let s = cert_hex_val
                 .as_str()
@@ -2028,50 +2214,99 @@ fn handle_expand_in_root<T: Tokenizer>(
             let as_of_day = i32::try_from(day64)
                 .map_err(|_| format!("'as_of_day' {day64} exceeds i32 bounds"))?;
 
+            fn push_chunked_bproof_span(
+                out: &mut Vec<BproofSpanInput>,
+                fact_id: FactId,
+                start: usize,
+                end: usize,
+                trust_tier: u8,
+            ) {
+                let max_chunk = usize::from(u16::MAX);
+                let mut cur = start;
+                while cur < end {
+                    let clen = (end - cur).min(max_chunk);
+                    let dup = out.iter().any(|x| {
+                        x.fact_id == fact_id
+                            && x.byte_start == cur
+                            && x.byte_len == clen
+                            && x.trust_tier == trust_tier
+                    });
+                    if !dup {
+                        out.push(BproofSpanInput {
+                            fact_id,
+                            byte_start: cur,
+                            byte_len: clen,
+                            trust_tier,
+                        });
+                    }
+                    cur += clen;
+                }
+            }
+
             let mut span_inputs = Vec::new();
             if plan.requested_intervals.len() == 1 && plan.member_spans.len() == 1 {
                 let (s, e) = plan.requested_intervals[0];
-                let blen = e - s;
-                if blen > usize::from(u16::MAX) {
-                    return Err(format!(
-                        "span byte_len {blen} exceeds BproofCertificate u16::MAX (65535) descriptor limit"
-                    ));
-                }
-                span_inputs.push(BproofSpanInput {
-                    fact_id: plan.primary_fact_id,
-                    byte_start: s,
-                    byte_len: blen,
-                    trust_tier: trust_tier_to_bproof_u8(plan.effective_trust_tier),
-                });
+                let tier_u8 = live_tier_map
+                    .get(&plan.primary_fact_id)
+                    .copied()
+                    .unwrap_or_else(|| trust_tier_to_bproof_u8(plan.effective_trust_tier));
+                push_chunked_bproof_span(&mut span_inputs, plan.primary_fact_id, s, e, tier_u8);
             } else if plan.requested_intervals.len() == 1 {
-                // Multi-fact raw byte range: issue exact span over `[s, e)` at the minimum covering tier.
+                // Multi-fact raw byte range (`#4971359244`): certify each covering fact span at its
+                // OWN live trust tier so mixed-tier ranges (`L2` + `L1`) satisfy per-fact
+                // `live_trust_tiers` verification, plus `fact_id = 0` descriptors ONLY for any
+                // inter-fact `\r`/`\n` delimiter gaps inside `[s, e)`!
                 let (s, e) = plan.requested_intervals[0];
-                let blen = e - s;
-                if blen > usize::from(u16::MAX) {
-                    return Err(format!(
-                        "span byte_len {blen} exceeds BproofCertificate u16::MAX (65535) descriptor limit"
-                    ));
+                let mut covered_sub: Vec<(usize, usize)> = Vec::new();
+                for m in &plan.member_spans {
+                    let ms = m.byte_start;
+                    let me = ms.saturating_add(m.byte_len);
+                    let cs = ms.max(s);
+                    let ce = me.min(e);
+                    if ce > cs {
+                        let tier_u8 = live_tier_map
+                            .get(&m.fact_id)
+                            .copied()
+                            .unwrap_or_else(|| trust_tier_to_bproof_u8(m.trust_tier));
+                        push_chunked_bproof_span(&mut span_inputs, m.fact_id, cs, ce, tier_u8);
+                        covered_sub.push((cs, ce));
+                    }
                 }
-                span_inputs.push(BproofSpanInput {
-                    fact_id: plan.primary_fact_id,
-                    byte_start: s,
-                    byte_len: blen,
-                    trust_tier: trust_tier_to_bproof_u8(plan.effective_trust_tier),
+                covered_sub.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let gap_tier_u8 = trust_tier_to_bproof_u8(plan.effective_trust_tier);
+                let mut cursor = s;
+                for (cs, ce) in covered_sub {
+                    if ce <= cursor {
+                        continue;
+                    }
+                    if cs > cursor {
+                        let gap_end = cs.min(e);
+                        push_chunked_bproof_span(&mut span_inputs, 0, cursor, gap_end, gap_tier_u8);
+                    }
+                    cursor = cursor.max(ce);
+                }
+                if cursor < e {
+                    push_chunked_bproof_span(&mut span_inputs, 0, cursor, e, gap_tier_u8);
+                }
+                span_inputs.sort_by(|a, b| {
+                    a.byte_start
+                        .cmp(&b.byte_start)
+                        .then_with(|| a.byte_len.cmp(&b.byte_len))
+                        .then_with(|| a.fact_id.cmp(&b.fact_id))
                 });
             } else {
                 for m in &plan.member_spans {
-                    if m.byte_len > usize::from(u16::MAX) {
-                        return Err(format!(
-                            "member span byte_len {} exceeds BproofCertificate u16::MAX (65535) descriptor limit",
-                            m.byte_len
-                        ));
-                    }
-                    span_inputs.push(BproofSpanInput {
-                        fact_id: m.fact_id,
-                        byte_start: m.byte_start,
-                        byte_len: m.byte_len,
-                        trust_tier: trust_tier_to_bproof_u8(m.trust_tier),
-                    });
+                    let tier_u8 = live_tier_map
+                        .get(&m.fact_id)
+                        .copied()
+                        .unwrap_or_else(|| trust_tier_to_bproof_u8(m.trust_tier));
+                    push_chunked_bproof_span(
+                        &mut span_inputs,
+                        m.fact_id,
+                        m.byte_start,
+                        m.byte_start.saturating_add(m.byte_len),
+                        tier_u8,
+                    );
                 }
             }
 
@@ -2089,28 +2324,6 @@ fn handle_expand_in_root<T: Tokenizer>(
                 &span_inputs,
             )
             .map_err(|e| format!("failed to issue .bproof certificate: {e}"))?
-        };
-
-        let mut revoked_ids: Vec<FactId> = Vec::new();
-        let mut live_tier_map: BTreeMap<FactId, u8> = BTreeMap::new();
-
-        for m in &plan.member_spans {
-            if m.fact_id != 0 {
-                let t_u8 = trust_tier_to_bproof_u8(m.trust_tier);
-                live_tier_map
-                    .entry(m.fact_id)
-                    .and_modify(|prev| *prev = (*prev).min(t_u8))
-                    .or_insert(t_u8);
-                if is_fact_dead_in_engine(engine, m.fact_id) && !revoked_ids.contains(&m.fact_id) {
-                    revoked_ids.push(m.fact_id);
-                }
-            }
-        }
-
-        let check_ctxs: Vec<&ConfinedPackContext> = if !raw_auth_pack_ctxs.is_empty() {
-            raw_auth_pack_ctxs.iter().collect()
-        } else {
-            pack_ctx_opt.iter().collect()
         };
 
         for sp in &cert.spans {
@@ -2563,6 +2776,7 @@ fn is_fact_confirmed_invalidated<T: Tokenizer>(
     candidate_explicit_supersedes: Option<FactId>,
     used_explicit_candidates: bool,
     explicit_pack_ctx_opt: Option<&ConfinedPackContext>,
+    same_origin_store: bool,
     raw_items: &[RawEpochItem],
     engine: &OverlayEngine,
     tokenizer: &T,
@@ -2584,6 +2798,8 @@ fn is_fact_confirmed_invalidated<T: Tokenizer>(
     }
     if let Some(pack_ctx) = explicit_pack_ctx_opt {
         if let Some(d) = pack_ctx.pack.find_dense_id(old_id) {
+            // `old_id` IS physically present in `pack_ctx.pack` (even if it fell outside a 512-item
+            // query slice in `#4970959403`): check its authoritative validity directly!
             let meta2 = pack_ctx.pack.fact_meta_v2(d);
             let meta1 = pack_ctx.pack.fact_meta(d);
             let dead = meta2.is_some_and(|m| m.is_superseded())
@@ -2600,10 +2816,45 @@ fn is_fact_confirmed_invalidated<T: Tokenizer>(
             let vt = meta1.and_then(|m| m.valid_to_day());
             return !is_bitemporal_window_active(vf, vt, as_of_day);
         }
-        return is_fact_dead_in_engine(engine, old_id);
+        // `old_id` is completely absent from the ENTIRE `pack_ctx.pack`:
+        if is_fact_dead_in_engine(engine, old_id) {
+            return true;
+        }
+        if pack_ctx.is_bound_engine_shard && engine_contains_fact_anywhere(engine, old_id) {
+            // `old_id` lives in `engine`'s live delta or another bound shard: check `engine`!
+            if let Some(df) = engine.delta_store().get(old_id) {
+                if df.superseded_by.is_some()
+                    || !is_bitemporal_window_active(df.valid_from, df.valid_to, as_of_day)
+                {
+                    return true;
+                }
+                let txt = tokenizer.decode(&df.block.tokens);
+                let tier =
+                    detect_engine_fact_trust_tier(engine, tokenizer, old_id, &txt, l0_ids_cache);
+                return tier <= TrustTier::L0Staging;
+            }
+            if let Some((s_idx, d)) = engine.find_shard_location(old_id) {
+                if let Some(sh) = engine.shards().get(s_idx) {
+                    if sh.trust_tier <= TrustTier::L0Staging {
+                        return true;
+                    }
+                    let meta1 = sh.bpack.fact_meta(d);
+                    let vf = meta1.and_then(|m| m.valid_from_day());
+                    let vt = meta1.and_then(|m| m.valid_to_day());
+                    return !is_bitemporal_window_active(vf, vt, as_of_day);
+                }
+            }
+            return false;
+        }
+        // `old_id` is absent from BOTH `pack_ctx.pack` and `engine`: if this turn targets the
+        // same origin store/pack (`#4971359060`), `old_id` was physically purged by compaction!
+        return same_origin_store;
     }
 
     // Resident `OverlayEngine` mode: verify directly against all delta + mmap shards (never a 512 slice!).
+    if !engine_contains_fact_anywhere(engine, old_id) {
+        return same_origin_store;
+    }
     if !engine.is_fact_alive(old_id) {
         return true;
     }
@@ -2676,7 +2927,8 @@ fn handle_epoch_compact<T: Tokenizer>(
         None
     };
 
-    let explicit_pack_ctx_opt = if let Some(pv) = args.get("pack_path") {
+    let (explicit_pack_path_norm, explicit_pack_ctx_opt) = if let Some(pv) = args.get("pack_path")
+    {
         if !matches!(pv, JsonVal::Null) {
             let root = allowed_root.ok_or_else(|| {
                 "server is not bound to a workspace root; refusing 'pack_path' filesystem access"
@@ -2686,12 +2938,14 @@ fn handle_epoch_compact<T: Tokenizer>(
                 .as_str()
                 .ok_or_else(|| "field 'pack_path' must be a string".to_string())?;
             let p = resolve_confined_infinite_path(root, raw, "pack_path", "bpack")?;
-            Some(open_confined_pack_context(engine, root, &p)?)
+            let p_norm = normalize_for_compare(&p).unwrap_or_else(|| p.clone());
+            let ctx = open_confined_pack_context(engine, root, &p)?;
+            (Some(p_norm), Some(ctx))
         } else {
-            None
+            (None, None)
         }
     } else {
-        None
+        (None, None)
     };
 
     let session_id = args
@@ -2747,6 +3001,12 @@ fn handle_epoch_compact<T: Tokenizer>(
     // Load `KvMonotonicSessionLedger` BEFORE building candidates so pinned slot revisions &
     // monotonic version serials (`BUG_0002`) are preserved across turns!
     let cache_key = session_ledger_cache_key(engine, &session_id);
+    let session_meta_key = if let Some(lp) = &ledger_path_opt {
+        let lp_norm = normalize_for_compare(lp).unwrap_or_else(|| lp.clone());
+        format!("ledger::{}", lp_norm.display())
+    } else {
+        cache_key.clone()
+    };
     let mut working_ledger = if let Some(lp) = &ledger_path_opt {
         if lp.is_file() {
             let raw = std::fs::read(lp)
@@ -2762,6 +3022,16 @@ fn handle_epoch_compact<T: Tokenizer>(
             .unwrap_or_else(|e| e.into_inner());
         guard.get(&cache_key).cloned().unwrap_or_default()
     };
+    let mut session_origin_meta = {
+        let guard = in_memory_session_origin_meta()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&session_meta_key).cloned().unwrap_or_default()
+    };
+    if working_ledger.turn_count == 0 {
+        session_origin_meta.origin_key = None;
+        session_origin_meta.fact_slots.clear();
+    }
 
     let l0_ids_cache = collect_engine_l0_delta_ids(engine, tokenizer);
     let mut sorted_delta: Vec<_> = engine.delta_store().all_facts().collect();
@@ -3184,6 +3454,33 @@ fn handle_epoch_compact<T: Tokenizer>(
         }
     }
 
+    let current_origin_key: Option<String> = if used_explicit_candidates {
+        None
+    } else if let (Some(ep_norm), Some(pctx)) = (&explicit_pack_path_norm, &explicit_pack_ctx_opt) {
+        if pctx.is_bound_engine_shard {
+            if let Some(bp) = engine.bpack_path().and_then(normalize_for_compare) {
+                Some(format!("pack::{}", bp.display()))
+            } else {
+                Some(format!("pack::{}", ep_norm.display()))
+            }
+        } else {
+            Some(format!("pack::{}", ep_norm.display()))
+        }
+    } else if let Some(bp) = engine.bpack_path().and_then(normalize_for_compare) {
+        Some(format!("pack::{}", bp.display()))
+    } else {
+        Some(format!(
+            "engine::{:x}",
+            (engine as *const OverlayEngine) as usize
+        ))
+    };
+    let same_origin_store = !used_explicit_candidates
+        && match (&session_origin_meta.origin_key, &current_origin_key) {
+            (Some(prev), Some(curr)) => prev == curr,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+
     // Precompute confirmed-invalidated status for any active slot FactId tracked in `working_ledger`
     // directly against the authoritative backing `.bpack` / `OverlayEngine` (NEVER assuming a fact
     // is dead merely because it fell outside a 512-item candidate slice!).
@@ -3203,6 +3500,7 @@ fn handle_epoch_compact<T: Tokenizer>(
                     None,
                     used_explicit_candidates,
                     explicit_pack_ctx_opt.as_ref(),
+                    same_origin_store,
                     &raw_items,
                     engine,
                     tokenizer,
@@ -3211,10 +3509,16 @@ fn handle_epoch_compact<T: Tokenizer>(
                 )
             });
         if is_inv {
-            let tracked_slot_opt: Option<(String, String)> = raw_items
-                .iter()
-                .find(|it| it.fact_id == tracked_fid)
-                .map(|it| (it.subject.clone(), it.attribute_key.clone()))
+            let tracked_slot_opt: Option<(String, String)> = session_origin_meta
+                .fact_slots
+                .get(&tracked_fid)
+                .cloned()
+                .or_else(|| {
+                    raw_items
+                        .iter()
+                        .find(|it| it.fact_id == tracked_fid)
+                        .map(|it| (it.subject.clone(), it.attribute_key.clone()))
+                })
                 .or_else(|| {
                     if let Some(pack_ctx) = &explicit_pack_ctx_opt {
                         if let Some(d) = pack_ctx.pack.find_dense_id(tracked_fid) {
@@ -3383,6 +3687,7 @@ fn handle_epoch_compact<T: Tokenizer>(
                             item.explicit_supersedes_fact_id,
                             used_explicit_candidates,
                             explicit_pack_ctx_opt.as_ref(),
+                            same_origin_store,
                             &raw_items,
                             engine,
                             tokenizer,
@@ -3487,6 +3792,31 @@ fn handle_epoch_compact<T: Tokenizer>(
     };
 
     if action != "status" {
+        if session_origin_meta.origin_key.is_none() || same_origin_store {
+            if let Some(ok) = &current_origin_key {
+                session_origin_meta.origin_key = Some(ok.clone());
+            }
+        }
+        for vc in &verified_candidates {
+            if ledger.fact_version_serials.contains_key(&vc.fact_id) {
+                session_origin_meta
+                    .fact_slots
+                    .insert(vc.fact_id, (vc.subject.clone(), vc.attribute_key.clone()));
+            }
+        }
+        {
+            let mut mguard = in_memory_session_origin_meta()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !mguard.contains_key(&session_meta_key) && mguard.len() >= MAX_INMEM_SESSION_LEDGERS
+            {
+                if let Some(first_key) = mguard.keys().next().cloned() {
+                    mguard.remove(&first_key);
+                }
+            }
+            mguard.insert(session_meta_key, session_origin_meta);
+        }
+
         if let Some(lp) = &ledger_path_opt {
             ledger
                 .save_atomic(lp)

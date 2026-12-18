@@ -2982,3 +2982,567 @@ fn regression_r2_0005_multishard_raw_byte_range_and_strict_external_bproof_fact_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn regression_r3_0001_unrelated_bound_shard_and_forged_pack_cannot_authorize_unindexed_bsrc_byte_range() {
+    let dir = temp_test_dir("r3_0001");
+    let tok = O200kTokenizer::new();
+    let (notes_pack, _, notes_src, _) = build_fixture_pack_and_bsrc(&dir, "notes");
+
+    // Write an unindexed `.bsrc` file in the workspace root with NO companion `.bpack`.
+    let secret_text =
+        "UNINDEXED_CONFIDENTIAL_PAYLOAD_WITHOUT_ANY_BPACK_AUTHORIZATION_RECORD_9999.";
+    BsrcStore::write(&dir.join("other_unindexed.bsrc"), secret_text).unwrap();
+
+    // Also write a legitimate compressed `notes.bsrcz` sibling for `notes.bpack`.
+    let compressed_notes =
+        CompressedBsrcWriter::compress_bytes(notes_src.as_bytes(), DEFAULT_BLOCK_SIZE_BYTES)
+            .unwrap();
+    std::fs::write(dir.join("notes.bsrcz"), &compressed_notes).unwrap();
+
+    let mut engine = OverlayEngine::open(&notes_pack, None).unwrap();
+
+    // 1. Omitting `pack_path` while pointing `bsrc_path` to `other_unindexed.bsrc` MUST NOT borrow
+    //    `notes.bpack`'s byte spans (`0..67`) to authorize reading `other_unindexed.bsrc`!
+    let omit_pack_req =
+        parse_json(r#"{"bsrc_path":"other_unindexed.bsrc","byte_offset":0,"byte_len":30}"#)
+            .unwrap();
+    let err1 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &omit_pack_req)
+        .expect_err("unindexed .bsrc without matching .bpack must fail closed");
+    assert!(
+        err1.contains("authorizing .bpack") || err1.contains("provenance"),
+        "unexpected error: {err1}"
+    );
+
+    // 2. Explicitly forging `pack_path: "notes.bpack"` with `bsrc_path: "other_unindexed.bsrc"`
+    //    MUST fail closed on content provenance!
+    let forged_pack_req = parse_json(
+        r#"{"pack_path":"notes.bpack","bsrc_path":"other_unindexed.bsrc","byte_offset":0,"byte_len":30}"#,
+    )
+    .unwrap();
+    let err2 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &forged_pack_req)
+        .expect_err("forged pack_path paired with mismatched .bsrc must fail closed");
+    assert!(
+        err2.contains("provenance") || err2.contains("out of bounds"),
+        "unexpected error: {err2}"
+    );
+
+    // 3. Legitimate stem-matched compressed sibling `notes.bsrcz` with omitted `pack_path` SUCCEEDS!
+    let opened = Bpack::open(&notes_pack).unwrap();
+    let (s0, e0) = opened.fact_span(0).unwrap();
+    let ok_bsrcz = parse_json(&format!(
+        r#"{{"bsrc_path":"notes.bsrcz","byte_offset":{s0},"byte_len":{}}}"#,
+        e0 - s0
+    ))
+    .unwrap();
+    let ok_res = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &ok_bsrcz)
+        .expect("matching notes.bsrcz raw byte range must succeed");
+    assert_eq!(
+        ok_res.get("text").and_then(JsonVal::as_str),
+        Some(&notes_src[s0..e0])
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_r3_0002_cli_compact_dag_preserves_manifest_referenced_and_sibling_stem_tombstones() {
+    use babelea::bpack::Tombstone;
+    use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
+
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let dir = temp_test_dir("r3_0002");
+    let tok = O200kTokenizer::new();
+
+    // `source.bpack` uses `export.btomb` via `source.bmanifest` (`dense:0` tombstoned).
+    let (source_pack, source_bsrc, _, _) = build_fixture_pack_and_bsrc(&dir, "source");
+    let opened_src = Bpack::open(&source_pack).unwrap();
+    let mut src_tomb = Tombstone::new(opened_src.num_facts());
+    src_tomb.mark_dead(0);
+    let shared_export_btomb = dir.join("export.btomb");
+    src_tomb.save_to_path(&shared_export_btomb).unwrap();
+    let orig_export_btomb = std::fs::read(&shared_export_btomb).unwrap();
+
+    let src_man = BmanifestV3 {
+        generation: 1,
+        next_shard_id: 1,
+        entries: vec![BmanifestV3Entry {
+            shard_id: 0,
+            level: 0,
+            trust_tier: TrustTier::L2Verified,
+            origin_domain_bloom: 0,
+            bpack_rel: "source.bpack".to_string(),
+            btomb_rel: "export.btomb".to_string(),
+        }],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    std::fs::write(dir.join("source.bmanifest"), src_man.encode().unwrap()).unwrap();
+
+    // 1. Run `compact-dag source.bpack --out export.bpack`: MUST preserve `export.btomb` untouched!
+    let export_pack = dir.join("export.bpack");
+    let export_bsrc = dir.join("export.bsrc");
+    std::fs::copy(&source_bsrc, &export_bsrc).unwrap();
+
+    let c1 = Command::new(bin)
+        .args([
+            "compact-dag",
+            source_pack.to_str().unwrap(),
+            "--out",
+            export_pack.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        c1.status.success(),
+        "compact-dag source.bpack -> export.bpack failed: {}",
+        String::from_utf8_lossy(&c1.stderr)
+    );
+    assert!(
+        shared_export_btomb.is_file(),
+        "export.btomb referenced by source.bmanifest must NOT be deleted!"
+    );
+    assert_eq!(std::fs::read(&shared_export_btomb).unwrap(), orig_export_btomb);
+
+    // Reopening `source.bpack` via `expand-node` MUST still reject `dense:0`!
+    let src_d0 = Command::new(bin)
+        .args(["expand-node", source_pack.to_str().unwrap(), "dense:0"])
+        .output()
+        .unwrap();
+    assert!(
+        !src_d0.status.success(),
+        "source.bpack dense:0 must remain tombstoned via export.btomb"
+    );
+
+    // 2. Now export a CLEAN (0-tombstone) `clean.bpack` (with distinct facts) to `export.bpack`
+    //    in the same directory: `export.btomb` MUST STILL remain intact for `source.bpack`, while
+    //    `export.bpack` gets a 0-dead `export.bpack.btomb` so `export.bpack` dense:0 expands cleanly!
+    let clean_stmt0 = "Clean export gateway zeta runs healthy on port 9443.";
+    let clean_src = format!("{clean_stmt0}\n");
+    let mut clean_store = Store::new();
+    let mut clean_idx = Index::new();
+    ingest_raw_facts(
+        &mut clean_store,
+        &mut clean_idx,
+        &tok,
+        &[RawFact::plain(clean_stmt0, (0, clean_stmt0.len()))],
+        "clean_distinct",
+        20_805,
+    );
+    let clean_pack = dir.join("clean.bpack");
+    let clean_bsrc = dir.join("clean.bsrc");
+    write_bpack_with_source(
+        &clean_pack,
+        &clean_store,
+        &clean_idx,
+        &tok,
+        &BuildOptions::default(),
+        &clean_src,
+    )
+    .unwrap();
+    BsrcStore::write(&clean_bsrc, &clean_src).unwrap();
+    std::fs::copy(&clean_bsrc, &export_bsrc).unwrap();
+
+    let c2 = Command::new(bin)
+        .args([
+            "compact-dag",
+            clean_pack.to_str().unwrap(),
+            "--out",
+            export_pack.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        c2.status.success(),
+        "compact-dag clean.bpack -> export.bpack failed: {}",
+        String::from_utf8_lossy(&c2.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&shared_export_btomb).unwrap(),
+        orig_export_btomb,
+        "source.bmanifest's export.btomb must remain untouched when clean pack writes export.bpack"
+    );
+
+    let src_d0_after = Command::new(bin)
+        .args(["expand-node", source_pack.to_str().unwrap(), "dense:0"])
+        .output()
+        .unwrap();
+    assert!(!src_d0_after.status.success());
+
+    let exp_d0_cli = Command::new(bin)
+        .args(["expand-node", export_pack.to_str().unwrap(), "dense:0"])
+        .output()
+        .unwrap();
+    assert!(
+        exp_d0_cli.status.success(),
+        "clean export.bpack dense:0 must not be poisoned by source.bmanifest's export.btomb: {}",
+        String::from_utf8_lossy(&exp_d0_cli.stderr)
+    );
+
+    let mut engine = OverlayEngine::open(&source_pack, None).unwrap();
+    let mcp_exp = handle_infinite_rpc_method(
+        &mut engine,
+        &tok,
+        "babelea_expand",
+        &parse_json(
+            r#"{"pack_path":"export.bpack","bsrc_path":"export.bsrc","fact_dense_id":0,"min_trust_tier":"L0Staging"}"#,
+        )
+        .unwrap(),
+    )
+    .expect("MCP open_confined_pack_context must also honor authoritative export.bpack.btomb over export.btomb");
+    assert!(mcp_exp
+        .get("text")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .contains("Clean export gateway zeta"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_r3_0003_epoch_compact_emits_patch_after_babelea_compact_purges_superseded_pinned_fact() {
+    let dir = temp_test_dir("r3_0003");
+    let tok = O200kTokenizer::new();
+
+    let s0 = "port is 8080.";
+    let s1 = "timeout is 50 ms.";
+    let full_src = format!("{s0}\n{s1}\n");
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let base_fids = ingest_raw_facts(
+        &mut store,
+        &mut index,
+        &tok,
+        &[
+            RawFact::plain(s0, (0, s0.len())),
+            RawFact::plain(s1, (s0.len() + 1, s0.len() + 1 + s1.len())),
+        ],
+        "net",
+        20_805,
+    );
+    let fid_old = base_fids[0];
+    let pack_path = dir.join("session.bpack");
+    write_bpack_with_source(
+        &pack_path,
+        &store,
+        &index,
+        &tok,
+        &BuildOptions::default(),
+        &full_src,
+    )
+    .unwrap();
+
+    let mut engine = OverlayEngine::open(&pack_path, None).unwrap();
+
+    // Turn 1 (explicit `pack_path` + `ledger_path`): pin `"port is 8080."` (`fid_old`).
+    let turn_args = parse_json(
+        r#"{"session_id":"r3-comp","pack_path":"session.bpack","ledger_path":"r3.bkvl","query":"port","turn1_prefix_budget":32,"epoch_warm_budget":64,"delta_budget":96}"#,
+    )
+    .unwrap();
+    let t1 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &turn_args)
+        .unwrap();
+    let prefix_t1 = t1
+        .get("frozen_prefix_text")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .to_string();
+    assert!(prefix_t1.contains("8080"));
+
+    // Supersede `"port is 8080."` with `"port is 8443."` AND invoke MCP `babelea_compact` so
+    // `fid_old` is physically purged from `session.bpack` AND `engine.delta_store()` is cleared!
+    let new_fids = engine
+        .upsert_fact(&tok, "port is 8443.", "net", None, Vec::new(), Some(fid_old))
+        .unwrap();
+    let fid_new = new_fids[0];
+    let compact_rpc = handle_rpc_line(
+        &mut engine,
+        &tok,
+        r#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"babelea_compact","arguments":{}}}"#,
+    )
+    .unwrap();
+    let compact_val = parse_json(&compact_rpc).unwrap();
+    assert_eq!(
+        compact_val
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonVal::as_bool),
+        Some(false)
+    );
+
+    // Confirm `fid_old` is physically absent from `session.bpack` and `engine`.
+    let compacted_pack = Bpack::open(&pack_path).unwrap();
+    assert!(compacted_pack.find_dense_id(fid_old).is_none());
+    assert!(compacted_pack.find_dense_id(fid_new).is_some());
+    assert!(engine.delta_store().get(fid_old).is_none());
+
+    // Turn 2: `babelea_epoch_compact` MUST detect that `fid_old` was compacted out of `session.bpack`
+    // and emit `[PATCH #s<fid_old>->#s<fid_new>]` while preserving Turn-1 prefix byte-identically!
+    let t2 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &turn_args)
+        .unwrap();
+    assert_eq!(
+        t2.get("prefix_byte_identical").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        t2.get("frozen_prefix_text").and_then(JsonVal::as_str),
+        Some(prefix_t1.as_str())
+    );
+    assert_eq!(
+        t2.get("patch_count").and_then(JsonVal::as_u64),
+        Some(1),
+        "must emit [PATCH] after babelea_compact physically purges superseded pinned fact"
+    );
+    let tail_t2 = t2.get("append_tail_text").and_then(JsonVal::as_str).unwrap();
+    let expected_tag = format!("[PATCH #s{fid_old}->#s{fid_new}]");
+    assert!(
+        tail_t2.contains(&expected_tag) && tail_t2.contains("8443"),
+        "expected {expected_tag} with 8443 in tail, got: {tail_t2}"
+    );
+
+    // Guard check: switching an active session to a DIFFERENT unrelated `other_pack.bpack` must NOT
+    // falsely treat missing `fid_new` as compacted!
+    use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
+    let mut other_store = Store::new();
+    let mut other_idx = Index::new();
+    let other_stmt = "port is 9090.";
+    ingest_raw_facts(
+        &mut other_store,
+        &mut other_idx,
+        &tok,
+        &[RawFact::plain(other_stmt, (0, other_stmt.len()))],
+        "other",
+        20_805,
+    );
+    let other_pack = dir.join("other_pack.bpack");
+    write_bpack_with_source(
+        &other_pack,
+        &other_store,
+        &other_idx,
+        &tok,
+        &BuildOptions::default(),
+        other_stmt,
+    )
+    .unwrap();
+    let other_man = BmanifestV3 {
+        generation: 1,
+        next_shard_id: 1,
+        entries: vec![BmanifestV3Entry {
+            shard_id: 0,
+            level: 0,
+            trust_tier: TrustTier::L2Verified,
+            origin_domain_bloom: 0,
+            bpack_rel: "other_pack.bpack".to_string(),
+            btomb_rel: String::new(),
+        }],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    std::fs::write(dir.join("other_pack.bmanifest"), other_man.encode().unwrap()).unwrap();
+
+    let switched_args = parse_json(
+        r#"{"session_id":"r3-comp","pack_path":"other_pack.bpack","ledger_path":"r3.bkvl","query":"port","turn1_prefix_budget":32,"epoch_warm_budget":64,"delta_budget":96}"#,
+    )
+    .unwrap();
+    let t_switched =
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &switched_args)
+            .unwrap();
+    assert_eq!(
+        t_switched.get("patch_count").and_then(JsonVal::as_u64),
+        Some(0),
+        "switching session to an unrelated pack_path must not emit false [PATCH]"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_r3_0004_cli_compact_dag_allows_same_stem_bpack_to_bpackz_export_with_or_without_btomb() {
+    use babelea::bpack::Tombstone;
+    use babelea::bpack_compress::is_compressed_bpack;
+
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let dir = temp_test_dir("r3_0004");
+    let (pack_path, _, _, _) = build_fixture_pack_and_bsrc(&dir, "notes");
+    let orig_bpack = std::fs::read(&pack_path).unwrap();
+    let out_bpackz = dir.join("notes.bpackz");
+
+    // 1. No `notes.btomb` exists: `compact-dag notes.bpack --out notes.bpackz` MUST succeed!
+    assert!(!dir.join("notes.btomb").exists());
+    let c1 = Command::new(bin)
+        .args([
+            "compact-dag",
+            pack_path.to_str().unwrap(),
+            "--out",
+            out_bpackz.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        c1.status.success(),
+        "compact-dag notes.bpack -> notes.bpackz must succeed when notes.btomb does not exist: {}",
+        String::from_utf8_lossy(&c1.stderr)
+    );
+    assert!(is_compressed_bpack(&std::fs::read(&out_bpackz).unwrap()));
+    assert_eq!(std::fs::read(&pack_path).unwrap(), orig_bpack);
+
+    // 2. Now create `notes.btomb` marking `dense:0` dead and run `compact-dag notes.bpack --out notes.bpackz`
+    //    again: MUST succeed, write `notes.bpackz.btomb`, and keep `notes.btomb` untouched!
+    let opened = Bpack::open(&pack_path).unwrap();
+    let mut tomb = Tombstone::new(opened.num_facts());
+    tomb.mark_dead(0);
+    let stem_btomb = dir.join("notes.btomb");
+    tomb.save_to_path(&stem_btomb).unwrap();
+    let orig_btomb = std::fs::read(&stem_btomb).unwrap();
+
+    let c2 = Command::new(bin)
+        .args([
+            "compact-dag",
+            pack_path.to_str().unwrap(),
+            "--out",
+            out_bpackz.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        c2.status.success(),
+        "compact-dag notes.bpack -> notes.bpackz with existing notes.btomb must succeed: {}",
+        String::from_utf8_lossy(&c2.stderr)
+    );
+    assert_eq!(std::fs::read(&stem_btomb).unwrap(), orig_btomb);
+    assert!(dir.join("notes.bpackz.btomb").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_r3_0005_expand_include_bproof_succeeds_on_mixed_l2_l1_byte_range_with_explicit_l2_fact_id() {
+    use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
+
+    let dir = temp_test_dir("r3_0005");
+    let tok = O200kTokenizer::new();
+
+    let s_l2 = "Primary gateway enforces TLS 1.3.";
+    let s_l1 = "Secondary cache uses port 6379.";
+    let mixed_src = format!("{s_l2}\n{s_l1}\n");
+    let end_l2 = s_l2.len();
+    let start_l1 = end_l2 + 1;
+    let end_l1 = start_l1 + s_l1.len();
+
+    // Shard 0 (`mixed.bpack`, `L2Verified`): Fact A (`0..end_l2`).
+    let mut st_l2 = Store::new();
+    let mut ix_l2 = Index::new();
+    let fids_l2 = ingest_raw_facts(
+        &mut st_l2,
+        &mut ix_l2,
+        &tok,
+        &[RawFact::plain(s_l2, (0, end_l2))],
+        "mix_l2",
+        20_805,
+    );
+    let fid_a = fids_l2[0];
+    let pack_l2 = dir.join("mixed.bpack");
+    write_bpack_with_source(
+        &pack_l2,
+        &st_l2,
+        &ix_l2,
+        &tok,
+        &BuildOptions::default(),
+        &mixed_src,
+    )
+    .unwrap();
+
+    // Shard 1 (`mixed.s00000001.bpack`, `L1Corroborated`): Fact B (`start_l1..end_l1`).
+    let mut st_l1 = Store::new();
+    let mut ix_l1 = Index::new();
+    ingest_raw_facts(
+        &mut st_l1,
+        &mut ix_l1,
+        &tok,
+        &[RawFact::plain(s_l1, (start_l1, end_l1))],
+        "mix_l1",
+        20_805,
+    );
+    let pack_l1 = dir.join("mixed.s00000001.bpack");
+    write_bpack_with_source(
+        &pack_l1,
+        &st_l1,
+        &ix_l1,
+        &tok,
+        &BuildOptions::default(),
+        &mixed_src,
+    )
+    .unwrap();
+    BsrcStore::write(&dir.join("mixed.bsrc"), &mixed_src).unwrap();
+
+    let man = BmanifestV3 {
+        generation: 2,
+        next_shard_id: 2,
+        entries: vec![
+            BmanifestV3Entry {
+                shard_id: 0,
+                level: 0,
+                trust_tier: TrustTier::L2Verified,
+                origin_domain_bloom: 0,
+                bpack_rel: "mixed.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 1,
+                level: 0,
+                trust_tier: TrustTier::L1Corroborated,
+                origin_domain_bloom: 0,
+                bpack_rel: "mixed.s00000001.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+        ],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    std::fs::write(dir.join("mixed.bmanifest"), man.encode().unwrap()).unwrap();
+
+    let mut engine = OverlayEngine::open(&pack_l2, None).unwrap();
+
+    // 1. Expand `[0, end_l1)` overlapping `L2` Fact A + `\n` + `L1` Fact B with explicit `fact_id = fid_a`
+    //    and `include_bproof = true` (default `min_trust_tier = L1Corroborated`): MUST succeed!
+    let mixed_req = parse_json(&format!(
+        r#"{{"bsrc_path":"mixed.bsrc","byte_offset":0,"byte_len":{end_l1},"fact_id":"{fid_a}","include_bproof":true}}"#
+    ))
+    .unwrap();
+    let res = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &mixed_req)
+        .expect("mixed L2+L1 raw byte range with explicit L2 fact_id and include_bproof must succeed");
+    assert_eq!(
+        res.get("trust_tier").and_then(JsonVal::as_str),
+        Some("L1Corroborated")
+    );
+    let bp = res.get("bproof").unwrap();
+    assert_eq!(bp.get("valid").and_then(JsonVal::as_bool), Some(true));
+    let cert_hex = bp.get("certificate_hex").and_then(JsonVal::as_str).unwrap();
+
+    // 2. Re-submitting the issued `certificate_hex` as external `bproof_hex` on the exact same call
+    //    MUST also pass offline verification and interval/fact_id coverage!
+    let roundtrip_req = parse_json(&format!(
+        r#"{{"bsrc_path":"mixed.bsrc","byte_offset":0,"byte_len":{end_l1},"fact_id":"{fid_a}","bproof_hex":"{cert_hex}"}}"#
+    ))
+    .unwrap();
+    let rt_res = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &roundtrip_req)
+        .expect("issued mixed-tier .bproof must round-trip cleanly as external bproof_hex");
+    assert_eq!(
+        rt_res
+            .get("bproof")
+            .and_then(|b| b.get("valid"))
+            .and_then(JsonVal::as_bool),
+        Some(true)
+    );
+
+    // 3. Requesting `min_trust_tier = L2Verified` over `[0, end_l1)` MUST still fail closed!
+    let strict_l2_req = parse_json(&format!(
+        r#"{{"bsrc_path":"mixed.bsrc","byte_offset":0,"byte_len":{end_l1},"fact_id":"{fid_a}","min_trust_tier":"L2Verified","include_bproof":true}}"#
+    ))
+    .unwrap();
+    assert!(
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &strict_l2_req).is_err(),
+        "mixed L2+L1 range must still reject min_trust_tier=L2Verified"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
