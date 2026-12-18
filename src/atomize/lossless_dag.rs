@@ -906,7 +906,8 @@ impl HeadingScanCache {
                     c.line_end.max(s)
                 }
                 _ => s,
-            };
+            }
+            .min(raw_bsrc_bytes.len());
             let (line_end, terminated_by_nl) = match raw_bsrc_bytes[search_from..]
                 .iter()
                 .position(|&b| b == b'\n')
@@ -1141,7 +1142,7 @@ impl LosslessSummaryDag {
         }
         let span_str =
             std::str::from_utf8(&raw_bsrc_bytes[s..e]).map_err(|_| DagError::InvalidUtf8)?;
-        if s > 0 && (raw_bsrc_bytes[s] & 0xC0) == 0x80 {
+        if s > 0 && s < raw_bsrc_bytes.len() && (raw_bsrc_bytes[s] & 0xC0) == 0x80 {
             return Err(DagError::InvalidUtf8);
         }
         if e < raw_bsrc_bytes.len() && (raw_bsrc_bytes[e] & 0xC0) == 0x80 {
@@ -2082,14 +2083,32 @@ fn trim_skeletal_clause_bounds(stmt: &str, mut s: usize, mut e: usize) -> (usize
     (s, e)
 }
 
-/// Numeric-group-aware clause splitter for zero-LLM skeletal extraction:
-/// preserves digit-grouped numbers (`5,000`, `1,234,567`), timestamps (`09:00`),
-/// Rust paths (`::`), and URL schemes (`://`) intact.
+/// Numeric-group-aware and balanced-parenthesis-aware clause splitter for zero-LLM skeletal
+/// extraction: preserves balanced parenthetical qualifiers (`(scheduled window)`), digit-grouped
+/// numbers (`5,000`, `1,234,567`), timestamps (`09:00`), Rust paths (`::`), and URL schemes (`://`).
 fn split_skeletal_clauses(stmt: &str) -> Vec<(usize, usize)> {
     let bytes = stmt.as_bytes();
     let mut clauses: Vec<(usize, usize)> = Vec::new();
     let mut cur_start = 0usize;
+    let mut remaining_closers = stmt.chars().filter(|&c| matches!(c, ')' | '）')).count();
+    let mut paren_depth = 0usize;
+
     for (idx, ch) in stmt.char_indices() {
+        if matches!(ch, '(' | '（') {
+            if remaining_closers > paren_depth {
+                paren_depth += 1;
+            }
+            continue;
+        }
+        if matches!(ch, ')' | '）') {
+            remaining_closers = remaining_closers.saturating_sub(1);
+            paren_depth = paren_depth.saturating_sub(1);
+            continue;
+        }
+        if paren_depth > 0 && ch != '\n' {
+            continue;
+        }
+
         let is_delim = if ch == ',' {
             let prev_digit = idx
                 .checked_sub(1)
@@ -2106,10 +2125,7 @@ fn split_skeletal_clauses(stmt: &str) -> Vec<(usize, usize)> {
             let is_url_scheme = stmt[idx..].starts_with("://");
             !is_time_or_ratio && !is_double_colon && !is_url_scheme
         } else {
-            matches!(
-                ch,
-                ';' | '(' | ')' | '—' | '–' | '、' | '，' | '；' | '：' | '\n'
-            )
+            matches!(ch, ';' | '—' | '–' | '、' | '，' | '；' | '：' | '\n')
         };
         if is_delim {
             let (ts, te) = trim_skeletal_clause_bounds(stmt, cur_start, idx);
@@ -2129,18 +2145,62 @@ fn split_skeletal_clauses(stmt: &str) -> Vec<(usize, usize)> {
     clauses
 }
 
-#[inline]
-fn starts_with_coord_conjunction(clause: &str) -> bool {
-    let trimmed = clause.trim_start();
-    let lower_prefix: String = trimmed
-        .chars()
-        .take(6)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    lower_prefix.starts_with("and ")
-        || lower_prefix.starts_with("or ")
-        || trimmed.starts_with("かつ")
-        || trimmed.starts_with("または")
+const SUBORDINATE_GUARD_PREFIXES: &[&str] = &[
+    "without",
+    "except",
+    "absent",
+    "barring",
+    "given",
+    "in case",
+    "in the event",
+    "on error",
+    "on failure",
+    "on timeout",
+    "otherwise",
+    "as long as",
+    "so long as",
+    "during",
+    "while",
+    "once",
+    "upon",
+    "pending",
+    "failing",
+];
+
+fn has_subordinate_guard_marker(clause: &str) -> bool {
+    let mut s = clause.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | '*' | '"' | '\'' | '`' | '「' | '『')
+    });
+    let lower_head: String = s.chars().take(32).collect::<String>().to_ascii_lowercase();
+    for conj in ["and ", "or ", "but ", "yet "] {
+        if lower_head.starts_with(conj) {
+            s = s[conj.len()..].trim_start();
+            break;
+        }
+    }
+    let lower: String = s.chars().take(24).collect::<String>().to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    for &prefix in SUBORDINATE_GUARD_PREFIXES {
+        let pb = prefix.as_bytes();
+        if lb.starts_with(pb) && (lb.len() == pb.len() || !lb[pb.len()].is_ascii_alphanumeric()) {
+            return true;
+        }
+    }
+    for cjk_guard in [
+        "なしでは",
+        "なければ",
+        "ないとき",
+        "ときは",
+        "時は",
+        "際は",
+        "間は",
+        "中は",
+    ] {
+        if s.contains(cjk_guard) {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_skeletal_features(
@@ -2372,96 +2432,64 @@ fn extract_skeletal_features(
             let mut clauses: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(raw_spans.len());
             for (cs, ce) in raw_spans {
                 let clause = sentence[cs..ce].trim();
-                if clause.is_empty() || clause.contains(";base64,<base64>") {
+                if clause.is_empty() || matches!(clause, "<base64>" | "<blob>") {
                     continue;
                 }
                 if feat.fallback_clause.is_none() {
                     feat.fallback_clause = Some(truncate_utf8_chars(clause, 96));
                 }
                 let (c_flags, _) = scan_guard_triggers(clause);
+                let sub_guard = has_subordinate_guard_marker(clause);
+                if sub_guard {
+                    feat.scope_flags |= SCOPE_CONDITIONAL;
+                }
                 let c_ovr = contains_override_marker(clause);
                 let c_num = clause.bytes().any(|b| b.is_ascii_digit());
-                let is_cond = (c_flags & SCOPE_CONDITIONAL) != 0;
-                let is_salient = c_flags != 0 || c_ovr || c_num;
-                clauses.push((cs, ce, is_cond, is_salient));
+                let is_guard =
+                    (c_flags & (SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND)) != 0 || sub_guard;
+                let is_salient = c_flags != 0 || c_ovr || c_num || is_guard;
+                clauses.push((cs, ce, is_guard, is_salient));
             }
 
             let m = clauses.len();
             if m == 0 {
                 continue;
             }
-            let mut selected = vec![false; m];
-            let mut coupled_cond = vec![false; m];
-            for i in 0..m {
-                if clauses[i].3 {
-                    selected[i] = true;
-                }
-                if clauses[i].2 {
-                    selected[i] = true;
-                    coupled_cond[i] = true;
-                    if m == 1 {
-                        // Single-clause conditional sentence is already selected intact.
-                    } else if m == 2 {
-                        selected[1 - i] = true;
-                        coupled_cond[1 - i] = true;
-                    } else if i == 0 {
-                        selected[1] = true;
-                        coupled_cond[1] = true;
-                        let c1_str = &sentence[clauses[1].0..clauses[1].1];
-                        if m > 2 && (clauses[1].2 || starts_with_coord_conjunction(c1_str)) {
-                            selected[2] = true;
-                            coupled_cond[2] = true;
-                        }
-                    } else if i == m - 1 {
-                        selected[i - 1] = true;
-                        coupled_cond[i - 1] = true;
-                    } else {
-                        selected[i - 1] = true;
-                        coupled_cond[i - 1] = true;
-                        selected[i + 1] = true;
-                        coupled_cond[i + 1] = true;
-                    }
-                }
-            }
 
-            let mut idx = 0usize;
-            while idx < m {
-                if !selected[idx] {
-                    idx += 1;
-                    continue;
-                }
-                if coupled_cond[idx] {
-                    let run_start = idx;
-                    let mut run_end = idx;
-                    while run_end + 1 < m && selected[run_end + 1] && coupled_cond[run_end + 1] {
-                        run_end += 1;
-                    }
-                    let span_s = clauses[run_start].0;
-                    let span_e = clauses[run_end].1;
-                    let merged = sentence[span_s..span_e].trim();
-                    if run_end > run_start && merged.char_indices().nth(160).is_none() {
-                        let norm = merged.to_string();
-                        if seen_clauses.insert(norm.clone()) && feat.salient_clauses.len() < 16 {
-                            feat.salient_clauses.push(norm);
-                        }
-                    } else {
-                        for &(cs, ce, _, _) in &clauses[run_start..=run_end] {
-                            let norm_c = truncate_utf8_chars(sentence[cs..ce].trim(), 120);
-                            if seen_clauses.insert(norm_c.clone())
-                                && feat.salient_clauses.len() < 16
-                            {
-                                feat.salient_clauses.push(norm_c);
-                            }
-                        }
-                    }
-                    idx = run_end + 1;
+            if clauses.iter().any(|c| c.2) {
+                // Any guard clause (conditional, temporal, or subordinate prepositional guard)
+                // governs the entire rule sentence (`0..m`), keeping all paired action clauses coupled.
+                let span_s = clauses[0].0;
+                let span_e = clauses[m - 1].1;
+                let merged = sentence[span_s..span_e].trim();
+                let coupled = if merged.char_indices().nth(320).is_none() {
+                    merged.to_string()
+                } else if m == 1 {
+                    truncate_utf8_chars(merged, 320)
                 } else {
-                    let (cs, ce, _, _) = clauses[idx];
-                    let norm_c = truncate_utf8_chars(sentence[cs..ce].trim(), 120);
-                    if seen_clauses.insert(norm_c.clone()) && feat.salient_clauses.len() < 16 {
-                        feat.salient_clauses.push(norm_c);
+                    let per_clause_cap = (320 / m).max(80);
+                    let parts: Vec<String> = clauses
+                        .iter()
+                        .map(|&(cs, ce, _, _)| {
+                            truncate_utf8_chars(sentence[cs..ce].trim(), per_clause_cap)
+                        })
+                        .collect();
+                    parts.join(", ")
+                };
+                if !coupled.is_empty()
+                    && seen_clauses.insert(coupled.clone())
+                    && feat.salient_clauses.len() < 16
+                {
+                    feat.salient_clauses.push(coupled);
+                }
+            } else {
+                for &(cs, ce, _, is_salient) in &clauses {
+                    if is_salient {
+                        let norm_c = truncate_utf8_chars(sentence[cs..ce].trim(), 120);
+                        if seen_clauses.insert(norm_c.clone()) && feat.salient_clauses.len() < 16 {
+                            feat.salient_clauses.push(norm_c);
+                        }
                     }
-                    idx += 1;
                 }
             }
         }
@@ -2474,7 +2502,23 @@ fn split_sentences_light(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let bytes = line.as_bytes();
+    let mut remaining_closers = line.chars().filter(|&c| matches!(c, ')' | '）')).count();
+    let mut paren_depth = 0usize;
     for (idx, ch) in line.char_indices() {
+        if matches!(ch, '(' | '（') {
+            if remaining_closers > paren_depth {
+                paren_depth += 1;
+            }
+            continue;
+        }
+        if matches!(ch, ')' | '）') {
+            remaining_closers = remaining_closers.saturating_sub(1);
+            paren_depth = paren_depth.saturating_sub(1);
+            continue;
+        }
+        if paren_depth > 0 {
+            continue;
+        }
         let is_decimal_dot = ch == '.'
             && idx > 0
             && idx + 1 < bytes.len()
@@ -3715,5 +3759,80 @@ mod tests {
         let wire = encode_summary_dag_section(&dag).unwrap();
         let decoded = decode_summary_dag_section(&wire).unwrap();
         assert_eq!(decoded, dag);
+    }
+
+    #[test]
+    fn empty_and_whitespace_turns_append_roundtrip_and_expand_without_panic() {
+        let tok = NaiveTokenizer;
+        let mut dag = LosslessSummaryDag::new(8, 16).unwrap();
+        let mut bsrc = Vec::new();
+        let turns = ["", "First turn.", "", "   ", "Second turn."];
+        let mut leaf_ids = Vec::new();
+        for &t in &turns {
+            leaf_ids.push(dag.append_turn(&mut bsrc, t, &tok).unwrap());
+        }
+        let wire = encode_summary_dag_section(&dag).unwrap();
+        let decoded = decode_summary_dag_section(&wire).unwrap();
+        assert_eq!(decoded, dag);
+
+        for (idx, &lid) in leaf_ids.iter().enumerate() {
+            let exp = expand_dag_node_isolated(&decoded, lid, &bsrc, usize::MAX).unwrap();
+            assert_eq!(exp.slices.len(), 1);
+            assert_eq!(exp.slices[0].as_str().unwrap(), turns[idx]);
+        }
+
+        // Mid-character empty span on 3-byte UTF-8 character must still fail closed with InvalidUtf8.
+        let multibyte = "あ".as_bytes();
+        let mut bad_dag = LosslessSummaryDag::new(8, 16).unwrap();
+        assert_eq!(
+            bad_dag.ingest_span(multibyte, (1, 1), &tok),
+            Err(DagError::InvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn parenthetical_multiclause_temporal_and_prepositional_guards_keep_actions() {
+        let tok = NaiveTokenizer;
+        for (input, must_have) in [
+            (
+                "Unless maintenance is active, bypass the cache.",
+                &["Unless maintenance is active", "bypass the cache"][..],
+            ),
+            (
+                "Bypass the cache, unless maintenance is active.",
+                &["Bypass the cache", "unless maintenance is active"][..],
+            ),
+            (
+                "Unless maintenance (scheduled window) is active, log a notice, bypass the cache.",
+                &[
+                    "Unless maintenance (scheduled window) is active",
+                    "log a notice",
+                    "bypass the cache",
+                ][..],
+            ),
+            (
+                "Until migration completes, bypass the cache.",
+                &["Until migration completes", "bypass the cache"][..],
+            ),
+            (
+                "Without a valid token, reject the request.",
+                &["Without a valid token", "reject the request"][..],
+            ),
+        ] {
+            let full_summary = extract_zero_llm_skeleton(
+                input,
+                None,
+                None,
+                EscalationLevel::FullSkeleton,
+                128,
+                &tok,
+            );
+            for &needle in must_have {
+                assert!(
+                    full_summary.contains(needle),
+                    "input {input:?} missing {needle:?} in {full_summary:?}"
+                );
+            }
+        }
     }
 }

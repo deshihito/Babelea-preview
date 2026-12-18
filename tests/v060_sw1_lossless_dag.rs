@@ -1013,6 +1013,31 @@ fn test_16_leading_and_trailing_conditional_guard_clauses_preserve_main_action()
             "メンテナンスが有効でない限り",
             "キャッシュをバイパスする",
         ),
+        (
+            "Until migration completes, bypass the cache.",
+            "Until migration completes",
+            "bypass the cache",
+        ),
+        (
+            "Before deploying, drain workers.",
+            "Before deploying",
+            "drain workers",
+        ),
+        (
+            "Without a valid token, reject the request.",
+            "Without a valid token",
+            "reject the request",
+        ),
+        (
+            "Except in maintenance mode, serve from cache.",
+            "Except in maintenance mode",
+            "serve from cache",
+        ),
+        (
+            "メンテナンス終了まで、キャッシュを迂回する。",
+            "メンテナンス終了まで",
+            "キャッシュを迂回する",
+        ),
     ];
 
     for (input, expected_a, expected_b) in cases {
@@ -1023,6 +1048,73 @@ fn test_16_leading_and_trailing_conditional_guard_clauses_preserve_main_action()
             "input: {input:?} -> skeleton lost paired clause: {skel:?}"
         );
     }
+
+    // Parenthetical + 3-clause leading/trailing guarded sentences (including periods/commas inside parens
+    // and >320-char long guarded sentences):
+    let multi_cases: &[(&str, &[&str])] = &[
+        (
+            "Unless maintenance (scheduled window) is active, log a notice, bypass the cache.",
+            &[
+                "Unless maintenance (scheduled window) is active",
+                "log a notice",
+                "bypass the cache",
+            ],
+        ),
+        (
+            "Unless maintenance (e.g. scheduled downtime, hotfix) is active, log a notice, bypass the cache.",
+            &[
+                "Unless maintenance (e.g. scheduled downtime, hotfix) is active",
+                "log a notice",
+                "bypass the cache",
+            ],
+        ),
+        (
+            "Bypass the cache, clear local state, unless maintenance is active.",
+            &[
+                "Bypass the cache",
+                "clear local state",
+                "unless maintenance is active",
+            ],
+        ),
+    ];
+    for &(input, needles) in multi_cases {
+        let full_summary =
+            extract_zero_llm_skeleton(input, None, None, EscalationLevel::FullSkeleton, 128, &tok);
+        for &needle in needles {
+            assert!(
+                full_summary.contains(needle),
+                "input {input:?} lost {needle:?} in full_summary {full_summary:?}"
+            );
+        }
+
+        let mut single_dag = LosslessSummaryDag::new(128, 192).unwrap();
+        let mut sb = Vec::new();
+        let lid = single_dag.append_turn(&mut sb, input, &tok).unwrap();
+        let leaf_summary = &single_dag.node(lid).unwrap().summary_text;
+        for &needle in needles {
+            assert!(
+                leaf_summary.contains(needle),
+                "leaf full_summary for {input:?} lost {needle:?}: {leaf_summary:?}"
+            );
+        }
+    }
+
+    let long_guarded = format!(
+        "Unless primary regional cluster maintenance ({}) is currently active across availability zones, emit a structured audit warning to the compliance stream, bypass the distributed read-through cache.",
+        "scheduled maintenance window with extended quorum draining and operator verification ".repeat(3)
+    );
+    assert!(long_guarded.chars().count() > 320);
+    let long_skel = extract_zero_llm_skeleton(
+        &long_guarded,
+        None,
+        None,
+        EscalationLevel::FullSkeleton,
+        256,
+        &tok,
+    );
+    assert!(long_skel.contains("Unless primary regional cluster maintenance"));
+    assert!(long_skel.contains("emit a structured audit warning"));
+    assert!(long_skel.contains("bypass the distributed read-through cache"));
 
     // Verify coupled conditional + main action survives multi-turn DAG Level-1 roll-ups,
     // while unrelated filler in separate sentences is still filtered out:
@@ -1127,4 +1219,62 @@ Inline config timeout_ms = 250 unless fallback_mode is set.";
         encode_summary_dag_section(&mix_stream).unwrap(),
         encode_summary_dag_section(&mix_batch).unwrap()
     );
+}
+
+#[test]
+fn test_18_empty_and_whitespace_turns_never_panic_and_roundtrip_losslessly() {
+    let turns = ["", "First turn.", "", "   ", "Second turn."];
+
+    // 1. Both spacious budget (multi-root leaf frontier) and ultra-tight budget (Stage 1/2/3 compaction)
+    for (tau_soft, tau_hard) in [(64usize, 128usize), (3usize, 8usize)] {
+        let tok = NaiveTokenizer;
+        let mut dag = LosslessSummaryDag::new(tau_soft, tau_hard).unwrap();
+        let mut bsrc = Vec::new();
+        let mut leaf_ids = Vec::new();
+
+        for &turn in &turns {
+            let lid = dag.append_turn(&mut bsrc, turn, &tok).unwrap();
+            leaf_ids.push(lid);
+            assert!(dag.active_view_tokens(&tok) <= tau_hard);
+        }
+        // Appending trailing empty turns at non-empty EOF must also succeed cleanly:
+        let trailing_empty_id = dag.append_turn(&mut bsrc, "", &tok).unwrap();
+        leaf_ids.push(trailing_empty_id);
+
+        let wire = encode_summary_dag_section(&dag).unwrap();
+        let decoded = decode_summary_dag_section(&wire).unwrap();
+        assert_eq!(decoded, dag);
+
+        // Individual leaf expansion:
+        let expected_all = ["", "First turn.", "", "   ", "Second turn.", ""];
+        for (idx, &lid) in leaf_ids.iter().enumerate() {
+            let exp = expand_dag_node_isolated(&decoded, lid, &bsrc, usize::MAX).unwrap();
+            assert_eq!(exp.slices.len(), 1);
+            assert_eq!(exp.slices[0].as_str().unwrap(), expected_all[idx]);
+        }
+
+        // Across all active roots, every turn (including empty and whitespace turns) expands in exact order:
+        let mut collected = Vec::new();
+        for &rid in decoded.active_root_ids() {
+            let exp = expand_dag_node_isolated(&decoded, rid, &bsrc, usize::MAX).unwrap();
+            for sl in exp.slices {
+                collected.push(sl.as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(collected, expected_all);
+
+        // Batch ingestion over the exact leaf spans produces identical SDAG wire bytes:
+        let spans: Vec<(usize, usize)> = leaf_ids
+            .iter()
+            .map(|&lid| {
+                let c = decoded.node(lid).unwrap().commitment;
+                let s = c.bsrc_offset as usize;
+                let e = s + c.byte_len as usize;
+                (s, e)
+            })
+            .collect();
+        let mut batch_dag = LosslessSummaryDag::new(tau_soft, tau_hard).unwrap();
+        batch_dag.ingest_spans_batch(&bsrc, &spans, &tok).unwrap();
+        assert_eq!(encode_summary_dag_section(&batch_dag).unwrap(), wire);
+    }
 }
