@@ -2090,3 +2090,336 @@ fn bpack_mixed_subject_hint_and_unhinted_successor_cutoff_parity() {
         op_new_tail.len()
     );
 }
+
+#[test]
+fn bpack_repeated_proper_noun_predicate_parity_never_prematurely_expires() {
+    let tok = O200kTokenizer::new();
+    let base = days_from_civil(2026, 12, 18);
+    let mut store = Store::new();
+    let mut index = Index::new();
+
+    // Devin `#4971677114` reproducer:
+    // - `Alice filed a report on Alice (from 2020 to 2030).` has predicate `"filed a report on alice"`
+    // - `Alice filed a report on Bob (from 2023).` has predicate `"filed a report on"` (distinct!)
+    // - `Alice filed a report on Alice (from 2025).` has predicate `"filed a report on alice"` (supersedes 2020..2030 at 2025!)
+    let id_alice_old = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        "Alice filed a report on Alice (from 2020 to 2030).",
+        "rep-p1",
+        base,
+    )[0];
+    let id_bob_2023 = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        "Alice filed a report on Bob (from 2023).",
+        "rep-p2",
+        base,
+    )[0];
+    let id_alice_new = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        "Alice filed a report on Alice (from 2025).",
+        "rep-p3",
+        base,
+    )[0];
+
+    assert_eq!(
+        store.get(id_alice_old).unwrap().predicate.as_deref(),
+        Some("filed a report on alice")
+    );
+    assert_eq!(
+        store.get(id_bob_2023).unwrap().predicate.as_deref(),
+        Some("filed a report on")
+    );
+    assert_eq!(
+        store.get(id_alice_old).unwrap().superseded_by,
+        Some(id_alice_new),
+        "Store supersedes Alice-on-Alice at 2025, NOT by Alice-on-Bob at 2023"
+    );
+    assert_eq!(
+        store.get(id_alice_old).unwrap().valid_to,
+        Some(days_from_civil(2030, 12, 31))
+    );
+
+    let bpack = Bpack::from_bytes(compile_to_bytes(
+        &store,
+        &index,
+        &tok,
+        &BuildOptions::default(),
+    ))
+    .expect("open repeated-entity bpack");
+
+    let drafter_store = InfiniteSuffixDrafter::from_store(&store, TrustTier::L2Verified);
+    let drafter_bpack = InfiniteSuffixDrafter::from_bpack(&bpack, None, TrustTier::L2Verified);
+
+    let prefix_broad = tok.encode_text("Alice filed a report on");
+    let prefix_alice = tok.encode_text("Alice filed a report on Alice");
+    let old_full = store.get(id_alice_old).unwrap().block.tokens.clone();
+    let new_full = store.get(id_alice_new).unwrap().block.tokens.clone();
+    let old_tail = &old_full[prefix_alice.len()..];
+    let new_tail = &new_full[prefix_alice.len()..];
+    assert!(!old_tail.is_empty() && !new_tail.is_empty());
+
+    // At 2024 (after Bob's 2023 start, BEFORE Alice-on-Alice's 2025 handover):
+    // `id_alice_old` MUST remain active in BOTH Store and Bpack!
+    let f_2024 = ActiveEpochFilter::new(days_from_civil(2024, 6, 1));
+    let ts_alice_2024 = drafter_store.propose(&prefix_alice, &f_2024);
+    let tb_alice_2024 = drafter_bpack.propose(&prefix_alice, &f_2024);
+    assert_eq!(
+        ts_alice_2024.nodes(),
+        tb_alice_2024.nodes(),
+        "repeated proper noun must NOT prematurely expire in Bpack at 2024"
+    );
+    assert_eq!(tb_alice_2024.active_match_count(), 1);
+    assert!(tb_alice_2024
+        .nodes()
+        .iter()
+        .all(|n| n.source_fact_id == id_alice_old));
+    assert_eq!(tb_alice_2024.verify_greedy_continuation(old_tail), old_tail.len());
+
+    let ts_broad_2024 = drafter_store.propose(&prefix_broad, &f_2024);
+    let tb_broad_2024 = drafter_bpack.propose(&prefix_broad, &f_2024);
+    assert_eq!(ts_broad_2024.nodes(), tb_broad_2024.nodes());
+    assert_eq!(tb_broad_2024.active_match_count(), 2); // id_alice_old + id_bob_2023
+
+    // At 2025: `id_alice_old` expires and `id_alice_new` takes over identically in Store and Bpack!
+    let f_2025 = ActiveEpochFilter::new(days_from_civil(2025, 6, 1));
+    let ts_alice_2025 = drafter_store.propose(&prefix_alice, &f_2025);
+    let tb_alice_2025 = drafter_bpack.propose(&prefix_alice, &f_2025);
+    assert_eq!(ts_alice_2025.nodes(), tb_alice_2025.nodes());
+    assert_eq!(tb_alice_2025.active_match_count(), 1);
+    assert!(tb_alice_2025
+        .nodes()
+        .iter()
+        .all(|n| n.source_fact_id == id_alice_new));
+    assert_eq!(tb_alice_2025.verify_greedy_continuation(new_tail), new_tail.len());
+}
+
+#[test]
+fn bpack_opaque_vocab_competing_single_token_prefix_different_subject_parity() {
+    struct OpaqueWordHashU24Tokenizer;
+    impl Tokenizer for OpaqueWordHashU24Tokenizer {
+        fn id(&self) -> &str {
+            "opaque-u24-wordhash:devin-4971677026"
+        }
+        fn encode_fact(&self, text: &str) -> babelea::fact::TokenBlock {
+            babelea::fact::TokenBlock {
+                tokens: self.encode_text(text),
+            }
+        }
+        fn encode_text(&self, text: &str) -> Vec<TokenId> {
+            text.split_whitespace()
+                .map(|w| {
+                    let h = babelea::fact::fnv1a(w.as_bytes()) as u32 & U24_TOKEN_MASK;
+                    if h == 0 || h == self.delimiter() {
+                        1
+                    } else {
+                        h
+                    }
+                })
+                .collect()
+        }
+        fn decode(&self, tokens: &[TokenId]) -> String {
+            format!("<opaque:{}>", tokens.len())
+        }
+        fn delimiter(&self) -> TokenId {
+            U24_TOKEN_MASK
+        }
+    }
+
+    let tok = OpaqueWordHashU24Tokenizer;
+    let mk_fact = |stmt: &str,
+                   pack: &str,
+                   subj: &str,
+                   vf: Option<Day>,
+                   vt: Option<Day>,
+                   rec: Day|
+     -> Fact {
+        let block = tok.encode_fact(stmt);
+        let id = fact_id_for_source(&block, pack, None);
+        Fact {
+            id,
+            surface_tokens: block.tokens.clone(),
+            folded_tokens: Vec::new(),
+            word_hashes: Vec::new(),
+            block,
+            entities: Vec::new(),
+            kind: FactKind::Assertion,
+            valid_from: vf,
+            valid_to: vt,
+            validity_explicit: true,
+            recorded_at: rec,
+            supersedes: None,
+            superseded_by: None,
+            subject: Some(subj.to_string()),
+            predicate: Some("audited".to_string()),
+            predicate_token_seqs: Vec::new(),
+            predicate_ids: Vec::new(),
+            source: SourceRef {
+                pack: pack.to_string(),
+                span: (0, stmt.len()),
+                title: None,
+            },
+            relation: None,
+            extra_relations: Vec::new(),
+            typed_edges: Vec::new(),
+            derived_from: Vec::new(),
+            derivation_depth: 0,
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Devin `#4971677026` exact scenario:
+    //    - `Alice audited Kyoto` (2020..=2030, subject = "Alice")
+    //    - `Alice audited: Osaka` (2025.., subject = "Alice", shares 1 token `"Alice"`)
+    //    - `Alice Smith audited Tokyo` (2023.., subject = "Alice Smith", ALSO shares 1 token `"Alice"`)
+    // -------------------------------------------------------------------------
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let f_kyoto = mk_fact("Alice audited Kyoto", "op-1", "Alice", Some(2020), Some(2030), 2020);
+    let f_osaka = mk_fact(
+        "Alice audited: Osaka",
+        "op-2",
+        "Alice",
+        Some(2025),
+        None,
+        2025,
+    );
+    let f_smith = mk_fact(
+        "Alice Smith audited Tokyo",
+        "op-3",
+        "Alice Smith",
+        Some(2023),
+        None,
+        2023,
+    );
+    let kyoto_id = f_kyoto.id;
+    let osaka_id = f_osaka.id;
+    let smith_id = f_smith.id;
+
+    index.add(&f_kyoto);
+    store.insert(f_kyoto);
+    index.add(&f_osaka);
+    store.insert(f_osaka);
+    index.add(&f_smith);
+    store.insert(f_smith);
+    store.apply_supersession(osaka_id, kyoto_id);
+    assert_eq!(store.get(kyoto_id).unwrap().valid_to, Some(2030));
+
+    let bpack = Bpack::from_bytes(compile_to_bytes(
+        &store,
+        &index,
+        &tok,
+        &BuildOptions::default(),
+    ))
+    .expect("open competing-subject opaque bpack");
+
+    let cfg_1tok = SuffixDrafterConfig::default().with_suffix_window(1, 64);
+    let drafter_store =
+        InfiniteSuffixDrafter::from_store(&store, TrustTier::L2Verified).with_config(cfg_1tok);
+    let drafter_bpack = InfiniteSuffixDrafter::from_bpack(&bpack, None, TrustTier::L2Verified)
+        .with_config(cfg_1tok);
+
+    let q_alice = tok.encode_text("Alice");
+    let q_alice_audited = tok.encode_text("Alice audited");
+    let kyoto_only_tok = tok.encode_text("Kyoto")[0];
+    let osaka_only_tok = tok.encode_text("Osaka")[0];
+
+    // At 2024 (after `Alice Smith` 2023, BEFORE `Alice audited: Osaka` 2025):
+    // `Alice audited Kyoto` MUST STILL BE DRAFTED identically in Store and Bpack!
+    let f_2024 = ActiveEpochFilter::new(2024);
+    let ts_2024 = drafter_store.propose(&q_alice, &f_2024);
+    let tb_2024 = drafter_bpack.propose(&q_alice, &f_2024);
+    assert_eq!(
+        ts_2024.nodes(),
+        tb_2024.nodes(),
+        "Alice Smith (2023) must NOT prematurely expire Alice audited Kyoto before 2025"
+    );
+    assert_eq!(tb_2024.active_match_count(), 2); // kyoto_id + smith_id
+    let tb_aud_2024 = drafter_bpack.propose(&q_alice_audited, &f_2024);
+    assert_eq!(tb_aud_2024.verify_greedy_continuation(&[kyoto_only_tok]), 1);
+
+    // At 2025: `Alice audited Kyoto` expires and `Alice audited: Osaka` + `Alice Smith` remain!
+    let f_2025 = ActiveEpochFilter::new(2025);
+    let ts_2025 = drafter_store.propose(&q_alice, &f_2025);
+    let tb_2025 = drafter_bpack.propose(&q_alice, &f_2025);
+    assert_eq!(ts_2025.nodes(), tb_2025.nodes());
+    assert_eq!(tb_2025.active_match_count(), 2); // osaka_id + smith_id
+    assert!(tb_2025
+        .nodes()
+        .iter()
+        .all(|n| n.source_fact_id == osaka_id || n.source_fact_id == smith_id));
+    let ts_aud_2025 = drafter_store.propose(&q_alice_audited, &f_2025);
+    let tb_aud_2025 = drafter_bpack.propose(&q_alice_audited, &f_2025);
+    assert_eq!(ts_aud_2025.nodes(), tb_aud_2025.nodes());
+    assert_eq!(tb_aud_2025.matched_suffix_len(), 1); // only 1-tok `"audited"` from `smith_id`, NOT 2-tok `"Alice audited"`!
+    assert_eq!(tb_aud_2025.verify_greedy_continuation(&[kyoto_only_tok]), 0);
+
+    // -------------------------------------------------------------------------
+    // 2. Even if `Alice audited: Osaka` is tombstoned, `Alice Smith audited Tokyo`
+    //    (differing `subj_hash32`, 1-token overlap) MUST NOT adopt `Alice audited Kyoto`:
+    // -------------------------------------------------------------------------
+    let mut tomb = babelea::bpack::Tombstone::new(bpack.num_facts());
+    for d in 0..bpack.num_facts() {
+        if bpack.fact_meta(d).unwrap().fact_id_hash == osaka_id {
+            tomb.mark_dead(d);
+        }
+    }
+    let drafter_tomb =
+        InfiniteSuffixDrafter::from_bpack(&bpack, Some(&tomb), TrustTier::L2Verified)
+            .with_config(cfg_1tok);
+    assert_eq!(
+        drafter_tomb
+            .propose(&q_alice_audited, &f_2024)
+            .verify_greedy_continuation(&[kyoto_only_tok]),
+        1,
+        "1-token cross-subject overlap must never cut off Kyoto even when real successor is tombstoned"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Adversarial 2-token cross-subject decoy (`lcp == 2`, `subject = "Bob"`, `2023`)
+    //    vs 1-token same-subject successor (`lcp == 1`, `subject = "Alice"`, `2025`):
+    //    `same_subj_hash == true` strictly outranks `same_subj_hash == false`!
+    // -------------------------------------------------------------------------
+    let mut store_adv = Store::new();
+    let mut index_adv = Index::new();
+    let fa_old = mk_fact("Alice audited Kyoto", "adv-1", "Alice", Some(2020), Some(2030), 2020);
+    let fa_new = mk_fact("Alice audited: Osaka", "adv-2", "Alice", Some(2025), None, 2025);
+    let fa_decoy = mk_fact("Alice audited Tokyo", "adv-3", "Bob", Some(2023), None, 2023);
+    let fa_old_id = fa_old.id;
+    let fa_new_id = fa_new.id;
+    index_adv.add(&fa_old);
+    store_adv.insert(fa_old);
+    index_adv.add(&fa_new);
+    store_adv.insert(fa_new);
+    index_adv.add(&fa_decoy);
+    store_adv.insert(fa_decoy);
+    store_adv.apply_supersession(fa_new_id, fa_old_id);
+
+    let bpack_adv = Bpack::from_bytes(compile_to_bytes(
+        &store_adv,
+        &index_adv,
+        &tok,
+        &BuildOptions::default(),
+    ))
+    .expect("open adversarial 2-token decoy bpack");
+    let ds_adv =
+        InfiniteSuffixDrafter::from_store(&store_adv, TrustTier::L2Verified).with_config(cfg_1tok);
+    let db_adv = InfiniteSuffixDrafter::from_bpack(&bpack_adv, None, TrustTier::L2Verified)
+        .with_config(cfg_1tok);
+    assert_eq!(ds_adv.propose(&q_alice, &f_2024).nodes(), db_adv.propose(&q_alice, &f_2024).nodes());
+    assert_eq!(ds_adv.propose(&q_alice, &f_2025).nodes(), db_adv.propose(&q_alice, &f_2025).nodes());
+    assert_eq!(
+        db_adv
+            .propose(&tok.encode_text("Alice audited:"), &f_2025)
+            .verify_greedy_continuation(&[osaka_only_tok]),
+        1
+    );
+}

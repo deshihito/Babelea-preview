@@ -3254,8 +3254,11 @@ fn try_fast_ascii_analyze_decoded_statement(statement: &str) -> Option<DecodedSu
             break;
         }
         let s = i;
+        if bytes[s] == b'"' || bytes[s] == b'\'' {
+            return None;
+        }
         while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-            if bytes[i] == b'/' || bytes[i] == b'(' || bytes[i] == b')' {
+            if bytes[i] == b'/' || bytes[i] == b'(' || bytes[i] == b')' || bytes[i] == b'"' {
                 return None;
             }
             i += 1;
@@ -3302,6 +3305,7 @@ fn try_fast_ascii_analyze_decoded_statement(statement: &str) -> Option<DecodedSu
     }
 
     let mut removed_spans: Vec<(usize, usize)> = Vec::with_capacity(8);
+    let mut seen_proper_surfaces: Vec<String> = Vec::with_capacity(8);
     let mut first_proper: Option<(usize, String)> = None;
     let mut wi = 0usize;
     while wi < words.len() {
@@ -3326,33 +3330,51 @@ fn try_fast_ascii_analyze_decoded_statement(statement: &str) -> Option<DecodedSu
         let first_w = qualifies[start].unwrap_or("");
         let lone_ok = first_w == "Will" || !FAST_ASCII_FUNCTION_WORDS.contains(&first_w);
         if run_len >= 2 || lone_ok {
+            if run_len >= 2 {
+                for &(kws, kwe) in &words[start..wj] {
+                    if body[kws..kwe].contains("'s") {
+                        return None;
+                    }
+                }
+            }
             let ent_start = words[start].0;
             let last_part = qualifies[wj].unwrap();
             let ent_end = words[wj].0 + last_part.len();
+            let surface = if run_len == 1 {
+                last_part.to_string()
+            } else {
+                let mut joined = String::with_capacity(ent_end - ent_start);
+                for (idx_k, item) in qualifies[start..=wj].iter().enumerate() {
+                    if idx_k > 0 {
+                        joined.push(' ');
+                    }
+                    joined.push_str(item.unwrap());
+                }
+                joined
+            };
+            // `entities::extract_entities_with_spans` deduplicates by `(surface, kind)` and keeps
+            // ONLY the first occurrence's span. Delegate repeated entity surfaces to full analysis
+            // so later occurrences remain in the predicate signature bit-for-bit identically.
+            if seen_proper_surfaces
+                .iter()
+                .any(|prev| prev.eq_ignore_ascii_case(&surface))
+            {
+                return None;
+            }
             removed_spans.push((ent_start, ent_end));
             if first_proper.is_none() {
-                let surface = if run_len == 1 {
-                    last_part.to_string()
-                } else {
-                    let mut joined = String::with_capacity(ent_end - ent_start);
-                    for ( idx_k, item ) in qualifies[start..=wj].iter().enumerate() {
-                        if idx_k > 0 {
-                            joined.push(' ');
-                        }
-                        joined.push_str(item.unwrap());
-                    }
-                    joined
-                };
-                first_proper = Some((ent_start, surface));
+                first_proper = Some((ent_start, surface.clone()));
             }
+            seen_proper_surfaces.push(surface);
         }
         wi = wj + 1;
     }
 
     let (first_ent_start, subject_str) = first_proper?;
 
-    // Inspect non-claimed digit runs in `body`: if any digit precedes `first_ent_start`, or mixes
-    // lowercase letters with digits (e.g. `db-v2` or `ed25519`), fall back to full analysis.
+    // Inspect non-claimed digit runs in `body`: if any digit precedes `first_ent_start`, repeats
+    // an earlier number surface, or contains hyphens/separators/letters, fall back to full analysis.
+    let mut seen_digit_surfaces: Vec<&str> = Vec::with_capacity(4);
     for &(ws, we) in &words {
         let raw = &body[ws..we];
         if !raw.bytes().any(|b| b.is_ascii_digit()) {
@@ -3360,7 +3382,6 @@ fn try_fast_ascii_analyze_decoded_statement(statement: &str) -> Option<DecodedSu
         }
         let claimed_by_proper = removed_spans.iter().any(|&(rs, re)| ws >= rs && ws < re);
         if claimed_by_proper {
-            // If trailing non-claimed suffix of this word also has digits, fall back.
             let proper_end = removed_spans
                 .iter()
                 .find(|&&(rs, re)| ws >= rs && ws < re)
@@ -3374,12 +3395,13 @@ fn try_fast_ascii_analyze_decoded_statement(statement: &str) -> Option<DecodedSu
         if ws < first_ent_start {
             return None;
         }
-        let clean = raw.trim_matches(['.', ',', ';', ':', '!', '?', '"']);
-        if clean
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'-' || b == b',' || b == b'.')
-        {
-            removed_spans.push((ws, we));
+        let clean = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', '"']);
+        if !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit()) {
+            if seen_digit_surfaces.contains(&clean) {
+                return None;
+            }
+            seen_digit_surfaces.push(clean);
+            removed_spans.push((ws, ws + clean.len()));
         } else {
             return None;
         }
@@ -3844,8 +3866,25 @@ fn infer_bpack_superseder_cutoffs(
         }
     }
 
-    // Tier 3 (lazy): O(N) hash-bucketed token-prefix fallback for non-invertible vocabularies
-    // (never rejecting candidates based on `TAG_SPAN_SCOPE` `subj_hash32`).
+    // Tier 3 (lazy): O(N) hash-bucketed token-prefix fallback for non-invertible vocabularies.
+    // Prioritizes matching non-zero `TAG_SPAN_SCOPE` `subj_entity_hash32` ahead of differing
+    // hashes, and requires at least 2 shared prefix tokens (`lcp >= 2`) whenever both `old` and
+    // `cand` carry differing non-zero subject hashes (preventing 1-token prefix collisions like
+    // `"Alice"` vs `"Alice Smith"` while preserving multi-token mixed-hint prefixes like
+    // `"She told Alice to work in ..."`).
+    let subj_hashes: Vec<u32> = entries
+        .iter()
+        .map(|e| {
+            bpack
+                .fact_span_scope(e.dense_id)
+                .map(|r| r.subj_entity_hash32)
+                .unwrap_or(0)
+        })
+        .collect();
+    let is_naive_tok = bpack.header().tokenizer_hash == fnv1a(b"naive-fnv:0");
+    let naive_tok_placeholder = crate::atomize::span_scope::fnv1a_hash32(b"tok");
+    let naive_delim_placeholder = crate::atomize::span_scope::fnv1a_hash32(b"delimiter");
+
     let mut by_prefix2: HashMap<(u8, TokenId, TokenId), Vec<u32>> =
         HashMap::with_capacity(entries.len());
     let mut by_prefix1: HashMap<(u8, TokenId), Vec<u32>> = HashMap::with_capacity(entries.len());
@@ -3863,16 +3902,17 @@ fn infer_bpack_superseder_cutoffs(
 
     for old_idx in unresolved {
         let old_entry = &entries[old_idx];
+        let old_sh = subj_hashes[old_idx];
         let kind_u8 = fact_kind_discriminant(old_entry.meta.kind());
         let old_vf = old_entry.meta.valid_from_day();
         let old_vt = old_entry.meta.valid_to_day();
-        let mut best_tok_dated: Option<(usize, Day, FactId)> = None;
-        let mut best_tok_timeless_lcp: usize = 0;
+        let mut best_tok_dated: Option<(bool, usize, Day, FactId)> = None;
+        let mut best_tok_timeless: Option<(bool, usize)> = None;
 
         let evaluate_bucket = |bucket: &[u32],
                                require_lcp_eq_1: bool,
-                               best_dated: &mut Option<(usize, Day, FactId)>,
-                               best_timeless_lcp: &mut usize| {
+                               best_dated: &mut Option<(bool, usize, Day, FactId)>,
+                               best_timeless: &mut Option<(bool, usize)>| {
             for &cand_u32 in bucket {
                 let cand_idx = cand_u32 as usize;
                 if cand_idx == old_idx {
@@ -3882,6 +3922,23 @@ fn infer_bpack_superseder_cutoffs(
                 let lcp = shared_leading_tokens(&old_entry.tokens, &cand_entry.tokens);
                 if lcp == 0 || (require_lcp_eq_1 && lcp >= 2) {
                     continue;
+                }
+
+                let cand_sh = subj_hashes[cand_idx];
+                let both_nonzero_sh = old_sh != 0 && cand_sh != 0;
+                let same_subj_hash = both_nonzero_sh && old_sh == cand_sh;
+                if both_nonzero_sh && !same_subj_hash {
+                    if lcp < 2 {
+                        continue;
+                    }
+                    if is_naive_tok
+                        && old_sh != naive_tok_placeholder
+                        && old_sh != naive_delim_placeholder
+                        && cand_sh != naive_tok_placeholder
+                        && cand_sh != naive_delim_placeholder
+                    {
+                        continue;
+                    }
                 }
 
                 match cand_entry.meta.valid_from_day() {
@@ -3917,23 +3974,41 @@ fn infer_bpack_superseder_cutoffs(
                         {
                             continue;
                         }
+                        let cand_key = (
+                            std::cmp::Reverse(same_subj_hash),
+                            std::cmp::Reverse(lcp),
+                            cvf,
+                            cand_entry.meta.fact_id_hash,
+                        );
                         let take = match *best_dated {
                             None => true,
-                            Some((prev_lcp, prev_vf, prev_fid)) => {
-                                (std::cmp::Reverse(lcp), cvf, cand_entry.meta.fact_id_hash)
-                                    < (std::cmp::Reverse(prev_lcp), prev_vf, prev_fid)
+                            Some((prev_sh, prev_lcp, prev_vf, prev_fid)) => {
+                                cand_key
+                                    < (
+                                        std::cmp::Reverse(prev_sh),
+                                        std::cmp::Reverse(prev_lcp),
+                                        prev_vf,
+                                        prev_fid,
+                                    )
                             }
                         };
                         if take {
-                            *best_dated = Some((lcp, cvf, cand_entry.meta.fact_id_hash));
+                            *best_dated = Some((
+                                same_subj_hash,
+                                lcp,
+                                cvf,
+                                cand_entry.meta.fact_id_hash,
+                            ));
                         }
                     }
                     None => {
                         if !cand_entry.meta.is_superseded()
                             && cand_entry.meta.valid_to_day().is_none()
-                            && lcp > *best_timeless_lcp
                         {
-                            *best_timeless_lcp = lcp;
+                            let cand_tl = (same_subj_hash, lcp);
+                            if best_timeless.is_none_or(|prev| cand_tl > prev) {
+                                *best_timeless = Some(cand_tl);
+                            }
                         }
                     }
                 }
@@ -3943,30 +4018,27 @@ fn infer_bpack_superseder_cutoffs(
         let t0 = old_entry.tokens[0];
         if old_entry.tokens.len() >= 2 {
             if let Some(b2) = by_prefix2.get(&(kind_u8, t0, old_entry.tokens[1])) {
-                evaluate_bucket(
-                    b2,
-                    false,
-                    &mut best_tok_dated,
-                    &mut best_tok_timeless_lcp,
-                );
+                evaluate_bucket(b2, false, &mut best_tok_dated, &mut best_tok_timeless);
             }
         }
-        if best_tok_dated.is_none() {
+        if !best_tok_dated.is_some_and(|(sh, _, _, _)| sh) {
             if let Some(b1) = by_prefix1.get(&(kind_u8, t0)) {
                 evaluate_bucket(
                     b1,
                     old_entry.tokens.len() >= 2,
                     &mut best_tok_dated,
-                    &mut best_tok_timeless_lcp,
+                    &mut best_tok_timeless,
                 );
             }
         }
 
-        if let Some((_, cvf, _)) = best_tok_dated {
-            out[old_idx] = Some(cvf);
-        } else if best_tok_timeless_lcp > 0 {
-            out[old_idx] = Some(i64::MIN);
-        }
+        out[old_idx] = match (best_tok_dated, best_tok_timeless) {
+            (Some((true, _, cvf, _)), _) => Some(cvf),
+            (_, Some((true, _))) => Some(i64::MIN),
+            (Some((false, _, cvf, _)), _) => Some(cvf),
+            (None, Some((false, _))) => Some(i64::MIN),
+            (None, None) => None,
+        };
     }
 
     out
@@ -4083,6 +4155,9 @@ mod tests {
             "In 2020 Alice worked in Kyoto.",
             "Store::insert supersedes old fact.",
             "Eiffel Tower opened (on 1889, May 6).",
+            "Alice filed a report on Alice (from 2020 to 2030).",
+            "Alice filed a report on Bob (from 2023).",
+            "Alice transferred 100 units of 100 (from 2020 to 2030).",
         ];
         for s in samples {
             let got = analyze_decoded_statement(s, 20_000);
