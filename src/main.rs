@@ -2504,6 +2504,214 @@ fn load_cli_pack_tombstone(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn normalize_cli_path_for_alias_check(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+
+    let mut lexical = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(
+                    lexical.components().next_back(),
+                    Some(Component::Normal(_))
+                );
+                if can_pop {
+                    lexical.pop();
+                }
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+
+    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = lexical.as_path();
+    loop {
+        if let Ok(canon_anc) = std::fs::canonicalize(cursor) {
+            let mut rebuilt = canon_anc;
+            for part in tail_parts.iter().rev() {
+                rebuilt.push(part);
+            }
+            return rebuilt;
+        }
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        tail_parts.push(name.to_os_string());
+        cursor = parent;
+    }
+    lexical
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cli_paths_alias(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+        if let (Ok(sa), Ok(sb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            if sa.dev() == sb.dev() && sa.ino() == sb.ino() {
+                return true;
+            }
+        }
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    normalize_cli_path_for_alias_check(a) == normalize_cli_path_for_alias_check(b)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_safe_cli_regular_output_target(
+    path: &std::path::Path,
+    label: &str,
+) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{label} path cannot be empty"));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symlink for {label}: '{}'",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            return Err(format!(
+                "refusing to overwrite directory for {label}: '{}'",
+                path.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to overwrite non-regular file for {label}: '{}'",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_stale_cli_sidecar(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot inspect companion tombstone '{}': {e}",
+            path.display()
+        )),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing to remove non-regular companion tombstone '{}'",
+                    path.display()
+                ));
+            }
+            std::fs::remove_file(path).map_err(|e| {
+                format!(
+                    "failed to remove stale companion tombstone '{}': {e}",
+                    path.display()
+                )
+            })
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_cli_pack_protected_paths(
+    pack_path: &std::path::Path,
+    bsrc_path: &std::path::Path,
+    tomb_override: Option<&std::path::Path>,
+    extra_input: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut protected = vec![
+        pack_path.to_path_buf(),
+        bsrc_path.to_path_buf(),
+        std::path::PathBuf::from(format!("{}.btomb", pack_path.display())),
+        pack_path.with_extension("btomb"),
+        std::path::PathBuf::from(format!("{}.tomb", pack_path.display())),
+        pack_path.with_extension("tomb"),
+        babelea::overlay::manifest_path_for(pack_path),
+    ];
+    if let Some(tp) = tomb_override {
+        protected.push(tp.to_path_buf());
+    }
+    if let Some(ep) = extra_input {
+        protected.push(ep.to_path_buf());
+    }
+    protected
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_cli_proof_out_path(
+    out_p: &std::path::Path,
+    protected_paths: &[std::path::PathBuf],
+) -> Result<(), String> {
+    ensure_safe_cli_regular_output_target(out_p, "--proof-out")?;
+    let ext = out_p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        ext.as_str(),
+        "bpack"
+            | "bpackz"
+            | "bsrc"
+            | "bsrcz"
+            | "btomb"
+            | "tomb"
+            | "bmanifest"
+            | "bwal"
+            | "bmem"
+            | "bkvl"
+    ) {
+        return Err(format!(
+            "refusing --proof-out '{}' with reserved store/source extension '.{ext}'",
+            out_p.display()
+        ));
+    }
+    for prot in protected_paths {
+        if cli_paths_alias(out_p, prot) {
+            return Err(format!(
+                "refusing --proof-out '{}' aliasing protected input '{}'",
+                out_p.display(),
+                prot.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_validated_cli_proof_out(
+    out_p: &std::path::Path,
+    bytes: &[u8],
+    protected_paths: &[std::path::PathBuf],
+) -> Result<(), String> {
+    validate_cli_proof_out_path(out_p, protected_paths)?;
+    write_bpack_bytes_atomic(out_p, bytes)
+        .map_err(|e| format!("failed to write proof '{}': {e}", out_p.display()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_compact_dag_cmd(cli_args: &[String]) {
     use babelea::bpack_compress::{compress_bpack_bytes, is_compressed_bpack, open_bpack_auto};
     use babelea::serve::bproof::compute_bsrc_merkle_root;
@@ -2576,6 +2784,26 @@ fn run_compact_dag_cmd(cli_args: &[String]) {
         tau_hard = tau_soft;
     }
 
+    let bsrc_path = bsrc_override.unwrap_or_else(|| derive_sibling_bsrc_path(&pack_path));
+    let protected_inputs =
+        collect_cli_pack_protected_paths(&pack_path, &bsrc_path, tomb_override.as_deref(), None);
+    if let Some(op) = &out_path {
+        if let Err(e) = ensure_safe_cli_regular_output_target(op, "--out") {
+            eprintln!("compact-dag error: {e}");
+            std::process::exit(1);
+        }
+        for prot in &protected_inputs {
+            if cli_paths_alias(op, prot) {
+                eprintln!(
+                    "compact-dag error: refusing --out '{}' aliasing input '{}'",
+                    op.display(),
+                    prot.display()
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
     let pack = open_bpack_auto(&pack_path).unwrap_or_else(|e| {
         eprintln!(
             "compact-dag error: failed to open '{}': {e}",
@@ -2589,7 +2817,6 @@ fn run_compact_dag_cmd(cli_args: &[String]) {
                 eprintln!("compact-dag error: {e}");
                 std::process::exit(1);
             });
-    let bsrc_path = bsrc_override.unwrap_or_else(|| derive_sibling_bsrc_path(&pack_path));
     let bsrc_opt = load_optional_bsrc_decoded(&bsrc_path).unwrap_or_else(|e| {
         eprintln!("compact-dag error: {e}");
         std::process::exit(1);
@@ -2689,12 +2916,44 @@ fn run_compact_dag_cmd(cli_args: &[String]) {
     let report_val = JsonVal::Obj(report_map);
 
     if let Some(op) = &out_path {
+        if let Err(e) = ensure_safe_cli_regular_output_target(op, "--out") {
+            eprintln!("compact-dag error: {e}");
+            std::process::exit(1);
+        }
         let ext = op
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext == "bpack" || ext == "bpackz" {
+            let out_bpack_btomb = PathBuf::from(format!("{}.btomb", op.display()));
+            let out_stem_btomb = op.with_extension("btomb");
+            let out_bpack_tomb = PathBuf::from(format!("{}.tomb", op.display()));
+            let out_stem_tomb = op.with_extension("tomb");
+            let sidecars = [
+                &out_bpack_btomb,
+                &out_stem_btomb,
+                &out_bpack_tomb,
+                &out_stem_tomb,
+            ];
+            for sc in sidecars {
+                if let Err(e) = ensure_safe_cli_regular_output_target(sc, "companion tombstone") {
+                    eprintln!("compact-dag error: {e}");
+                    std::process::exit(1);
+                }
+                for prot in &protected_inputs {
+                    if cli_paths_alias(sc, prot) {
+                        eprintln!(
+                            "compact-dag error: refusing --out '{}' whose tombstone sidecar '{}' aliases input '{}'",
+                            op.display(),
+                            sc.display(),
+                            prot.display()
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+
             let raw_pack_bytes = std::fs::read(&pack_path).unwrap_or_else(|e| {
                 eprintln!(
                     "compact-dag error: failed to read '{}': {e}",
@@ -2714,16 +2973,29 @@ fn run_compact_dag_cmd(cli_args: &[String]) {
                 eprintln!("compact-dag error: failed to write '{}': {e}", op.display());
                 std::process::exit(1);
             });
-            if let Some(tomb) = &tomb_opt {
-                if tomb.dead_count() > 0 && op != &pack_path {
-                    let out_btomb = PathBuf::from(format!("{}.btomb", op.display()));
-                    tomb.save_to_path(&out_btomb).unwrap_or_else(|e| {
-                        eprintln!(
-                            "compact-dag error: failed to write companion tombstone '{}': {e}",
-                            out_btomb.display()
-                        );
+
+            if let Some(tomb) = tomb_opt.as_ref().filter(|t| t.dead_count() > 0) {
+                tomb.save_to_path(&out_bpack_btomb).unwrap_or_else(|e| {
+                    eprintln!(
+                        "compact-dag error: failed to write companion tombstone '{}': {e}",
+                        out_bpack_btomb.display()
+                    );
+                    std::process::exit(1);
+                });
+                for alt in [&out_stem_btomb, &out_bpack_tomb, &out_stem_tomb] {
+                    if !cli_paths_alias(alt, &out_bpack_btomb) {
+                        if let Err(e) = remove_stale_cli_sidecar(alt) {
+                            eprintln!("compact-dag error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            } else {
+                for sc in sidecars {
+                    if let Err(e) = remove_stale_cli_sidecar(sc) {
+                        eprintln!("compact-dag error: {e}");
                         std::process::exit(1);
-                    });
+                    }
                 }
             }
         } else {
@@ -2925,6 +3197,20 @@ fn run_expand_node_cmd(cli_args: &[String]) {
         tau_hard = tau_soft;
     }
 
+    let bsrc_path = bsrc_override.unwrap_or_else(|| derive_sibling_bsrc_path(&pack_path));
+    let protected_inputs = collect_cli_pack_protected_paths(
+        &pack_path,
+        &bsrc_path,
+        tomb_override.as_deref(),
+        bproof_path.as_deref(),
+    );
+    if let Some(out_p) = &proof_out_path {
+        if let Err(e) = validate_cli_proof_out_path(out_p, &protected_inputs) {
+            eprintln!("expand-node error: {e}");
+            std::process::exit(1);
+        }
+    }
+
     let pack = open_bpack_auto(&pack_path).unwrap_or_else(|e| {
         eprintln!(
             "expand-node error: failed to open '{}': {e}",
@@ -2938,8 +3224,6 @@ fn run_expand_node_cmd(cli_args: &[String]) {
                 eprintln!("expand-node error: {e}");
                 std::process::exit(1);
             });
-
-    let bsrc_path = bsrc_override.unwrap_or_else(|| derive_sibling_bsrc_path(&pack_path));
     let (bsrc_bytes, bsrc_compressed) = match load_optional_bsrc_decoded(&bsrc_path) {
         Ok(Some(pair)) => pair,
         Ok(None) => {
@@ -2955,8 +3239,8 @@ fn run_expand_node_cmd(cli_args: &[String]) {
         }
     };
 
-    // Resolved `(fact_id, byte_start, byte_len)` member spans + requested `.bsrc` intervals.
-    let mut member_spans: Vec<(u64, usize, usize)> = Vec::new();
+    // Resolved `(fact_id, dense_id_opt, byte_start, byte_len)` member spans + requested `.bsrc` intervals.
+    let mut member_spans: Vec<(u64, Option<u32>, usize, usize)> = Vec::new();
     let mut requested_intervals: Vec<(usize, usize)> = Vec::new();
     let mut summary_node_label: Option<String> = None;
     let mut has_explicit_fact_sel = false;
@@ -2991,7 +3275,7 @@ fn run_expand_node_cmd(cli_args: &[String]) {
                 );
                 std::process::exit(1);
             }
-            covering.push((fid, fs, fe - fs));
+            covering.push((fid, d, fs, fe - fs));
         }
         if pack.num_facts() > 0 && covering.is_empty() {
             eprintln!(
@@ -3000,7 +3284,12 @@ fn run_expand_node_cmd(cli_args: &[String]) {
             std::process::exit(1);
         }
         let primary_fid = covering.first().map_or(0u64, |c| c.0);
-        member_spans.push((primary_fid, off, len));
+        let primary_dense = if covering.len() == 1 {
+            Some(covering[0].1)
+        } else {
+            None
+        };
+        member_spans.push((primary_fid, primary_dense, off, len));
         requested_intervals.push((off, req_end));
     } else if let Some(sel_str) = &selector {
         let parsed_sel = parse_cli_node_selector(sel_str).unwrap_or_else(|e| {
@@ -3051,7 +3340,7 @@ fn run_expand_node_cmd(cli_args: &[String]) {
                         eprintln!("expand-node error: fact_id {fid} has invalid .bsrc span ({s}..{e})");
                         std::process::exit(1);
                     }
-                    member_spans.push((fid, s, blen));
+                    member_spans.push((fid, Some(dense_id), s, blen));
                     requested_intervals.push((s, e));
                 }
             }
@@ -3102,7 +3391,7 @@ fn run_expand_node_cmd(cli_args: &[String]) {
                     eprintln!("expand-node error: fact_id {fid} has invalid .bsrc span ({s}..{e})");
                     std::process::exit(1);
                 }
-                member_spans.push((fid, s, blen));
+                member_spans.push((fid, Some(dense_id), s, blen));
                 requested_intervals.push((s, e));
             }
         }
@@ -3127,13 +3416,12 @@ fn run_expand_node_cmd(cli_args: &[String]) {
         pieces.push(piece);
     }
     let text_owned = pieces.join("\n");
-    let byte_start = member_spans[0].1;
-    let byte_len = text_owned.len();
+    let excerpt_byte_len = text_owned.len();
     let fact_id = member_spans[0].0;
 
-    if byte_len == 0 || byte_len > max_bytes {
+    if excerpt_byte_len == 0 || excerpt_byte_len > max_bytes {
         eprintln!(
-            "expand-node error: span byte_len {byte_len} invalid or exceeds max_bytes {max_bytes}"
+            "expand-node error: span byte_len {excerpt_byte_len} invalid or exceeds max_bytes {max_bytes}"
         );
         std::process::exit(1);
     }
@@ -3155,18 +3443,40 @@ fn run_expand_node_cmd(cli_args: &[String]) {
         });
         let mut revoked_ids = Vec::new();
         for sp in &cert.spans {
+            let sp_s = sp.byte_start as usize;
+            let sp_e = sp_s.saturating_add(sp.byte_len as usize);
             if sp.fact_id != 0 {
                 if let Some(d) = pack.find_dense_id(sp.fact_id) {
                     let dead = pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded())
                         || tomb_opt.as_ref().is_some_and(|t| t.is_dead(d));
-                    if dead {
+                    if dead && !revoked_ids.contains(&sp.fact_id) {
                         revoked_ids.push(sp.fact_id);
+                    }
+                }
+            } else {
+                for d in 0..pack.num_facts() {
+                    let Some((fs, fe)) = pack.fact_span(d) else {
+                        continue;
+                    };
+                    if fe <= fs || !(fs < sp_e && fe > sp_s) {
+                        continue;
+                    }
+                    let dead = pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded())
+                        || tomb_opt.as_ref().is_some_and(|t| t.is_dead(d));
+                    if dead {
+                        let fid = pack
+                            .fact_meta_v2(d)
+                            .map_or(u64::from(d), |m| m.fact_id_hash);
+                        eprintln!(
+                            "expand-node error: .bproof span overlaps revoked/superseded fact_id {fid}"
+                        );
+                        std::process::exit(1);
                     }
                 }
             }
         }
         let verify_ctx = BproofVerifyContext {
-            expected_merkle_root: None,
+            expected_merkle_root: Some(merkle_root),
             expected_commitment_digest: None,
             expected_manifest_gen: None,
             required_as_of_day: None,
@@ -3203,13 +3513,12 @@ fn run_expand_node_cmd(cli_args: &[String]) {
             std::process::exit(1);
         }
         if let Some(out_p) = &proof_out_path {
-            write_bpack_bytes_atomic(out_p, &raw_cert).unwrap_or_else(|e| {
-                eprintln!(
-                    "expand-node error: failed to write proof '{}': {e}",
-                    out_p.display()
-                );
-                std::process::exit(1);
-            });
+            write_validated_cli_proof_out(out_p, &raw_cert, &protected_inputs).unwrap_or_else(
+                |e| {
+                    eprintln!("expand-node error: {e}");
+                    std::process::exit(1);
+                },
+            );
         }
         let cert_hex = hex_encode(&raw_cert);
         let mut bm = BTreeMap::new();
@@ -3222,7 +3531,7 @@ fn run_expand_node_cmd(cli_args: &[String]) {
         bproof_obj = Some(JsonVal::Obj(bm));
     } else if issue_proof {
         let mut span_inputs = Vec::with_capacity(member_spans.len());
-        for &(fid, s, blen) in &member_spans {
+        for &(fid, _, s, blen) in &member_spans {
             if blen > usize::from(u16::MAX) {
                 eprintln!(
                     "expand-node error: span byte_len {blen} exceeds 65535-byte .bproof descriptor limit"
@@ -3255,13 +3564,12 @@ fn run_expand_node_cmd(cli_args: &[String]) {
         });
         let cert_bytes = cert.to_bytes();
         if let Some(out_p) = &proof_out_path {
-            write_bpack_bytes_atomic(out_p, &cert_bytes).unwrap_or_else(|e| {
-                eprintln!(
-                    "expand-node error: failed to write proof '{}': {e}",
-                    out_p.display()
-                );
-                std::process::exit(1);
-            });
+            write_validated_cli_proof_out(out_p, &cert_bytes, &protected_inputs).unwrap_or_else(
+                |e| {
+                    eprintln!("expand-node error: {e}");
+                    std::process::exit(1);
+                },
+            );
         }
         let cert_hex = hex_encode(&cert_bytes);
         let mut bm = BTreeMap::new();
@@ -3280,6 +3588,56 @@ fn run_expand_node_cmd(cli_args: &[String]) {
     }
 
     if as_json {
+        let is_contiguous = requested_intervals.len() == 1;
+        let spans_json: Vec<JsonVal> = requested_intervals
+            .iter()
+            .enumerate()
+            .map(|(idx, &(s, e))| {
+                let slen = e.saturating_sub(s);
+                let s_sha = hash256(&bsrc_bytes[s..e]);
+                let (fid_val, dense_val) = if requested_intervals.len() == member_spans.len() {
+                    let (mfid, mdense, _, _) = member_spans[idx];
+                    (
+                        JsonVal::Str(mfid.to_string()),
+                        match mdense {
+                            Some(d) => JsonVal::UInt(u64::from(d)),
+                            None => JsonVal::Null,
+                        },
+                    )
+                } else {
+                    (
+                        JsonVal::Str(fact_id.to_string()),
+                        match member_spans[0].1 {
+                            Some(d) => JsonVal::UInt(u64::from(d)),
+                            None => JsonVal::Null,
+                        },
+                    )
+                };
+                let mut sm = BTreeMap::new();
+                sm.insert("fact_id".to_string(), fid_val);
+                sm.insert("fact_dense_id".to_string(), dense_val);
+                sm.insert("bsrc_offset".to_string(), JsonVal::UInt(s as u64));
+                sm.insert("byte_offset".to_string(), JsonVal::UInt(s as u64));
+                sm.insert("byte_len".to_string(), JsonVal::UInt(slen as u64));
+                sm.insert("byte_end".to_string(), JsonVal::UInt(e as u64));
+                sm.insert("sha256_hex".to_string(), JsonVal::Str(hex_encode_32(&s_sha)));
+                JsonVal::Obj(sm)
+            })
+            .collect();
+
+        let (bsrc_off_val, byte_off_val, byte_len_val, byte_end_val) = if is_contiguous {
+            let (s, e) = requested_intervals[0];
+            let l = e.saturating_sub(s);
+            (
+                JsonVal::UInt(s as u64),
+                JsonVal::UInt(s as u64),
+                JsonVal::UInt(l as u64),
+                JsonVal::UInt(e as u64),
+            )
+        } else {
+            (JsonVal::Null, JsonVal::Null, JsonVal::Null, JsonVal::Null)
+        };
+
         let mut out = BTreeMap::new();
         out.insert("fact_id".to_string(), JsonVal::Str(fact_id.to_string()));
         out.insert(
@@ -3287,7 +3645,7 @@ fn run_expand_node_cmd(cli_args: &[String]) {
             JsonVal::Arr(
                 member_spans
                     .iter()
-                    .map(|(fid, _, _)| JsonVal::Str(fid.to_string()))
+                    .map(|(fid, _, _, _)| JsonVal::Str(fid.to_string()))
                     .collect(),
             ),
         );
@@ -3298,8 +3656,16 @@ fn run_expand_node_cmd(cli_args: &[String]) {
         if let Some(sn) = summary_node_label {
             out.insert("summary_node_id".to_string(), JsonVal::Str(sn));
         }
-        out.insert("byte_offset".to_string(), JsonVal::UInt(byte_start as u64));
-        out.insert("byte_len".to_string(), JsonVal::UInt(byte_len as u64));
+        out.insert("contiguous_span".to_string(), JsonVal::Bool(is_contiguous));
+        out.insert("bsrc_offset".to_string(), bsrc_off_val);
+        out.insert("byte_offset".to_string(), byte_off_val);
+        out.insert("byte_len".to_string(), byte_len_val);
+        out.insert("byte_end".to_string(), byte_end_val);
+        out.insert(
+            "excerpt_byte_len".to_string(),
+            JsonVal::UInt(excerpt_byte_len as u64),
+        );
+        out.insert("spans".to_string(), JsonVal::Arr(spans_json));
         out.insert("bsrc_compressed".to_string(), JsonVal::Bool(bsrc_compressed));
         out.insert("span_sha256_hex".to_string(), JsonVal::Str(hex_encode_32(&span_sha)));
         out.insert(

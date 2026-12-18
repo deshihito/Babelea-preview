@@ -141,7 +141,7 @@ pub fn infinite_tool_schemas() -> Vec<JsonVal> {
                 (
                     "as_of_day",
                     "integer",
-                    "Optional Unix day anchor for bi-temporal [valid_from, valid_to) gating.",
+                    "Optional Unix day anchor for bi-temporal [valid_from, valid_to] gating.",
                 ),
                 (
                     "min_trust_tier",
@@ -213,7 +213,7 @@ pub fn infinite_tool_schemas() -> Vec<JsonVal> {
                 (
                     "as_of_day",
                     "integer",
-                    "Optional Unix day anchor for bitemporal [valid_from, valid_to) filtering.",
+                    "Optional Unix day anchor for bitemporal [valid_from, valid_to] filtering.",
                 ),
                 (
                     "promote_fact_ids",
@@ -628,7 +628,7 @@ pub fn verify_bproof_covers_intervals(
         let any_matching_fid = cert.spans.iter().any(|sp| {
             let s = sp.byte_start as usize;
             let e = s.saturating_add(sp.byte_len as usize);
-            s < req_e && e > req_s && (sp.fact_id == exp_fid || sp.fact_id == 0)
+            s < req_e && e > req_s && sp.fact_id == exp_fid
         });
         if !any_matching_fid {
             return Err(format!(
@@ -986,6 +986,128 @@ fn is_fact_dead_in_engine(engine: &OverlayEngine, fact_id: FactId) -> bool {
     (known_in_shards || known_in_delta) && !engine.is_fact_alive(fact_id)
 }
 
+/// Inclusive bi-temporal validity check (`valid_from <= as_of_day <= valid_to` with `valid_from <= valid_to`),
+/// matching `pack::valid_at` and `bproof::check_fact_bitemporal_window`.
+#[inline]
+fn is_bitemporal_window_active(
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    as_of_day: i64,
+) -> bool {
+    if let (Some(vf), Some(vt)) = (valid_from, valid_to) {
+        if vf > vt {
+            return false;
+        }
+    }
+    if let Some(vf) = valid_from {
+        if as_of_day < vf {
+            return false;
+        }
+    }
+    if let Some(vt) = valid_to {
+        if as_of_day > vt {
+            return false;
+        }
+    }
+    true
+}
+
+fn gather_authorizing_pack_contexts_for_bsrc(
+    engine: &OverlayEngine,
+    allowed_root: &Path,
+    explicit_pack_specified: bool,
+    primary_pack_path_opt: Option<&Path>,
+    bsrc_path: &Path,
+) -> Result<Vec<ConfinedPackContext>, String> {
+    fn push_unique_path(candidate_paths: &mut Vec<PathBuf>, cand: PathBuf) {
+        if let Some(cn) = normalize_for_compare(&cand) {
+            if !candidate_paths
+                .iter()
+                .any(|existing| normalize_for_compare(existing).as_ref() == Some(&cn))
+            {
+                candidate_paths.push(cn);
+            }
+        }
+    }
+
+    let bsrc_norm = normalize_for_compare(bsrc_path);
+    let mut candidate_paths: Vec<PathBuf> = Vec::new();
+
+    if explicit_pack_specified {
+        if let Some(pp) = primary_pack_path_opt {
+            if pp.is_file() {
+                push_unique_path(&mut candidate_paths, pp.to_path_buf());
+            }
+        }
+    }
+
+    // If `bsrc_path` has a direct sibling `<stem>.bpack` inside `allowed_root`, always include it
+    // so callers cannot pair an L2 `pack_path` with an `L0Staging` or tombstoned `.bsrc`!
+    let sibling_bpack = bsrc_path.with_extension("bpack");
+    if std::fs::symlink_metadata(&sibling_bpack).is_ok() {
+        let confined_sib = resolve_confined_infinite_path(
+            allowed_root,
+            &sibling_bpack.to_string_lossy(),
+            "pack_path",
+            "bpack",
+        )?;
+        if confined_sib.is_file() {
+            push_unique_path(&mut candidate_paths, confined_sib);
+        }
+    }
+
+    // Include every bound shard in `engine.shards()` whose sibling `.bsrc` matches `bsrc_path`.
+    let mut matched_any_bound_bsrc = false;
+    for sh in engine.shards() {
+        if let Some(sp) = &sh.bpack_path {
+            let sh_bsrc = sp.with_extension("bsrc");
+            if bsrc_norm.is_some() && normalize_for_compare(&sh_bsrc) == bsrc_norm {
+                if let Ok(confined_sp) = resolve_confined_infinite_path(
+                    allowed_root,
+                    &sp.to_string_lossy(),
+                    "pack_path",
+                    "bpack",
+                ) {
+                    if confined_sp.is_file() {
+                        matched_any_bound_bsrc = true;
+                        push_unique_path(&mut candidate_paths, confined_sp);
+                    }
+                }
+            }
+        }
+    }
+
+    // If `pack_path` was omitted and `bsrc_path` had no direct `<stem>.bpack` (e.g. a compressed
+    // `.bsrcz` mirror of the bound engine's `.bsrc`), inspect ALL bound shards in `engine.shards()`!
+    if !explicit_pack_specified && !matched_any_bound_bsrc && candidate_paths.is_empty() {
+        for sh in engine.shards() {
+            if let Some(sp) = &sh.bpack_path {
+                if let Ok(confined_sp) = resolve_confined_infinite_path(
+                    allowed_root,
+                    &sp.to_string_lossy(),
+                    "pack_path",
+                    "bpack",
+                ) {
+                    if confined_sp.is_file() {
+                        push_unique_path(&mut candidate_paths, confined_sp);
+                    }
+                }
+            }
+        }
+        if let Some(pp) = primary_pack_path_opt {
+            if pp.is_file() {
+                push_unique_path(&mut candidate_paths, pp.to_path_buf());
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(candidate_paths.len());
+    for cp in &candidate_paths {
+        out.push(open_confined_pack_context(engine, allowed_root, cp)?);
+    }
+    Ok(out)
+}
+
 fn current_utc_day_safe() -> i64 {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
@@ -1177,8 +1299,6 @@ struct ResolvedExpansionPlan {
     primary_fact_id: FactId,
     primary_dense_id: Option<u32>,
     summary_node_id: Option<String>,
-    byte_start: usize,
-    byte_len: usize,
     effective_trust_tier: TrustTier,
     member_spans: Vec<ResolvedMemberSpan>,
     /// Exact `.bsrc` byte intervals `[start, end)` read by this expansion.
@@ -1231,13 +1351,9 @@ fn validate_pack_fact_for_expansion(
         ));
     }
     if let Some(day) = as_of_day {
-        let before_start = meta1
-            .and_then(|m| m.valid_from_day())
-            .is_some_and(|vf| day < vf);
-        let after_end = meta1
-            .and_then(|m| m.valid_to_day())
-            .is_some_and(|vt| day >= vt);
-        if (before_start || after_end) && !allow_revoked {
+        let vf = meta1.and_then(|m| m.valid_from_day());
+        let vt = meta1.and_then(|m| m.valid_to_day());
+        if !is_bitemporal_window_active(vf, vt, day) && !allow_revoked {
             return Err(format!(
                 "refusing expansion of bitemporally expired/inactive fact_id {fact_id} at as_of_day {day}"
             ));
@@ -1267,6 +1383,7 @@ fn resolve_expansion_plan<T: Tokenizer>(
     engine: &OverlayEngine,
     tokenizer: &T,
     pack_ctx_opt: Option<&ConfinedPackContext>,
+    raw_auth_pack_ctxs: &[ConfinedPackContext],
     bsrc_bytes: &[u8],
     args: &JsonVal,
     max_bytes_cap: usize,
@@ -1340,13 +1457,15 @@ fn resolve_expansion_plan<T: Tokenizer>(
             ));
         }
 
-        // SEC_0001: Raw byte-range expansion MUST be authorized by covering pack/overlay fact(s).
-        // Never blindly fall back to `TrustTier::L2Verified` when `.bpack` metadata is absent or
-        // no active fact covers `[start, req_end)`.
-        let pack_ctx = pack_ctx_opt.ok_or_else(|| {
-            "refusing raw byte-range .bsrc expansion without authorizing .bpack metadata"
-                .to_string()
-        })?;
+        // SEC_0001: Raw byte-range expansion MUST be authorized across ALL governing `.bpack`
+        // shards for `bsrc_path` (explicit `pack_path`, sibling `<bsrc>.bpack`, and all bound
+        // `OverlayEngine` shards sharing that `.bsrc`). Never fall back to `TrustTier::L2Verified`!
+        if raw_auth_pack_ctxs.is_empty() {
+            return Err(
+                "refusing raw byte-range .bsrc expansion without authorizing .bpack metadata"
+                    .to_string(),
+            );
+        }
 
         let explicit_fid = match args.get("fact_id") {
             Some(v) if !matches!(v, JsonVal::Null) => Some(parse_fact_id_only(v, "fact_id")?),
@@ -1355,29 +1474,29 @@ fn resolve_expansion_plan<T: Tokenizer>(
 
         let mut covering: Vec<ResolvedMemberSpan> = Vec::new();
         let mut active_intervals: Vec<(usize, usize)> = Vec::new();
-        for d in 0..pack_ctx.pack.num_facts() {
-            let Some((fs, fe)) = pack_ctx.pack.fact_span(d) else {
-                continue;
-            };
-            if fe <= fs || !(fs < req_end && fe > start) {
-                continue;
+        for auth_ctx in raw_auth_pack_ctxs {
+            for d in 0..auth_ctx.pack.num_facts() {
+                let Some((fs, fe)) = auth_ctx.pack.fact_span(d) else {
+                    continue;
+                };
+                if fe <= fs || !(fs < req_end && fe > start) {
+                    continue;
+                }
+                let validated = validate_pack_fact_for_expansion(
+                    engine,
+                    auth_ctx,
+                    d,
+                    Some(effective_day),
+                    allow_revoked,
+                )?;
+                active_intervals.push((fs, fe));
+                covering.push(validated);
             }
-            // Any overlapping fact that is tombstoned, superseded, or bi-temporally expired
-            // immediately fails closed!
-            let validated = validate_pack_fact_for_expansion(
-                engine,
-                pack_ctx,
-                d,
-                Some(effective_day),
-                allow_revoked,
-            )?;
-            active_intervals.push((fs, fe));
-            covering.push(validated);
         }
 
-        // Also check live delta facts in `engine` if `pack_ctx` is a bound shard and any delta
-        // fact carries an explicit non-empty `source.span` overlapping `[start, req_end)`.
-        if pack_ctx.is_bound_engine_shard {
+        // Also check live delta facts in `engine` if any governing shard is a bound engine shard
+        // and any delta fact carries an explicit non-empty `source.span` overlapping `[start, req_end)`.
+        if raw_auth_pack_ctxs.iter().any(|c| c.is_bound_engine_shard) {
             let l0_delta = collect_engine_l0_delta_ids(engine, tokenizer);
             for df in engine.delta_store().all_facts() {
                 let (fs, fe) = df.source.span;
@@ -1390,9 +1509,9 @@ fn resolve_expansion_plan<T: Tokenizer>(
                         df.id
                     ));
                 }
-                let before_start = df.valid_from.is_some_and(|vf| effective_day < vf);
-                let after_end = df.valid_to.is_some_and(|vt| effective_day >= vt);
-                if (before_start || after_end) && !allow_revoked {
+                if !is_bitemporal_window_active(df.valid_from, df.valid_to, effective_day)
+                    && !allow_revoked
+                {
                     return Err(format!(
                         "refusing raw byte-range expansion overlapping bitemporally expired delta fact_id {} at as_of_day {effective_day}",
                         df.id
@@ -1471,7 +1590,12 @@ fn resolve_expansion_plan<T: Tokenizer>(
             .map(|c| c.trust_tier)
             .min()
             .unwrap_or(TrustTier::L0Staging);
-        let primary_fid = explicit_fid.unwrap_or(covering[0].fact_id);
+        let primary_fid = explicit_fid.unwrap_or_else(|| {
+            covering
+                .iter()
+                .find(|c| c.trust_tier == effective_tier)
+                .map_or(covering[0].fact_id, |c| c.fact_id)
+        });
         let primary_dense = if covering.len() == 1 {
             covering[0].dense_id
         } else {
@@ -1482,8 +1606,6 @@ fn resolve_expansion_plan<T: Tokenizer>(
             primary_fact_id: primary_fid,
             primary_dense_id: primary_dense,
             summary_node_id: None,
-            byte_start: start,
-            byte_len,
             effective_trust_tier: effective_tier,
             member_spans: covering,
             requested_intervals: vec![(start, req_end)],
@@ -1661,7 +1783,6 @@ fn resolve_expansion_plan<T: Tokenizer>(
             .map(|m| m.trust_tier)
             .min()
             .unwrap_or(TrustTier::L0Staging);
-        let first_start = members[0].byte_start;
         let first_fid = members[0].fact_id;
         let first_dense = if members.len() == 1 {
             members[0].dense_id
@@ -1673,8 +1794,6 @@ fn resolve_expansion_plan<T: Tokenizer>(
             primary_fact_id: first_fid,
             primary_dense_id: first_dense,
             summary_node_id: Some(format!("dag:{group_idx}")),
-            byte_start: first_start,
-            byte_len: total_bytes,
             effective_trust_tier: eff_tier,
             member_spans: members,
             requested_intervals: req_intervals,
@@ -1712,8 +1831,6 @@ fn resolve_expansion_plan<T: Tokenizer>(
         primary_fact_id: validated.fact_id,
         primary_dense_id: validated.dense_id,
         summary_node_id: None,
-        byte_start: validated.byte_start,
-        byte_len: validated.byte_len,
         effective_trust_tier: validated.trust_tier,
         requested_intervals: vec![(validated.byte_start, end)],
         member_spans: vec![validated],
@@ -1785,10 +1902,20 @@ fn handle_expand_in_root<T: Tokenizer>(
 
     let as_of_day_opt = parse_as_of_day_arg(args)?;
 
+    let explicit_pack_specified = args
+        .get("pack_path")
+        .is_some_and(|v| !matches!(v, JsonVal::Null));
     let pack_ctx_opt = match &pack_path_opt {
         Some(pp) if pp.is_file() => Some(open_confined_pack_context(engine, allowed_root, pp)?),
         _ => None,
     };
+    let raw_auth_pack_ctxs = gather_authorizing_pack_contexts_for_bsrc(
+        engine,
+        allowed_root,
+        explicit_pack_specified,
+        pack_path_opt.as_deref(),
+        &bsrc_path,
+    )?;
 
     let (bsrc_bytes, bsrc_compressed) = load_confined_bsrc_bytes(&bsrc_path)?;
 
@@ -1796,6 +1923,7 @@ fn handle_expand_in_root<T: Tokenizer>(
         engine,
         tokenizer,
         pack_ctx_opt.as_ref(),
+        &raw_auth_pack_ctxs,
         &bsrc_bytes,
         args,
         max_bytes_cap,
@@ -1963,27 +2091,102 @@ fn handle_expand_in_root<T: Tokenizer>(
             .map_err(|e| format!("failed to issue .bproof certificate: {e}"))?
         };
 
-        let mut revoked_ids = Vec::new();
-        if let Some(pack_ctx) = &pack_ctx_opt {
-            let pack = &pack_ctx.pack;
-            for sp in &cert.spans {
-                if sp.fact_id != 0 {
-                    if let Some(d) = pack.find_dense_id(sp.fact_id) {
-                        let dead = pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded())
-                            || (pack_ctx.has_any_tombstone && pack_ctx.tombstone.is_dead(d))
+        let mut revoked_ids: Vec<FactId> = Vec::new();
+        let mut live_tier_map: BTreeMap<FactId, u8> = BTreeMap::new();
+
+        for m in &plan.member_spans {
+            if m.fact_id != 0 {
+                let t_u8 = trust_tier_to_bproof_u8(m.trust_tier);
+                live_tier_map
+                    .entry(m.fact_id)
+                    .and_modify(|prev| *prev = (*prev).min(t_u8))
+                    .or_insert(t_u8);
+                if is_fact_dead_in_engine(engine, m.fact_id) && !revoked_ids.contains(&m.fact_id) {
+                    revoked_ids.push(m.fact_id);
+                }
+            }
+        }
+
+        let check_ctxs: Vec<&ConfinedPackContext> = if !raw_auth_pack_ctxs.is_empty() {
+            raw_auth_pack_ctxs.iter().collect()
+        } else {
+            pack_ctx_opt.iter().collect()
+        };
+
+        for sp in &cert.spans {
+            let sp_s = sp.byte_start as usize;
+            let sp_e = sp_s.saturating_add(sp.byte_len as usize);
+            if sp.fact_id != 0 {
+                let mut found_in_pack = false;
+                for pctx in &check_ctxs {
+                    if let Some(d) = pctx.pack.find_dense_id(sp.fact_id) {
+                        found_in_pack = true;
+                        let dead = pctx.pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded())
+                            || (pctx.has_any_tombstone && pctx.tombstone.is_dead(d))
                             || is_fact_dead_in_engine(engine, sp.fact_id);
-                        if dead {
+                        if dead && !revoked_ids.contains(&sp.fact_id) {
                             revoked_ids.push(sp.fact_id);
                         }
-                    } else if is_fact_dead_in_engine(engine, sp.fact_id) {
-                        revoked_ids.push(sp.fact_id);
+                        let t_u8 = trust_tier_to_bproof_u8(resolve_pack_fact_trust_tier(
+                            engine,
+                            pctx,
+                            d,
+                            sp.fact_id,
+                        ));
+                        live_tier_map
+                            .entry(sp.fact_id)
+                            .and_modify(|prev| *prev = (*prev).min(t_u8))
+                            .or_insert(t_u8);
+                    }
+                }
+                if !found_in_pack
+                    && is_fact_dead_in_engine(engine, sp.fact_id)
+                    && !revoked_ids.contains(&sp.fact_id)
+                {
+                    revoked_ids.push(sp.fact_id);
+                }
+            } else if is_external_proof {
+                // If an external certificate supplies `fact_id == 0`, verify that no overlapping
+                // fact across any governing pack is revoked or has lower live trust tier than
+                // `sp.trust_tier`, preventing `fact_id == 0` revocation/trust-tier spoofing!
+                for pctx in &check_ctxs {
+                    for d in 0..pctx.pack.num_facts() {
+                        let Some((fs, fe)) = pctx.pack.fact_span(d) else {
+                            continue;
+                        };
+                        if fe <= fs || !(fs < sp_e && fe > sp_s) {
+                            continue;
+                        }
+                        let fid = pctx
+                            .pack
+                            .fact_meta_v2(d)
+                            .map_or(u64::from(d), |m| m.fact_id_hash);
+                        let dead = pctx.pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded())
+                            || (pctx.has_any_tombstone && pctx.tombstone.is_dead(d))
+                            || is_fact_dead_in_engine(engine, fid);
+                        if dead {
+                            return Err(format!(
+                                "refusing .bsrc expansion: offline .bproof verification failed (revoked_fact {fid})"
+                            ));
+                        }
+                        let live_u8 = trust_tier_to_bproof_u8(resolve_pack_fact_trust_tier(
+                            engine, pctx, d, fid,
+                        ));
+                        if live_u8 < sp.trust_tier || live_u8 < required_min_tier_u8 {
+                            return Err(
+                                "refusing .bsrc expansion: offline .bproof verification failed (trust_tier_mismatch)"
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
             }
         }
 
+        let live_trust_tiers: Vec<(FactId, u8)> = live_tier_map.into_iter().collect();
+
         let verify_ctx = BproofVerifyContext {
-            expected_merkle_root: None,
+            expected_merkle_root: Some(merkle_root),
             expected_commitment_digest: None,
             expected_manifest_gen: None,
             required_as_of_day: None,
@@ -1992,7 +2195,7 @@ fn handle_expand_in_root<T: Tokenizer>(
             max_conformal_alpha_q8: None,
             engine: None,
             revoked_fact_ids: &revoked_ids,
-            live_trust_tiers: &[],
+            live_trust_tiers: &live_trust_tiers,
             expected_fact_spans: &[],
             enforce_bitemporal_window: false,
             full_source_audit: true,
@@ -2050,6 +2253,58 @@ fn handle_expand_in_root<T: Tokenizer>(
         .map(|m| JsonVal::Str(m.fact_id.to_string()))
         .collect();
 
+    let is_contiguous = plan.requested_intervals.len() == 1;
+    let excerpt_byte_len = excerpt_text.len();
+    let spans_json: Vec<JsonVal> = plan
+        .requested_intervals
+        .iter()
+        .enumerate()
+        .map(|(idx, &(s, e))| {
+            let slen = e.saturating_sub(s);
+            let s_sha = hash256(&bsrc_bytes[s..e]);
+            let (fid_val, dense_val) = if plan.requested_intervals.len() == plan.member_spans.len() {
+                let m = &plan.member_spans[idx];
+                (
+                    JsonVal::Str(m.fact_id.to_string()),
+                    match m.dense_id {
+                        Some(d) => JsonVal::UInt(u64::from(d)),
+                        None => JsonVal::Null,
+                    },
+                )
+            } else {
+                (
+                    JsonVal::Str(plan.primary_fact_id.to_string()),
+                    match plan.primary_dense_id {
+                        Some(d) => JsonVal::UInt(u64::from(d)),
+                        None => JsonVal::Null,
+                    },
+                )
+            };
+            obj(vec![
+                ("fact_id", fid_val),
+                ("fact_dense_id", dense_val),
+                ("bsrc_offset", JsonVal::UInt(s as u64)),
+                ("byte_offset", JsonVal::UInt(s as u64)),
+                ("byte_len", JsonVal::UInt(slen as u64)),
+                ("byte_end", JsonVal::UInt(e as u64)),
+                ("sha256_hex", JsonVal::Str(hex_encode_32(&s_sha))),
+            ])
+        })
+        .collect();
+
+    let (bsrc_off_val, byte_off_val, byte_len_val, byte_end_val) = if is_contiguous {
+        let (s, e) = plan.requested_intervals[0];
+        let l = e.saturating_sub(s);
+        (
+            JsonVal::UInt(s as u64),
+            JsonVal::UInt(s as u64),
+            JsonVal::UInt(l as u64),
+            JsonVal::UInt(e as u64),
+        )
+    } else {
+        (JsonVal::Null, JsonVal::Null, JsonVal::Null, JsonVal::Null)
+    };
+
     let mut fields = vec![
         ("isolated_subtask", JsonVal::Bool(true)),
         ("fact_id", JsonVal::Str(plan.primary_fact_id.to_string())),
@@ -2078,8 +2333,13 @@ fn handle_expand_in_root<T: Tokenizer>(
             ),
         ),
         ("bsrc_compressed", JsonVal::Bool(bsrc_compressed)),
-        ("byte_offset", JsonVal::UInt(plan.byte_start as u64)),
-        ("byte_len", JsonVal::UInt(plan.byte_len as u64)),
+        ("contiguous_span", JsonVal::Bool(is_contiguous)),
+        ("bsrc_offset", bsrc_off_val),
+        ("byte_offset", byte_off_val),
+        ("byte_len", byte_len_val),
+        ("byte_end", byte_end_val),
+        ("excerpt_byte_len", JsonVal::UInt(excerpt_byte_len as u64)),
+        ("spans", JsonVal::Arr(spans_json)),
         ("token_count", JsonVal::UInt(token_count as u64)),
         (
             "trust_tier",
@@ -2295,6 +2555,80 @@ fn detect_engine_fact_trust_tier<T: Tokenizer>(
     }
     // Fail closed to `L0Staging` rather than blindly assuming `L2Verified` if unverified!
     TrustTier::L0Staging
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_fact_confirmed_invalidated<T: Tokenizer>(
+    old_id: FactId,
+    candidate_explicit_supersedes: Option<FactId>,
+    used_explicit_candidates: bool,
+    explicit_pack_ctx_opt: Option<&ConfinedPackContext>,
+    raw_items: &[RawEpochItem],
+    engine: &OverlayEngine,
+    tokenizer: &T,
+    l0_ids_cache: &HashSet<FactId>,
+    as_of_day: i64,
+) -> bool {
+    if candidate_explicit_supersedes == Some(old_id) {
+        return true;
+    }
+    if used_explicit_candidates {
+        return raw_items
+            .iter()
+            .find(|it| it.fact_id == old_id)
+            .is_some_and(|it| {
+                it.is_superseded_or_dead
+                    || it.trust_tier <= TrustTier::L0Staging
+                    || !is_bitemporal_window_active(it.valid_from_day, it.valid_to_day, as_of_day)
+            });
+    }
+    if let Some(pack_ctx) = explicit_pack_ctx_opt {
+        if let Some(d) = pack_ctx.pack.find_dense_id(old_id) {
+            let meta2 = pack_ctx.pack.fact_meta_v2(d);
+            let meta1 = pack_ctx.pack.fact_meta(d);
+            let dead = meta2.is_some_and(|m| m.is_superseded())
+                || (pack_ctx.has_any_tombstone && pack_ctx.tombstone.is_dead(d))
+                || is_fact_dead_in_engine(engine, old_id);
+            if dead {
+                return true;
+            }
+            let tier = resolve_pack_fact_trust_tier(engine, pack_ctx, d, old_id);
+            if tier <= TrustTier::L0Staging {
+                return true;
+            }
+            let vf = meta1.and_then(|m| m.valid_from_day());
+            let vt = meta1.and_then(|m| m.valid_to_day());
+            return !is_bitemporal_window_active(vf, vt, as_of_day);
+        }
+        return is_fact_dead_in_engine(engine, old_id);
+    }
+
+    // Resident `OverlayEngine` mode: verify directly against all delta + mmap shards (never a 512 slice!).
+    if !engine.is_fact_alive(old_id) {
+        return true;
+    }
+    if let Some(df) = engine.delta_store().get(old_id) {
+        if df.superseded_by.is_some()
+            || !is_bitemporal_window_active(df.valid_from, df.valid_to, as_of_day)
+        {
+            return true;
+        }
+        let txt = tokenizer.decode(&df.block.tokens);
+        let tier = detect_engine_fact_trust_tier(engine, tokenizer, old_id, &txt, l0_ids_cache);
+        return tier <= TrustTier::L0Staging;
+    }
+    if let Some((s_idx, d)) = engine.find_shard_location(old_id) {
+        if let Some(sh) = engine.shards().get(s_idx) {
+            if sh.trust_tier <= TrustTier::L0Staging {
+                return true;
+            }
+            let meta1 = sh.bpack.fact_meta(d);
+            let vf = meta1.and_then(|m| m.valid_from_day());
+            let vt = meta1.and_then(|m| m.valid_to_day());
+            return !is_bitemporal_window_active(vf, vt, as_of_day);
+        }
+    }
+    false
 }
 
 fn handle_epoch_compact<T: Tokenizer>(
@@ -2549,7 +2883,12 @@ fn handle_epoch_compact<T: Tokenizer>(
             };
             let mut rank_scores: HashMap<FactId, f64> = HashMap::new();
             if !focus_query.trim().is_empty() {
-                let q_toks = tokenizer.encode_text(&focus_query);
+                let mut q_toks = tokenizer.encode_text(&focus_query);
+                for t in tokenizer.encode_text(&format!(" {}", focus_query.trim())) {
+                    if !q_toks.contains(&t) {
+                        q_toks.push(t);
+                    }
+                }
                 if !q_toks.is_empty() {
                     let (hits, _) = pack.search_block_max_wand(
                         &q_toks,
@@ -2563,14 +2902,25 @@ fn handle_epoch_compact<T: Tokenizer>(
                 }
             }
 
-            // Always gather all requested promotions + query matches first, then fill up to cap,
-            // while scanning all facts when small or keeping priority facts on large packs.
+            // Always gather all requested promotions + pinned ledger facts + query matches first,
+            // then fill up to cap.
             let nfacts = pack.num_facts();
             let mut selected_dense: Vec<u32> = Vec::new();
             let mut seen_dense: HashSet<u32> = HashSet::new();
 
             for &prom_fid in &requested_promotions {
                 if let Some(d) = pack.find_dense_id(prom_fid) {
+                    if seen_dense.insert(d) {
+                        selected_dense.push(d);
+                    }
+                }
+            }
+            for &pinned_fid in working_ledger
+                .pinned_fact_ids
+                .iter()
+                .chain(working_ledger.fact_version_serials.keys())
+            {
+                if let Some(d) = pack.find_dense_id(pinned_fid) {
                     if seen_dense.insert(d) {
                         selected_dense.push(d);
                     }
@@ -2644,16 +2994,25 @@ fn handle_epoch_compact<T: Tokenizer>(
             // backfilling remaining base-pack facts up to `MAX_EPOCH_CANDIDATES`!
             let mut rank_scores: HashMap<FactId, f64> = HashMap::new();
             if !focus_query.trim().is_empty() {
-                let (hits, _) = engine.search_with_trust_mask(
-                    tokenizer,
-                    &focus_query,
-                    &[],
-                    None,
-                    TRUST_MASK_ALL,
-                    MAX_EPOCH_CANDIDATES,
-                );
-                for h in hits {
-                    rank_scores.insert(h.fact_id, h.score.max(0.1) + 1.0);
+                for q_variant in [
+                    focus_query.clone(),
+                    format!(" {}", focus_query.trim()),
+                ] {
+                    let (hits, _) = engine.search_with_trust_mask(
+                        tokenizer,
+                        &q_variant,
+                        &[],
+                        None,
+                        TRUST_MASK_ALL,
+                        MAX_EPOCH_CANDIDATES,
+                    );
+                    for h in hits {
+                        let sc = h.score.max(0.1) + 1.0;
+                        rank_scores
+                            .entry(h.fact_id)
+                            .and_modify(|prev| *prev = prev.max(sc))
+                            .or_insert(sc);
+                    }
                 }
             }
 
@@ -2708,7 +3067,11 @@ fn handle_epoch_compact<T: Tokenizer>(
                     }
                 }
             }
-            for &pinned_fid in &working_ledger.pinned_fact_ids {
+            for &pinned_fid in working_ledger
+                .pinned_fact_ids
+                .iter()
+                .chain(working_ledger.fact_version_serials.keys())
+            {
                 for (s_idx, sh) in engine.shards().iter().enumerate() {
                     if let Some(d) = sh.bpack.find_dense_id(pinned_fid) {
                         if seen_shard_locs.insert((s_idx, d)) {
@@ -2821,30 +3184,107 @@ fn handle_epoch_compact<T: Tokenizer>(
         }
     }
 
-    // Track which `FactId`s are currently alive in this epoch so pinned facts that were replaced,
-    // tombstoned, or superseded trigger `[PATCH #s_old->#s_new]` delta frames (`BUG_0002`).
-    let live_active_fact_ids: HashSet<FactId> = raw_items
+    // Precompute confirmed-invalidated status for any active slot FactId tracked in `working_ledger`
+    // directly against the authoritative backing `.bpack` / `OverlayEngine` (NEVER assuming a fact
+    // is dead merely because it fell outside a 512-item candidate slice!).
+    let mut confirmed_invalidated_cache: HashMap<FactId, bool> = HashMap::new();
+    let mut unpatched_invalidated_by_slot: HashMap<(String, String), (FactId, u64)> =
+        HashMap::new();
+    for &tracked_fid in working_ledger
+        .pinned_fact_ids
         .iter()
-        .filter(|it| {
-            if it.is_superseded_or_dead || it.trust_tier <= TrustTier::L0Staging {
-                return false;
+        .chain(working_ledger.fact_version_serials.keys())
+    {
+        let is_inv = *confirmed_invalidated_cache
+            .entry(tracked_fid)
+            .or_insert_with(|| {
+                is_fact_confirmed_invalidated(
+                    tracked_fid,
+                    None,
+                    used_explicit_candidates,
+                    explicit_pack_ctx_opt.as_ref(),
+                    &raw_items,
+                    engine,
+                    tokenizer,
+                    &l0_ids_cache,
+                    as_of_day,
+                )
+            });
+        if is_inv {
+            let tracked_slot_opt: Option<(String, String)> = raw_items
+                .iter()
+                .find(|it| it.fact_id == tracked_fid)
+                .map(|it| (it.subject.clone(), it.attribute_key.clone()))
+                .or_else(|| {
+                    if let Some(pack_ctx) = &explicit_pack_ctx_opt {
+                        if let Some(d) = pack_ctx.pack.find_dense_id(tracked_fid) {
+                            let txt = tokenizer.decode(&pack_ctx.pack.fact_tokens(d));
+                            let (s, a, _) = canonical_epoch_slot_and_value(&txt, d as usize);
+                            return Some((s, a));
+                        }
+                    }
+                    if let Some(df) = engine.delta_store().get(tracked_fid) {
+                        let txt = tokenizer.decode(&df.block.tokens);
+                        let (s, a, _) = canonical_epoch_slot_and_value(&txt, 0);
+                        return Some((s, a));
+                    }
+                    if let Some((s_idx, d)) = engine.find_shard_location(tracked_fid) {
+                        if let Some(sh) = engine.shards().get(s_idx) {
+                            let txt = tokenizer.decode(&sh.bpack.fact_tokens(d));
+                            let (s, a, _) = canonical_epoch_slot_and_value(&txt, d as usize);
+                            return Some((s, a));
+                        }
+                    }
+                    None
+                });
+            if let Some((t_subj, t_attr)) = tracked_slot_opt {
+                let tracked_ser = working_ledger
+                    .fact_version_serials
+                    .get(&tracked_fid)
+                    .copied()
+                    .unwrap_or(1);
+                let curr_slot_ser = working_ledger
+                    .slot_active_revision_for(&t_subj, &t_attr)
+                    .map_or(tracked_ser, |(_, ser)| ser);
+                // Only mark unpatched if the slot's active serial has not yet advanced past `tracked_ser`.
+                if curr_slot_ser <= tracked_ser {
+                    unpatched_invalidated_by_slot
+                        .entry((t_subj, t_attr))
+                        .or_insert((tracked_fid, curr_slot_ser));
+                }
             }
-            let before_start = it.valid_from_day.is_some_and(|vf| as_of_day < vf);
-            let after_end = it.valid_to_day.is_some_and(|vt| as_of_day >= vt);
-            !(before_start || after_end)
-        })
-        .map(|it| it.fact_id)
-        .collect();
+        }
+    }
 
-    // Prioritize promotions, slot replacements of dead pinned facts, query-matching facts, and
-    // live delta facts ahead of unscored base-pack filler before MUC & candidate capping.
+    // Prioritize promotions, slot replacements of confirmed-invalidated pinned facts,
+    // query-matching facts, and live delta facts ahead of unscored base-pack filler.
     raw_items.sort_by(|a, b| {
         let a_patches_slot = working_ledger
             .slot_active_revision_for(&a.subject, &a.attribute_key)
-            .is_some_and(|(old_id, _)| old_id != a.fact_id && !live_active_fact_ids.contains(&old_id));
+            .is_some_and(|(old_id, _)| {
+                old_id != a.fact_id
+                    && (a.explicit_supersedes_fact_id == Some(old_id)
+                        || confirmed_invalidated_cache
+                            .get(&old_id)
+                            .copied()
+                            .unwrap_or(false))
+            })
+            || unpatched_invalidated_by_slot
+                .get(&(a.subject.clone(), a.attribute_key.clone()))
+                .is_some_and(|&(old_id, _)| old_id != a.fact_id);
         let b_patches_slot = working_ledger
             .slot_active_revision_for(&b.subject, &b.attribute_key)
-            .is_some_and(|(old_id, _)| old_id != b.fact_id && !live_active_fact_ids.contains(&old_id));
+            .is_some_and(|(old_id, _)| {
+                old_id != b.fact_id
+                    && (b.explicit_supersedes_fact_id == Some(old_id)
+                        || confirmed_invalidated_cache
+                            .get(&old_id)
+                            .copied()
+                            .unwrap_or(false))
+            })
+            || unpatched_invalidated_by_slot
+                .get(&(b.subject.clone(), b.attribute_key.clone()))
+                .is_some_and(|&(old_id, _)| old_id != b.fact_id);
 
         b.promote_requested
             .cmp(&a.promote_requested)
@@ -2874,9 +3314,7 @@ fn handle_epoch_compact<T: Tokenizer>(
             superseded_or_tombstoned_count += 1;
             continue;
         }
-        let before_start = item.valid_from_day.is_some_and(|vf| as_of_day < vf);
-        let after_end = item.valid_to_day.is_some_and(|vt| as_of_day >= vt);
-        if before_start || after_end {
+        if !is_bitemporal_window_active(item.valid_from_day, item.valid_to_day, as_of_day) {
             bitemporal_expired_count += 1;
             if item.promote_requested {
                 return Err(format!(
@@ -2926,19 +3364,52 @@ fn handle_epoch_compact<T: Tokenizer>(
             item.relevance
         };
 
-        // BUG_0002: Resolve `supersedes_fact_id` and monotonic `version_serial` against
-        // `working_ledger` (matching `OverlayEngine::kv_delta_session_turn_with_ledger_options`)
-        // so replacing a pinned Turn-1 fact emits `[PATCH #s_old->#s_new]` without mutating prefix!
+        // BUG_0002 + Round-2 #4970959403: Resolve `supersedes_fact_id` and monotonic `version_serial`
+        // against `working_ledger` ONLY when `old_id` is authoritatively confirmed invalidated in
+        // the backing `.bpack` / `OverlayEngine` (or explicitly superseded)!
         let mut supersedes_fact_id = item.explicit_supersedes_fact_id;
         let mut version_serial = item.explicit_version_serial.unwrap_or(1);
+        let mut matched_invalidated_slot = false;
         if let Some((old_id, old_serial)) =
             working_ledger.slot_active_revision_for(&item.subject, &item.attribute_key)
         {
-            if old_id != item.fact_id && !live_active_fact_ids.contains(&old_id) {
-                if supersedes_fact_id.is_none() {
-                    supersedes_fact_id = Some(old_id);
+            if old_id != item.fact_id {
+                let old_invalidated = confirmed_invalidated_cache
+                    .get(&old_id)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        is_fact_confirmed_invalidated(
+                            old_id,
+                            item.explicit_supersedes_fact_id,
+                            used_explicit_candidates,
+                            explicit_pack_ctx_opt.as_ref(),
+                            &raw_items,
+                            engine,
+                            tokenizer,
+                            &l0_ids_cache,
+                            as_of_day,
+                        )
+                    })
+                    || item.explicit_supersedes_fact_id == Some(old_id);
+                if old_invalidated {
+                    matched_invalidated_slot = true;
+                    if supersedes_fact_id.is_none() {
+                        supersedes_fact_id = Some(old_id);
+                    }
+                    version_serial = version_serial.max(old_serial.saturating_add(1));
                 }
-                version_serial = version_serial.max(old_serial.saturating_add(1));
+            }
+        }
+        if !matched_invalidated_slot {
+            if let Some(&(inv_old_id, slot_ser)) =
+                unpatched_invalidated_by_slot.get(&(item.subject.clone(), item.attribute_key.clone()))
+            {
+                if inv_old_id != item.fact_id {
+                    if supersedes_fact_id.is_none() {
+                        supersedes_fact_id = Some(inv_old_id);
+                    }
+                    version_serial = version_serial.max(slot_ser.saturating_add(1));
+                }
             }
         }
         if let Some(old_id) = supersedes_fact_id {
@@ -3429,13 +3900,11 @@ fn handle_draft_graft<T: Tokenizer>(
             if is_fact_dead_in_engine(engine, fid) {
                 continue;
             }
-            let before_start = meta1
-                .and_then(|m| m.valid_from_day())
-                .is_some_and(|vf| as_of_day < vf);
-            let after_end = meta1
-                .and_then(|m| m.valid_to_day())
-                .is_some_and(|vt| as_of_day >= vt);
-            if before_start || after_end {
+            if !is_bitemporal_window_active(
+                meta1.and_then(|m| m.valid_from_day()),
+                meta1.and_then(|m| m.valid_to_day()),
+                as_of_day,
+            ) {
                 continue;
             }
             let tier = resolve_pack_fact_trust_tier(engine, pack_ctx, d, fid);
@@ -3476,8 +3945,11 @@ fn handle_draft_graft<T: Tokenizer>(
                     .first()
                     .and_then(|sh| sh.bpack.fact_meta(dense_id))
                     .is_none_or(|m| {
-                        !m.valid_from_day().is_some_and(|vf| as_of_day < vf)
-                            && !m.valid_to_day().is_some_and(|vt| as_of_day >= vt)
+                        is_bitemporal_window_active(
+                            m.valid_from_day(),
+                            m.valid_to_day(),
+                            as_of_day,
+                        )
                     }),
                 OverlaySource::Shard {
                     shard_idx,
@@ -3487,13 +3959,16 @@ fn handle_draft_graft<T: Tokenizer>(
                     .get(shard_idx as usize)
                     .and_then(|sh| sh.bpack.fact_meta(dense_id))
                     .is_none_or(|m| {
-                        !m.valid_from_day().is_some_and(|vf| as_of_day < vf)
-                            && !m.valid_to_day().is_some_and(|vt| as_of_day >= vt)
+                        is_bitemporal_window_active(
+                            m.valid_from_day(),
+                            m.valid_to_day(),
+                            as_of_day,
+                        )
                     }),
-                OverlaySource::Delta => engine.delta_store().get(h.fact_id).is_none_or(|f| {
-                    !f.valid_from.is_some_and(|vf| as_of_day < vf)
-                        && !f.valid_to.is_some_and(|vt| as_of_day >= vt)
-                }),
+                OverlaySource::Delta => engine
+                    .delta_store()
+                    .get(h.fact_id)
+                    .is_none_or(|f| is_bitemporal_window_active(f.valid_from, f.valid_to, as_of_day)),
             };
             if !bitemporal_active {
                 continue;
@@ -3519,13 +3994,11 @@ fn handle_draft_graft<T: Tokenizer>(
                     continue;
                 }
                 let meta1 = sh.bpack.fact_meta(d);
-                let before_start = meta1
-                    .and_then(|m| m.valid_from_day())
-                    .is_some_and(|vf| as_of_day < vf);
-                let after_end = meta1
-                    .and_then(|m| m.valid_to_day())
-                    .is_some_and(|vt| as_of_day >= vt);
-                if before_start || after_end {
+                if !is_bitemporal_window_active(
+                    meta1.and_then(|m| m.valid_from_day()),
+                    meta1.and_then(|m| m.valid_to_day()),
+                    as_of_day,
+                ) {
                     continue;
                 }
                 dense_ids.push(d);
@@ -3542,9 +4015,7 @@ fn handle_draft_graft<T: Tokenizer>(
             if fact.superseded_by.is_some() {
                 continue;
             }
-            let before_start = fact.valid_from.is_some_and(|vf| as_of_day < vf);
-            let after_end = fact.valid_to.is_some_and(|vt| as_of_day >= vt);
-            if before_start || after_end {
+            if !is_bitemporal_window_active(fact.valid_from, fact.valid_to, as_of_day) {
                 continue;
             }
             let txt = tokenizer.decode(&fact.block.tokens);

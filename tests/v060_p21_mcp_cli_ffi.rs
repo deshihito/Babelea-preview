@@ -2211,3 +2211,774 @@ fn regression_bug_0008_cli_expand_node_issue_proof_emits_proof_without_json_flag
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn regression_r2_0001_pinned_fact_outside_top512_is_not_falsely_patched_and_inclusive_valid_to() {
+    use babelea::bpack::Tombstone;
+    use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
+
+    let dir = temp_test_dir("r2_0001");
+    let tok = O200kTokenizer::new();
+
+    // 1. Build a 600-fact `.bpack` where `#10` is `"router has 4 interfaces."` and `#599` is
+    //    `"router uses OSPF."` (sharing canonical slot `("router", "state")`), registered as L2.
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let mut raws = Vec::with_capacity(600);
+    let mut full_src = String::new();
+    for i in 0..600 {
+        let line = if i == 10 {
+            "router has 4 interfaces.".to_string()
+        } else if i == 599 {
+            "router uses OSPF.".to_string()
+        } else {
+            format!(
+                "Filler archive unit_{i} records telemetry gauge {}.",
+                2000 + i
+            )
+        };
+        let s = full_src.len();
+        full_src.push_str(&line);
+        let e = full_src.len();
+        full_src.push('\n');
+        raws.push(RawFact::plain(line, (s, e)));
+    }
+    let fids = ingest_raw_facts(&mut store, &mut index, &tok, &raws, "r2_600", 20_805);
+    let fid_10 = fids[10];
+    let fid_599 = fids[599];
+
+    let pack_path = dir.join("p600.bpack");
+    let bsrc_path = dir.join("p600.bsrc");
+    write_bpack_with_source(
+        &pack_path,
+        &store,
+        &index,
+        &tok,
+        &BuildOptions::default(),
+        &full_src,
+    )
+    .unwrap();
+    BsrcStore::write(&bsrc_path, &full_src).unwrap();
+    let bman = BmanifestV3 {
+        generation: 1,
+        next_shard_id: 1,
+        entries: vec![BmanifestV3Entry {
+            shard_id: 0,
+            level: 0,
+            trust_tier: TrustTier::L2Verified,
+            origin_domain_bloom: 0,
+            bpack_rel: "p600.bpack".to_string(),
+            btomb_rel: String::new(),
+        }],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    std::fs::write(dir.join("p600.bmanifest"), bman.encode().unwrap()).unwrap();
+
+    let mut engine = OverlayEngine::open(&pack_path, None).unwrap();
+
+    // Turn 1: query `"OSPF"` on explicit `pack_path: "p600.bpack"` pins `#599` (`"router uses OSPF"`).
+    let t1_args = parse_json(
+        r#"{"session_id":"r2-600","pack_path":"p600.bpack","ledger_path":"r2_600.bkvl","query":"OSPF","turn1_prefix_budget":32,"epoch_warm_budget":64,"delta_budget":96}"#,
+    )
+    .unwrap();
+    let t1 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t1_args)
+        .unwrap();
+    let prefix_t1 = t1
+        .get("frozen_prefix_text")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .to_string();
+    assert!(
+        prefix_t1.contains("OSPF"),
+        "Turn 1 prefix must pin fact #599 ('router uses OSPF.'), got: {prefix_t1}"
+    );
+
+    // Turn 2: query `"interfaces"` matches `#10` (`"router has 4 interfaces."`) while `#599` has
+    // zero query overlap and lies at index 599 (> 512). Because `#599` is STILL ALIVE in `p600.bpack`,
+    // `patch_count` MUST be 0 and NO bogus `[PATCH]` may be emitted!
+    let t2_args = parse_json(
+        r#"{"session_id":"r2-600","pack_path":"p600.bpack","ledger_path":"r2_600.bkvl","query":"interfaces","turn1_prefix_budget":32,"epoch_warm_budget":64,"delta_budget":96}"#,
+    )
+    .unwrap();
+    let t2 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t2_args)
+        .unwrap();
+    assert_eq!(
+        t2.get("prefix_byte_identical").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        t2.get("frozen_prefix_text").and_then(JsonVal::as_str),
+        Some(prefix_t1.as_str())
+    );
+    assert_eq!(
+        t2.get("patch_count").and_then(JsonVal::as_u64),
+        Some(0),
+        "valid pinned fact #599 outside top-512 must NEVER be falsely patched over!"
+    );
+    let tail_t2 = t2.get("append_tail_text").and_then(JsonVal::as_str).unwrap();
+    assert!(
+        !tail_t2.contains("[PATCH"),
+        "Turn 2 tail must not contain bogus [PATCH]: {tail_t2}"
+    );
+
+    // Turn 3: Tombstone `#599` in `p600.bpack.btomb`. Now `#599` IS authoritatively invalidated,
+    // so Turn 3 MUST emit `[PATCH #s<fid_599>->#s<fid_10>]` (`patch_count == 1`)!
+    let opened = Bpack::open(&pack_path).unwrap();
+    let dense_599 = opened.find_dense_id(fid_599).unwrap();
+    let mut tomb = Tombstone::new(opened.num_facts());
+    tomb.mark_dead(dense_599);
+    tomb.save_to_path(&dir.join("p600.bpack.btomb")).unwrap();
+
+    let t3 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t2_args)
+        .unwrap();
+    assert_eq!(
+        t3.get("prefix_byte_identical").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        t3.get("patch_count").and_then(JsonVal::as_u64),
+        Some(1),
+        "after tombstoning #599 in .btomb, Turn 3 must emit [PATCH]"
+    );
+    let tail_t3 = t3.get("append_tail_text").and_then(JsonVal::as_str).unwrap();
+    let expected_patch = format!("[PATCH #s{fid_599}->#s{fid_10}]");
+    assert!(
+        tail_t3.contains(&expected_patch),
+        "expected {expected_patch} in Turn 3 tail, got: {tail_t3}"
+    );
+
+    // Turn 4: Subsequent turn with unchanged tombstone must NOT re-emit a duplicate `[PATCH]`.
+    let t4 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t2_args)
+        .unwrap();
+    assert_eq!(t4.get("patch_count").and_then(JsonVal::as_u64), Some(0));
+
+    // 2. Verify inclusive `valid_to` (`as_of_day == valid_to` is ACTIVE; `as_of_day == valid_to + 1` is EXPIRED)
+    //    across both `babelea_expand` and `babelea_epoch_compact`!
+    let bnd_stmt = "Inclusive window certificate expires at end of day 20805.";
+    let mut b_store = Store::new();
+    let mut b_idx = Index::new();
+    let b_fids = ingest_raw_facts(
+        &mut b_store,
+        &mut b_idx,
+        &tok,
+        &[RawFact::plain(bnd_stmt, (0, bnd_stmt.len()))],
+        "bnd",
+        20_800,
+    );
+    if let Some(f) = b_store.fact_mut(b_fids[0]) {
+        f.valid_from = Some(20_800);
+        f.valid_to = Some(20_805);
+        f.validity_explicit = true;
+    }
+    let bnd_pack = dir.join("inclusive.bpack");
+    let bnd_bsrc = dir.join("inclusive.bsrc");
+    write_bpack_with_source(
+        &bnd_pack,
+        &b_store,
+        &b_idx,
+        &tok,
+        &BuildOptions::default(),
+        bnd_stmt,
+    )
+    .unwrap();
+    BsrcStore::write(&bnd_bsrc, bnd_stmt).unwrap();
+
+    let mut bnd_engine = OverlayEngine::open(&bnd_pack, None).unwrap();
+    // Exact boundary `as_of_day == 20805` MUST succeed!
+    let exp_at_20805 = parse_json(&format!(
+        r#"{{"byte_offset":0,"byte_len":{},"as_of_day":20805}}"#,
+        bnd_stmt.len()
+    ))
+    .unwrap();
+    assert!(
+        handle_infinite_rpc_method(&mut bnd_engine, &tok, "babelea_expand", &exp_at_20805).is_ok(),
+        "valid_to = 20805 must remain active at as_of_day = 20805 (inclusive)"
+    );
+    // `as_of_day == 20806` (`> valid_to`) MUST fail closed!
+    let exp_at_20806 = parse_json(&format!(
+        r#"{{"byte_offset":0,"byte_len":{},"as_of_day":20806}}"#,
+        bnd_stmt.len()
+    ))
+    .unwrap();
+    assert!(
+        handle_infinite_rpc_method(&mut bnd_engine, &tok, "babelea_expand", &exp_at_20806).is_err(),
+        "valid_to = 20805 must expire at as_of_day = 20806"
+    );
+
+    let cmp_20805 = parse_json(r#"{"session_id":"inc-ok","as_of_day":20805,"query":"certificate"}"#).unwrap();
+    let res_20805 =
+        handle_infinite_rpc_method(&mut bnd_engine, &tok, "babelea_epoch_compact", &cmp_20805)
+            .unwrap();
+    assert_eq!(
+        res_20805
+            .get("bitemporal_expired_count")
+            .and_then(JsonVal::as_u64),
+        Some(0)
+    );
+
+    let cmp_20806 = parse_json(r#"{"session_id":"inc-exp","as_of_day":20806,"query":"certificate"}"#).unwrap();
+    let res_20806 =
+        handle_infinite_rpc_method(&mut bnd_engine, &tok, "babelea_epoch_compact", &cmp_20806)
+            .unwrap();
+    assert_eq!(
+        res_20806
+            .get("bitemporal_expired_count")
+            .and_then(JsonVal::as_u64),
+        Some(1)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_r2_0002_cli_compact_dag_overwrite_clears_stale_btomb_and_blocks_input_aliasing() {
+    use babelea::bpack::Tombstone;
+
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let dir = temp_test_dir("r2_0002");
+
+    // Pack A with `dense_id 0` tombstoned.
+    let (pack_a, bsrc_a, _, _) = build_fixture_pack_and_bsrc(&dir, "pack_a");
+    let opened_a = Bpack::open(&pack_a).unwrap();
+    let mut tomb_a = Tombstone::new(opened_a.num_facts());
+    tomb_a.mark_dead(0);
+    tomb_a.save_to_path(&dir.join("pack_a.btomb")).unwrap();
+
+    let out_bpack = dir.join("out.bpack");
+    let out_bsrc = dir.join("out.bsrc");
+    std::fs::copy(&bsrc_a, &out_bsrc).unwrap();
+
+    // 1. Write tombstoned Pack A -> `out.bpack`.
+    let c_a = Command::new(bin)
+        .args([
+            "compact-dag",
+            pack_a.to_str().unwrap(),
+            "--out",
+            out_bpack.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(c_a.status.success());
+    assert!(dir.join("out.bpack.btomb").is_file());
+    // Also plant an alternate `out.btomb` sidecar to ensure BOTH naming conventions are cleaned on overwrite.
+    tomb_a.save_to_path(&dir.join("out.btomb")).unwrap();
+
+    // Expanding `dense:0` on `out.bpack` must be rejected while Pack A's tombstones apply.
+    let exp_a0 = Command::new(bin)
+        .args(["expand-node", out_bpack.to_str().unwrap(), "dense:0"])
+        .output()
+        .unwrap();
+    assert!(
+        !exp_a0.status.success(),
+        "dense:0 must be rejected when tombstoned Pack A occupies out.bpack"
+    );
+
+    // 2. Build clean Pack B (0 tombstones) and overwrite the SAME `out.bpack`!
+    let tok = O200kTokenizer::new();
+    let b_stmt0 = "Clean pack bravo fact zero runs healthy on port 9443.";
+    let b_stmt1 = "Clean pack bravo fact one replicates shards cleanly.";
+    let b_src = format!("{b_stmt0}\n{b_stmt1}\n");
+    let mut store_b = Store::new();
+    let mut idx_b = Index::new();
+    ingest_raw_facts(
+        &mut store_b,
+        &mut idx_b,
+        &tok,
+        &[
+            RawFact::plain(b_stmt0, (0, b_stmt0.len())),
+            RawFact::plain(b_stmt1, (b_stmt0.len() + 1, b_stmt0.len() + 1 + b_stmt1.len())),
+        ],
+        "pack_b",
+        20_805,
+    );
+    let pack_b = dir.join("pack_b.bpack");
+    let bsrc_b = dir.join("pack_b.bsrc");
+    write_bpack_with_source(
+        &pack_b,
+        &store_b,
+        &idx_b,
+        &tok,
+        &BuildOptions::default(),
+        &b_src,
+    )
+    .unwrap();
+    BsrcStore::write(&bsrc_b, &b_src).unwrap();
+    std::fs::copy(&bsrc_b, &out_bsrc).unwrap();
+
+    let c_b = Command::new(bin)
+        .args([
+            "compact-dag",
+            pack_b.to_str().unwrap(),
+            "--out",
+            out_bpack.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(c_b.status.success(), "compact-dag Pack B -> out.bpack failed");
+    assert!(
+        !dir.join("out.bpack.btomb").exists() && !dir.join("out.btomb").exists(),
+        "overwriting out.bpack with 0-tombstone Pack B must purge stale .btomb sidecars!"
+    );
+
+    // Expanding `dense:0` on `out.bpack` MUST now succeed!
+    let exp_b0 = Command::new(bin)
+        .args([
+            "expand-node",
+            out_bpack.to_str().unwrap(),
+            "dense:0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp_b0.status.success(),
+        "dense:0 on overwritten clean out.bpack must succeed, stderr: {}",
+        String::from_utf8_lossy(&exp_b0.stderr)
+    );
+    let exp_b0_json = parse_json(std::str::from_utf8(&exp_b0.stdout).unwrap().trim()).unwrap();
+    let b0_txt = exp_b0_json.get("text").and_then(JsonVal::as_str).unwrap();
+    assert!(b0_txt.contains("Clean pack bravo"));
+
+    // 3. `--out` aliasing input `.bpack` or `.bsrc` (including relative `./sub/../pack_b.bsrc`) MUST fail closed!
+    let sub_dir = dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let orig_pack_b = std::fs::read(&pack_b).unwrap();
+    let orig_bsrc_b = std::fs::read(&bsrc_b).unwrap();
+
+    let alias_pack = Command::new(bin)
+        .current_dir(&dir)
+        .args(["compact-dag", "pack_b.bpack", "--out", "./sub/../pack_b.bpack"])
+        .output()
+        .unwrap();
+    assert!(!alias_pack.status.success());
+    let alias_bsrc = Command::new(bin)
+        .current_dir(&dir)
+        .args(["compact-dag", "pack_b.bpack", "--out", "./sub/../pack_b.bsrc"])
+        .output()
+        .unwrap();
+    assert!(!alias_bsrc.status.success());
+    assert_eq!(std::fs::read(&pack_b).unwrap(), orig_pack_b);
+    assert_eq!(std::fs::read(&bsrc_b).unwrap(), orig_bsrc_b);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_r2_0003_cli_expand_node_proof_out_blocks_overwriting_bpack_or_bsrc() {
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let dir = temp_test_dir("r2_0003");
+    let (pack_path, bsrc_path, _, fids) = build_fixture_pack_and_bsrc(&dir, "notes");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+    let orig_bpack = std::fs::read(&pack_path).unwrap();
+    let orig_bsrc = std::fs::read(&bsrc_path).unwrap();
+    let sel = format!("#s{}", fids[0]);
+
+    // Issue a legitimate `.bproof` file first so we can test BOTH `--issue-proof` and `--bproof` copy paths.
+    let legit_proof = dir.join("legit.bproof");
+    let ok_issue = Command::new(bin)
+        .current_dir(&dir)
+        .args([
+            "expand-node",
+            "notes.bpack",
+            &sel,
+            "--issue-proof",
+            "--proof-out",
+            "legit.bproof",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_issue.status.success());
+    let orig_proof = std::fs::read(&legit_proof).unwrap();
+
+    // Every dangerous `--proof-out` target on BOTH `--issue-proof` and `--bproof` copy paths MUST fail!
+    let forbidden_targets = [
+        "./sub/../notes.bsrc",
+        "notes.bsrc",
+        "./sub/../notes.bpack",
+        "notes.bpack",
+        "other_store.bpack",
+        "other_source.bsrc",
+    ];
+
+    for bad_out in forbidden_targets {
+        let r_issue = Command::new(bin)
+            .current_dir(&dir)
+            .args([
+                "expand-node",
+                "notes.bpack",
+                &sel,
+                "--issue-proof",
+                "--proof-out",
+                bad_out,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !r_issue.status.success(),
+            "expand-node --issue-proof must reject --proof-out '{bad_out}'"
+        );
+
+        let r_copy = Command::new(bin)
+            .current_dir(&dir)
+            .args([
+                "expand-node",
+                "notes.bpack",
+                &sel,
+                "--bproof",
+                "legit.bproof",
+                "--proof-out",
+                bad_out,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !r_copy.status.success(),
+            "expand-node --bproof copy path must reject --proof-out '{bad_out}'"
+        );
+    }
+
+    // Also block `--bproof legit.bproof --proof-out ./sub/../legit.bproof` self-clobbering!
+    let r_self = Command::new(bin)
+        .current_dir(&dir)
+        .args([
+            "expand-node",
+            "notes.bpack",
+            &sel,
+            "--bproof",
+            "legit.bproof",
+            "--proof-out",
+            "./sub/../legit.bproof",
+        ])
+        .output()
+        .unwrap();
+    assert!(!r_self.status.success());
+
+    // Verify `notes.bpack`, `notes.bsrc`, and `legit.bproof` are 100% byte-for-byte untouched!
+    assert_eq!(std::fs::read(&pack_path).unwrap(), orig_bpack);
+    assert_eq!(std::fs::read(&bsrc_path).unwrap(), orig_bsrc);
+    assert_eq!(std::fs::read(&legit_proof).unwrap(), orig_proof);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_r2_0004_non_contiguous_dag_expand_emits_null_single_range_and_exact_spans_array() {
+    use babelea::serve::bproof::hash256;
+
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let dir = temp_test_dir("r2_0004");
+    let tok = O200kTokenizer::new();
+
+    // Non-contiguous `.bsrc`: `"First."` at `0..6`, blank-line gap `\n\n` at `6..8`, `"Second."` at `8..15`.
+    let full_src = "First.\n\nSecond.";
+    assert_eq!(full_src.len(), 15);
+    assert_eq!(&full_src[0..6], "First.");
+    assert_eq!(&full_src[8..15], "Second.");
+
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let fids = ingest_raw_facts(
+        &mut store,
+        &mut index,
+        &tok,
+        &[
+            RawFact::plain("First.", (0, 6)),
+            RawFact::plain("Second.", (8, 15)),
+        ],
+        "noncontig",
+        20_805,
+    );
+    let pack_path = dir.join("gap.bpack");
+    let bsrc_path = dir.join("gap.bsrc");
+    write_bpack_with_source(
+        &pack_path,
+        &store,
+        &index,
+        &tok,
+        &BuildOptions::default(),
+        full_src,
+    )
+    .unwrap();
+    BsrcStore::write(&bsrc_path, full_src).unwrap();
+
+    // 1. Expand 2-fact `dag:0` via MCP `babelea_expand`.
+    let mut engine = OverlayEngine::open(&pack_path, None).unwrap();
+    let mcp_res = handle_infinite_rpc_method(
+        &mut engine,
+        &tok,
+        "babelea_expand",
+        &parse_json(r#"{"summary_node_id":"dag:0","tau_soft":64,"tau_hard":128}"#).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Expand 2-fact `dag:0` via CLI `expand-node --json`.
+    let cli_out = Command::new(bin)
+        .args([
+            "expand-node",
+            pack_path.to_str().unwrap(),
+            "dag:0",
+            "--tau-soft",
+            "64",
+            "--tau-hard",
+            "128",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_out.status.success());
+    let cli_res = parse_json(std::str::from_utf8(&cli_out.stdout).unwrap().trim()).unwrap();
+
+    for (surface, val) in [("MCP", &mcp_res), ("CLI", &cli_res)] {
+        assert_eq!(
+            val.get("contiguous_span").and_then(JsonVal::as_bool),
+            Some(false),
+            "{surface}: multi-fact dag:0 must report contiguous_span = false"
+        );
+        for single_key in ["bsrc_offset", "byte_offset", "byte_len", "byte_end"] {
+            assert!(
+                matches!(val.get(single_key), Some(JsonVal::Null)),
+                "{surface}: {single_key} must be null on multi-span dag:0, got: {:?}",
+                val.get(single_key)
+            );
+        }
+        assert_eq!(
+            val.get("excerpt_byte_len").and_then(JsonVal::as_u64),
+            Some(14),
+            "{surface}: excerpt_byte_len must be 14 ('First.\\nSecond.')"
+        );
+        let spans = val.get("spans").and_then(JsonVal::as_arr).expect("spans array");
+        assert_eq!(spans.len(), 2, "{surface}: expected 2 spans");
+
+        // Reconstruct text directly from `bsrc[sp.bsrc_offset .. sp.bsrc_offset + sp.byte_len]`!
+        let mut pieces = Vec::new();
+        for sp in spans {
+            let off = sp.get("bsrc_offset").and_then(JsonVal::as_usize).unwrap();
+            let blen = sp.get("byte_len").and_then(JsonVal::as_usize).unwrap();
+            let bend = sp.get("byte_end").and_then(JsonVal::as_usize).unwrap();
+            assert_eq!(off + blen, bend);
+            assert_eq!(
+                sp.get("byte_offset").and_then(JsonVal::as_usize),
+                Some(off)
+            );
+            pieces.push(&full_src[off..bend]);
+        }
+        let reconstructed = pieces.join("\n");
+        let reported_text = val.get("text").and_then(JsonVal::as_str).unwrap();
+        assert_eq!(reconstructed, reported_text);
+        assert_eq!(reconstructed.len(), 14);
+        assert!(reconstructed == "First.\nSecond." || reconstructed == "Second.\nFirst.");
+
+        let expected_sha: String = hash256(reconstructed.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            val.get("span_sha256_hex").and_then(JsonVal::as_str),
+            Some(expected_sha.as_str()),
+            "{surface}: joining spans with '\\n' must reproduce span_sha256_hex"
+        );
+    }
+
+    // 3. Single-fact expansion preserves integer `bsrc_offset`, `byte_offset`, `byte_len`, `byte_end`
+    //    AND `contiguous_span == true` with 1-element `spans`!
+    let single_mcp = handle_infinite_rpc_method(
+        &mut engine,
+        &tok,
+        "babelea_expand",
+        &parse_json(&format!(r#"{{"fact_id":"{}"}}"#, fids[0])).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        single_mcp.get("contiguous_span").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        single_mcp.get("byte_offset").and_then(JsonVal::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        single_mcp.get("byte_len").and_then(JsonVal::as_u64),
+        Some(6)
+    );
+    assert_eq!(
+        single_mcp.get("byte_end").and_then(JsonVal::as_u64),
+        Some(6)
+    );
+    assert_eq!(
+        single_mcp
+            .get("spans")
+            .and_then(JsonVal::as_arr)
+            .map(<[JsonVal]>::len),
+        Some(1)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_r2_0005_multishard_raw_byte_range_and_strict_external_bproof_fact_id_binding() {
+    use babelea::bpack::Tombstone;
+    use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
+    use babelea::serve::bproof::{
+        hex_encode, BproofCertificate, BproofIssueParams, BproofSpanInput, BsrcMerkleTree,
+        TRUST_TIER_L2_VERIFIED,
+    };
+
+    let dir = temp_test_dir("r2_0005");
+    let tok = O200kTokenizer::new();
+
+    // Shard 0 (`main.bpack`, `L2Verified`), Shard 1 (`l0_sh.bpack`, `L0Staging`), Shard 2 (`tomb_sh.bpack`, `L2Verified` + `.btomb`).
+    let (main_pack, _, main_src, main_fids) = build_fixture_pack_and_bsrc(&dir, "main");
+    let (_, _, l0_src, _) = build_fixture_pack_and_bsrc(&dir, "l0_sh");
+    let (tomb_pack, _, tomb_src, _) = build_fixture_pack_and_bsrc(&dir, "tomb_sh");
+
+    let opened_tomb = Bpack::open(&tomb_pack).unwrap();
+    let mut tomb2 = Tombstone::new(opened_tomb.num_facts());
+    tomb2.mark_dead(0);
+    tomb2.save_to_path(&dir.join("tomb_sh.btomb")).unwrap();
+
+    let multi_man = BmanifestV3 {
+        generation: 3,
+        next_shard_id: 3,
+        entries: vec![
+            BmanifestV3Entry {
+                shard_id: 0,
+                level: 0,
+                trust_tier: TrustTier::L2Verified,
+                origin_domain_bloom: 0,
+                bpack_rel: "main.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 1,
+                level: 0,
+                trust_tier: TrustTier::L0Staging,
+                origin_domain_bloom: 0,
+                bpack_rel: "l0_sh.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 2,
+                level: 0,
+                trust_tier: TrustTier::L2Verified,
+                origin_domain_bloom: 0,
+                bpack_rel: "tomb_sh.bpack".to_string(),
+                btomb_rel: "tomb_sh.btomb".to_string(),
+            },
+        ],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    std::fs::write(dir.join("main.bmanifest"), multi_man.encode().unwrap()).unwrap();
+
+    let mut engine = OverlayEngine::open(&main_pack, None).unwrap();
+
+    // 1. Raw byte-range over `l0_sh.bsrc` OMITTING `pack_path` (or pairing `pack_path: "main.bpack"`)
+    //    MUST authorize against `l0_sh.bpack` (L0Staging) and fail closed!
+    for req in [
+        r#"{"bsrc_path":"l0_sh.bsrc","byte_offset":0,"byte_len":20}"#,
+        r#"{"pack_path":"main.bpack","bsrc_path":"l0_sh.bsrc","byte_offset":0,"byte_len":20}"#,
+    ] {
+        let err = handle_infinite_rpc_method(
+            &mut engine,
+            &tok,
+            "babelea_expand",
+            &parse_json(req).unwrap(),
+        )
+        .expect_err("L0Staging shard .bsrc must fail closed even when pack_path is omitted or forged");
+        assert!(
+            err.contains("Biba") || err.contains("L0"),
+            "unexpected error for L0 shard byte range: {err}"
+        );
+        let _ = &l0_src;
+    }
+
+    // 2. Raw byte-range over `tomb_sh.bsrc`'s tombstoned `dense:0` span OMITTING `pack_path`
+    //    (or pairing `pack_path: "main.bpack"`) MUST fail closed!
+    let (ts0, te0) = opened_tomb.fact_span(0).unwrap();
+    for req in [
+        format!(
+            r#"{{"bsrc_path":"tomb_sh.bsrc","byte_offset":{ts0},"byte_len":{}}}"#,
+            te0 - ts0
+        ),
+        format!(
+            r#"{{"pack_path":"main.bpack","bsrc_path":"tomb_sh.bsrc","byte_offset":{ts0},"byte_len":{}}}"#,
+            te0 - ts0
+        ),
+    ] {
+        assert!(
+            handle_infinite_rpc_method(
+                &mut engine,
+                &tok,
+                "babelea_expand",
+                &parse_json(&req).unwrap(),
+            )
+            .is_err(),
+            "tombstoned shard .bsrc must fail closed even when pack_path is omitted or forged"
+        );
+        let _ = &tomb_src;
+    }
+
+    // 3. External `.bproof` with anonymous `fact_id == 0` MUST be rejected when an explicit `fact_id`
+    //    is requested, AND when `fact_id == 0` overlaps a revoked fact!
+    let opened_main = Bpack::open(&main_pack).unwrap();
+    let d0 = opened_main.find_dense_id(main_fids[0]).unwrap();
+    let (ms0, me0) = opened_main.fact_span(d0).unwrap();
+    let tree = BsrcMerkleTree::build(main_src.as_bytes());
+    let anon_cert = BproofCertificate::issue(
+        &tree,
+        BproofIssueParams {
+            manifest_gen: 3,
+            as_of_day: 20_805,
+            modality: 0,
+            conformal_alpha_q8: 13,
+            min_trust_tier: TRUST_TIER_L2_VERIFIED,
+            unsat_checked: true,
+        },
+        &[BproofSpanInput {
+            fact_id: 0,
+            byte_start: ms0,
+            byte_len: me0 - ms0,
+            trust_tier: TRUST_TIER_L2_VERIFIED,
+        }],
+    )
+    .unwrap();
+    let anon_hex = hex_encode(&anon_cert.to_bytes());
+
+    let explicit_fid_with_anon_proof = parse_json(&format!(
+        r#"{{"fact_id":"{}","bproof_hex":"{anon_hex}"}}"#,
+        main_fids[0]
+    ))
+    .unwrap();
+    assert!(
+        handle_infinite_rpc_method(
+            &mut engine,
+            &tok,
+            "babelea_expand",
+            &explicit_fid_with_anon_proof,
+        )
+        .is_err(),
+        "external .bproof with fact_id == 0 must not satisfy explicit fact_id selector"
+    );
+
+    // Tombstone `main_fids[0]` and present `anon_cert` (`fact_id == 0`) on raw byte range with `allow_revoked: true`:
+    // `.bproof` verification MUST still reject the revoked overlapping fact!
+    assert!(engine.tombstone_fact(main_fids[0]).unwrap());
+    let raw_with_anon_revoked = parse_json(&format!(
+        r#"{{"byte_offset":{ms0},"byte_len":{},"allow_revoked":true,"bproof_hex":"{anon_hex}"}}"#,
+        me0 - ms0
+    ))
+    .unwrap();
+    let rev_err = handle_infinite_rpc_method(
+        &mut engine,
+        &tok,
+        "babelea_expand",
+        &raw_with_anon_revoked,
+    )
+    .expect_err("fact_id == 0 external .bproof overlapping a tombstoned fact must fail closed");
+    assert!(rev_err.contains("revoked_fact") || rev_err.contains("bproof"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
