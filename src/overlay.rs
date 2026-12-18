@@ -416,14 +416,72 @@ pub struct OverlayShard {
     pub bpack_path: Option<PathBuf>,
     pub tombstone: Tombstone,
     pub tombstone_path: Option<PathBuf>,
+    mirror_tombstone_path: Option<PathBuf>,
     last_bpack_sig: Option<FileSig>,
     last_tomb_sig: Option<FileSig>,
+    last_mirror_tomb_sig: Option<FileSig>,
     phonetic_index: std::sync::OnceLock<crate::reasoning::PhoneticBpackIndex>,
 }
 
 impl OverlayShard {
     pub fn live_facts(&self) -> usize {
         (self.bpack.num_facts() as usize).saturating_sub(self.tombstone.dead_count())
+    }
+
+    fn save_tombstone_paths(&self) -> io::Result<()> {
+        if let Some(ref tp) = self.tombstone_path {
+            self.tombstone.save_to_path(tp)?;
+        }
+        if let Some(ref mtp) = self.mirror_tombstone_path {
+            if self.tombstone_path.as_deref() != Some(mtp.as_path()) {
+                self.tombstone.save_to_path(mtp)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_tomb_sigs(&mut self) {
+        self.last_tomb_sig = self.tombstone_path.as_deref().and_then(file_signature);
+        self.last_mirror_tomb_sig = self
+            .mirror_tombstone_path
+            .as_deref()
+            .and_then(file_signature);
+    }
+
+    fn merge_external_tombstones(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(ref tp) = self.tombstone_path {
+            if file_signature(tp) != self.last_tomb_sig && tp.exists() {
+                if let Ok(ext_tomb) = Tombstone::load_from_path(tp) {
+                    let ext_tomb = align_tombstone_to_facts(ext_tomb, self.bpack.num_facts());
+                    for d in 0..self.bpack.num_facts() {
+                        if ext_tomb.is_dead(d) && !self.tombstone.is_dead(d) {
+                            self.tombstone.mark_dead(d);
+                        }
+                    }
+                    changed = true;
+                }
+                self.last_tomb_sig = file_signature(tp);
+            }
+        }
+        if let Some(ref mtp) = self.mirror_tombstone_path {
+            if self.tombstone_path.as_deref() != Some(mtp.as_path())
+                && file_signature(mtp) != self.last_mirror_tomb_sig
+                && mtp.exists()
+            {
+                if let Ok(ext_tomb) = Tombstone::load_from_path(mtp) {
+                    let ext_tomb = align_tombstone_to_facts(ext_tomb, self.bpack.num_facts());
+                    for d in 0..self.bpack.num_facts() {
+                        if ext_tomb.is_dead(d) && !self.tombstone.is_dead(d) {
+                            self.tombstone.mark_dead(d);
+                        }
+                    }
+                    changed = true;
+                }
+                self.last_mirror_tomb_sig = file_signature(mtp);
+            }
+        }
+        changed
     }
 }
 
@@ -677,6 +735,101 @@ fn wal_ino_and_len(path: &Path) -> (u64, u64) {
 #[cfg(not(unix))]
 fn wal_ino_and_len(path: &Path) -> (u64, u64) {
     std::fs::metadata(path).map(|m| (0, m.len())).unwrap_or((0, 0))
+}
+
+fn lexical_clean_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let is_abs = path.is_absolute();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !is_abs {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn normalize_overlay_path_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let joined = if path.is_relative() {
+        if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(path)
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let cleaned = lexical_clean_path(&joined);
+    if let (Some(parent), Some(fname)) = (cleaned.parent(), cleaned.file_name()) {
+        let parent_check = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canon_parent) = std::fs::canonicalize(parent_check) {
+            return canon_parent.join(fname);
+        }
+    }
+    cleaned
+}
+
+#[cfg(unix)]
+fn same_existing_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_existing_inode(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || same_existing_inode(a, b)
+        || normalize_overlay_path_key(a) == normalize_overlay_path_key(b)
+}
+
+fn insert_protected_path(
+    keep_keys: &mut HashSet<PathBuf>,
+    keep_raw: &mut Vec<PathBuf>,
+    path: &Path,
+) {
+    keep_keys.insert(normalize_overlay_path_key(path));
+    keep_raw.push(path.to_path_buf());
+}
+
+fn path_is_protected(
+    candidate: &Path,
+    keep_keys: &HashSet<PathBuf>,
+    keep_raw: &[PathBuf],
+) -> bool {
+    let key = normalize_overlay_path_key(candidate);
+    if keep_keys.contains(&key) {
+        return true;
+    }
+    keep_raw.iter().any(|kp| same_existing_inode(candidate, kp))
 }
 
 struct StoreLockGuard {
@@ -1157,7 +1310,12 @@ fn load_shards_for_anchor(
         let sig = file_signature(sp);
         if let (Some(pool), Some(cur_sig)) = (reuse_pool, sig) {
             for old in pool {
-                if old.bpack_path.as_deref() == Some(sp) && old.last_bpack_sig == Some(cur_sig) {
+                if old
+                    .bpack_path
+                    .as_deref()
+                    .is_some_and(|p| paths_refer_to_same_file(p, sp))
+                    && old.last_bpack_sig == Some(cur_sig)
+                {
                     return Ok((std::sync::Arc::clone(&old.bpack), sig));
                 }
             }
@@ -1169,7 +1327,12 @@ fn load_shards_for_anchor(
             let sig = file_signature(mp);
             if let (Some(pool), Some(cur_sig)) = (reuse_mem_pool, sig) {
                 for old in pool {
-                    if old.bmem_path.as_deref() == Some(mp) && old.last_bmem_sig == Some(cur_sig) {
+                    if old
+                        .bmem_path
+                        .as_deref()
+                        .is_some_and(|p| paths_refer_to_same_file(p, mp))
+                        && old.last_bmem_sig == Some(cur_sig)
+                    {
                         return Ok((std::sync::Arc::clone(&old.bmem), sig));
                     }
                 }
@@ -1194,16 +1357,24 @@ fn load_shards_for_anchor(
             } else {
                 Some(dir.join(&entry.btomb_rel))
             };
-            let effective_tp = if idx == 0 {
-                primary_tomb_path
-                    .map(Path::to_path_buf)
-                    .or_else(|| manifest_tp.clone())
+            let (effective_tp, mirror_tp) = if idx == 0 {
+                match (&manifest_tp, primary_tomb_path) {
+                    (Some(mtp), Some(ptp)) if !paths_refer_to_same_file(mtp, ptp) => {
+                        (Some(mtp.clone()), Some(ptp.to_path_buf()))
+                    }
+                    (Some(mtp), _) => (Some(mtp.clone()), None),
+                    (None, Some(ptp)) => (Some(ptp.to_path_buf()), None),
+                    (None, None) => (None, None),
+                }
             } else {
-                manifest_tp.clone().or_else(|| {
-                    shard_btomb_rel(bpack_path, entry.shard_id)
-                        .ok()
-                        .map(|r| dir.join(r))
-                })
+                (
+                    manifest_tp.clone().or_else(|| {
+                        shard_btomb_rel(bpack_path, entry.shard_id)
+                            .ok()
+                            .map(|r| dir.join(r))
+                    }),
+                    None,
+                )
             };
 
             let mut tomb = match effective_tp.as_deref() {
@@ -1212,21 +1383,18 @@ fn load_shards_for_anchor(
                 }
                 _ => Tombstone::new(nfacts),
             };
-            if idx == 0 {
-                if let (Some(ptp), Some(mtp)) = (primary_tomb_path, manifest_tp.as_deref()) {
-                    if ptp != mtp && mtp.exists() {
-                        if let Ok(extra) = Tombstone::load_from_path(mtp) {
-                            let aligned = align_tombstone_to_facts(extra, nfacts);
-                            for d in 0..nfacts {
-                                if aligned.is_dead(d) {
-                                    tomb.mark_dead(d);
-                                }
-                            }
+            if let Some(ref mtp) = mirror_tp {
+                if mtp.exists() {
+                    let extra = align_tombstone_to_facts(Tombstone::load_from_path(mtp)?, nfacts);
+                    for d in 0..nfacts {
+                        if extra.is_dead(d) {
+                            tomb.mark_dead(d);
                         }
                     }
                 }
             }
             let tsig = effective_tp.as_deref().and_then(file_signature);
+            let mtsig = mirror_tp.as_deref().and_then(file_signature);
             shards.push(OverlayShard {
                 shard_id: entry.shard_id,
                 level: entry.level,
@@ -1236,8 +1404,10 @@ fn load_shards_for_anchor(
                 bpack_path: Some(sp),
                 tombstone: tomb,
                 tombstone_path: effective_tp,
+                mirror_tombstone_path: mirror_tp,
                 last_bpack_sig: bsig,
                 last_tomb_sig: tsig,
+                last_mirror_tomb_sig: mtsig,
                 phonetic_index: std::sync::OnceLock::new(),
             });
         }
@@ -1304,8 +1474,10 @@ fn load_shards_for_anchor(
             bpack_path: Some(bpack_path.to_path_buf()),
             tombstone,
             tombstone_path: primary_tomb_path.map(Path::to_path_buf),
+            mirror_tombstone_path: None,
             last_bpack_sig: bsig,
             last_tomb_sig: primary_tomb_path.and_then(file_signature),
+            last_mirror_tomb_sig: None,
             phonetic_index: std::sync::OnceLock::new(),
         };
         let mut mem_shards = Vec::new();
@@ -1333,6 +1505,41 @@ fn load_shards_for_anchor(
 
 fn write_bytes_atomic(target: &Path, bytes: &[u8], _tag: &str) -> io::Result<()> {
     crate::bpack::write_atomic_bytes(target, bytes)
+}
+
+fn copy_file_atomic_synced(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COPY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!(
+        "{}.migrate.{}.{}.tmp",
+        dst.display(),
+        std::process::id(),
+        seq
+    ));
+    let copy_res = (|| -> io::Result<()> {
+        let mut src_f = File::open(src)?;
+        let mut dst_f = File::create(&tmp)?;
+        std::io::copy(&mut src_f, &mut dst_f)?;
+        dst_f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    crate::bpack::sync_parent_dir(dst)?;
+    Ok(())
 }
 
 impl OverlayEngine {
@@ -1437,7 +1644,7 @@ impl OverlayEngine {
         bpack_path: &Path,
         tokenizer: &T,
     ) -> io::Result<bool> {
-        if bpack_path.exists() {
+        if bpack_path.exists() || manifest_path_for(bpack_path).exists() {
             return Ok(false);
         }
         if let Some(parent) = bpack_path.parent() {
@@ -1446,7 +1653,7 @@ impl OverlayEngine {
             }
         }
         let _lock = StoreLockGuard::acquire(Some(bpack_path))?;
-        if bpack_path.exists() {
+        if bpack_path.exists() || manifest_path_for(bpack_path).exists() {
             return Ok(false);
         }
         let empty_store = Store::new();
@@ -1575,8 +1782,10 @@ impl OverlayEngine {
             bpack_path: None,
             tombstone: Tombstone::new(num_facts),
             tombstone_path: None,
+            mirror_tombstone_path: None,
             last_bpack_sig: None,
             last_tomb_sig: None,
+            last_mirror_tomb_sig: None,
             phonetic_index: std::sync::OnceLock::new(),
         };
         Self {
@@ -1644,7 +1853,7 @@ impl OverlayEngine {
             .and_then(|p| file_signature(&p));
         for sh in &mut self.shards {
             sh.last_bpack_sig = sh.bpack_path.as_deref().and_then(file_signature);
-            sh.last_tomb_sig = sh.tombstone_path.as_deref().and_then(file_signature);
+            sh.refresh_tomb_sigs();
         }
         for ms in &mut self.mem_shards {
             ms.last_bmem_sig = ms.bmem_path.as_deref().and_then(file_signature);
@@ -1679,6 +1888,13 @@ impl OverlayEngine {
             }
             if let Some(ref tp) = sh.tombstone_path {
                 if file_signature(tp) != sh.last_tomb_sig {
+                    return true;
+                }
+            }
+            if let Some(ref mtp) = sh.mirror_tombstone_path {
+                if sh.tombstone_path.as_deref() != Some(mtp.as_path())
+                    && file_signature(mtp) != sh.last_mirror_tomb_sig
+                {
                     return true;
                 }
             }
@@ -1747,7 +1963,7 @@ impl OverlayEngine {
             || wal_rotated
         {
             if let Some(bp) = self.bpack_path.clone() {
-                if bp.exists() {
+                if bp.exists() || manifest_path_for(&bp).exists() {
                     let loaded = load_shards_for_anchor(
                         &bp,
                         self.tombstone_path.as_deref(),
@@ -1793,19 +2009,8 @@ impl OverlayEngine {
 
         let mut changed = false;
         for sh in &mut self.shards {
-            if let Some(ref tp) = sh.tombstone_path {
-                if file_signature(tp) != sh.last_tomb_sig && tp.exists() {
-                    if let Ok(ext_tomb) = Tombstone::load_from_path(tp) {
-                        let ext_tomb = align_tombstone_to_facts(ext_tomb, sh.bpack.num_facts());
-                        for d in 0..sh.bpack.num_facts() {
-                            if ext_tomb.is_dead(d) {
-                                sh.tombstone.mark_dead(d);
-                            }
-                        }
-                        changed = true;
-                    }
-                    sh.last_tomb_sig = file_signature(tp);
-                }
+            if sh.merge_external_tombstones() {
+                changed = true;
             }
         }
 
@@ -3062,7 +3267,7 @@ impl OverlayEngine {
         let _ = self.sync_external_changes_locked(tokenizer)?;
         let res = self.tombstone_fact_locked(fact_id)?;
         for sh in &mut self.shards {
-            sh.last_tomb_sig = sh.tombstone_path.as_deref().and_then(file_signature);
+            sh.refresh_tomb_sigs();
         }
         if self.pending_compaction.is_none() {
             if let Some(ref wp) = self.wal_path {
@@ -3089,7 +3294,7 @@ impl OverlayEngine {
             });
             if manifest_changed || any_bpack_changed {
                 if let Some(bp) = self.bpack_path.clone() {
-                    if bp.exists() {
+                    if bp.exists() || manifest_path_for(&bp).exists() {
                         let loaded = load_shards_for_anchor(
                             &bp,
                             self.tombstone_path.as_deref(),
@@ -3108,19 +3313,8 @@ impl OverlayEngine {
         }
         let mut external_tomb_changed = false;
         for sh in &mut self.shards {
-            if let Some(ref tp) = sh.tombstone_path {
-                if file_signature(tp) != sh.last_tomb_sig && tp.exists() {
-                    external_tomb_changed = true;
-                    if let Ok(ext_tomb) = Tombstone::load_from_path(tp) {
-                        let ext_tomb = align_tombstone_to_facts(ext_tomb, sh.bpack.num_facts());
-                        for d in 0..sh.bpack.num_facts() {
-                            if ext_tomb.is_dead(d) {
-                                sh.tombstone.mark_dead(d);
-                            }
-                        }
-                    }
-                    sh.last_tomb_sig = file_signature(tp);
-                }
+            if sh.merge_external_tombstones() {
+                external_tomb_changed = true;
             }
         }
         if external_tomb_changed {
@@ -3148,7 +3342,7 @@ impl OverlayEngine {
             }
         }
         for sh in &mut self.shards {
-            sh.last_tomb_sig = sh.tombstone_path.as_deref().and_then(file_signature);
+            sh.refresh_tomb_sigs();
         }
         if wal_synced_before && self.pending_compaction.is_none() {
             if let Some(ref wp) = self.wal_path {
@@ -3180,6 +3374,13 @@ impl OverlayEngine {
                         let pre_sig = file_signature(path);
                         sh.tombstone.save_to_path(path)?;
                         saved_tombs.push((path.clone(), pre_sig, file_signature(path)));
+                    }
+                    if let Some(ref mpath) = sh.mirror_tombstone_path {
+                        if sh.tombstone_path.as_deref() != Some(mpath.as_path()) {
+                            let pre_sig = file_signature(mpath);
+                            sh.tombstone.save_to_path(mpath)?;
+                            saved_tombs.push((mpath.clone(), pre_sig, file_signature(mpath)));
+                        }
                     }
                 }
             }
@@ -4201,27 +4402,43 @@ impl OverlayEngine {
         let dir = anchor_parent_dir(anchor_path);
         let single_default_bmem = self.mem_shards.is_empty()
             || (self.mem_shards.len() == 1
-                && self.mem_shards[0].bmem_path.as_deref() == Some(default_bmem.as_path()));
+                && self.mem_shards[0]
+                    .bmem_path
+                    .as_deref()
+                    .is_some_and(|p| paths_refer_to_same_file(p, &default_bmem)));
 
         let has_non_default_tomb = self.shards.first().is_some_and(|sh| {
             let differs_from_primary =
-                sh.tombstone_path.as_deref() != self.tombstone_path.as_deref();
+                match (sh.tombstone_path.as_deref(), self.tombstone_path.as_deref()) {
+                    (Some(a), Some(b)) => !paths_refer_to_same_file(a, b),
+                    (None, None) => false,
+                    _ => true,
+                };
             let has_unbacked_dead =
                 sh.tombstone.dead_count() > 0 && self.tombstone_path.is_none();
+            let has_opaque_tomb =
+                sh.bpack.has_opaque_infinite_extensions() && sh.tombstone.dead_count() > 0;
             (differs_from_primary
                 && (sh.tombstone.dead_count() > 0
                     || sh.tombstone_path.as_deref().is_some_and(Path::exists)))
                 || has_unbacked_dead
+                || has_opaque_tomb
         });
 
         let has_non_default_trust = self.shards.iter().any(|sh| {
             sh.trust_tier != TrustTier::L2Verified || sh.origin_domain_bloom != 0
+        });
+        let has_redirected_base = self.shards.first().is_some_and(|sh| {
+            !sh.bpack_path
+                .as_deref()
+                .is_some_and(|p| paths_refer_to_same_file(p, anchor_path))
         });
 
         if self.shards.len() <= 1
             && single_default_bmem
             && !has_non_default_tomb
             && !has_non_default_trust
+            && !has_redirected_base
         {
             if mpath.exists() {
                 let _ = std::fs::remove_file(&mpath);
@@ -4244,7 +4461,12 @@ impl OverlayEngine {
                 .to_string();
 
             let btomb_rel = if let Some(ref tp) = sh.tombstone_path {
-                if anchor_parent_dir(tp) == dir {
+                if normalize_overlay_path_key(&anchor_parent_dir(tp))
+                    == normalize_overlay_path_key(&dir)
+                {
+                    if sh.tombstone.dead_count() > 0 {
+                        sh.tombstone.save_to_path(tp)?;
+                    }
                     tp.file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
@@ -4268,6 +4490,17 @@ impl OverlayEngine {
                 rel
             };
 
+            if sh.tombstone.dead_count() > 0 {
+                if let Some(ref mtp) = sh.mirror_tombstone_path {
+                    if !sh
+                        .tombstone_path
+                        .as_deref()
+                        .is_some_and(|p| paths_refer_to_same_file(p, mtp))
+                    {
+                        sh.tombstone.save_to_path(mtp)?;
+                    }
+                }
+            }
             entries.push(BmanifestV3Entry {
                 shard_id: sh.shard_id,
                 level: sh.level,
@@ -4334,8 +4567,23 @@ impl OverlayEngine {
     ) -> io::Result<OverlayStats> {
         let retired_mem = self.append_live_memory_to_lsm_shards_locked(tokenizer, anchor_path)?;
         self.persist_manifest_locked(anchor_path)?;
+        let mut keep_keys = HashSet::new();
+        let mut keep_raw = Vec::new();
+        insert_protected_path(&mut keep_keys, &mut keep_raw, anchor_path);
+        insert_protected_path(
+            &mut keep_keys,
+            &mut keep_raw,
+            &manifest_path_for(anchor_path),
+        );
+        for ms in &self.mem_shards {
+            if let Some(ref mp) = ms.bmem_path {
+                insert_protected_path(&mut keep_keys, &mut keep_raw, mp);
+            }
+        }
         for rf in retired_mem {
-            let _ = std::fs::remove_file(rf);
+            if !path_is_protected(&rf, &keep_keys, &keep_raw) {
+                let _ = std::fs::remove_file(rf);
+            }
         }
         if let Some(ref wp) = self.wal_path {
             let unpersisted_tombs = self.unpersisted_shard_tombstone_ids();
@@ -4449,7 +4697,7 @@ impl OverlayEngine {
 
             for old_ms in self.mem_shards.drain(merge_start..) {
                 if let Some(mp) = old_ms.bmem_path {
-                    if mp != target_path {
+                    if !paths_refer_to_same_file(&mp, &target_path) {
                         retired_files.push(mp);
                     }
                 }
@@ -4489,7 +4737,10 @@ impl OverlayEngine {
         tokenizer: &T,
         anchor_path: &Path,
     ) -> io::Result<OverlayStats> {
-        let anchor_changed = self.bpack_path.as_deref() != Some(anchor_path);
+        let anchor_changed = !self
+            .bpack_path
+            .as_deref()
+            .is_some_and(|p| paths_refer_to_same_file(p, anchor_path));
         let _new_anchor_lock = if anchor_changed {
             if let Some(parent) = anchor_path.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -4500,92 +4751,199 @@ impl OverlayEngine {
         } else {
             None
         };
+        let mut retired_files: Vec<PathBuf> = Vec::new();
+        let mut overwrite_anchor_with_stub = false;
         if anchor_changed {
             let (opts, _) = self.unified_build_options();
-            if self.shards.len() == 1 && self.shards[0].tombstone.dead_count() == 0 {
+            let dir = anchor_parent_dir(anchor_path);
+            let target_mpath = manifest_path_for(anchor_path);
+            let single_opaque_with_tomb = self.shards.len() == 1
+                && self.shards[0].tombstone.dead_count() > 0
+                && self.shards[0].bpack.has_opaque_infinite_extensions();
+
+            if single_opaque_with_tomb {
+                // Crash-consistency invariant (#4971116922):
+                // Never materialize an un-tombstoned opaque `.bpack` at `anchor_path`, because
+                // `OverlayEngine::open(anchor_path, None)` without a committed `.bmanifest`
+                // loads `anchor_path` with an empty tombstone and would revive tombstoned facts!
+                // Stage `.btomb` first and `.bpack` second under a dedicated versioned shard ID,
+                // leaving `persist_manifest_locked(anchor_path)` as the single atomic commit point.
+                let prev_manifest = if target_mpath.exists() {
+                    BmanifestV3::load_from_path(&target_mpath).ok()
+                } else {
+                    None
+                };
+                let base_sid = prev_manifest
+                    .as_ref()
+                    .map_or(1u64, |m| m.next_shard_id.max(1));
+                let prev_gen = prev_manifest.as_ref().map_or(0u64, |m| m.generation);
+                let prev_next_msid = prev_manifest
+                    .as_ref()
+                    .map_or(1u64, |m| m.next_mem_shard_id.max(1));
+                if let Some(ref old_m) = prev_manifest {
+                    for e in &old_m.entries {
+                        retired_files.push(dir.join(&e.bpack_rel));
+                        if !e.btomb_rel.is_empty() {
+                            retired_files.push(dir.join(&e.btomb_rel));
+                        }
+                    }
+                    for me in &old_m.mem_entries {
+                        retired_files.push(dir.join(&me.bmem_rel));
+                    }
+                }
+                if anchor_path.exists()
+                    && !self.shards[0]
+                        .bpack_path
+                        .as_deref()
+                        .is_some_and(|p| paths_refer_to_same_file(p, anchor_path))
+                {
+                    overwrite_anchor_with_stub = true;
+                }
+
+                let s0_bp = dir.join(shard_bpack_rel(anchor_path, base_sid)?);
+                let s0_tp = dir.join(shard_btomb_rel(anchor_path, base_sid)?);
+                let migrated_tomb = self.shards[0].tombstone.clone();
+                // Durable staging (#4971489600): `save_to_path` and `copy_file_atomic_synced`
+                // both write a temp file, call `sync_all()`, atomically `rename`, and `sync_all()`
+                // the parent directory before `persist_manifest_locked` commits `.bmanifest`.
+                migrated_tomb.save_to_path(&s0_tp)?;
                 if let Some(ref src_bp) = self.shards[0].bpack_path {
-                    if src_bp.exists() && src_bp != anchor_path {
-                        let tmp = PathBuf::from(format!(
-                            "{}.migrate.{}.tmp",
-                            anchor_path.display(),
-                            std::process::id()
-                        ));
-                        std::fs::copy(src_bp, &tmp)?;
-                        std::fs::rename(&tmp, anchor_path)?;
+                    if src_bp.exists() && !paths_refer_to_same_file(src_bp, &s0_bp) {
+                        copy_file_atomic_synced(src_bp, &s0_bp)?;
+                    } else if !src_bp.exists() {
+                        merge_bpacks_with_tokenizer(
+                            &[(&self.shards[0].bpack, None)],
+                            &s0_bp,
+                            Some(tokenizer),
+                            &opts,
+                        )?;
                     }
                 } else {
                     merge_bpacks_with_tokenizer(
                         &[(&self.shards[0].bpack, None)],
-                        anchor_path,
+                        &s0_bp,
                         Some(tokenizer),
                         &opts,
                     )?;
                 }
-            } else {
-                let inputs: Vec<(&Bpack, Option<&Tombstone>)> = self
-                    .shards
-                    .iter()
-                    .map(|s| (s.bpack.as_ref(), Some(&s.tombstone)))
-                    .collect();
-                let tmp = PathBuf::from(format!(
-                    "{}.migrate.{}.tmp",
-                    anchor_path.display(),
-                    std::process::id()
-                ));
-                merge_bpacks_with_tokenizer(&inputs, &tmp, Some(tokenizer), &opts)?;
-                std::fs::rename(&tmp, anchor_path)?;
-            }
 
-            if !self.mem_shards.is_empty() {
-                let refs: Vec<&MappedMemoryPack> =
-                    self.mem_shards.iter().map(|m| m.bmem.as_ref()).collect();
-                let mbytes = merge_bmem_shards(&refs, Some(tokenizer))?;
-                let target_bmem = bmem_path_for(anchor_path);
-                write_bytes_atomic(&target_bmem, &mbytes, "mmigrate")?;
-                let mapped = std::sync::Arc::new(MappedMemoryPack::open(&target_bmem)?);
-                self.mem_shards = vec![OverlayMemoryShard {
-                    mem_shard_id: 0,
+                if !self.mem_shards.is_empty() {
+                    let refs: Vec<&MappedMemoryPack> =
+                        self.mem_shards.iter().map(|m| m.bmem.as_ref()).collect();
+                    let mbytes = merge_bmem_shards(&refs, Some(tokenizer))?;
+                    let msid = prev_next_msid;
+                    let target_bmem = dir.join(mem_shard_rel(anchor_path, msid)?);
+                    write_bytes_atomic(&target_bmem, &mbytes, "mmigrate")?;
+                    let mapped = std::sync::Arc::new(MappedMemoryPack::open(&target_bmem)?);
+                    self.mem_shards = vec![OverlayMemoryShard {
+                        mem_shard_id: msid,
+                        level: 2,
+                        bmem: mapped,
+                        bmem_path: Some(target_bmem.clone()),
+                        last_bmem_sig: file_signature(&target_bmem),
+                    }];
+                    self.next_mem_shard_id = msid.saturating_add(1);
+                } else {
+                    self.next_mem_shard_id = prev_next_msid;
+                }
+
+                let reopened = std::sync::Arc::new(Bpack::open(&s0_bp)?);
+                let (migrated_tier, migrated_bloom) =
+                    merged_shard_trust_and_bloom(&self.shards, false);
+                self.tombstone_path = None;
+                self.shards = vec![OverlayShard {
+                    shard_id: base_sid,
                     level: 2,
-                    bmem: mapped,
-                    bmem_path: Some(target_bmem.clone()),
-                    last_bmem_sig: file_signature(&target_bmem),
+                    trust_tier: migrated_tier,
+                    origin_domain_bloom: migrated_bloom,
+                    bpack: reopened,
+                    bpack_path: Some(s0_bp.clone()),
+                    tombstone: migrated_tomb,
+                    tombstone_path: Some(s0_tp.clone()),
+                    mirror_tombstone_path: None,
+                    last_bpack_sig: file_signature(&s0_bp),
+                    last_tomb_sig: file_signature(&s0_tp),
+                    last_mirror_tomb_sig: None,
+                    phonetic_index: std::sync::OnceLock::new(),
                 }];
-            }
-
-            let reopened = std::sync::Arc::new(Bpack::open(anchor_path)?);
-            let nfacts = reopened.num_facts();
-            let clean_tomb = Tombstone::new(nfacts);
-            let new_tomb_path = if self.tombstone_path.is_some() {
-                let tp = anchor_path.with_extension("btomb");
-                clean_tomb.save_to_path(&tp)?;
-                Some(tp)
+                self.bpack_path = Some(anchor_path.to_path_buf());
+                self.manifest_path = Some(target_mpath);
+                self.manifest_generation = prev_gen;
+                self.next_shard_id = base_sid.saturating_add(1);
             } else {
-                None
-            };
-            let (migrated_tier, migrated_bloom) =
-                merged_shard_trust_and_bloom(&self.shards, false);
-            self.tombstone_path = new_tomb_path.clone();
-            self.shards = vec![OverlayShard {
-                shard_id: 0,
-                level: 2,
-                trust_tier: migrated_tier,
-                origin_domain_bloom: migrated_bloom,
-                bpack: reopened,
-                bpack_path: Some(anchor_path.to_path_buf()),
-                tombstone: clean_tomb,
-                tombstone_path: new_tomb_path.clone(),
-                last_bpack_sig: file_signature(anchor_path),
-                last_tomb_sig: new_tomb_path.as_deref().and_then(file_signature),
-                phonetic_index: std::sync::OnceLock::new(),
-            }];
-            self.bpack_path = Some(anchor_path.to_path_buf());
-            self.manifest_path = Some(manifest_path_for(anchor_path));
-            self.manifest_generation = 0;
-            self.next_shard_id = 1;
-            self.next_mem_shard_id = 1;
-        }
+                if self.shards.len() == 1 && self.shards[0].tombstone.dead_count() == 0 {
+                    if let Some(ref src_bp) = self.shards[0].bpack_path {
+                        if src_bp.exists() && !paths_refer_to_same_file(src_bp, anchor_path) {
+                            copy_file_atomic_synced(src_bp, anchor_path)?;
+                        }
+                    } else {
+                        merge_bpacks_with_tokenizer(
+                            &[(&self.shards[0].bpack, None)],
+                            anchor_path,
+                            Some(tokenizer),
+                            &opts,
+                        )?;
+                    }
+                } else {
+                    let inputs: Vec<(&Bpack, Option<&Tombstone>)> = self
+                        .shards
+                        .iter()
+                        .map(|s| (s.bpack.as_ref(), Some(&s.tombstone)))
+                        .collect();
+                    merge_bpacks_with_tokenizer(&inputs, anchor_path, Some(tokenizer), &opts)?;
+                }
 
-        let mut retired_files: Vec<PathBuf> = Vec::new();
+                if !self.mem_shards.is_empty() {
+                    let refs: Vec<&MappedMemoryPack> =
+                        self.mem_shards.iter().map(|m| m.bmem.as_ref()).collect();
+                    let mbytes = merge_bmem_shards(&refs, Some(tokenizer))?;
+                    let target_bmem = bmem_path_for(anchor_path);
+                    write_bytes_atomic(&target_bmem, &mbytes, "mmigrate")?;
+                    let mapped = std::sync::Arc::new(MappedMemoryPack::open(&target_bmem)?);
+                    self.mem_shards = vec![OverlayMemoryShard {
+                        mem_shard_id: 0,
+                        level: 2,
+                        bmem: mapped,
+                        bmem_path: Some(target_bmem.clone()),
+                        last_bmem_sig: file_signature(&target_bmem),
+                    }];
+                }
+
+                let reopened = std::sync::Arc::new(Bpack::open(anchor_path)?);
+                let nfacts = reopened.num_facts();
+                let clean_tomb = Tombstone::new(nfacts);
+                let new_tomb_path = if self.tombstone_path.is_some() {
+                    let tp = anchor_path.with_extension("btomb");
+                    clean_tomb.save_to_path(&tp)?;
+                    Some(tp)
+                } else {
+                    None
+                };
+                let (migrated_tier, migrated_bloom) =
+                    merged_shard_trust_and_bloom(&self.shards, false);
+                self.tombstone_path = new_tomb_path.clone();
+                self.shards = vec![OverlayShard {
+                    shard_id: 0,
+                    level: 2,
+                    trust_tier: migrated_tier,
+                    origin_domain_bloom: migrated_bloom,
+                    bpack: reopened,
+                    bpack_path: Some(anchor_path.to_path_buf()),
+                    tombstone: clean_tomb,
+                    tombstone_path: new_tomb_path.clone(),
+                    mirror_tombstone_path: None,
+                    last_bpack_sig: file_signature(anchor_path),
+                    last_tomb_sig: new_tomb_path.as_deref().and_then(file_signature),
+                    last_mirror_tomb_sig: None,
+                    phonetic_index: std::sync::OnceLock::new(),
+                }];
+                self.bpack_path = Some(anchor_path.to_path_buf());
+                self.manifest_path = Some(target_mpath);
+                self.manifest_generation = 0;
+                self.next_shard_id = 1;
+                self.next_mem_shard_id = 1;
+            }
+        }
         if !self.delta_store.is_empty() {
             let (opts, _) = self.unified_build_options();
             let tiered_shards = self.compile_delta_shards_by_tier(tokenizer, &opts)?;
@@ -4626,9 +4984,7 @@ impl OverlayEngine {
                             let rel = shard_btomb_rel(anchor_path, sh.shard_id)?;
                             sh.tombstone_path = Some(dir.join(rel));
                         }
-                        if let Some(ref tp) = sh.tombstone_path {
-                            sh.tombstone.save_to_path(tp)?;
-                        }
+                        sh.save_tombstone_paths()?;
                     }
                 }
 
@@ -4642,16 +4998,22 @@ impl OverlayEngine {
                     bpack_path: Some(s_bp),
                     tombstone: Tombstone::new(n_new),
                     tombstone_path: Some(s_tp),
+                    mirror_tombstone_path: None,
                     last_bpack_sig: None,
                     last_tomb_sig: None,
+                    last_mirror_tomb_sig: None,
                     phonetic_index: std::sync::OnceLock::new(),
                 });
 
-                retired_files.extend(self.maybe_merge_tiered_shards_locked(
-                    tokenizer,
-                    anchor_path,
-                    &opts,
-                )?);
+                match self.maybe_merge_tiered_shards_locked(tokenizer, anchor_path, &opts) {
+                    Ok(files) => retired_files.extend(files),
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                        // Defense-in-depth: if automatic tiered merge hits a non-mergeable
+                        // opaque extension shard, skip only the merge and still persist `.bmanifest`
+                        // so the newly flushed delta shard is never left orphaned on disk.
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             self.delta_store = Store::new();
             self.delta_index = Index::new();
@@ -4663,8 +5025,57 @@ impl OverlayEngine {
         retired_files
             .extend(self.append_live_memory_to_lsm_shards_locked(tokenizer, anchor_path)?);
         self.persist_manifest_locked(anchor_path)?;
+        // Step C (#4971489702): AFTER `.bmanifest` is durably persisted and directory-synced,
+        // materialize a valid 0-fact `.bpack` anchor stub at `anchor_path` whenever shard 0
+        // lives at a versioned shard filename. External callers checking `anchor_path.exists()`
+        // (`babelea sync`, peer mounts) recognize the existing store, while `OverlayEngine::open`
+        // reads `.bmanifest` first (and even without `.bmanifest`, a 0-fact stub never revives
+        // any tombstoned fact!).
+        let has_redirected_base = self.shards.first().is_some_and(|sh| {
+            !sh.bpack_path
+                .as_deref()
+                .is_some_and(|p| paths_refer_to_same_file(p, anchor_path))
+        });
+        if has_redirected_base && (!anchor_path.exists() || overwrite_anchor_with_stub) {
+            let empty_stub = compile_to_bytes(
+                &Store::new(),
+                &Index::new(),
+                tokenizer,
+                &BuildOptions::default(),
+            );
+            write_bytes_atomic(anchor_path, &empty_stub, "anchor_stub")?;
+        }
+        let mut keep_keys: HashSet<PathBuf> = HashSet::new();
+        let mut keep_raw: Vec<PathBuf> = Vec::new();
+        insert_protected_path(&mut keep_keys, &mut keep_raw, anchor_path);
+        insert_protected_path(
+            &mut keep_keys,
+            &mut keep_raw,
+            &manifest_path_for(anchor_path),
+        );
+        if let Some(ref ptp) = self.tombstone_path {
+            insert_protected_path(&mut keep_keys, &mut keep_raw, ptp);
+        }
+        for sh in &self.shards {
+            if let Some(ref sp) = sh.bpack_path {
+                insert_protected_path(&mut keep_keys, &mut keep_raw, sp);
+            }
+            if let Some(ref tp) = sh.tombstone_path {
+                insert_protected_path(&mut keep_keys, &mut keep_raw, tp);
+            }
+            if let Some(ref mtp) = sh.mirror_tombstone_path {
+                insert_protected_path(&mut keep_keys, &mut keep_raw, mtp);
+            }
+        }
+        for ms in &self.mem_shards {
+            if let Some(ref mp) = ms.bmem_path {
+                insert_protected_path(&mut keep_keys, &mut keep_raw, mp);
+            }
+        }
         for old_file in retired_files {
-            let _ = std::fs::remove_file(old_file);
+            if !path_is_protected(&old_file, &keep_keys, &keep_raw) {
+                let _ = std::fs::remove_file(old_file);
+            }
         }
 
         if let Some(ref wp) = self.wal_path {
@@ -4698,12 +5109,21 @@ impl OverlayEngine {
             }
             let prev_shard_count = self.shards.len();
             let tail_last = self.shards.last().unwrap();
+            // Shards carrying non-remappable opaque Infinite Context sections (Tags 21, 23, 24)
+            // act as hard compaction boundaries so automatic tiered merges never fail or drop them,
+            // while plain delta shards after the boundary continue tier-merging among themselves.
+            if tail_last.bpack.has_opaque_infinite_extensions() {
+                break;
+            }
             let tail_level = tail_last.level;
             let tail_tier = tail_last.trust_tier;
             let mut run_start = self.shards.len() - 1;
             while run_start > 1
                 && self.shards[run_start - 1].level == tail_level
                 && self.shards[run_start - 1].trust_tier == tail_tier
+                && !self.shards[run_start - 1]
+                    .bpack
+                    .has_opaque_infinite_extensions()
             {
                 run_start -= 1;
             }
@@ -4719,10 +5139,13 @@ impl OverlayEngine {
                 .sum();
 
             while merge_start > 0 {
-                if self.shards[merge_start - 1].trust_tier != tail_tier {
+                let prev_sh = &self.shards[merge_start - 1];
+                if prev_sh.trust_tier != tail_tier
+                    || prev_sh.bpack.has_opaque_infinite_extensions()
+                {
                     break;
                 }
-                let prev_live = self.shards[merge_start - 1].live_facts();
+                let prev_live = prev_sh.live_facts();
                 if prev_live <= combined_live.saturating_mul(ratio) {
                     combined_live = combined_live.saturating_add(prev_live);
                     merge_start -= 1;
@@ -4740,12 +5163,16 @@ impl OverlayEngine {
                     .iter()
                     .map(|s| (s.bpack.as_ref(), Some(&s.tombstone)))
                     .collect();
-                merge_bpacks_partitioned_with_tokenizer(
+                match merge_bpacks_partitioned_with_tokenizer(
                     &inputs,
                     max_shard_facts,
                     Some(tokenizer),
                     opts,
-                )?
+                ) {
+                    Ok(parts) => parts,
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported => break,
+                    Err(e) => return Err(e),
+                }
             };
 
             let mut new_shards = Vec::with_capacity(partitions.len());
@@ -4769,8 +5196,10 @@ impl OverlayEngine {
                         bpack_path: Some(anchor_path.to_path_buf()),
                         tombstone: tomb,
                         tombstone_path: self.tombstone_path.clone(),
+                        mirror_tombstone_path: None,
                         last_bpack_sig: None,
                         last_tomb_sig: None,
+                        last_mirror_tomb_sig: None,
                         phonetic_index: std::sync::OnceLock::new(),
                     });
                 } else {
@@ -4790,8 +5219,10 @@ impl OverlayEngine {
                         bpack_path: Some(s_bp),
                         tombstone: Tombstone::new(nf),
                         tombstone_path: Some(s_tp),
+                        mirror_tombstone_path: None,
                         last_bpack_sig: None,
                         last_tomb_sig: None,
+                        last_mirror_tomb_sig: None,
                         phonetic_index: std::sync::OnceLock::new(),
                     });
                 }
@@ -4799,12 +5230,16 @@ impl OverlayEngine {
 
             for old_sh in self.shards.drain(merge_start..) {
                 if let Some(sp) = old_sh.bpack_path {
-                    if sp != anchor_path {
+                    if !paths_refer_to_same_file(&sp, anchor_path) {
                         retired_files.push(sp);
                     }
                 }
                 if let Some(tp) = old_sh.tombstone_path {
-                    if self.tombstone_path.as_deref() != Some(tp.as_path()) {
+                    if !self
+                        .tombstone_path
+                        .as_deref()
+                        .is_some_and(|ptp| paths_refer_to_same_file(ptp, &tp))
+                    {
                         retired_files.push(tp);
                     }
                 }
@@ -5057,9 +5492,15 @@ impl OverlayEngine {
             active_tiers.insert(tier.as_u8());
         }
 
+        let same_anchor = self
+            .bpack_path
+            .as_deref()
+            .is_some_and(|p| paths_refer_to_same_file(p, out_path));
+
         let mut tiered_partitions: Vec<(TrustTier, u64, Vec<u8>)> = Vec::new();
         if active_tiers.is_empty() {
-            // Empty pack: preserve a single empty shard with shard 0's tier.
+            // Empty pack: preserve a single empty shard with shard 0's tier (preserving any
+            // opaque extensions if shard 0 was already a 0-fact extension pack).
             let empty_tier = self
                 .shards
                 .first()
@@ -5070,7 +5511,18 @@ impl OverlayEngine {
                 .first()
                 .map(|s| s.origin_domain_bloom)
                 .unwrap_or(0);
-            let empty_bytes = compile_to_bytes(&Store::new(), &Index::new(), tokenizer, &opts);
+            let empty_bytes = if self.shards.len() == 1
+                && self.shards[0].bpack.num_facts() == 0
+                && self.shards[0].bpack.has_opaque_infinite_extensions()
+            {
+                crate::bpack::merge_bpacks_to_bytes_with_tokenizer(
+                    &[(&self.shards[0].bpack, None)],
+                    Some(tokenizer),
+                    &opts,
+                )?
+            } else {
+                compile_to_bytes(&Store::new(), &Index::new(), tokenizer, &opts)
+            };
             tiered_partitions.push((empty_tier, empty_bloom, empty_bytes));
         } else {
             // Order primary tier first (prefer L2Verified as anchor shard 0 when present).
@@ -5100,27 +5552,58 @@ impl OverlayEngine {
                 if tier_inputs.is_empty() {
                     continue;
                 }
-                let parts = merge_bpacks_partitioned_with_tokenizer(
+                let parts = match merge_bpacks_partitioned_with_tokenizer(
                     &tier_inputs,
                     self.lsm_config.max_shard_facts,
                     Some(tokenizer),
                     &opts,
-                )?;
+                ) {
+                    Ok(p) => p,
+                    Err(e) if same_anchor && e.kind() == io::ErrorKind::Unsupported => {
+                        // In-place store persistence (#4971676695): when a live shard carries
+                        // non-remappable opaque Infinite Context extensions (Tags 21, 23, 24)
+                        // whose internal `dense_id`s would be invalidated by a single-file
+                        // rewrite, keep opaque shards untouched in place, durably flush any L0
+                        // delta/memory + tombstones into `.bmanifest`, and consolidate all
+                        // trailing non-opaque shards. Exporting to a *different* `out_path`
+                        // (`!same_anchor`) still fails closed with `Unsupported`.
+                        for (sh, (snap_bp, snap_tb)) in
+                            self.shards.iter_mut().zip(shard_snaps.iter())
+                        {
+                            let mut changed = false;
+                            for d in 0..snap_bp.num_facts() {
+                                if snap_tb.is_dead(d) && !sh.tombstone.is_dead(d) {
+                                    sh.tombstone.mark_dead(d);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                sh.save_tombstone_paths()?;
+                            }
+                        }
+                        return self
+                            .compact_in_place_preserving_opaque_shards_locked(tokenizer, out_path);
+                    }
+                    Err(e) => return Err(e),
+                };
                 for part_bytes in parts {
                     tiered_partitions.push((tier, tier_bloom, part_bytes));
                 }
             }
         }
 
-        let same_anchor = self.bpack_path.as_deref() == Some(out_path);
         let mut retired_files: Vec<PathBuf> = Vec::new();
         if same_anchor {
-            for sh in self.shards.iter().skip(1) {
+            for sh in &self.shards {
                 if let Some(ref sp) = sh.bpack_path {
                     retired_files.push(sp.clone());
                 }
                 if let Some(ref tp) = sh.tombstone_path {
-                    if self.tombstone_path.as_deref() != Some(tp.as_path()) {
+                    if !self
+                        .tombstone_path
+                        .as_deref()
+                        .is_some_and(|ptp| paths_refer_to_same_file(ptp, tp))
+                    {
                         retired_files.push(tp.clone());
                     }
                 }
@@ -5135,7 +5618,7 @@ impl OverlayEngine {
         if target_mpath.exists() {
             if let Ok(old_m) = BmanifestV3::load_from_path(&target_mpath) {
                 let tdir = anchor_parent_dir(out_path);
-                for e in old_m.entries.iter().skip(1) {
+                for e in &old_m.entries {
                     retired_files.push(tdir.join(&e.bpack_rel));
                     if !e.btomb_rel.is_empty() {
                         retired_files.push(tdir.join(&e.btomb_rel));
@@ -5149,10 +5632,12 @@ impl OverlayEngine {
 
         let dir = anchor_parent_dir(out_path);
         let mut new_shards = Vec::with_capacity(tiered_partitions.len());
-        let mut keep_paths: HashSet<PathBuf> = HashSet::new();
-        keep_paths.insert(out_path.to_path_buf());
+        let mut keep_keys: HashSet<PathBuf> = HashSet::new();
+        let mut keep_raw: Vec<PathBuf> = Vec::new();
+        insert_protected_path(&mut keep_keys, &mut keep_raw, out_path);
+        insert_protected_path(&mut keep_keys, &mut keep_raw, &target_mpath);
         if let Some(ref tp) = self.tombstone_path {
-            keep_paths.insert(tp.clone());
+            insert_protected_path(&mut keep_keys, &mut keep_raw, tp);
         }
 
         for (p_idx, (part_tier, part_bloom, part_bytes)) in
@@ -5175,8 +5660,10 @@ impl OverlayEngine {
                     bpack_path: Some(out_path.to_path_buf()),
                     tombstone: tomb,
                     tombstone_path: self.tombstone_path.clone(),
+                    mirror_tombstone_path: None,
                     last_bpack_sig: None,
                     last_tomb_sig: None,
+                    last_mirror_tomb_sig: None,
                     phonetic_index: std::sync::OnceLock::new(),
                 });
             } else {
@@ -5185,8 +5672,8 @@ impl OverlayEngine {
                 let s_bp = dir.join(shard_bpack_rel(out_path, sid)?);
                 let s_tp = dir.join(shard_btomb_rel(out_path, sid)?);
                 write_bytes_atomic(&s_bp, &part_bytes, "compact")?;
-                keep_paths.insert(s_bp.clone());
-                keep_paths.insert(s_tp.clone());
+                insert_protected_path(&mut keep_keys, &mut keep_raw, &s_bp);
+                insert_protected_path(&mut keep_keys, &mut keep_raw, &s_tp);
                 let bp = std::sync::Arc::new(Bpack::open(&s_bp)?);
                 let nf = bp.num_facts();
                 new_shards.push(OverlayShard {
@@ -5198,8 +5685,10 @@ impl OverlayEngine {
                     bpack_path: Some(s_bp),
                     tombstone: Tombstone::new(nf),
                     tombstone_path: Some(s_tp),
+                    mirror_tombstone_path: None,
                     last_bpack_sig: None,
                     last_tomb_sig: None,
+                    last_mirror_tomb_sig: None,
                     phonetic_index: std::sync::OnceLock::new(),
                 });
             }
@@ -5223,7 +5712,7 @@ impl OverlayEngine {
             }
             let merged_bmem = merge_bmem_shards(&mrefs, Some(tokenizer))?;
             write_bytes_atomic(&target_bmem, &merged_bmem, "mcompact")?;
-            keep_paths.insert(target_bmem.clone());
+            insert_protected_path(&mut keep_keys, &mut keep_raw, &target_bmem);
             let mapped = std::sync::Arc::new(MappedMemoryPack::open(&target_bmem)?);
             self.mem_shards = vec![OverlayMemoryShard {
                 mem_shard_id: 0,
@@ -5244,7 +5733,7 @@ impl OverlayEngine {
         self.bpack_path = Some(out_path.to_path_buf());
         self.persist_manifest_locked(out_path)?;
         for rf in retired_files {
-            if !keep_paths.contains(&rf) {
+            if !path_is_protected(&rf, &keep_keys, &keep_raw) {
                 let _ = std::fs::remove_file(rf);
             }
         }
@@ -5258,6 +5747,180 @@ impl OverlayEngine {
             checkpoint_wal(wp, &self.memory_turn_log, &[], &[], &[])?;
         }
         self.refresh_disk_signatures();
+
+        Ok(self.stats())
+    }
+
+    fn compact_in_place_preserving_opaque_shards_locked<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        anchor_path: &Path,
+    ) -> io::Result<OverlayStats> {
+        // 1. Durably flush any live L0 `delta_store` facts and `memory` turns into LSM shard(s),
+        //    persist all shard `.btomb` tombstones and `<anchor>.bmanifest`, and checkpoint WAL.
+        self.flush_delta_to_lsm_locked(tokenizer, anchor_path)?;
+
+        // 2. Consolidate all non-opaque trailing shards after the last opaque shard boundary
+        //    into clean L2 shard(s) grouped by TrustTier so repeated incremental syncs/compactions
+        //    reclaim tombstoned delta facts and keep shard count O(1).
+        let mut retired_files: Vec<PathBuf> = Vec::new();
+        let mut manifest_dirty = false;
+        let dir = anchor_parent_dir(anchor_path);
+
+        if let Some(last_opaque_idx) = self
+            .shards
+            .iter()
+            .rposition(|s| s.bpack.has_opaque_infinite_extensions())
+        {
+            let tail_start = last_opaque_idx + 1;
+            let tail_len = self.shards.len().saturating_sub(tail_start);
+            let tail_needs_compaction = tail_len >= 2
+                || (tail_len == 1 && self.shards[tail_start].tombstone.dead_count() > 0);
+
+            if tail_needs_compaction {
+                let (opts, _) = self.unified_build_options();
+                let mut active_tail_tiers: std::collections::BTreeSet<u8> =
+                    std::collections::BTreeSet::new();
+                for sh in &self.shards[tail_start..] {
+                    let live =
+                        (sh.bpack.num_facts() as usize).saturating_sub(sh.tombstone.dead_count());
+                    if live > 0 {
+                        active_tail_tiers.insert(sh.trust_tier.as_u8());
+                    }
+                }
+                let mut ordered_tiers: Vec<TrustTier> = active_tail_tiers
+                    .into_iter()
+                    .filter_map(TrustTier::from_u8)
+                    .collect();
+                if let Some(pos) = ordered_tiers.iter().position(|&t| t == TrustTier::L2Verified) {
+                    let primary = ordered_tiers.remove(pos);
+                    ordered_tiers.insert(0, primary);
+                }
+
+                let mut tail_partitions: Vec<(TrustTier, u64, Vec<u8>)> = Vec::new();
+                for tier in ordered_tiers {
+                    let mut tier_inputs: Vec<(&Bpack, Option<&Tombstone>)> = Vec::new();
+                    let mut tier_bloom = 0u64;
+                    for sh in &self.shards[tail_start..] {
+                        let live = (sh.bpack.num_facts() as usize)
+                            .saturating_sub(sh.tombstone.dead_count());
+                        if sh.trust_tier == tier && live > 0 {
+                            tier_inputs.push((sh.bpack.as_ref(), Some(&sh.tombstone)));
+                            tier_bloom |= sh.origin_domain_bloom;
+                        }
+                    }
+                    if tier_inputs.is_empty() {
+                        continue;
+                    }
+                    let parts = merge_bpacks_partitioned_with_tokenizer(
+                        &tier_inputs,
+                        self.lsm_config.max_shard_facts,
+                        Some(tokenizer),
+                        &opts,
+                    )?;
+                    for part_bytes in parts {
+                        tail_partitions.push((tier, tier_bloom, part_bytes));
+                    }
+                }
+
+                let mut new_tail_shards = Vec::with_capacity(tail_partitions.len());
+                for (part_tier, part_bloom, part_bytes) in tail_partitions {
+                    let sid = self.next_shard_id;
+                    self.next_shard_id = self.next_shard_id.saturating_add(1);
+                    let s_bp = dir.join(shard_bpack_rel(anchor_path, sid)?);
+                    let s_tp = dir.join(shard_btomb_rel(anchor_path, sid)?);
+                    write_bytes_atomic(&s_bp, &part_bytes, "compact_tail")?;
+                    let bp = std::sync::Arc::new(Bpack::open(&s_bp)?);
+                    let nf = bp.num_facts();
+                    new_tail_shards.push(OverlayShard {
+                        shard_id: sid,
+                        level: 2,
+                        trust_tier: part_tier,
+                        origin_domain_bloom: part_bloom,
+                        bpack: bp,
+                        bpack_path: Some(s_bp),
+                        tombstone: Tombstone::new(nf),
+                        tombstone_path: Some(s_tp),
+                        mirror_tombstone_path: None,
+                        last_bpack_sig: None,
+                        last_tomb_sig: None,
+                        last_mirror_tomb_sig: None,
+                        phonetic_index: std::sync::OnceLock::new(),
+                    });
+                }
+
+                for old_sh in self.shards.drain(tail_start..) {
+                    if let Some(sp) = old_sh.bpack_path {
+                        retired_files.push(sp);
+                    }
+                    if let Some(tp) = old_sh.tombstone_path {
+                        retired_files.push(tp);
+                    }
+                }
+                self.shards.extend(new_tail_shards);
+                manifest_dirty = true;
+            }
+        }
+
+        // 3. Consolidate multiple `.bmem` shards if more than one exists.
+        if self.mem_shards.len() > 1 {
+            let target_bmem = bmem_path_for(anchor_path);
+            let mrefs: Vec<&MappedMemoryPack> =
+                self.mem_shards.iter().map(|m| m.bmem.as_ref()).collect();
+            let merged_bmem = merge_bmem_shards(&mrefs, Some(tokenizer))?;
+            write_bytes_atomic(&target_bmem, &merged_bmem, "mcompact_opaque")?;
+            let mapped = std::sync::Arc::new(MappedMemoryPack::open(&target_bmem)?);
+            for old_ms in self.mem_shards.drain(..) {
+                if let Some(mp) = old_ms.bmem_path {
+                    retired_files.push(mp);
+                }
+            }
+            self.mem_shards.push(OverlayMemoryShard {
+                mem_shard_id: 0,
+                level: 2,
+                bmem: mapped,
+                bmem_path: Some(target_bmem),
+                last_bmem_sig: None,
+            });
+            manifest_dirty = true;
+        }
+
+        if manifest_dirty {
+            self.persist_manifest_locked(anchor_path)?;
+            let mut keep_keys: HashSet<PathBuf> = HashSet::new();
+            let mut keep_raw: Vec<PathBuf> = Vec::new();
+            insert_protected_path(&mut keep_keys, &mut keep_raw, anchor_path);
+            insert_protected_path(
+                &mut keep_keys,
+                &mut keep_raw,
+                &manifest_path_for(anchor_path),
+            );
+            if let Some(ref ptp) = self.tombstone_path {
+                insert_protected_path(&mut keep_keys, &mut keep_raw, ptp);
+            }
+            for sh in &self.shards {
+                if let Some(ref sp) = sh.bpack_path {
+                    insert_protected_path(&mut keep_keys, &mut keep_raw, sp);
+                }
+                if let Some(ref tp) = sh.tombstone_path {
+                    insert_protected_path(&mut keep_keys, &mut keep_raw, tp);
+                }
+                if let Some(ref mtp) = sh.mirror_tombstone_path {
+                    insert_protected_path(&mut keep_keys, &mut keep_raw, mtp);
+                }
+            }
+            for ms in &self.mem_shards {
+                if let Some(ref mp) = ms.bmem_path {
+                    insert_protected_path(&mut keep_keys, &mut keep_raw, mp);
+                }
+            }
+            for rf in retired_files {
+                if !path_is_protected(&rf, &keep_keys, &keep_raw) {
+                    let _ = std::fs::remove_file(rf);
+                }
+            }
+            self.refresh_disk_signatures();
+        }
 
         Ok(self.stats())
     }
@@ -5683,13 +6346,21 @@ impl OverlayEngine {
         let primary_tp = self.tombstone_path.clone();
 
         let mut retired_shard_files = Vec::new();
-        if self.bpack_path.as_deref() == Some(out_path.as_path()) {
+        if self
+            .bpack_path
+            .as_deref()
+            .is_some_and(|p| paths_refer_to_same_file(p, &out_path))
+        {
             for sh in self.shards.iter().skip(1) {
                 if let Some(ref sp) = sh.bpack_path {
                     retired_shard_files.push(sp.clone());
                 }
                 if let Some(ref tp) = sh.tombstone_path {
-                    if self.tombstone_path.as_deref() != Some(tp.as_path()) {
+                    if !self
+                        .tombstone_path
+                        .as_deref()
+                        .is_some_and(|ptp| paths_refer_to_same_file(ptp, tp))
+                    {
                         retired_shard_files.push(tp.clone());
                     }
                 }
@@ -5806,7 +6477,10 @@ impl OverlayEngine {
                             .to_string();
                         let btomb_rel = primary_tp
                             .as_deref()
-                            .filter(|tp| anchor_parent_dir(tp) == dir)
+                            .filter(|tp| {
+                                normalize_overlay_path_key(&anchor_parent_dir(tp))
+                                    == normalize_overlay_path_key(&dir)
+                            })
                             .and_then(|tp| tp.file_name())
                             .and_then(|s| s.to_str())
                             .unwrap_or("")
@@ -6055,7 +6729,8 @@ impl OverlayEngine {
         let (
             new_shards,
             new_mem_shards,
-            keep_paths,
+            keep_keys,
+            keep_raw,
             unpersisted_tombstones,
             mpath,
             surviving_upserts,
@@ -6068,10 +6743,12 @@ impl OverlayEngine {
             };
             let mpath = manifest_path_for(&out.staged_anchor.1);
             let mut new_shards = Vec::with_capacity(1 + out.staged_extra_shards.len());
-            let mut keep_paths: HashSet<PathBuf> = HashSet::new();
-            keep_paths.insert(out.staged_anchor.1.clone());
+            let mut keep_keys: HashSet<PathBuf> = HashSet::new();
+            let mut keep_raw: Vec<PathBuf> = Vec::new();
+            insert_protected_path(&mut keep_keys, &mut keep_raw, &out.staged_anchor.1);
+            insert_protected_path(&mut keep_keys, &mut keep_raw, &mpath);
             if let Some(ref tp) = self.tombstone_path {
-                keep_paths.insert(tp.clone());
+                insert_protected_path(&mut keep_keys, &mut keep_raw, tp);
             }
 
             let new_base = std::sync::Arc::new(Bpack::open(&out.staged_anchor.1)?);
@@ -6085,13 +6762,15 @@ impl OverlayEngine {
                 bpack_path: Some(out.staged_anchor.1.clone()),
                 tombstone: Tombstone::new(n0),
                 tombstone_path: self.tombstone_path.clone(),
+                mirror_tombstone_path: None,
                 last_bpack_sig: None,
                 last_tomb_sig: None,
+                last_mirror_tomb_sig: None,
                 phonetic_index: std::sync::OnceLock::new(),
             });
             for (sid, _, s_bp, s_tp) in &out.staged_extra_shards {
-                keep_paths.insert(s_bp.clone());
-                keep_paths.insert(s_tp.clone());
+                insert_protected_path(&mut keep_keys, &mut keep_raw, s_bp);
+                insert_protected_path(&mut keep_keys, &mut keep_raw, s_tp);
                 let bp = std::sync::Arc::new(Bpack::open(s_bp)?);
                 let nf = bp.num_facts();
                 new_shards.push(OverlayShard {
@@ -6103,8 +6782,10 @@ impl OverlayEngine {
                     bpack_path: Some(s_bp.clone()),
                     tombstone: Tombstone::new(nf),
                     tombstone_path: Some(s_tp.clone()),
+                    mirror_tombstone_path: None,
                     last_bpack_sig: None,
                     last_tomb_sig: None,
+                    last_mirror_tomb_sig: None,
                     phonetic_index: std::sync::OnceLock::new(),
                 });
             }
@@ -6123,7 +6804,7 @@ impl OverlayEngine {
 
             let mut new_mem_shards = Vec::new();
             if let Some((_, ref bmem_p)) = out.staged_bmem {
-                keep_paths.insert(bmem_p.clone());
+                insert_protected_path(&mut keep_keys, &mut keep_raw, bmem_p);
                 let mapped = std::sync::Arc::new(MappedMemoryPack::open(bmem_p)?);
                 new_mem_shards.push(OverlayMemoryShard {
                     mem_shard_id: 0,
@@ -6181,7 +6862,8 @@ impl OverlayEngine {
             (
                 new_shards,
                 new_mem_shards,
-                keep_paths,
+                keep_keys,
+                keep_raw,
                 unpersisted_tombstones,
                 mpath,
                 surviving_upserts,
@@ -6236,7 +6918,7 @@ impl OverlayEngine {
         self.next_mem_shard_id = out.next_mem_shard_id;
 
         for rf in pending.retired_shard_files {
-            if !keep_paths.contains(&rf) {
+            if !path_is_protected(&rf, &keep_keys, &keep_raw) {
                 let _ = std::fs::remove_file(rf);
             }
         }
