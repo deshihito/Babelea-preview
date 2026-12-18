@@ -1952,6 +1952,60 @@ fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Word-boundary-aware UTF-8 middle elision (`"<head> … <tail>"` within `max_chars` characters),
+/// preserving clause-final outcomes, negations (`"failed"`), and parenthetical numeric limits.
+fn truncate_utf8_middle(s: &str, max_chars: usize, min_tail_chars: usize) -> String {
+    if s.char_indices().nth(max_chars).is_none() {
+        return s.to_string();
+    }
+    if max_chars <= 12 {
+        return truncate_utf8_chars(s, max_chars);
+    }
+    let boundaries: Vec<usize> = s
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(s.len()))
+        .collect();
+    let total_chars = boundaries.len() - 1;
+    // DISCONTIGUOUS_SLICE_JOINER (" … ") is 3 Unicode scalar values and does not trigger
+    // sentence/clause splitting on subsequent DAG parent roll-ups.
+    let budget = max_chars - 3;
+    let tail_chars = min_tail_chars.clamp(1, (budget * 2) / 3);
+    let head_chars = budget - tail_chars;
+
+    let mut head_idx = head_chars;
+    let min_head_idx = head_chars.saturating_sub(16).max(1);
+    while head_idx > min_head_idx {
+        let b_pos = boundaries[head_idx];
+        let prev_ch = s[..b_pos].chars().next_back().unwrap_or(' ');
+        let next_ch = s[b_pos..].chars().next().unwrap_or(' ');
+        if prev_ch.is_whitespace() || next_ch.is_whitespace() || !prev_ch.is_ascii_alphanumeric() {
+            break;
+        }
+        head_idx -= 1;
+    }
+
+    let raw_tail_start_idx = total_chars - tail_chars;
+    let mut tail_idx = raw_tail_start_idx;
+    let max_tail_advance = (raw_tail_start_idx + 14).min(total_chars.saturating_sub(1));
+    while tail_idx < max_tail_advance {
+        let b_pos = boundaries[tail_idx];
+        let prev_ch = s[..b_pos].chars().next_back().unwrap_or(' ');
+        let next_ch = s[b_pos..].chars().next().unwrap_or(' ');
+        if prev_ch.is_whitespace()
+            || !prev_ch.is_ascii_alphanumeric()
+            || !next_ch.is_ascii_alphanumeric()
+        {
+            break;
+        }
+        tail_idx += 1;
+    }
+
+    let head = s[..boundaries[head_idx]].trim_end();
+    let tail = s[boundaries[tail_idx]..].trim_start();
+    format!("{head}{DISCONTIGUOUS_SLICE_JOINER}{tail}")
+}
+
 /// Enforce the hard [`MAX_NODE_SUMMARY_BYTES`] UTF-8 byte cap on any generated node summary.
 #[inline]
 fn clamp_summary_bytes(mut s: String) -> String {
@@ -2150,7 +2204,6 @@ const SUBORDINATE_GUARD_PREFIXES: &[&str] = &[
     "except",
     "absent",
     "barring",
-    "given",
     "in case",
     "in the event",
     "on error",
@@ -2163,9 +2216,54 @@ const SUBORDINATE_GUARD_PREFIXES: &[&str] = &[
     "while",
     "once",
     "upon",
-    "pending",
-    "failing",
 ];
+
+#[inline]
+fn is_hiragana_attributive_before_guard(ch: char) -> bool {
+    matches!(
+        ch,
+        'る' | 'う' | 'く' | 'ぐ' | 'す' | 'つ' | 'ぬ' | 'ぶ' | 'む' | 'い' | 'た' | 'だ' | 'な'
+    )
+}
+
+/// Match CJK temporal/conditional relational nouns (`"間は"`, `"際は"`, `"時は"`, `"ときは"`)
+/// ONLY when preceded by genitive `"の"` (excluding demonstratives `"この"/"その"/"あの"/"どの"`)
+/// or a hiragana verb/adjective attributive inflection (e.g. `"続く間は"`, `"動いている間は"`),
+/// avoiding kanji compound nouns such as `"所要時間は"`, `"期間は"`, `"実際は"`, or `"日時は"`.
+fn has_contextual_cjk_noun_guard(s: &str, suffix: &str) -> bool {
+    let mut search_from = 0usize;
+    while let Some(rel) = s[search_from..].find(suffix) {
+        let hit = search_from + rel;
+        let prefix = &s[..hit];
+        if let Some(prev) = prefix.chars().next_back() {
+            if prev == 'の' {
+                let before_no = &prefix[..prefix.len() - prev.len_utf8()];
+                let prev2 = before_no.chars().next_back();
+                if prev2.is_some() && !matches!(prev2, Some('こ' | 'そ' | 'あ' | 'ど')) {
+                    return true;
+                }
+            } else if is_hiragana_attributive_before_guard(prev) && !prefix.ends_with("ひる") {
+                return true;
+            }
+        }
+        search_from = hit + suffix.len();
+    }
+    false
+}
+
+fn has_cjk_nakereba_conditional(s: &str) -> bool {
+    const PAT: &str = "なければ";
+    let mut search_from = 0usize;
+    while let Some(rel) = s[search_from..].find(PAT) {
+        let after = &s[search_from + rel + PAT.len()..];
+        // Exclude Japanese deontic obligation idioms ("しなければならない" / "なければいけない").
+        if !after.starts_with("なら") && !after.starts_with("いけ") {
+            return true;
+        }
+        search_from += rel + PAT.len();
+    }
+    false
+}
 
 fn has_subordinate_guard_marker(clause: &str) -> bool {
     let mut s = clause.trim_start_matches(|c: char| {
@@ -2186,21 +2284,63 @@ fn has_subordinate_guard_marker(clause: &str) -> bool {
             return true;
         }
     }
-    for cjk_guard in [
-        "なしでは",
-        "なければ",
-        "ないとき",
-        "ときは",
-        "時は",
-        "際は",
-        "間は",
-        "中は",
-    ] {
-        if s.contains(cjk_guard) {
+    if s.contains("なしでは") || s.contains("ないとき") || has_cjk_nakereba_conditional(s) {
+        return true;
+    }
+    for suffix in ["間は", "際は", "時は", "ときは"] {
+        if has_contextual_cjk_noun_guard(s, suffix) {
             return true;
         }
     }
     false
+}
+
+fn clause_tail_has_salient_constraint(tail: &str) -> bool {
+    if tail
+        .bytes()
+        .any(|b| b.is_ascii_digit() || matches!(b, b'(' | b')' | b'<' | b'>' | b'=' | b'%' | b'$'))
+    {
+        return true;
+    }
+    if tail.contains('（') || tail.contains('）') || tail.contains('¥') {
+        return true;
+    }
+    let (t_flags, _) = scan_guard_triggers(tail);
+    t_flags != 0 || contains_override_marker(tail)
+}
+
+/// Format a non-conditional salient clause while preserving trailing numeric/parenthetical
+/// constraints that appear past char 120 (e.g. `"... (with a maximum of 500 connections)."`).
+fn format_non_guard_salient_clause(clause: &str) -> String {
+    if clause.char_indices().nth(120).is_none() {
+        return clause.to_string();
+    }
+    let tail_probe_start = clause
+        .char_indices()
+        .nth(80)
+        .map_or(clause.len(), |(idx, _)| idx);
+    if !clause_tail_has_salient_constraint(&clause[tail_probe_start..]) {
+        return truncate_utf8_chars(clause, 120);
+    }
+    if clause.char_indices().nth(240).is_none() {
+        return clause.to_string();
+    }
+    let boundaries: Vec<usize> = clause
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(clause.len()))
+        .collect();
+    let total_chars = boundaries.len() - 1;
+    let mut min_tail_chars = 80usize;
+    let search_start = total_chars.saturating_sub(120);
+    for c_idx in search_start..total_chars {
+        let ch = clause[boundaries[c_idx]..].chars().next().unwrap_or(' ');
+        if matches!(ch, '(' | '（') {
+            min_tail_chars = (total_chars - c_idx).clamp(48, 120);
+            break;
+        }
+    }
+    truncate_utf8_middle(clause, 220, min_tail_chars)
 }
 
 fn extract_skeletal_features(
@@ -2462,16 +2602,23 @@ fn extract_skeletal_features(
                 let span_s = clauses[0].0;
                 let span_e = clauses[m - 1].1;
                 let merged = sentence[span_s..span_e].trim();
-                let coupled = if merged.char_indices().nth(320).is_none() {
+                let coupled = if merged.char_indices().nth(512).is_none() {
                     merged.to_string()
                 } else if m == 1 {
-                    truncate_utf8_chars(merged, 320)
+                    truncate_utf8_middle(merged, 512, 96)
                 } else {
-                    let per_clause_cap = (320 / m).max(80);
+                    let action_cap = (360 / m).max(96);
                     let parts: Vec<String> = clauses
                         .iter()
-                        .map(|&(cs, ce, _, _)| {
-                            truncate_utf8_chars(sentence[cs..ce].trim(), per_clause_cap)
+                        .map(|&(cs, ce, is_guard_clause, _)| {
+                            let c_trimmed = sentence[cs..ce].trim();
+                            if is_guard_clause {
+                                // Guard/condition clauses receive priority budget (<= 240 chars intact)
+                                // and middle-elide verbose interiors so clause-final outcomes ("failed") survive.
+                                truncate_utf8_middle(c_trimmed, 240, 60)
+                            } else {
+                                truncate_utf8_middle(c_trimmed, action_cap, 45)
+                            }
                         })
                         .collect();
                     parts.join(", ")
@@ -2485,7 +2632,7 @@ fn extract_skeletal_features(
             } else {
                 for &(cs, ce, _, is_salient) in &clauses {
                     if is_salient {
-                        let norm_c = truncate_utf8_chars(sentence[cs..ce].trim(), 120);
+                        let norm_c = format_non_guard_salient_clause(sentence[cs..ce].trim());
                         if seen_clauses.insert(norm_c.clone()) && feat.salient_clauses.len() < 16 {
                             feat.salient_clauses.push(norm_c);
                         }
@@ -3834,5 +3981,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cjk_kanji_nouns_avoid_false_cond_and_long_clauses_preserve_tail_constraints() {
+        let tok = O200kTokenizer::new();
+
+        // 1. Plain Japanese declarative sentences with kanji compounds ("時間は", "期間は", "実際は")
+        // must NEVER emit ?COND in CompactSignature:
+        for decl in [
+            "所要時間は 5 分です。",
+            "保持期間は 30 日です。",
+            "実際は 500 件です。",
+            "更新日時は 2026-12-18 です。",
+        ] {
+            let sig = build_compact_signature_for_dag(decl, 0, 16, &tok);
+            assert!(
+                !sig.contains("?COND"),
+                "declarative {decl:?} falsely tagged ?COND: {sig:?}"
+            );
+        }
+
+        // True Japanese temporal/conditional "間は" guards MUST set ?COND and keep action:
+        for (guard_ja, action_needle) in [
+            ("処理が続く間は接続を閉じない。", "接続を閉じない"),
+            ("メンテナンスの間は、接続を拒否する。", "接続を拒否する"),
+        ] {
+            let sig = build_compact_signature_for_dag(guard_ja, 0, 16, &tok);
+            assert!(
+                sig.contains("?COND"),
+                "expected ?COND on {guard_ja:?}: {sig:?}"
+            );
+            let full = extract_zero_llm_skeleton(
+                guard_ja,
+                None,
+                None,
+                EscalationLevel::FullSkeleton,
+                128,
+                &tok,
+            );
+            assert!(full.contains(action_needle), "full: {full:?}");
+        }
+
+        // 2. >320-char conditional rule with 115-char condition ending in "failed":
+        let cond_340 = "If the migration report from the secondary region shows that the final verification of the restored database failed, immediately switch the primary global routing tier into strict read-only data protection mode across all edge ingress gateways, notify the on-call storage reliability engineering rotation via high-priority automated incident webhook.";
+        assert!(cond_340.chars().count() > 320);
+        let full_cond = extract_zero_llm_skeleton(
+            cond_340,
+            None,
+            None,
+            EscalationLevel::FullSkeleton,
+            256,
+            &tok,
+        );
+        assert!(
+            full_cond.contains("failed"),
+            "dropped 'failed': {full_cond:?}"
+        );
+        assert!(
+            full_cond.contains("read-only"),
+            "dropped 'read-only': {full_cond:?}"
+        );
+
+        // 3. Non-conditional clause with parenthetical numeric limit after char 120:
+        let paren_num = "The service can be configured through the standard deployment interface described in the administrator guide (with a maximum of 500 connections).";
+        let full_paren = extract_zero_llm_skeleton(
+            paren_num,
+            None,
+            None,
+            EscalationLevel::FullSkeleton,
+            128,
+            &tok,
+        );
+        assert!(
+            full_paren.contains("500 connections"),
+            "dropped parenthetical limit: {full_paren:?}"
+        );
     }
 }
