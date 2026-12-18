@@ -39,8 +39,8 @@ use crate::fact::TokenId;
 pub use crate::serialize::draft_tree::MAX_TREE_NODES;
 use crate::serialize::draft_tree::{
     build_continuation_draft_tree_into, build_projected_continuation_draft_tree_into,
-    ContinuationDraftTree, DraftNode, DraftTreeArena, DraftTreeConfig, ModalityVocabProjection,
-    MAX_DRAFT_BRANCH, MAX_DRAFT_DEPTH,
+    ContinuationDraftTree, DraftNode, DraftTreeArena, DraftTreeConfig, ModalityProjectionRule,
+    ModalityVocabProjection, MAX_DRAFT_BRANCH, MAX_DRAFT_DEPTH, MAX_PROJECTION_RULES,
 };
 use crate::tokenizer::acoustic_rvq::{AUDIO_FINGERPRINT_BASE, AUDIO_RVQ_END};
 use crate::tokenizer::multimodal::{
@@ -374,6 +374,78 @@ pub fn resolve_projected_babelea_token(
     }
 }
 
+const MAX_CANONICAL_PROJECTION_SEGMENTS: usize = MAX_PROJECTION_RULES + 1;
+
+#[inline]
+fn canonicalize_vocab_projection_segments(
+    proj: &ModalityVocabProjection,
+    out: &mut [ModalityProjectionRule; MAX_CANONICAL_PROJECTION_SEGMENTS],
+) -> usize {
+    let mut n = 0usize;
+    let passthrough = proj.text_passthrough_limit();
+    if passthrough > 0 {
+        out[0] = ModalityProjectionRule::new(0, 0, passthrough);
+        n = 1;
+    }
+    for &rule in proj.rules() {
+        if !rule.is_valid() || n >= MAX_CANONICAL_PROJECTION_SEGMENTS {
+            continue;
+        }
+        let mut pos = n;
+        while pos > 0 && out[pos - 1].babelea_start > rule.babelea_start {
+            out[pos] = out[pos - 1];
+            pos -= 1;
+        }
+        out[pos] = rule;
+        n += 1;
+    }
+
+    if n <= 1 {
+        return n;
+    }
+
+    let mut write = 0usize;
+    let mut read = 1usize;
+    while read < n {
+        let prev = out[write];
+        let cur = out[read];
+        let contiguous_babelea =
+            prev.babelea_start.checked_add(prev.len) == Some(cur.babelea_start);
+        let contiguous_decoder =
+            prev.decoder_start.checked_add(prev.len) == Some(cur.decoder_start);
+        if contiguous_babelea && contiguous_decoder {
+            if let Some(merged_len) = prev.len.checked_add(cur.len) {
+                out[write].len = merged_len;
+                read += 1;
+                continue;
+            }
+        }
+        write += 1;
+        out[write] = cur;
+        read += 1;
+    }
+    write + 1
+}
+
+/// Compare two [`ModalityVocabProjection`] tables by their effective bidirectional token-mapping
+/// semantics (`to_decoder` / `from_decoder` across all `u32` token IDs), independent of the order
+/// in which disjoint [`ModalityProjectionRule`] entries were added (or whether contiguous linear
+/// spans were added as split vs merged rules).
+#[inline]
+pub fn vocab_projections_equivalent(
+    a: &ModalityVocabProjection,
+    b: &ModalityVocabProjection,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut segs_a = [ModalityProjectionRule::new(0, 0, 0); MAX_CANONICAL_PROJECTION_SEGMENTS];
+    let mut segs_b = [ModalityProjectionRule::new(0, 0, 0); MAX_CANONICAL_PROJECTION_SEGMENTS];
+    let len_a = canonicalize_vocab_projection_segments(a, &mut segs_a);
+    let len_b = canonicalize_vocab_projection_segments(b, &mut segs_b);
+    len_a == len_b && segs_a[..len_a] == segs_b[..len_b]
+}
+
 /// Classify a token ID into its canonical Babelea `u24` [`ModalityPlane`], applying inverse
 /// [`ModalityVocabProjection`] first whenever `projection` is active.
 #[inline]
@@ -682,7 +754,7 @@ pub trait SuffixContinuationSource {
             .active_vocab_projection()
             .or_else(|| self.vocab_projection());
         if let (Some(src_proj), Some(req_proj)) = (own_proj, projection) {
-            if src_proj != req_proj {
+            if !vocab_projections_equivalent(src_proj, req_proj) {
                 out.clear();
                 return;
             }
@@ -802,7 +874,7 @@ impl<'a> ArenaSuffixSource<'a> {
             .with_max_nodes(limits.max_nodes.min(base_nodes));
 
         if let (Some(src_proj), Some(req_proj)) = (self.projection, fallback_projection) {
-            if src_proj != req_proj {
+            if !vocab_projections_equivalent(src_proj, req_proj) {
                 return;
             }
         }
@@ -935,7 +1007,7 @@ impl<S: SuffixContinuationSource + ?Sized> SuffixContinuationSource
             .active_vocab_projection()
             .or_else(|| self.source.vocab_projection());
         match inner_proj {
-            Some(inner) => inner != self.projection,
+            Some(inner) => !vocab_projections_equivalent(inner, self.projection),
             None => false,
         }
     }
@@ -953,7 +1025,7 @@ impl<S: SuffixContinuationSource + ?Sized> SuffixContinuationSource
             return;
         }
         if let Some(req_proj) = projection {
-            if req_proj != self.projection {
+            if !vocab_projections_equivalent(req_proj, self.projection) {
                 out.clear();
                 return;
             }
@@ -2177,7 +2249,7 @@ impl MtpGraftSynthesizer {
             (None, Some(sp)) => Ok(Some(sp)),
             (Some(mp), None) => Ok(Some(mp)),
             (Some(mp), Some(sp)) => {
-                if mp == sp {
+                if vocab_projections_equivalent(mp, sp) {
                     Ok(Some(mp))
                 } else {
                     Err(MtpGraftError::ConflictingVocabProjection)

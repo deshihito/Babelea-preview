@@ -24,11 +24,12 @@ use babelea::serialize::draft_tree::{
 };
 use babelea::serialize::mtp_graft::{
     classify_modality_plane, classify_projected_modality_plane, compute_causal_attention_masks,
-    is_legal_modality_transition, is_legal_projected_modality_transition, ArenaSuffixSource,
-    DraftNodeOrigin, GraftMaskError, GraftRoutingMode, GraftedDraftTree, ModalityGuardPolicy,
-    MtpGraftConfig, MtpGraftError, MtpGraftScratch, MtpGraftSynthesizer, MtpLookaheadBranch,
-    ProjectedSuffixSource, SuffixContinuationSource, SuffixDraftSource, SuffixProposalBuf,
-    SuffixQueryLimits, MAX_MTP_BRANCHES, MAX_TOTAL_GRAFT_DEPTH, MAX_TREE_NODES, Q16_ONE,
+    is_legal_modality_transition, is_legal_projected_modality_transition,
+    vocab_projections_equivalent, ArenaSuffixSource, DraftNodeOrigin, GraftMaskError,
+    GraftRoutingMode, GraftedDraftTree, ModalityGuardPolicy, MtpGraftConfig, MtpGraftError,
+    MtpGraftScratch, MtpGraftSynthesizer, MtpLookaheadBranch, ProjectedSuffixSource,
+    SuffixContinuationSource, SuffixDraftSource, SuffixProposalBuf, SuffixQueryLimits,
+    MAX_MTP_BRANCHES, MAX_TOTAL_GRAFT_DEPTH, MAX_TREE_NODES, Q16_ONE,
 };
 use babelea::tokenizer::acoustic_rvq::AUDIO_RVQ_BASE;
 use babelea::tokenizer::multimodal::{
@@ -1450,4 +1451,128 @@ fn vocab_projection_reconciliation_unifies_single_projection_and_rejects_conflic
     assert!(fallback_empty.is_empty());
     assert_eq!(fallback_empty.routing_mode(), GraftRoutingMode::Empty);
     assert_eq!(fixed_src.calls.get(), 0);
+}
+
+#[test]
+fn semantically_equivalent_vocab_projections_with_permuted_or_split_rules_succeed_without_false_conflict(
+) {
+    let image_patch_rule = ModalityProjectionRule::new(0x0010_0000, 200_000, 4096);
+    let video_frame_rule = ModalityProjectionRule::new(0x00F0_0000, 204_096, 32);
+
+    // Same disjoint rules added in opposite order (`[ImagePatch, VideoFrame]` vs `[VideoFrame, ImagePatch]`):
+    // derived `PartialEq` differs (`proj_patch_first != proj_frame_first`), but their token mappings
+    // are 100% identical!
+    let proj_patch_first = ModalityVocabProjection::new(200_000)
+        .with_rule(image_patch_rule)
+        .unwrap()
+        .with_rule(video_frame_rule)
+        .unwrap();
+    let proj_frame_first = ModalityVocabProjection::new(200_000)
+        .with_rule(video_frame_rule)
+        .unwrap()
+        .with_rule(image_patch_rule)
+        .unwrap();
+    assert_ne!(
+        proj_patch_first, proj_frame_first,
+        "raw structural PartialEq differs when rule insertion order is reversed"
+    );
+    assert!(
+        vocab_projections_equivalent(&proj_patch_first, &proj_frame_first),
+        "semantic equivalence helper MUST treat permuted disjoint rules as equivalent"
+    );
+
+    // Contiguous split rules (`2048 + 2048 == 4096`) and identity-abutting passthrough rules are
+    // also semantically equivalent.
+    let proj_split_patches = ModalityVocabProjection::new(200_000)
+        .with_rule(video_frame_rule)
+        .unwrap()
+        .with_rule(ModalityProjectionRule::new(0x0010_0000, 200_000, 2048))
+        .unwrap()
+        .with_rule(ModalityProjectionRule::new(0x0010_0800, 202_048, 2048))
+        .unwrap();
+    assert!(vocab_projections_equivalent(
+        &proj_patch_first,
+        &proj_split_patches
+    ));
+
+    let arena = DraftTreeArena::from_token_slices(&[&[
+        100u32,
+        200,
+        IMG_START,
+        VISUAL_PATCH_BASE + 1,
+        IMG_ROW,
+        VISUAL_PATCH_BASE + 2,
+        IMG_END,
+        300,
+    ][..]]);
+
+    // Synthesizer uses `[ImagePatch, VideoFrame]`; sources use `[VideoFrame, ImagePatch]`.
+    let synth = MtpGraftSynthesizer::default().with_projection(&proj_patch_first);
+    let arena_src_rev = ArenaSuffixSource::new(&arena).with_projection(&proj_frame_first);
+    let wrapped_rev = ProjectedSuffixSource::new(&arena_src_rev, &proj_patch_first);
+
+    // 1) Direct suffix dominance via `ArenaSuffixSource` (`try_synthesize` AND `synthesize`):
+    let direct_tree_try = synth
+        .try_synthesize(&[100, 200], &[], &arena_src_rev)
+        .expect("permuted equivalent rules on ArenaSuffixSource must NOT trigger ConflictingVocabProjection");
+    let direct_tree_infallible = synth.synthesize(&[100, 200], &[], &arena_src_rev);
+    assert_eq!(direct_tree_try, direct_tree_infallible);
+    assert_full_tree_invariants(&direct_tree_try, MAX_TREE_NODES);
+    assert_eq!(
+        direct_tree_try
+            .verify_greedy_continuation(&[204_096, 200_001, 204_098, 200_002, 204_097, 300]),
+        6
+    );
+
+    // 2) Nested `ProjectedSuffixSource` + Lookahead Tree Grafting (`[204_096, 200_001]` -> `[204_098, 200_002, 204_097, 300]`):
+    let decoder_closure = |q: &[TokenId], _lim: SuffixQueryLimits, out: &mut SuffixProposalBuf| {
+        out.clear();
+        if q.ends_with(&[204_096, 200_001]) {
+            out.push_chain(-1, &[204_098, 200_002, 204_097, 300], 3, 0);
+            out.set_match_meta(2, 56_000);
+        }
+    };
+    let proj_closure_rev = ProjectedSuffixSource::new(&decoder_closure, &proj_frame_first);
+    let mtp_lookahead = [MtpLookaheadBranch::new(&[204_096, 200_001], 60_000)];
+
+    let grafted_from_closure = synth
+        .try_synthesize(&[50, 60], &mtp_lookahead, &proj_closure_rev)
+        .expect("permuted equivalent rules on ProjectedSuffixSource must succeed");
+    assert_full_tree_invariants(&grafted_from_closure, MAX_TREE_NODES);
+    assert_eq!(
+        grafted_from_closure
+            .verify_greedy_continuation(&[204_096, 200_001, 204_098, 200_002, 204_097, 300]),
+        6
+    );
+    let arena_src_same_order = ArenaSuffixSource::new(&arena).with_projection(&proj_patch_first);
+    let grafted_from_wrapped_rev = synth
+        .try_synthesize(&[50, 60], &mtp_lookahead, &wrapped_rev)
+        .expect("nested ProjectedSuffixSource with permuted equivalent rules must succeed");
+    assert_eq!(
+        grafted_from_wrapped_rev,
+        synth.synthesize(&[50, 60], &mtp_lookahead, &arena_src_same_order),
+        "permuted equivalent projections must produce bit-exact identical GraftedDraftTree"
+    );
+    assert_eq!(
+        grafted_from_wrapped_rev
+            .verify_greedy_continuation(&[204_096, 200_001, 204_098, 200_002, 204_097, 300]),
+        6
+    );
+
+    // 3) Genuinely different rule offsets (`204_096` vs `204_128`) MUST still return
+    //    `Err(MtpGraftError::ConflictingVocabProjection)`!
+    let proj_different_offset = ModalityVocabProjection::new(200_000)
+        .with_rule(ModalityProjectionRule::new(0x00F0_0000, 204_128, 32))
+        .unwrap()
+        .with_rule(image_patch_rule)
+        .unwrap();
+    assert!(!vocab_projections_equivalent(
+        &proj_patch_first,
+        &proj_different_offset
+    ));
+    let conflicting_src = ProjectedSuffixSource::new(&decoder_closure, &proj_different_offset);
+    assert_eq!(
+        synth.try_synthesize(&[50, 60], &mtp_lookahead, &conflicting_src),
+        Err(MtpGraftError::ConflictingVocabProjection)
+    );
 }
