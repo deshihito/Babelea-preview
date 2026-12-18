@@ -1231,7 +1231,10 @@ fn devin_finding1_overlay_compaction_preserves_extensions_or_fails_closed_before
     let _ = fs::remove_file(pack_path.with_extension("bmanifest"));
 
     // 2. Tombstone deletion on a pack carrying opaque Tags 21/23/24 fails closed BEFORE overwriting!
-    let guarded_path = unique_temp_path("compact_guarded_tomb", "bpack");
+    let guarded_dir = unique_temp_path("compact_guarded_dir", "d");
+    fs::create_dir_all(&guarded_dir).unwrap();
+    let guarded_path = guarded_dir.join("compact_guarded_tomb.bpack");
+    let export_path = guarded_dir.join("standalone_export.bpack");
     fs::write(&guarded_path, &ext_bytes).unwrap();
     let before_bytes = fs::read(&guarded_path).unwrap();
     let opened_guard = Bpack::open(&guarded_path).unwrap();
@@ -1251,8 +1254,10 @@ fn devin_finding1_overlay_compaction_preserves_extensions_or_fails_closed_before
         "source .bpack on disk must remain byte-for-byte untouched when merge fails closed"
     );
 
-    // 3. OverlayEngine::compact with new delta facts on an opaque-extension pack ALSO fails closed
-    //    BEFORE overwriting the anchor .bpack on disk!
+    // 3a. Exporting (`compact_to_path` to a *different* standalone `.bpack` path) with delta facts
+    //     on an opaque-extension pack fails closed BEFORE creating `export_path`.
+    // 3b. In-place store compaction (`compact_to_path` to the bound anchor `guarded_path`) preserves
+    //     `guarded_path` byte-for-byte untouched while durably persisting delta facts via `.bmanifest`!
     {
         let mut eng = OverlayEngine::open(&guarded_path, None).expect("open guarded overlay");
         eng.upsert_fact(
@@ -1264,16 +1269,26 @@ fn devin_finding1_overlay_compaction_preserves_extensions_or_fails_closed_before
             None,
         )
         .expect("upsert delta fact");
-        let compact_err = eng
+        let export_err = eng
+            .compact_to_path(&tok, &export_path)
+            .expect_err("standalone export compact_to_path with delta facts + opaque tags must fail closed");
+        assert_eq!(export_err.kind(), io::ErrorKind::Unsupported);
+        assert!(!export_path.exists(), "failed export must not create target file");
+
+        let stats = eng
             .compact_to_path(&tok, &guarded_path)
-            .expect_err("OverlayEngine::compact_to_path with delta facts + opaque tags must fail closed");
-        assert_eq!(compact_err.kind(), io::ErrorKind::Unsupported);
+            .expect("in-place compact_to_path must preserve opaque base shard and persist delta via manifest");
+        assert_eq!(stats.total_live, (n_facts as usize) + 1);
     }
     assert_eq!(
         fs::read(&guarded_path).unwrap(),
         before_bytes,
-        "OverlayEngine::compact must not overwrite anchor .bpack when failing closed"
+        "in-place OverlayEngine::compact_to_path must keep opaque base .bpack byte-for-byte untouched"
     );
+    let reopened_guarded = OverlayEngine::open(&guarded_path, None).unwrap();
+    assert_eq!(reopened_guarded.stats().total_live, (n_facts as usize) + 1);
+    assert!(reopened_guarded.base().has_summary_dag());
+    drop(reopened_guarded);
     let still_intact = Bpack::open_verified(&guarded_path).unwrap();
     assert!(still_intact.has_summary_dag());
     assert_eq!(
@@ -1318,7 +1333,7 @@ fn devin_finding1_overlay_compaction_preserves_extensions_or_fails_closed_before
         );
     }
 
-    let _ = fs::remove_file(&guarded_path);
+    let _ = fs::remove_dir_all(&guarded_dir);
 }
 
 #[test]
@@ -1897,14 +1912,35 @@ fn devin_round2_auto_compact_treats_opaque_base_as_boundary_and_persists_manifes
     }
     assert_eq!(found_all_statements, 13);
 
-    // 5. Explicit user-invoked full compaction across opaque base + delta shards STILL fails closed
-    //    with `io::ErrorKind::Unsupported` before overwriting `base_path`!
+    // 5a. Exporting across opaque base + delta shards to a *different* standalone `.bpack` path
+    //     STILL fails closed with `io::ErrorKind::Unsupported` without creating `export_path`.
+    let export_path = dir.join("standalone_export.bpack");
     let explicit_err = reopened
-        .compact_to_path(&tok, &base_path)
-        .expect_err("explicit full compaction across opaque base + delta must still fail closed");
+        .compact_to_path(&tok, &export_path)
+        .expect_err("standalone export across opaque base + delta must fail closed");
     assert_eq!(explicit_err.kind(), io::ErrorKind::Unsupported);
+    assert!(!export_path.exists());
+
+    // 5b. In-place `compact_to_path(&tok, &base_path)` keeps `base_path` byte-for-byte untouched
+    //     and consolidates the 2 non-opaque trailing delta shards (4 + 1 = 5 facts) into 1 shard!
+    let compacted_stats = reopened
+        .compact_to_path(&tok, &base_path)
+        .expect("in-place compact_to_path must preserve opaque base and consolidate trailing shards");
+    assert_eq!(compacted_stats.total_live, 13);
+    assert_eq!(
+        reopened.num_shards(),
+        2,
+        "trailing non-opaque delta shards must consolidate down to 1 shard behind opaque base shard"
+    );
     drop(reopened);
     assert_eq!(fs::read(&base_path).unwrap(), opaque_base_bytes);
+    let reopened_after = OverlayEngine::open(&base_path, None).unwrap();
+    assert_eq!(reopened_after.stats().total_live, 13);
+    assert_eq!(reopened_after.num_shards(), 2);
+    assert!(reopened_after.base().has_summary_dag());
+    assert!(reopened_after.base().has_polar_qjl_index());
+    assert!(reopened_after.base().has_suffix_automaton());
+    drop(reopened_after);
 
     // 6. Contrast check: when the 8-fact base pack carries ONLY remappable TAG_BITEMPORAL_EPOCH (22)
     //    (no opaque 21/23/24), `--auto-compact 1` DOES sweep the base shard into L2 on the 4th flush
@@ -2364,4 +2400,380 @@ pub fn obsolete_helper_v1() -> bool {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn devin_round5_relative_bare_filename_sync_and_compact_never_deletes_output_bpack() {
+    use babelea::overlay::manifest_path_for;
+    use babelea::OverlayEngine;
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let tok = O200kTokenizer::default();
+
+    let dir = unique_temp_path("round5_rel_filename", "d");
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let alpha_rs = src_dir.join("alpha.rs");
+    let bravo_rs = src_dir.join("bravo.rs");
+    fs::write(
+        &alpha_rs,
+        "pub fn compute_alpha_checksum_v1() -> u64 {\n    11\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        &bravo_rs,
+        "pub fn verify_bravo_signature_v1() -> bool {\n    true\n}\n",
+    )
+    .unwrap();
+
+    // 1. Run `babelea sync src db.bpack` inside `current_dir(&dir)` using a bare relative filename
+    //    with NO directory component (`Path::new("db.bpack")` -> `anchor_parent_dir` returns `"."`).
+    let out1 = Command::new(bin)
+        .current_dir(&dir)
+        .args(["sync", "src", "db.bpack", "--manifest", "sync.json"])
+        .output()
+        .expect("initial relative babelea sync");
+    assert!(
+        out1.status.success(),
+        "initial relative sync failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let db_abs = dir.join("db.bpack");
+    assert!(db_abs.exists(), "db.bpack must exist after initial sync");
+
+    // 2. Flush an overlay delta shard so `db.bmanifest` exists on disk with `bpack_rel = "db.bpack"`
+    //    (causing `tdir.join(&e.bpack_rel)` to produce `"./db.bpack"` during post-compact cleanup!).
+    let overlay_fid = {
+        let mut eng = OverlayEngine::open(&db_abs, None).unwrap();
+        let ids = eng
+            .upsert_fact(
+                &tok,
+                "Runtime telemetry overlay note survives relative-path sync compaction.",
+                "telemetry",
+                Some("TelemetryDoc"),
+                vec![],
+                None,
+            )
+            .unwrap();
+        eng.flush_delta_shard(&tok).unwrap();
+        ids[0]
+    };
+    assert!(
+        manifest_path_for(&db_abs).exists(),
+        "db.bmanifest must exist before incremental relative sync"
+    );
+
+    // 3. Modify `src/alpha.rs` and run `babelea sync src db.bpack` in `current_dir(&dir)`!
+    //    Previously `"./db.bpack" != "db.bpack"` unlinked the freshly compacted `db.bpack`!
+    fs::write(
+        &alpha_rs,
+        "pub fn compute_alpha_checksum_v2() -> u64 {\n    22\n}\n",
+    )
+    .unwrap();
+    let out2 = Command::new(bin)
+        .current_dir(&dir)
+        .args(["sync", "src", "db.bpack", "--manifest", "sync.json"])
+        .output()
+        .expect("incremental relative babelea sync");
+    assert!(
+        out2.status.success(),
+        "incremental relative sync failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        db_abs.exists(),
+        "db.bpack MUST NOT be deleted by post-compaction retirement when invoked with bare relative 'db.bpack'"
+    );
+
+    // 4. Also test `./db.bpack` -> `db.bpack` oscillation across another flush + incremental sync.
+    {
+        let mut eng = OverlayEngine::open(&db_abs, None).unwrap();
+        assert!(eng.is_fact_alive(overlay_fid));
+        eng.upsert_fact(
+            &tok,
+            "Second runtime telemetry fact tests dot-slash path equivalence.",
+            "telemetry",
+            Some("TelemetryDoc2"),
+            vec![],
+            None,
+        )
+        .unwrap();
+        eng.flush_delta_shard(&tok).unwrap();
+    }
+    fs::write(
+        &alpha_rs,
+        "pub fn compute_alpha_checksum_v3() -> u64 {\n    33\n}\n",
+    )
+    .unwrap();
+    let out3 = Command::new(bin)
+        .current_dir(&dir)
+        .args(["sync", "src", "./db.bpack", "--manifest", "sync.json"])
+        .output()
+        .expect("dot-slash incremental sync");
+    assert!(out3.status.success());
+    assert!(db_abs.exists(), "db.bpack must exist after ./db.bpack sync");
+
+    let reopened = OverlayEngine::open(&db_abs, None).expect("reopen compacted db.bpack");
+    assert!(reopened.is_fact_alive(overlay_fid));
+    let mut live_text = String::new();
+    for sh in reopened.shards() {
+        for d in 0..sh.bpack.num_facts() {
+            if !sh.tombstone.is_dead(d) {
+                live_text.push_str(&tok.decode(&sh.bpack.fact_tokens(d)));
+                live_text.push('\n');
+            }
+        }
+    }
+    assert!(live_text.contains("compute_alpha_checksum_v3"));
+    assert!(!live_text.contains("compute_alpha_checksum_v1"));
+    assert!(!live_text.contains("compute_alpha_checksum_v2"));
+    assert!(live_text.contains("verify_bravo_signature_v1"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn devin_round5_incremental_sync_on_opaque_store_with_surviving_base_facts_persists_updates() {
+    use babelea::OverlayEngine;
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let tok = O200kTokenizer::default();
+
+    // Case A: Non-redirected bare relative `db.bpack` carrying opaque `TAG_SUMMARY_DAG (21)`
+    // with TWO indexed files (`src/policy.rs` modified, `src/audit.rs` untouched & surviving!).
+    let dir = unique_temp_path("round5_opaque_partial_sync", "d");
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let policy_rs = src_dir.join("policy.rs");
+    let audit_rs = src_dir.join("audit.rs");
+    fs::write(
+        &policy_rs,
+        "pub fn enforce_old_quota_v1() -> u32 {\n    100\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        &audit_rs,
+        "pub fn verify_immutable_audit_trail_v1() -> bool {\n    true\n}\n",
+    )
+    .unwrap();
+
+    let out1 = Command::new(bin)
+        .current_dir(&dir)
+        .args(["sync", "src", "db.bpack", "--manifest", "sync.json"])
+        .output()
+        .expect("initial sync");
+    assert!(out1.status.success());
+
+    let db_abs = dir.join("db.bpack");
+    let dag_payload = b"round5-surviving-base-summary-dag";
+    let opaque_db_bytes = attach_infinite_sections_to_bpack(
+        &fs::read(&db_abs).unwrap(),
+        &[(TAG_SUMMARY_DAG, dag_payload)],
+    )
+    .unwrap();
+    fs::write(&db_abs, &opaque_db_bytes).unwrap();
+
+    // 1. Modify ONLY `src/policy.rs` (`src/audit.rs` stays untouched in the opaque base shard!)
+    //    and run `babelea sync src db.bpack` in `current_dir(&dir)`.
+    fs::write(
+        &policy_rs,
+        "pub fn enforce_updated_quota_v2() -> u32 {\n    250\n}\n",
+    )
+    .unwrap();
+    let out2 = Command::new(bin)
+        .current_dir(&dir)
+        .args(["sync", "src", "db.bpack", "--manifest", "sync.json"])
+        .output()
+        .expect("incremental sync 1 on opaque store with surviving base facts");
+    assert!(
+        out2.status.success(),
+        "incremental sync on opaque store with surviving base facts MUST succeed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(db_abs.exists(), "db.bpack must remain on disk");
+    assert_eq!(
+        fs::read(&db_abs).unwrap(),
+        opaque_db_bytes,
+        "opaque base db.bpack must remain byte-for-byte untouched so internal dense_ids stay valid"
+    );
+
+    let collect_live = |eng: &OverlayEngine| -> String {
+        let mut s = String::new();
+        for sh in eng.shards() {
+            for d in 0..sh.bpack.num_facts() {
+                if !sh.tombstone.is_dead(d) {
+                    s.push_str(&tok.decode(&sh.bpack.fact_tokens(d)));
+                    s.push('\n');
+                }
+            }
+        }
+        s
+    };
+
+    {
+        let eng1 = OverlayEngine::open(&db_abs, None).expect("open after sync 1");
+        assert!(eng1.base().has_summary_dag());
+        assert_eq!(eng1.base().summary_dag_payload(), dag_payload.as_slice());
+        assert_eq!(eng1.num_shards(), 2);
+        let live1 = collect_live(&eng1);
+        assert!(
+            live1.contains("enforce_updated_quota_v2"),
+            "updated policy.rs v2 must be persisted, got:\n{live1}"
+        );
+        assert!(
+            !live1.contains("enforce_old_quota_v1"),
+            "old policy.rs v1 must remain tombstoned, got:\n{live1}"
+        );
+        assert!(
+            live1.contains("verify_immutable_audit_trail_v1"),
+            "unmodified audit.rs in opaque base shard must remain live, got:\n{live1}"
+        );
+    }
+
+    // 2. Modify `src/policy.rs` a SECOND time (`v2` -> `v3`): trailing non-opaque shards must
+    //    consolidate so `num_shards()` stays 2 (O(1), no dead trailing shard accumulation!).
+    fs::write(
+        &policy_rs,
+        "pub fn enforce_updated_quota_v3() -> u32 {\n    500\n}\n",
+    )
+    .unwrap();
+    let out3 = Command::new(bin)
+        .current_dir(&dir)
+        .args(["sync", "src", "db.bpack", "--manifest", "sync.json"])
+        .output()
+        .expect("incremental sync 2 on opaque store");
+    assert!(out3.status.success());
+    assert_eq!(fs::read(&db_abs).unwrap(), opaque_db_bytes);
+    {
+        let eng2 = OverlayEngine::open(&db_abs, None).expect("open after sync 2");
+        assert_eq!(
+            eng2.num_shards(),
+            2,
+            "repeated incremental syncs must consolidate trailing non-opaque shards to O(1)"
+        );
+        assert!(eng2.base().has_summary_dag());
+        let live2 = collect_live(&eng2);
+        assert!(live2.contains("enforce_updated_quota_v3"));
+        assert!(!live2.contains("enforce_updated_quota_v2"));
+        assert!(!live2.contains("enforce_old_quota_v1"));
+        assert!(live2.contains("verify_immutable_audit_trail_v1"));
+    }
+
+    // 3. Delete `src/policy.rs` (`0` new delta facts, pure deletion): trailing dead delta shard
+    //    is reclaimed (`num_shards() == 1`) while `audit.rs` and `TAG_SUMMARY_DAG` survive!
+    fs::remove_file(&policy_rs).unwrap();
+    let out4 = Command::new(bin)
+        .current_dir(&dir)
+        .args(["sync", "src", "db.bpack", "--manifest", "sync.json"])
+        .output()
+        .expect("delete-only sync on opaque store");
+    assert!(out4.status.success());
+    assert_eq!(fs::read(&db_abs).unwrap(), opaque_db_bytes);
+    {
+        let eng3 = OverlayEngine::open(&db_abs, None).expect("open after delete sync");
+        assert_eq!(eng3.num_shards(), 1);
+        assert!(eng3.base().has_summary_dag());
+        let live3 = collect_live(&eng3);
+        assert!(!live3.contains("enforce_updated_quota_v3"));
+        assert!(!live3.contains("enforce_old_quota_v1"));
+        assert!(live3.contains("verify_immutable_audit_trail_v1"));
+    }
+
+    // Case B: Redirected store (`new.bpack` 0-fact anchor stub + `new.s00000001.bpack` opaque base)
+    // invoked with bare relative `"new.bpack"` while `audit.rs` survives in the redirected base shard!
+    let rdir = unique_temp_path("round5_redirected_partial_sync", "d");
+    let rsrc = rdir.join("src");
+    fs::create_dir_all(&rsrc).unwrap();
+    fs::write(
+        rsrc.join("policy.rs"),
+        "pub fn redirected_quota_v1() -> u32 {\n    10\n}\n\npub fn retired_bootstrap_v1() -> u32 {\n    1\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        rsrc.join("audit.rs"),
+        "pub fn redirected_audit_anchor_v1() -> bool {\n    true\n}\n",
+    )
+    .unwrap();
+    let r_init = Command::new(bin)
+        .current_dir(&rdir)
+        .args(["sync", "src", "old.bpack", "--manifest", "sync.json"])
+        .output()
+        .unwrap();
+    assert!(r_init.status.success());
+
+    let old_abs = rdir.join("old.bpack");
+    let r_opaque = attach_infinite_sections_to_bpack(
+        &fs::read(&old_abs).unwrap(),
+        &[(TAG_SUMMARY_DAG, b"round5-redirected-dag")],
+    )
+    .unwrap();
+    fs::write(&old_abs, &r_opaque).unwrap();
+
+    // Tombstone `retired_bootstrap_v1` and redirect auto-compact to `new.bpack`.
+    let bp_old = Bpack::open(&old_abs).unwrap();
+    let mut bootstrap_fid = 0u64;
+    for d in 0..bp_old.num_facts() {
+        if tok.decode(&bp_old.fact_tokens(d)).contains("retired_bootstrap_v1") {
+            bootstrap_fid = bp_old.fact_meta_v2(d).unwrap().fact_id_hash;
+        }
+    }
+    drop(bp_old);
+    assert_ne!(bootstrap_fid, 0);
+
+    let new_abs = rdir.join("new.bpack");
+    let runtime_fid = {
+        let mut eng = OverlayEngine::open(&old_abs, Some(&rdir.join("old.btomb"))).unwrap();
+        assert!(eng.tombstone_fact(bootstrap_fid).unwrap());
+        eng.set_auto_compact(1, new_abs.clone());
+        let ids = eng
+            .upsert_fact(
+                &tok,
+                "Redirected runtime security attestation survives partial sync.",
+                "security",
+                Some("RuntimeAttest"),
+                vec![],
+                None,
+            )
+            .unwrap();
+        ids[0]
+    };
+    assert!(new_abs.exists());
+
+    // Modify ONLY `policy.rs` (`audit.rs` untouched!) and run `babelea sync src new.bpack` in `rdir`.
+    fs::write(
+        rsrc.join("policy.rs"),
+        "pub fn redirected_quota_v2() -> u32 {\n    99\n}\n",
+    )
+    .unwrap();
+    let r_sync = Command::new(bin)
+        .current_dir(&rdir)
+        .args(["sync", "src", "new.bpack", "--manifest", "sync.json"])
+        .output()
+        .unwrap();
+    assert!(
+        r_sync.status.success(),
+        "redirected partial sync failed: {}",
+        String::from_utf8_lossy(&r_sync.stderr)
+    );
+    assert!(
+        new_abs.exists(),
+        "0-fact anchor stub at bare relative 'new.bpack' must never be unlinked"
+    );
+
+    let r_eng = OverlayEngine::open(&new_abs, None).expect("open redirected new.bpack");
+    assert!(r_eng.is_fact_alive(runtime_fid));
+    assert!(r_eng.base().has_summary_dag());
+    assert_eq!(r_eng.base().summary_dag_payload(), b"round5-redirected-dag");
+    let r_live = collect_live(&r_eng);
+    assert!(r_live.contains("redirected_quota_v2"));
+    assert!(!r_live.contains("redirected_quota_v1"));
+    assert!(!r_live.contains("retired_bootstrap_v1"));
+    assert!(r_live.contains("redirected_audit_anchor_v1"));
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&rdir);
 }
