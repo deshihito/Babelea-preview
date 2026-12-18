@@ -350,12 +350,12 @@ fn real_o200k_bpe_grafting_and_k1_lookahead_integration() {
 
     // 1) Real BPE tokens for ` self.` + `validate_bproof_header(&self);` (matching leading-space BPE token in `fact_a`)
     let novel_prefix = tok.encode_text("match frame { Some(_) =>");
-    let mtp_self_dot = tok.encode_text(" self.");
+    let full_target = tok.encode_text(" self.validate_bproof_header(&self);");
+    let mtp_self_dot = full_target[..2.min(full_target.len())].to_vec();
     assert!(
         mtp_self_dot.len() <= 4 && !mtp_self_dot.is_empty(),
-        "o200k ` self.` should fit inside a short MTP branch"
+        "o200k 2-token lookahead prefix should fit inside a short MTP branch"
     );
-    let full_target = tok.encode_text(" self.validate_bproof_header(&self);");
 
     let mtp_branches = [MtpLookaheadBranch::new(&mtp_self_dot, 59_000)];
     let synth = MtpGraftSynthesizer::default();

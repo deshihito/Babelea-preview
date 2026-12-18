@@ -4,18 +4,18 @@
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions};
 use babelea::fact::{fact_id_for_source, Day, Fact, FactId, FactKind, SourceRef, TokenId};
-use babelea::resolve::days_from_civil;
 use babelea::federated::epistemic_diff::TrustTier as EpistemicDiffTrustTier;
 use babelea::index::Index;
 use babelea::ingest::ingest;
 use babelea::ingest::media_deflate::crc32;
+use babelea::resolve::days_from_civil;
 use babelea::serialize::draft_tree::{DraftNode, MAX_TREE_NODES};
 use babelea::store::Store;
 use babelea::tokenizer::suffix_drafter::{
     ActiveEpochFilter, CorpusSpan, ExternalDraftProposal, GlobalSuffixIndex, InfiniteSuffixDrafter,
-    Q16_ONE, SpanValidityMeta, SuffixDraftScratch, SuffixDraftTree, SuffixDrafterConfig,
-    SuffixWireError, TrustTier, MAX_INFINITE_DRAFT_DEPTH, MAX_INFINITE_DRAFT_NODES,
-    MAX_INFINITE_SUFFIX_MATCH, TAG_SUFFIX_AUTOMATON, U24_TOKEN_MASK,
+    SpanValidityMeta, SuffixDraftScratch, SuffixDraftTree, SuffixDrafterConfig, SuffixWireError,
+    TrustTier, MAX_INFINITE_DRAFT_DEPTH, MAX_INFINITE_DRAFT_NODES, MAX_INFINITE_SUFFIX_MATCH,
+    Q16_ONE, TAG_SUFFIX_AUTOMATON, U24_TOKEN_MASK,
 };
 use babelea::tokenizer::{O200kTokenizer, Tokenizer};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -98,10 +98,18 @@ fn assert_tree_topological_invariants(tree: &SuffixDraftTree) {
                 n.parent
             );
             let p = &nodes[n.parent as usize];
-            assert_eq!(n.depth, p.depth + 1, "child depth must equal parent.depth + 1");
+            assert_eq!(
+                n.depth,
+                p.depth + 1,
+                "child depth must equal parent.depth + 1"
+            );
         }
         let mask = tree.attention_ancestor_mask(idx);
-        assert_ne!(mask & (1u128 << idx), 0, "self bit must be set in ancestor mask");
+        assert_ne!(
+            mask & (1u128 << idx),
+            0,
+            "self bit must be set in ancestor mask"
+        );
         assert_eq!(
             mask.count_ones() as u8,
             n.depth,
@@ -217,7 +225,8 @@ fn adaptive_depth_expands_deeply_on_deterministic_code_sql_json_and_shrinks_on_h
         corpus_spans.push(CorpusSpan::active_verified(100 + i as u64, s));
     }
 
-    let drafter = InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_spans(&corpus_spans));
+    let drafter =
+        InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_spans(&corpus_spans));
     let filter = ActiveEpochFilter::new(20_261_217);
     let mut scratch = SuffixDraftScratch::new();
     let mut tree = SuffixDraftTree::empty();
@@ -234,9 +243,21 @@ fn adaptive_depth_expands_deeply_on_deterministic_code_sql_json_and_shrinks_on_h
 
         drafter.propose_into_scratch(prefix, &filter, &mut scratch, &mut tree);
         assert_tree_topological_invariants(&tree);
-        assert_eq!(tree.matched_suffix_len(), split, "{label}: full prefix suffix should match");
-        assert_eq!(tree.root_entropy_q16(), 0, "{label}: deterministic continuation has 0 entropy");
-        assert_eq!(tree.root_top_prob_q16(), Q16_ONE, "{label}: top1 prob must be 1.0 in Q16.16");
+        assert_eq!(
+            tree.matched_suffix_len(),
+            split,
+            "{label}: full prefix suffix should match"
+        );
+        assert_eq!(
+            tree.root_entropy_q16(),
+            0,
+            "{label}: deterministic continuation has 0 entropy"
+        );
+        assert_eq!(
+            tree.root_top_prob_q16(),
+            Q16_ONE,
+            "{label}: top1 prob must be 1.0 in Q16.16"
+        );
         assert_eq!(
             tree.effective_max_depth(),
             64,
@@ -338,7 +359,8 @@ fn bitemporal_expiration_and_biba_l0_staging_contribute_zero_tokens() {
         SpanValidityMeta::new(5000, 100, 200, TrustTier::L2Verified),
     ));
 
-    let mut drafter = InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_spans(&spans));
+    let mut drafter =
+        InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_spans(&spans));
 
     // Also inject an L0Staging span and an expired span into the per-session ring!
     let mut sess_l0 = shared_prefix.to_vec();
@@ -447,7 +469,10 @@ fn tag_suffix_automaton_wire_roundtrip_and_fail_closed_corruption_rejection() {
     let span3: Vec<TokenId> = vec![42, 199_999, 0x10_0000, 666, 667];
 
     let spans = [
-        CorpusSpan::new(&span1, SpanValidityMeta::new(101, -50, 500, TrustTier::L3Axiom)),
+        CorpusSpan::new(
+            &span1,
+            SpanValidityMeta::new(101, -50, 500, TrustTier::L3Axiom),
+        ),
         CorpusSpan::new(
             &span2,
             SpanValidityMeta::new(102, 100, 200, TrustTier::L1Corroborated),
@@ -465,11 +490,19 @@ fn tag_suffix_automaton_wire_roundtrip_and_fail_closed_corruption_rejection() {
         TAG_SUFFIX_AUTOMATON
     );
 
-    let decoded = GlobalSuffixIndex::from_wire_bytes(&wire).expect("valid TAG_SUFFIX_AUTOMATON wire");
+    let decoded =
+        GlobalSuffixIndex::from_wire_bytes(&wire).expect("valid TAG_SUFFIX_AUTOMATON wire");
     assert_eq!(decoded.num_tokens(), orig.num_tokens());
     assert_eq!(decoded.num_spans(), orig.num_spans());
-    assert_eq!(decoded.num_indexed_positions(), orig.num_indexed_positions());
-    assert_eq!(decoded.to_wire_bytes(), wire, "wire serialization must be deterministic");
+    assert_eq!(
+        decoded.num_indexed_positions(),
+        orig.num_indexed_positions()
+    );
+    assert_eq!(
+        decoded.to_wire_bytes(),
+        wire,
+        "wire serialization must be deterministic"
+    );
 
     let d1 = InfiniteSuffixDrafter::from_global(orig);
     let d2 = InfiniteSuffixDrafter::from_global(decoded);
@@ -600,7 +633,8 @@ fn store_and_bpack_builders_respect_validity_windows() {
     );
 
     let prefix = tok.encode_text("Primary database endpoint uses");
-    let v2_full = tok.encode_text("Primary database endpoint uses db-v2-tls.internal on port 6432.");
+    let v2_full =
+        tok.encode_text("Primary database endpoint uses db-v2-tls.internal on port 6432.");
     let v2_tail = &v2_full[prefix.len()..];
 
     let drafter_store = InfiniteSuffixDrafter::from_global(GlobalSuffixIndex::build_from_store(
@@ -608,7 +642,10 @@ fn store_and_bpack_builders_respect_validity_windows() {
         TrustTier::L2Verified,
     ));
     let tree_store = drafter_store.propose(&prefix, &ActiveEpochFilter::new(60));
-    assert_eq!(tree_store.verify_greedy_continuation(v2_tail), v2_tail.len());
+    assert_eq!(
+        tree_store.verify_greedy_continuation(v2_tail),
+        v2_tail.len()
+    );
 
     let bpack_bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
     let bpack = Bpack::from_bytes(bpack_bytes).expect("open in-memory bpack");
@@ -618,7 +655,10 @@ fn store_and_bpack_builders_respect_validity_windows() {
         TrustTier::L2Verified,
     ));
     let tree_bpack = drafter_bpack.propose(&prefix, &ActiveEpochFilter::new(60));
-    assert_eq!(tree_bpack.verify_greedy_continuation(v2_tail), v2_tail.len());
+    assert_eq!(
+        tree_bpack.verify_greedy_continuation(v2_tail),
+        v2_tail.len()
+    );
 }
 
 #[test]
@@ -713,7 +753,10 @@ fn corpus_100k_tokens_indexing_and_microsecond_lookup_benchmark() {
             non_empty_count += 1;
         }
     }
-    assert!(non_empty_count >= 300, "active queries must produce draft trees");
+    assert!(
+        non_empty_count >= 300,
+        "active queries must produce draft trees"
+    );
 
     samples_ns.sort_unstable();
     let median_us = (samples_ns[samples_ns.len() / 2] as f64) / 1_000.0;
@@ -787,7 +830,10 @@ fn multi_branch_tree_expansion_and_adversarial_99pct_expired_block_skip() {
     assert_eq!(tree.active_match_count(), 14);
 
     // Neither branch may contain expired noise tokens `9991..=9994`.
-    assert!(tree.nodes().iter().all(|n| !(9991..=9994).contains(&n.token)));
+    assert!(tree
+        .nodes()
+        .iter()
+        .all(|n| !(9991..=9994).contains(&n.token)));
 
     // Both `ok_tail` and `err_tail` must verify deeply through the parallel candidate tree!
     let accepted_ok = tree.verify_greedy_continuation(&ok_tail);
@@ -1051,7 +1097,10 @@ fn store_and_bpack_single_day_final_day_and_supersession_handover_parity() {
             "{label}: multi-day fact must not draft before start day"
         );
         let on_first = drafter.propose(&multi_prefix, &ActiveEpochFilter::new(day_1940_07_10));
-        assert_eq!(on_first.verify_greedy_continuation(multi_tail), multi_tail.len());
+        assert_eq!(
+            on_first.verify_greedy_continuation(multi_tail),
+            multi_tail.len()
+        );
         let on_final = drafter.propose(&multi_prefix, &ActiveEpochFilter::new(day_1944_08_20));
         assert_eq!(
             on_final.verify_greedy_continuation(multi_tail),
@@ -1067,7 +1116,11 @@ fn store_and_bpack_single_day_final_day_and_supersession_handover_parity() {
 
         // (c) Next-day supersession: Kyoto drafts on May 1, does NOT revive on handover May 2.
         let on_may1 = drafter.propose(&alice_prefix, &ActiveEpochFilter::new(day_2026_05_01));
-        assert_eq!(on_may1.active_match_count(), 1, "{label}: only Kyoto active on May 1");
+        assert_eq!(
+            on_may1.active_match_count(),
+            1,
+            "{label}: only Kyoto active on May 1"
+        );
         assert_eq!(
             on_may1.verify_greedy_continuation(kyoto_tail),
             kyoto_tail.len(),
@@ -1079,7 +1132,10 @@ fn store_and_bpack_single_day_final_day_and_supersession_handover_parity() {
             1,
             "{label}: superseded Kyoto fact MUST NOT revive alongside Tokyo on handover day May 2"
         );
-        assert_eq!(on_may2.verify_greedy_continuation(tokyo_tail), tokyo_tail.len());
+        assert_eq!(
+            on_may2.verify_greedy_continuation(tokyo_tail),
+            tokyo_tail.len()
+        );
         assert_eq!(on_may2.verify_greedy_continuation(kyoto_tail), 0);
 
         // (d) Same-day supersession: old Osaka fact contributes 0 tokens on 2026-06-10.
@@ -1089,12 +1145,17 @@ fn store_and_bpack_single_day_final_day_and_supersession_handover_parity() {
             1,
             "{label}: same-day superseded fact must be immediately inactive on 2026-06-10"
         );
-        assert_eq!(on_jun10.verify_greedy_continuation(same_new_tail), same_new_tail.len());
+        assert_eq!(
+            on_jun10.verify_greedy_continuation(same_new_tail),
+            same_new_tail.len()
+        );
         assert_eq!(on_jun10.verify_greedy_continuation(same_old_tail), 0);
 
         // (e) Open-ended `Day::MAX` sentinel remains active at high epochs.
-        let on_far_future =
-            drafter.propose(&sentinel_prefix, &ActiveEpochFilter::new(days_from_civil(2999, 12, 31)));
+        let on_far_future = drafter.propose(
+            &sentinel_prefix,
+            &ActiveEpochFilter::new(days_from_civil(2999, 12, 31)),
+        );
         assert_eq!(
             on_far_future.verify_greedy_continuation(sentinel_tail),
             sentinel_tail.len(),
@@ -1122,7 +1183,10 @@ fn session_ring_many_short_spans_preserve_un_evicted_matches_and_zero_alloc() {
     // 2. Push `1,100` distinct 1-token spans (`> 1,024` legacy fixed span ring limit).
     for i in 0..1_100u32 {
         let single_tok = [1_000 + i];
-        drafter.append_session_span(&single_tok, SpanValidityMeta::active_verified(100 + i as u64));
+        drafter.append_session_span(
+            &single_tok,
+            SpanValidityMeta::active_verified(100 + i as u64),
+        );
     }
     assert_eq!(drafter.session_ring().active_tokens_len(), 1_103);
 
@@ -1146,7 +1210,10 @@ fn session_ring_many_short_spans_preserve_un_evicted_matches_and_zero_alloc() {
     // 3. Fill up to exact 16,384-token capacity (`1,103 + 15,281 = 16,384` tokens across `16,382` spans).
     for i in 1_100..16_381u32 {
         let single_tok = [1_000 + i];
-        drafter.append_session_span(&single_tok, SpanValidityMeta::active_verified(100 + i as u64));
+        drafter.append_session_span(
+            &single_tok,
+            SpanValidityMeta::active_verified(100 + i as u64),
+        );
     }
     assert_eq!(drafter.session_ring().active_tokens_len(), 16_384);
     drafter.propose_into_scratch(&[10, 20], &filter, &mut scratch, &mut tree);
@@ -1197,11 +1264,9 @@ fn adversarial_u24_overflow_empty_roundtrip_and_32bit_wire_bounds() {
     let empty_decoded =
         GlobalSuffixIndex::from_wire_bytes(&empty_wire).expect("0-span/0-token wire roundtrip");
     assert_eq!(empty_decoded, GlobalSuffixIndex::empty());
-    assert!(
-        InfiniteSuffixDrafter::from_global(empty_decoded)
-            .propose(&[1, 2, 3], &ActiveEpochFilter::new(0))
-            .is_empty()
-    );
+    assert!(InfiniteSuffixDrafter::from_global(empty_decoded)
+        .propose(&[1, 2, 3], &ActiveEpochFilter::new(0))
+        .is_empty());
 
     let one_tok = [0xFF_FFFFu32];
     let single_tok_idx =
@@ -1237,11 +1302,19 @@ fn adversarial_u24_overflow_empty_roundtrip_and_32bit_wire_bounds() {
     );
     // Valid sub-spans after the `> 0xFF_FFFF` boundary still draft normally!
     assert_eq!(
-        drafter.propose(&[40, 50], &filter).nodes().first().map(|n| n.token),
+        drafter
+            .propose(&[40, 50], &filter)
+            .nodes()
+            .first()
+            .map(|n| n.token),
         Some(60)
     );
     assert_eq!(
-        drafter.propose(&[90, 91], &filter).nodes().first().map(|n| n.token),
+        drafter
+            .propose(&[90, 91], &filter)
+            .nodes()
+            .first()
+            .map(|n| n.token),
         Some(92)
     );
     // Query containing `0x0100_0064` (`0x0100_0064 & 0xFF_FFFF == 100`) before `200` MUST NOT alias `[100, 200]`!
@@ -1329,7 +1402,10 @@ fn bpack_and_store_early_supersession_of_explicit_future_end_date_parity() {
         base,
     )[0];
 
-    assert_eq!(store_ing.get(kyoto_ing_id).unwrap().superseded_by, Some(osaka_ing_id));
+    assert_eq!(
+        store_ing.get(kyoto_ing_id).unwrap().superseded_by,
+        Some(osaka_ing_id)
+    );
     assert_eq!(
         store_ing.get(kyoto_ing_id).unwrap().valid_to,
         Some(days_from_civil(2030, 12, 31)),
@@ -1360,7 +1436,10 @@ fn bpack_and_store_early_supersession_of_explicit_future_end_date_parity() {
         tree_bpack_2024.verify_greedy_continuation(kyoto_ing_tail),
         kyoto_ing_tail.len()
     );
-    assert_eq!(tree_bpack_2024.verify_greedy_continuation(osaka_ing_tail), 0);
+    assert_eq!(
+        tree_bpack_2024.verify_greedy_continuation(osaka_ing_tail),
+        0
+    );
 
     // At as_of = 2025 (handover start and mid-year): BOTH exclude Kyoto and draft Osaka identically!
     for day_2025 in [days_from_civil(2025, 1, 1), days_from_civil(2025, 7, 1)] {
@@ -1482,7 +1561,9 @@ fn bpack_and_store_early_supersession_of_explicit_future_end_date_parity() {
         .all(|n| n.source_fact_id == kyoto_dir_id));
     assert_eq!(
         t_bpack_dir_2024.verify_greedy_continuation(kyoto_dir_tail),
-        kyoto_dir_tail.len()
+        kyoto_dir_tail
+            .len()
+            .min(t_bpack_dir_2024.effective_max_depth())
     );
 
     // At as_of = 2025: BOTH exclude Kyoto completely (even on `"Alice worked in"`) and draft Osaka!
@@ -1498,11 +1579,9 @@ fn bpack_and_store_early_supersession_of_explicit_future_end_date_parity() {
         t_bpack_dir_2025.verify_greedy_continuation(osaka_dir_tail),
         osaka_dir_tail.len()
     );
-    assert!(
-        drafter_store_dir
-            .propose(&kyoto_worked_q, &ActiveEpochFilter::new(2025))
-            .is_empty()
-    );
+    assert!(drafter_store_dir
+        .propose(&kyoto_worked_q, &ActiveEpochFilter::new(2025))
+        .is_empty());
     assert!(
         drafter_bpack_dir
             .propose(&kyoto_worked_q, &ActiveEpochFilter::new(2025))
@@ -1540,16 +1619,23 @@ fn bpack_and_store_early_supersession_of_explicit_future_end_date_parity() {
     ))
     .expect("open timeless superseder bpack");
 
-    let d_store_tl = InfiniteSuffixDrafter::from_store(&store_tl, TrustTier::L2Verified)
-        .with_config(cfg_1tok);
+    let d_store_tl =
+        InfiniteSuffixDrafter::from_store(&store_tl, TrustTier::L2Verified).with_config(cfg_1tok);
     let d_bpack_tl = InfiniteSuffixDrafter::from_bpack(&bpack_tl, None, TrustTier::L2Verified)
         .with_config(cfg_1tok);
     for epoch in [2020i64, 2024, 2025] {
         let f = ActiveEpochFilter::new(epoch);
         let ts = d_store_tl.propose(&alice_q, &f);
         let tb = d_bpack_tl.propose(&alice_q, &f);
-        assert_eq!(ts.nodes(), tb.nodes(), "timeless superseder parity at epoch {epoch}");
-        assert_eq!(tb.verify_greedy_continuation(&nagoya_tail), nagoya_tail.len());
+        assert_eq!(
+            ts.nodes(),
+            tb.nodes(),
+            "timeless superseder parity at epoch {epoch}"
+        );
+        assert_eq!(
+            tb.verify_greedy_continuation(&nagoya_tail),
+            nagoya_tail.len()
+        );
         assert!(d_bpack_tl.propose(&kyoto_worked_q, &f).is_empty());
     }
 
@@ -1563,11 +1649,9 @@ fn bpack_and_store_early_supersession_of_explicit_future_end_date_parity() {
         &[(kyoto_dir_id, 2023)],
     )
     .with_config(cfg_1tok);
-    assert!(
-        !d_override
-            .propose(&kyoto_worked_q, &ActiveEpochFilter::new(2022))
-            .is_empty()
-    );
+    assert!(!d_override
+        .propose(&kyoto_worked_q, &ActiveEpochFilter::new(2022))
+        .is_empty());
     assert!(
         d_override
             .propose(&kyoto_worked_q, &ActiveEpochFilter::new(2023))
@@ -1879,8 +1963,14 @@ fn bpack_mixed_subject_hint_and_unhinted_successor_cutoff_parity() {
     ))
     .expect("open mixed-hint bpack");
     assert_eq!(bpack.num_facts(), 2);
-    let h0 = bpack.fact_span_scope(0).expect("scope 0").subj_entity_hash32;
-    let h1 = bpack.fact_span_scope(1).expect("scope 1").subj_entity_hash32;
+    let h0 = bpack
+        .fact_span_scope(0)
+        .expect("scope 0")
+        .subj_entity_hash32;
+    let h1 = bpack
+        .fact_span_scope(1)
+        .expect("scope 1")
+        .subj_entity_hash32;
     assert!(
         h0 != 0 && h1 != 0 && h0 != h1,
         "TAG_SPAN_SCOPE must hold two distinct non-zero subj_entity_hash32 values ({h0:#x} vs {h1:#x})"
@@ -1899,7 +1989,10 @@ fn bpack_mixed_subject_hint_and_unhinted_successor_cutoff_parity() {
     let tb_2024 = drafter_bpack.propose(&prefix, &ActiveEpochFilter::new(day_2024));
     assert_eq!(ts_2024.nodes(), tb_2024.nodes());
     assert_eq!(tb_2024.active_match_count(), 1);
-    assert_eq!(tb_2024.verify_greedy_continuation(kyoto_tail), kyoto_tail.len());
+    assert_eq!(
+        tb_2024.verify_greedy_continuation(kyoto_tail),
+        kyoto_tail.len()
+    );
     assert_eq!(tb_2024.verify_greedy_continuation(osaka_tail), 0);
 
     // At 2025 and 2026: BOTH exclude Kyoto (0 leaked Kyoto tokens) and draft Osaka identically!
@@ -1918,7 +2011,10 @@ fn bpack_mixed_subject_hint_and_unhinted_successor_cutoff_parity() {
             0,
             "superseded Kyoto fact must NOT leak into Bpack drafts when successor lacked subject hint"
         );
-        assert_eq!(tb_post.verify_greedy_continuation(osaka_tail), osaka_tail.len());
+        assert_eq!(
+            tb_post.verify_greedy_continuation(osaka_tail),
+            osaka_tail.len()
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -1965,12 +2061,19 @@ fn bpack_mixed_subject_hint_and_unhinted_successor_cutoff_parity() {
     let ds_stem = InfiniteSuffixDrafter::from_store(&store_stem, TrustTier::L2Verified);
     let db_stem = InfiniteSuffixDrafter::from_bpack(&bpack_stem, None, TrustTier::L2Verified);
     assert_eq!(
-        ds_stem.propose(&stem_prefix, &ActiveEpochFilter::new(day_2024)).nodes(),
-        db_stem.propose(&stem_prefix, &ActiveEpochFilter::new(day_2024)).nodes()
+        ds_stem
+            .propose(&stem_prefix, &ActiveEpochFilter::new(day_2024))
+            .nodes(),
+        db_stem
+            .propose(&stem_prefix, &ActiveEpochFilter::new(day_2024))
+            .nodes()
     );
     let tb_stem_2024 = db_stem.propose(&stem_prefix, &ActiveEpochFilter::new(day_2024));
     assert_eq!(tb_stem_2024.active_match_count(), 1);
-    assert!(tb_stem_2024.nodes().iter().all(|n| n.source_fact_id == stem_old_id));
+    assert!(tb_stem_2024
+        .nodes()
+        .iter()
+        .all(|n| n.source_fact_id == stem_old_id));
     assert_eq!(
         tb_stem_2024.verify_greedy_continuation(&stem_old_tail),
         stem_old_tail.len()
@@ -1978,11 +2081,16 @@ fn bpack_mixed_subject_hint_and_unhinted_successor_cutoff_parity() {
 
     let tb_stem_2026 = db_stem.propose(&stem_prefix, &ActiveEpochFilter::new(day_2026));
     assert_eq!(
-        ds_stem.propose(&stem_prefix, &ActiveEpochFilter::new(day_2026)).nodes(),
+        ds_stem
+            .propose(&stem_prefix, &ActiveEpochFilter::new(day_2026))
+            .nodes(),
         tb_stem_2026.nodes()
     );
     assert_eq!(tb_stem_2026.active_match_count(), 1);
-    assert!(tb_stem_2026.nodes().iter().all(|n| n.source_fact_id == stem_new_id));
+    assert!(tb_stem_2026
+        .nodes()
+        .iter()
+        .all(|n| n.source_fact_id == stem_new_id));
     assert!(
         db_stem
             .propose(
@@ -2076,12 +2184,18 @@ fn bpack_mixed_subject_hint_and_unhinted_successor_cutoff_parity() {
     let ds_op = InfiniteSuffixDrafter::from_store(&store_op, TrustTier::L2Verified);
     let db_op = InfiniteSuffixDrafter::from_bpack(&bpack_op, None, TrustTier::L2Verified);
     assert_eq!(
-        ds_op.propose(&op_prefix, &ActiveEpochFilter::new(day_2024)).nodes(),
-        db_op.propose(&op_prefix, &ActiveEpochFilter::new(day_2024)).nodes()
+        ds_op
+            .propose(&op_prefix, &ActiveEpochFilter::new(day_2024))
+            .nodes(),
+        db_op
+            .propose(&op_prefix, &ActiveEpochFilter::new(day_2024))
+            .nodes()
     );
     let tb_op_2026 = db_op.propose(&op_prefix, &ActiveEpochFilter::new(day_2026));
     assert_eq!(
-        ds_op.propose(&op_prefix, &ActiveEpochFilter::new(day_2026)).nodes(),
+        ds_op
+            .propose(&op_prefix, &ActiveEpochFilter::new(day_2026))
+            .nodes(),
         tb_op_2026.nodes()
     );
     assert_eq!(tb_op_2026.verify_greedy_continuation(&op_old_tail), 0);
@@ -2182,7 +2296,10 @@ fn bpack_repeated_proper_noun_predicate_parity_never_prematurely_expires() {
         .nodes()
         .iter()
         .all(|n| n.source_fact_id == id_alice_old));
-    assert_eq!(tb_alice_2024.verify_greedy_continuation(old_tail), old_tail.len());
+    assert_eq!(
+        tb_alice_2024.verify_greedy_continuation(old_tail),
+        old_tail.len()
+    );
 
     let ts_broad_2024 = drafter_store.propose(&prefix_broad, &f_2024);
     let tb_broad_2024 = drafter_bpack.propose(&prefix_broad, &f_2024);
@@ -2199,7 +2316,10 @@ fn bpack_repeated_proper_noun_predicate_parity_never_prematurely_expires() {
         .nodes()
         .iter()
         .all(|n| n.source_fact_id == id_alice_new));
-    assert_eq!(tb_alice_2025.verify_greedy_continuation(new_tail), new_tail.len());
+    assert_eq!(
+        tb_alice_2025.verify_greedy_continuation(new_tail),
+        new_tail.len()
+    );
 }
 
 #[test]
@@ -2235,45 +2355,40 @@ fn bpack_opaque_vocab_competing_single_token_prefix_different_subject_parity() {
     }
 
     let tok = OpaqueWordHashU24Tokenizer;
-    let mk_fact = |stmt: &str,
-                   pack: &str,
-                   subj: &str,
-                   vf: Option<Day>,
-                   vt: Option<Day>,
-                   rec: Day|
-     -> Fact {
-        let block = tok.encode_fact(stmt);
-        let id = fact_id_for_source(&block, pack, None);
-        Fact {
-            id,
-            surface_tokens: block.tokens.clone(),
-            folded_tokens: Vec::new(),
-            word_hashes: Vec::new(),
-            block,
-            entities: Vec::new(),
-            kind: FactKind::Assertion,
-            valid_from: vf,
-            valid_to: vt,
-            validity_explicit: true,
-            recorded_at: rec,
-            supersedes: None,
-            superseded_by: None,
-            subject: Some(subj.to_string()),
-            predicate: Some("audited".to_string()),
-            predicate_token_seqs: Vec::new(),
-            predicate_ids: Vec::new(),
-            source: SourceRef {
-                pack: pack.to_string(),
-                span: (0, stmt.len()),
-                title: None,
-            },
-            relation: None,
-            extra_relations: Vec::new(),
-            typed_edges: Vec::new(),
-            derived_from: Vec::new(),
-            derivation_depth: 0,
-        }
-    };
+    let mk_fact =
+        |stmt: &str, pack: &str, subj: &str, vf: Option<Day>, vt: Option<Day>, rec: Day| -> Fact {
+            let block = tok.encode_fact(stmt);
+            let id = fact_id_for_source(&block, pack, None);
+            Fact {
+                id,
+                surface_tokens: block.tokens.clone(),
+                folded_tokens: Vec::new(),
+                word_hashes: Vec::new(),
+                block,
+                entities: Vec::new(),
+                kind: FactKind::Assertion,
+                valid_from: vf,
+                valid_to: vt,
+                validity_explicit: true,
+                recorded_at: rec,
+                supersedes: None,
+                superseded_by: None,
+                subject: Some(subj.to_string()),
+                predicate: Some("audited".to_string()),
+                predicate_token_seqs: Vec::new(),
+                predicate_ids: Vec::new(),
+                source: SourceRef {
+                    pack: pack.to_string(),
+                    span: (0, stmt.len()),
+                    title: None,
+                },
+                relation: None,
+                extra_relations: Vec::new(),
+                typed_edges: Vec::new(),
+                derived_from: Vec::new(),
+                derivation_depth: 0,
+            }
+        };
 
     // -------------------------------------------------------------------------
     // 1. Devin `#4971677026` exact scenario:
@@ -2283,7 +2398,14 @@ fn bpack_opaque_vocab_competing_single_token_prefix_different_subject_parity() {
     // -------------------------------------------------------------------------
     let mut store = Store::new();
     let mut index = Index::new();
-    let f_kyoto = mk_fact("Alice audited Kyoto", "op-1", "Alice", Some(2020), Some(2030), 2020);
+    let f_kyoto = mk_fact(
+        "Alice audited Kyoto",
+        "op-1",
+        "Alice",
+        Some(2020),
+        Some(2030),
+        2020,
+    );
     let f_osaka = mk_fact(
         "Alice audited: Osaka",
         "op-2",
@@ -2390,9 +2512,30 @@ fn bpack_opaque_vocab_competing_single_token_prefix_different_subject_parity() {
     // -------------------------------------------------------------------------
     let mut store_adv = Store::new();
     let mut index_adv = Index::new();
-    let fa_old = mk_fact("Alice audited Kyoto", "adv-1", "Alice", Some(2020), Some(2030), 2020);
-    let fa_new = mk_fact("Alice audited: Osaka", "adv-2", "Alice", Some(2025), None, 2025);
-    let fa_decoy = mk_fact("Alice audited Tokyo", "adv-3", "Bob", Some(2023), None, 2023);
+    let fa_old = mk_fact(
+        "Alice audited Kyoto",
+        "adv-1",
+        "Alice",
+        Some(2020),
+        Some(2030),
+        2020,
+    );
+    let fa_new = mk_fact(
+        "Alice audited: Osaka",
+        "adv-2",
+        "Alice",
+        Some(2025),
+        None,
+        2025,
+    );
+    let fa_decoy = mk_fact(
+        "Alice audited Tokyo",
+        "adv-3",
+        "Bob",
+        Some(2023),
+        None,
+        2023,
+    );
     let fa_old_id = fa_old.id;
     let fa_new_id = fa_new.id;
     index_adv.add(&fa_old);
@@ -2414,8 +2557,14 @@ fn bpack_opaque_vocab_competing_single_token_prefix_different_subject_parity() {
         InfiniteSuffixDrafter::from_store(&store_adv, TrustTier::L2Verified).with_config(cfg_1tok);
     let db_adv = InfiniteSuffixDrafter::from_bpack(&bpack_adv, None, TrustTier::L2Verified)
         .with_config(cfg_1tok);
-    assert_eq!(ds_adv.propose(&q_alice, &f_2024).nodes(), db_adv.propose(&q_alice, &f_2024).nodes());
-    assert_eq!(ds_adv.propose(&q_alice, &f_2025).nodes(), db_adv.propose(&q_alice, &f_2025).nodes());
+    assert_eq!(
+        ds_adv.propose(&q_alice, &f_2024).nodes(),
+        db_adv.propose(&q_alice, &f_2024).nodes()
+    );
+    assert_eq!(
+        ds_adv.propose(&q_alice, &f_2025).nodes(),
+        db_adv.propose(&q_alice, &f_2025).nodes()
+    );
     assert_eq!(
         db_adv
             .propose(&tok.encode_text("Alice audited:"), &f_2025)

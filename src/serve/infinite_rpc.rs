@@ -561,7 +561,9 @@ pub fn build_compacted_dag_table<T: Tokenizer>(
         if tomb_opt.is_some_and(|t| t.is_dead(d)) {
             continue;
         }
-        let fid = pack.fact_meta_v2(d).map_or(u64::from(d), |m| m.fact_id_hash);
+        let fid = pack
+            .fact_meta_v2(d)
+            .map_or(u64::from(d), |m| m.fact_id_hash);
         let ftoks = pack.fact_tokens(d);
         let tok_len = ftoks.len().max(1);
         raw_tokens_total += tok_len;
@@ -712,11 +714,11 @@ pub fn verify_bproof_covers_intervals(
 
     for &(req_s, req_e) in requested_intervals {
         if req_e <= req_s {
-            return Err(format!("invalid empty requested byte span ({req_s}..{req_e})"));
+            return Err(format!(
+                "invalid empty requested byte span ({req_s}..{req_e})"
+            ));
         }
-        let covered = coalesced
-            .iter()
-            .any(|&(cs, ce)| cs <= req_s && req_e <= ce);
+        let covered = coalesced.iter().any(|&(cs, ce)| cs <= req_s && req_e <= ce);
         if !covered {
             return Err(format!(
                 "certificate spans do not cover requested .bsrc byte interval [{req_s}, {req_e}) (fact_span_mismatch)"
@@ -760,8 +762,7 @@ fn contains_traversal_or_nul(raw: &str) -> bool {
 fn resolve_engine_bound_root(engine: &OverlayEngine) -> Result<PathBuf, String> {
     let Some(bound_bpack) = engine.bpack_path() else {
         return Err(
-            "server is not bound to a .bpack path; refusing unbound filesystem access"
-                .to_string(),
+            "server is not bound to a .bpack path; refusing unbound filesystem access".to_string(),
         );
     };
     let bound_abs = normalize_for_compare(bound_bpack)
@@ -776,15 +777,18 @@ fn resolve_engine_bound_root(engine: &OverlayEngine) -> Result<PathBuf, String> 
 fn reject_symlink_in_chain(path: &Path, root: &Path, field_name: &str) -> Result<(), String> {
     let mut cur = Some(path);
     while let Some(p) = cur {
+        if p == root {
+            break;
+        }
         if let Ok(meta) = std::fs::symlink_metadata(p) {
             if meta.file_type().is_symlink() {
                 return Err(format!(
                     "refusing '{field_name}': symlink paths are forbidden"
                 ));
             }
-        }
-        if p == root {
-            break;
+            if normalize_for_compare(p).as_deref() == Some(root) {
+                break;
+            }
         }
         cur = p.parent();
     }
@@ -827,14 +831,15 @@ pub fn resolve_confined_infinite_path(
 
     reject_symlink_in_chain(&normalized, &root, field_name)?;
 
-    let ext_ok = normalized
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| match expected_ext {
-            "bpack" => e.eq_ignore_ascii_case("bpack") || e.eq_ignore_ascii_case("bpackz"),
-            "bsrc" => e.eq_ignore_ascii_case("bsrc") || e.eq_ignore_ascii_case("bsrcz"),
-            _ => e.eq_ignore_ascii_case(expected_ext),
-        });
+    let ext_ok =
+        normalized
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| match expected_ext {
+                "bpack" => e.eq_ignore_ascii_case("bpack") || e.eq_ignore_ascii_case("bpackz"),
+                "bsrc" => e.eq_ignore_ascii_case("bsrc") || e.eq_ignore_ascii_case("bsrcz"),
+                _ => e.eq_ignore_ascii_case(expected_ext),
+            });
     if !ext_ok {
         return Err(format!(
             "refusing '{field_name}': expected '.{expected_ext}' extension"
@@ -1034,18 +1039,17 @@ fn open_confined_pack_context(
                     let tp = mdir.join(&entry.btomb_rel);
                     if let Ok(tmeta) = std::fs::symlink_metadata(&tp) {
                         if tmeta.file_type().is_symlink() {
-                            return Err(
-                                "refusing manifest '.btomb': symlink paths are forbidden"
-                                    .to_string(),
-                            );
+                            return Err("refusing manifest '.btomb': symlink paths are forbidden"
+                                .to_string());
                         }
                         if tmeta.is_file() {
                             reject_symlink_in_chain(&tp, &root_norm, "tombstone")?;
                             if let Some(tp_norm) = normalize_for_compare(&tp) {
                                 if tp_norm.starts_with(&root_norm) {
-                                    let loaded = Tombstone::load_from_path(&tp_norm).map_err(|e| {
-                                        format!("failed to load manifest tombstone: {e}")
-                                    })?;
+                                    let loaded =
+                                        Tombstone::load_from_path(&tp_norm).map_err(|e| {
+                                            format!("failed to load manifest tombstone: {e}")
+                                        })?;
                                     has_any_tomb = true;
                                     let _ =
                                         merge_tombstone_into(&mut merged_tomb, &loaded, num_facts);
@@ -1367,7 +1371,9 @@ fn parse_strict_usize_arg(
     }
     let u: u64 = match v {
         JsonVal::UInt(u) => *u,
-        JsonVal::Num(n) if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= (u64::MAX as f64) => {
+        JsonVal::Num(n)
+            if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= (u64::MAX as f64) =>
+        {
             *n as u64
         }
         JsonVal::Str(s) => s
@@ -1380,8 +1386,8 @@ fn parse_strict_usize_arg(
             ));
         }
     };
-    let val = usize::try_from(u)
-        .map_err(|_| format!("invalid '{field}': {u} exceeds platform usize"))?;
+    let val =
+        usize::try_from(u).map_err(|_| format!("invalid '{field}': {u} exceeds platform usize"))?;
     if val < min_val || val > max_val {
         return Err(format!(
             "invalid '{field}' {val}: must be in {min_val}..={max_val}"
@@ -1460,10 +1466,7 @@ fn parse_expand_selector(val: &JsonVal, field: &str) -> Result<ParsedExpandSelec
                 })?;
                 return Ok(ParsedExpandSelector::DagGroup(g));
             }
-            if let Some(rest) = t
-                .strip_prefix("dense:")
-                .or_else(|| t.strip_prefix("node:"))
-            {
+            if let Some(rest) = t.strip_prefix("dense:").or_else(|| t.strip_prefix("node:")) {
                 let d = rest.trim().parse::<u32>().map_err(|_| {
                     format!("invalid '{field}' '{t}': expected unsigned 32-bit node/dense ID")
                 })?;
@@ -1523,18 +1526,26 @@ struct ResolvedExpansionPlan {
 }
 
 fn load_confined_bsrc_bytes(bsrc_path: &Path) -> Result<(Vec<u8>, bool), String> {
-    let meta = std::fs::metadata(bsrc_path)
-        .map_err(|e| format!("failed to stat confined .bsrc '{}': {e}", bsrc_path.display()))?;
+    let meta = std::fs::metadata(bsrc_path).map_err(|e| {
+        format!(
+            "failed to stat confined .bsrc '{}': {e}",
+            bsrc_path.display()
+        )
+    })?;
     if meta.len() > MAX_EXPAND_BSRC_BYTES {
         return Err(format!(
             "confined .bsrc size {} exceeds safety cap of {MAX_EXPAND_BSRC_BYTES} bytes",
             meta.len()
         ));
     }
-    let raw = std::fs::read(bsrc_path)
-        .map_err(|e| format!("failed to read confined .bsrc '{}': {e}", bsrc_path.display()))?;
-    let view = UnifiedBsrcView::from_bytes(raw)
-        .map_err(|e| format!("invalid .bsrc container: {e}"))?;
+    let raw = std::fs::read(bsrc_path).map_err(|e| {
+        format!(
+            "failed to read confined .bsrc '{}': {e}",
+            bsrc_path.display()
+        )
+    })?;
+    let view =
+        UnifiedBsrcView::from_bytes(raw).map_err(|e| format!("invalid .bsrc container: {e}"))?;
     let is_compressed = view.is_compressed();
     if view.total_len() > MAX_EXPAND_BSRC_BYTES {
         return Err(format!(
@@ -1870,8 +1881,7 @@ fn resolve_expansion_plan<T: Tokenizer>(
         if matches!(dv, JsonVal::Null) {
             return Err("field 'fact_dense_id' cannot be null".to_string());
         }
-        let d_usize =
-            parse_strict_usize_arg(args, "fact_dense_id", None, 0, u32::MAX as usize)?;
+        let d_usize = parse_strict_usize_arg(args, "fact_dense_id", None, 0, u32::MAX as usize)?;
         let d = d_usize as u32;
         if d >= pack.num_facts() {
             return Err(format!(
@@ -1898,7 +1908,10 @@ fn resolve_expansion_plan<T: Tokenizer>(
                 }
                 Some(d)
             }
-            ParsedExpandSelector::FactOrDense { dense_hint, fact_id } => {
+            ParsedExpandSelector::FactOrDense {
+                dense_hint,
+                fact_id,
+            } => {
                 if let Some(found) = pack.find_dense_id(fact_id) {
                     Some(found)
                 } else if let Some(d) = dense_hint.filter(|&d| d < pack.num_facts()) {
@@ -1928,7 +1941,10 @@ fn resolve_expansion_plan<T: Tokenizer>(
                 }
                 Some(d)
             }
-            ParsedExpandSelector::FactOrDense { dense_hint, fact_id } => {
+            ParsedExpandSelector::FactOrDense {
+                dense_hint,
+                fact_id,
+            } => {
                 if let Some(found) = pack.find_dense_id(fact_id) {
                     Some(found)
                 } else if let Some(d) = dense_hint.filter(|&d| d < pack.num_facts()) {
@@ -1964,7 +1980,9 @@ fn resolve_expansion_plan<T: Tokenizer>(
         let mut combined_tomb = pack_ctx.tombstone.clone();
         let mut any_tomb = pack_ctx.has_any_tombstone;
         for d in 0..pack.num_facts() {
-            let fid = pack.fact_meta_v2(d).map_or(u64::from(d), |m| m.fact_id_hash);
+            let fid = pack
+                .fact_meta_v2(d)
+                .map_or(u64::from(d), |m| m.fact_id_hash);
             if is_fact_dead_in_engine(engine, fid) {
                 combined_tomb.mark_dead(d);
                 any_tomb = true;
@@ -1985,7 +2003,9 @@ fn resolve_expansion_plan<T: Tokenizer>(
             )
         })?;
         if group.leaf_indices.is_empty() {
-            return Err(format!("DAG summary group 'dag:{group_idx}' has zero member facts"));
+            return Err(format!(
+                "DAG summary group 'dag:{group_idx}' has zero member facts"
+            ));
         }
 
         let mut members = Vec::with_capacity(group.leaf_indices.len());
@@ -2048,13 +2068,8 @@ fn resolve_expansion_plan<T: Tokenizer>(
     }
 
     let dense_id = single_dense_id.ok_or_else(|| "missing target dense_id".to_string())?;
-    let validated = validate_pack_fact_for_expansion(
-        engine,
-        pack_ctx,
-        dense_id,
-        as_of_day_opt,
-        allow_revoked,
-    )?;
+    let validated =
+        validate_pack_fact_for_expansion(engine, pack_ctx, dense_id, as_of_day_opt, allow_revoked)?;
     if validated.byte_len > max_bytes_cap {
         return Err(format!(
             "fact_id {} .bsrc span length {} exceeds isolated expansion limit of {max_bytes_cap} bytes",
@@ -2308,8 +2323,8 @@ fn handle_expand_in_root<T: Tokenizer>(
                     "confined .bproof exceeds maximum wire limit ({MAX_BPROOF_WIRE_BYTES} bytes)"
                 ));
             }
-            let raw = std::fs::read(bp)
-                .map_err(|e| format!("failed to read confined .bproof: {e}"))?;
+            let raw =
+                std::fs::read(bp).map_err(|e| format!("failed to read confined .bproof: {e}"))?;
             if raw.len() > MAX_BPROOF_WIRE_BYTES {
                 return Err(format!(
                     "confined .bproof exceeds maximum wire limit ({MAX_BPROOF_WIRE_BYTES} bytes)"
@@ -2406,9 +2421,9 @@ fn handle_expand_in_root<T: Tokenizer>(
                 // matching `trust_tier` (or into a same-tier pair flanking the gap).
                 for idx in 0..segments.len() {
                     if segments[idx].2 == 0 {
-                        let left_tier = idx
-                            .checked_sub(1)
-                            .and_then(|li| (segments[li].1 == segments[idx].0).then_some(segments[li].3));
+                        let left_tier = idx.checked_sub(1).and_then(|li| {
+                            (segments[li].1 == segments[idx].0).then_some(segments[li].3)
+                        });
                         let right_tier = (idx + 1 < segments.len()
                             && segments[idx].1 == segments[idx + 1].0)
                             .then_some(segments[idx + 1].3);
@@ -2493,10 +2508,7 @@ fn handle_expand_in_root<T: Tokenizer>(
                             revoked_ids.push(sp.fact_id);
                         }
                         let t_u8 = trust_tier_to_bproof_u8(resolve_pack_fact_trust_tier(
-                            engine,
-                            pctx,
-                            d,
-                            sp.fact_id,
+                            engine, pctx, d, sp.fact_id,
                         ));
                         live_tier_map
                             .entry(sp.fact_id)
@@ -2614,7 +2626,9 @@ fn handle_expand_in_root<T: Tokenizer>(
             expected_fid_check,
             required_min_tier_u8,
         )
-        .map_err(|e| format!("refusing .bsrc expansion: offline .bproof verification failed ({e})"))?;
+        .map_err(|e| {
+            format!("refusing .bsrc expansion: offline .bproof verification failed ({e})")
+        })?;
 
         let cert_raw = cert.to_bytes();
         if cert_raw.len() > MAX_BPROOF_WIRE_BYTES {
@@ -2625,8 +2639,14 @@ fn handle_expand_in_root<T: Tokenizer>(
         }
         obj(vec![
             ("valid", JsonVal::Bool(true)),
-            ("verified_spans", JsonVal::UInt(report.verified_spans as u64)),
-            ("within_100us_sla", JsonVal::Bool(report.elapsed_us() < 100.0)),
+            (
+                "verified_spans",
+                JsonVal::UInt(report.verified_spans as u64),
+            ),
+            (
+                "within_100us_sla",
+                JsonVal::Bool(report.elapsed_us() < 100.0),
+            ),
             (
                 "merkle_root_hex",
                 JsonVal::Str(hex_encode_32(&cert.header.bsrc_merkle_root)),
@@ -2657,7 +2677,8 @@ fn handle_expand_in_root<T: Tokenizer>(
         .map(|(idx, &(s, e))| {
             let slen = e.saturating_sub(s);
             let s_sha = hash256(&bsrc_bytes[s..e]);
-            let (fid_val, dense_val) = if plan.requested_intervals.len() == plan.member_spans.len() {
+            let (fid_val, dense_val) = if plan.requested_intervals.len() == plan.member_spans.len()
+            {
                 let m = &plan.member_spans[idx];
                 (
                     JsonVal::Str(m.fact_id.to_string()),
@@ -2704,7 +2725,10 @@ fn handle_expand_in_root<T: Tokenizer>(
         ("isolated_subtask", JsonVal::Bool(true)),
         ("fact_id", JsonVal::Str(plan.primary_fact_id.to_string())),
         ("fact_ids", JsonVal::Arr(member_fact_ids)),
-        ("member_count", JsonVal::UInt(plan.member_spans.len() as u64)),
+        (
+            "member_count",
+            JsonVal::UInt(plan.member_spans.len() as u64),
+        ),
         (
             "fact_dense_id",
             match plan.primary_dense_id {
@@ -3109,8 +3133,7 @@ fn handle_epoch_compact<T: Tokenizer>(
         None
     };
 
-    let (explicit_pack_path_norm, explicit_pack_ctx_opt) = if let Some(pv) = args.get("pack_path")
-    {
+    let (explicit_pack_path_norm, explicit_pack_ctx_opt) = if let Some(pv) = args.get("pack_path") {
         if !matches!(pv, JsonVal::Null) {
             let root = allowed_root.ok_or_else(|| {
                 "server is not bound to a workspace root; refusing 'pack_path' filesystem access"
@@ -3150,8 +3173,7 @@ fn handle_epoch_compact<T: Tokenizer>(
     }
 
     // BUG_0006: Never silently raise small caller budgets (`0..15`) up to `16` or `8`!
-    let turn1_budget =
-        parse_strict_usize_arg(args, "turn1_prefix_budget", Some(250), 0, 32_768)?;
+    let turn1_budget = parse_strict_usize_arg(args, "turn1_prefix_budget", Some(250), 0, 32_768)?;
     let epoch_warm_budget =
         parse_strict_usize_arg(args, "epoch_warm_budget", Some(128), 0, 32_768)?;
     let delta_budget = parse_strict_usize_arg(args, "delta_budget", Some(64), 0, 16_384)?;
@@ -3235,7 +3257,10 @@ fn handle_epoch_compact<T: Tokenizer>(
             };
             (decoded_ledger, loaded_meta)
         } else {
-            (KvMonotonicSessionLedger::new(), SessionOriginMeta::default())
+            (
+                KvMonotonicSessionLedger::new(),
+                SessionOriginMeta::default(),
+            )
         }
     } else {
         let l = in_memory_session_ledgers()
@@ -3384,12 +3409,8 @@ fn handle_epoch_compact<T: Tokenizer>(
                     }
                 }
                 if !q_toks.is_empty() {
-                    let (hits, _) = pack.search_block_max_wand(
-                        &q_toks,
-                        None,
-                        tomb_ref,
-                        MAX_EPOCH_CANDIDATES,
-                    );
+                    let (hits, _) =
+                        pack.search_block_max_wand(&q_toks, None, tomb_ref, MAX_EPOCH_CANDIDATES);
                     for h in hits {
                         rank_scores.insert(h.fact_id, h.score.max(0.1) + 1.0);
                     }
@@ -3488,10 +3509,7 @@ fn handle_epoch_compact<T: Tokenizer>(
             // backfilling remaining base-pack facts up to `MAX_EPOCH_CANDIDATES`!
             let mut rank_scores: HashMap<FactId, f64> = HashMap::new();
             if !focus_query.trim().is_empty() {
-                for q_variant in [
-                    focus_query.clone(),
-                    format!(" {}", focus_query.trim()),
-                ] {
+                for q_variant in [focus_query.clone(), format!(" {}", focus_query.trim())] {
                     let (hits, _) = engine.search_with_trust_mask(
                         tokenizer,
                         &q_variant,
@@ -3514,13 +3532,8 @@ fn handle_epoch_compact<T: Tokenizer>(
             let mut delta_items: Vec<RawEpochItem> = Vec::with_capacity(sorted_delta.len());
             for fact in &sorted_delta {
                 let text = tokenizer.decode(&fact.block.tokens);
-                let tier = detect_engine_fact_trust_tier(
-                    engine,
-                    tokenizer,
-                    fact.id,
-                    &text,
-                    &l0_ids_cache,
-                );
+                let tier =
+                    detect_engine_fact_trust_tier(engine, tokenizer, fact.id, &text, &l0_ids_cache);
                 let is_dead = fact.superseded_by.is_some();
                 let (s, a, v) = canonical_epoch_slot_and_value(&text, seq_dense as usize);
                 let q_match = rank_scores.contains_key(&fact.id);
@@ -3936,8 +3949,8 @@ fn handle_epoch_compact<T: Tokenizer>(
             }
         }
         if !matched_invalidated_slot {
-            if let Some(&(inv_old_id, slot_ser)) =
-                unpatched_invalidated_by_slot.get(&(item.subject.clone(), item.attribute_key.clone()))
+            if let Some(&(inv_old_id, slot_ser)) = unpatched_invalidated_by_slot
+                .get(&(item.subject.clone(), item.attribute_key.clone()))
             {
                 if inv_old_id != item.fact_id {
                     if supersedes_fact_id.is_none() {
@@ -4006,8 +4019,7 @@ fn handle_epoch_compact<T: Tokenizer>(
         } else {
             focus_query.as_str()
         };
-        let frame =
-            ledger.advance_turn_with_tokenizer(q, &verified_candidates, &kv_cfg, tokenizer);
+        let frame = ledger.advance_turn_with_tokenizer(q, &verified_candidates, &kv_cfg, tokenizer);
         let byte_identical = if had_prior_prefix {
             frame.prefix_byte_identical && ledger.pinned_prefix_bytes == pre_prefix_snapshot
         } else {
@@ -4145,7 +4157,10 @@ fn handle_epoch_compact<T: Tokenizer>(
         ("action", JsonVal::Str(action)),
         ("epoch", JsonVal::UInt(epoch_num)),
         ("turn_count", JsonVal::UInt(ledger.turn_count as u64)),
-        ("prefix_byte_identical", JsonVal::Bool(prefix_byte_identical)),
+        (
+            "prefix_byte_identical",
+            JsonVal::Bool(prefix_byte_identical),
+        ),
         ("prefix_retention_bps", JsonVal::UInt(retention_bps)),
         ("prefix_retention_ratio", JsonVal::Num(retention_ratio)),
         (
@@ -4163,7 +4178,10 @@ fn handle_epoch_compact<T: Tokenizer>(
         ("epoch_warm_text", JsonVal::Str(epoch_warm_text)),
         ("epoch_warm_tokens", JsonVal::UInt(warm_tokens as u64)),
         ("append_tail_text", JsonVal::Str(tail_delta_text)),
-        ("append_tail_tokens", JsonVal::UInt(tail_delta_tokens as u64)),
+        (
+            "append_tail_tokens",
+            JsonVal::UInt(tail_delta_tokens as u64),
+        ),
         ("patch_count", JsonVal::UInt(patch_count as u64)),
         (
             "compacted_fact_count",
@@ -4257,11 +4275,7 @@ fn parse_mtp_branches_json<T: Tokenizer>(
             (parsed, 256u16)
         } else if item.as_obj().is_some() {
             let toks = if let Some(tv) = item.get("tokens") {
-                parse_u32_array_bounded(
-                    tv,
-                    "mtp_branches[].tokens",
-                    BABELEA_MTP_BRANCH_MAX_TOKENS,
-                )?
+                parse_u32_array_bounded(tv, "mtp_branches[].tokens", BABELEA_MTP_BRANCH_MAX_TOKENS)?
             } else if let Some(txt) = item.get("text").and_then(JsonVal::as_str) {
                 let encoded = tokenizer.encode_text(txt);
                 if encoded.is_empty() || encoded.len() > BABELEA_MTP_BRANCH_MAX_TOKENS {
@@ -4441,13 +4455,7 @@ fn handle_draft_graft<T: Tokenizer>(
         1,
         MAX_DRAFT_BRANCH,
     )?;
-    let max_nodes = parse_strict_usize_arg(
-        args,
-        "max_nodes",
-        Some(64),
-        1,
-        BABELEA_MAX_TREE_NODES,
-    )?;
+    let max_nodes = parse_strict_usize_arg(args, "max_nodes", Some(64), 1, BABELEA_MAX_TREE_NODES)?;
 
     let cfg = DraftTreeConfig::default()
         .with_suffix_window(min_suffix, max_suffix)
@@ -4523,14 +4531,7 @@ fn handle_draft_graft<T: Tokenizer>(
         if min_trust_tier > TrustTier::L2Verified {
             allowed_mask &= !TrustTier::L2Verified.bit_mask();
         }
-        let (hits, _) = engine.search_with_trust_mask(
-            tokenizer,
-            q,
-            &[],
-            None,
-            allowed_mask,
-            64,
-        );
+        let (hits, _) = engine.search_with_trust_mask(tokenizer, q, &[], None, allowed_mask, 64);
         for h in &hits {
             if arena.num_facts() >= MAX_GRAFT_ARENA_FACTS {
                 break;
@@ -4541,11 +4542,7 @@ fn handle_draft_graft<T: Tokenizer>(
                     .first()
                     .and_then(|sh| sh.bpack.fact_meta(dense_id))
                     .is_none_or(|m| {
-                        is_bitemporal_window_active(
-                            m.valid_from_day(),
-                            m.valid_to_day(),
-                            as_of_day,
-                        )
+                        is_bitemporal_window_active(m.valid_from_day(), m.valid_to_day(), as_of_day)
                     }),
                 OverlaySource::Shard {
                     shard_idx,
@@ -4555,16 +4552,11 @@ fn handle_draft_graft<T: Tokenizer>(
                     .get(shard_idx as usize)
                     .and_then(|sh| sh.bpack.fact_meta(dense_id))
                     .is_none_or(|m| {
-                        is_bitemporal_window_active(
-                            m.valid_from_day(),
-                            m.valid_to_day(),
-                            as_of_day,
-                        )
+                        is_bitemporal_window_active(m.valid_from_day(), m.valid_to_day(), as_of_day)
                     }),
-                OverlaySource::Delta => engine
-                    .delta_store()
-                    .get(h.fact_id)
-                    .is_none_or(|f| is_bitemporal_window_active(f.valid_from, f.valid_to, as_of_day)),
+                OverlaySource::Delta => engine.delta_store().get(h.fact_id).is_none_or(|f| {
+                    is_bitemporal_window_active(f.valid_from, f.valid_to, as_of_day)
+                }),
             };
             if !bitemporal_active {
                 continue;
@@ -4697,10 +4689,7 @@ fn handle_draft_graft<T: Tokenizer>(
             "grafted_lookahead_nodes",
             JsonVal::UInt(grafted.grafted_lookahead_nodes() as u64),
         ),
-        (
-            "estimated_acceptance_tokens",
-            JsonVal::Num(est_acceptance),
-        ),
+        ("estimated_acceptance_tokens", JsonVal::Num(est_acceptance)),
         (
             "oracle_accepted_tokens",
             match oracle_accepted {
