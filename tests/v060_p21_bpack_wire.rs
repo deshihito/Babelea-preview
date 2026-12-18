@@ -1939,3 +1939,155 @@ fn devin_round2_auto_compact_treats_opaque_base_as_boundary_and_persists_manifes
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&tag22_dir);
 }
+
+#[test]
+fn devin_round3_redirected_auto_compact_on_tombstoned_opaque_pack_is_crash_consistent() {
+    use babelea::overlay::manifest_path_for;
+    use babelea::OverlayEngine;
+
+    let tok = O200kTokenizer::default();
+    let atom = SentenceAtomizer;
+
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let fact_a_stmt = "Fact Alpha holds revoked legacy credential rotation key.";
+    let fact_keep_stmt = "Fact Bravo holds active verified quorum certificate.";
+    ingest_with_title(
+        &mut store,
+        &mut index,
+        &atom,
+        &tok,
+        fact_a_stmt,
+        "CredDocA",
+        "security",
+        20_700,
+    );
+    ingest_with_title(
+        &mut store,
+        &mut index,
+        &atom,
+        &tok,
+        fact_keep_stmt,
+        "CredDocB",
+        "security",
+        20_701,
+    );
+    let raw_base = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let dag_payload = b"round3-crash-safe-summary-dag";
+    let opaque_bytes = attach_infinite_sections_to_bpack(
+        &raw_base,
+        &[(
+            TAG_SUMMARY_DAG,
+            &encode_infinite_section(TAG_SUMMARY_DAG, 0x15, 2, dag_payload).unwrap(),
+        )],
+    )
+    .unwrap();
+
+    let dir = unique_temp_path("round3_crash_consistency", "d");
+    fs::create_dir_all(&dir).unwrap();
+    let old_path = dir.join("old.bpack");
+    let old_tomb = dir.join("old.btomb");
+    let new_path = dir.join("new.bpack");
+    fs::write(&old_path, &opaque_bytes).unwrap();
+
+    // Locate Fact A's FactId and surviving Fact Bravo's FactId.
+    let base_bp = Bpack::open(&old_path).unwrap();
+    assert_eq!(base_bp.num_facts(), 2);
+    let mut fact_a_id = None;
+    let mut fact_keep_id = None;
+    for d in 0..base_bp.num_facts() {
+        let decoded = tok.decode(&base_bp.fact_tokens(d));
+        let fid = base_bp.fact_meta_v2(d).unwrap().fact_id_hash;
+        if decoded.contains("Fact Alpha") {
+            fact_a_id = Some(fid);
+        } else if decoded.contains("Fact Bravo") {
+            fact_keep_id = Some(fid);
+        }
+    }
+    let fact_a_id = fact_a_id.expect("locate Fact Alpha");
+    let fact_keep_id = fact_keep_id.expect("locate Fact Bravo");
+    drop(base_bp);
+
+    // 1. Open `old.bpack`, tombstone Fact A, redirect `set_auto_compact(1, new.bpack)`, and
+    //    ingest Fact B to trigger anchor migration + flush!
+    let fact_b_id = {
+        let mut eng = OverlayEngine::open(&old_path, Some(&old_tomb)).expect("open old.bpack");
+        assert!(eng.tombstone_fact(fact_a_id).expect("tombstone Fact A"));
+        assert!(!eng.is_fact_alive(fact_a_id));
+
+        eng.set_auto_compact(1, new_path.clone());
+        let ids = eng
+            .upsert_fact(
+                &tok,
+                "Fact Charlie introduces post-rotation Ed25519 hardware attestation.",
+                "security",
+                Some("CredDocC"),
+                vec![],
+                None,
+            )
+            .expect("redirected auto-compact flush must succeed");
+        assert_eq!(ids.len(), 1);
+        ids[0]
+    };
+
+    // Bare `new.bpack` must NOT exist as an un-tombstoned pack; `new.bmanifest` is the commit point!
+    let new_mpath = manifest_path_for(&new_path);
+    assert!(new_mpath.exists(), "new.bmanifest must be atomically committed");
+    assert!(
+        !new_path.exists(),
+        "un-tombstoned bare new.bpack must NEVER be placed at anchor_path when dead_count > 0"
+    );
+
+    // 2. Reopen `OverlayEngine::open(&new_path, None)` (NO explicit tombstone path passed!):
+    //    must load `new.bmanifest`, keep Fact A dead, see Fact Bravo + Fact Charlie live, and
+    //    preserve `TAG_SUMMARY_DAG (21)`!
+    {
+        let reopened = OverlayEngine::open(&new_path, None).expect("open redirected new.bpack");
+        assert!(
+            !reopened.is_fact_alive(fact_a_id),
+            "tombstoned Fact A must NEVER revive on OverlayEngine::open(new_path, None)"
+        );
+        assert!(reopened.is_fact_alive(fact_keep_id));
+        assert!(reopened.is_fact_alive(fact_b_id));
+        assert_eq!(reopened.stats().total_live, 2);
+        assert!(reopened.base().has_summary_dag());
+        assert_eq!(reopened.base().summary_dag_payload(), dag_payload.as_slice());
+    }
+
+    // 3. Simulate a pre-manifest crash state (all staged `.s00000001.bpack`/`.btomb` and
+    //    `.s00000002.bpack` files exist on disk, BEFORE `new.bmanifest` is renamed into place):
+    //    `OverlayEngine::open(&new_path, None)` MUST return an error (`NotFound`) rather than
+    //    opening partial state or reviving tombstoned Fact A!
+    let saved_manifest_bytes = fs::read(&new_mpath).unwrap();
+    fs::remove_file(&new_mpath).unwrap();
+    match OverlayEngine::open(&new_path, None) {
+        Err(err) => {
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::NotFound,
+                "pre-manifest crash state must fail cleanly with NotFound, got {err:?}"
+            );
+        }
+        Ok(partial) => {
+            assert!(
+                !partial.is_fact_alive(fact_a_id),
+                "pre-manifest crash state must NEVER revive tombstoned Fact A"
+            );
+        }
+    }
+
+    // Restoring `new.bmanifest` (atomic commit completing) immediately recovers the full state,
+    // and `open_or_create_with_wal` ALSO respects `new.bmanifest` without overwriting it!
+    fs::write(&new_mpath, &saved_manifest_bytes).unwrap();
+    let wal_path = dir.join("new.bwal");
+    let recovered =
+        OverlayEngine::open_or_create_with_wal(&new_path, None, Some(&wal_path), &tok)
+            .expect("open_or_create_with_wal on manifest-backed redirected anchor");
+    assert!(!recovered.is_fact_alive(fact_a_id));
+    assert!(recovered.is_fact_alive(fact_keep_id));
+    assert!(recovered.is_fact_alive(fact_b_id));
+    assert_eq!(recovered.stats().total_live, 2);
+    assert!(recovered.base().has_summary_dag());
+
+    let _ = fs::remove_dir_all(&dir);
+}
