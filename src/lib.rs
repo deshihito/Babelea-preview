@@ -25,6 +25,7 @@ pub mod fact;
 pub mod federated;
 pub mod ffi;
 pub mod index;
+pub mod infinite;
 pub mod ingest;
 pub mod memory;
 pub mod neveremem;
