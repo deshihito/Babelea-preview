@@ -99,6 +99,7 @@ const ROW_WIRE_BYTES: usize = 24;
 const RECEIPT_FIXED_WIRE_BYTES: usize = 12;
 const DIFF_WIRE_BYTES: usize = 20;
 const ASSERTION_WIRE_BYTES: usize = 12;
+const SKIP_WIRE_BYTES: usize = 28;
 const V2_EXT_HEADER_BYTES: usize = 4;
 const CRC_TRAILER_BYTES: usize = 4;
 const NONE_DENSE_ID_RAW: u32 = NO_FACT_SENTINEL;
@@ -835,6 +836,9 @@ pub struct BiTemporalEpochRow {
     pub ingested_epoch: u32,
     pub valid_from: u32,
     pub invalid_at: u32,
+    /// Transaction-time epoch at which this row was invalidated, cancelled, or capacity-skipped
+    /// (`EPOCH_ACTIVE` while never invalidated/cancelled).
+    pub invalidated_tx_epoch: u32,
     pub superseded_by: Option<u32>,
     pub survival_omega_q16: u32,
     pub trust_tier: TrustTier,
@@ -857,23 +861,50 @@ impl BiTemporalEpochRow {
         self.valid_from <= as_of_epoch && as_of_epoch < self.invalid_at
     }
 
-    /// Full 2D bi-temporal query: returns `true` iff this fact was already ingested by
-    /// `observed_ingested_epoch`, had entered validity by `valid_epoch`, and had not yet been
-    /// invalidated as of `min(valid_epoch + 1, observed_ingested_epoch)`.
+    /// Full 2D bi-temporal query: evaluates whether this fact was known to be valid at
+    /// `valid_epoch` given ledger knowledge as of transaction time `observed_ingested_epoch`.
+    ///
+    /// Preserves historical visibility prior to `invalidated_tx_epoch` (including scheduled facts
+    /// later cancelled via [`BiTemporalEpochTable::cancel_scheduled_fact`] or skipped at activation).
     #[inline]
     pub const fn is_bitemporally_visible_at(
         &self,
         valid_epoch: u32,
         observed_ingested_epoch: u32,
     ) -> bool {
+        if valid_epoch == EPOCH_ACTIVE || observed_ingested_epoch == EPOCH_ACTIVE {
+            return false;
+        }
         if self.ingested_epoch > observed_ingested_epoch {
             return false;
         }
-        if self.valid_from >= self.invalid_at || self.valid_from > valid_epoch {
-            return false;
+        if self.invalidated_tx_epoch != EPOCH_ACTIVE
+            && observed_ingested_epoch >= self.invalidated_tx_epoch
+        {
+            self.valid_from <= valid_epoch && valid_epoch < self.invalid_at
+        } else {
+            valid_epoch >= self.valid_from
         }
-        self.invalid_at > valid_epoch || self.invalid_at > observed_ingested_epoch
     }
+}
+
+/// Non-contradiction reason a future-scheduled fact was skipped at its `valid_from` epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduledSkipReason {
+    /// Combined connected constraint component at activation exceeded [`MAX_COMPONENT_CONSTRAINTS`].
+    ComponentTooLarge {
+        constraint_count: usize,
+        max_allowed: usize,
+    },
+}
+
+/// Non-contradiction audit record emitted when a future-scheduled fact cannot activate at its
+/// `valid_from` epoch due to solver capacity bounds (distinct from logical [`InvalidationReceipt`]s).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduledActivationSkip {
+    pub dense_id: u32,
+    pub epoch: u32,
+    pub reason: ScheduledSkipReason,
 }
 
 /// Non-destructive MUC witness receipt emitted whenever Sigma `unsat_engine` / `muc_trace`
@@ -2750,6 +2781,7 @@ struct LedgerUndoCheckpoint {
     prev_epoch: u32,
     prev_rows_len: usize,
     prev_receipts_len: usize,
+    prev_skips_len: usize,
     mutated_rows: Vec<(usize, BiTemporalEpochRow)>,
 }
 
@@ -2762,6 +2794,7 @@ pub struct BiTemporalEpochTable {
     id_to_slot: HashMap<u32, usize>,
     constraints: Vec<FactConstraintBundle>,
     receipts: Vec<InvalidationReceipt>,
+    activation_skips: Vec<ScheduledActivationSkip>,
     latest_epoch: u32,
     decay_config: DecayConfig,
     victim_policy: VictimSelectionPolicy,
@@ -2783,6 +2816,7 @@ impl BiTemporalEpochTable {
             id_to_slot: HashMap::new(),
             constraints: Vec::new(),
             receipts: Vec::new(),
+            activation_skips: Vec::new(),
             latest_epoch: 0,
             decay_config: DecayConfig::default(),
             victim_policy: VictimSelectionPolicy::OlderEpochFirst,
@@ -2803,6 +2837,7 @@ impl BiTemporalEpochTable {
             id_to_slot: HashMap::new(),
             constraints: Vec::new(),
             receipts: Vec::new(),
+            activation_skips: Vec::new(),
             latest_epoch: 0,
             decay_config: validated,
             victim_policy,
@@ -2878,6 +2913,21 @@ impl BiTemporalEpochTable {
         self.receipts
             .iter()
             .filter(|r| r.victim_id == dense_id)
+            .collect()
+    }
+
+    /// All non-contradiction [`ScheduledActivationSkip`]s recorded when a future-scheduled fact
+    /// exceeded solver component capacity at activation.
+    #[inline]
+    pub fn scheduled_activation_skips(&self) -> &[ScheduledActivationSkip] {
+        &self.activation_skips
+    }
+
+    /// Return all [`ScheduledActivationSkip`]s for `dense_id`.
+    pub fn scheduled_skips_for_fact(&self, dense_id: u32) -> Vec<&ScheduledActivationSkip> {
+        self.activation_skips
+            .iter()
+            .filter(|s| s.dense_id == dense_id)
             .collect()
     }
 
@@ -2972,12 +3022,14 @@ impl BiTemporalEpochTable {
             prev_epoch: self.latest_epoch,
             prev_rows_len: self.rows.len(),
             prev_receipts_len: self.receipts.len(),
+            prev_skips_len: self.activation_skips.len(),
             mutated_rows: Vec::new(),
         }
     }
 
     fn rollback_checkpoint(&mut self, ckpt: LedgerUndoCheckpoint) {
         self.receipts.truncate(ckpt.prev_receipts_len);
+        self.activation_skips.truncate(ckpt.prev_skips_len);
         for slot in ckpt.prev_rows_len..self.rows.len() {
             let did = self.rows[slot].dense_id;
             self.id_to_slot.remove(&did);
@@ -3128,6 +3180,7 @@ impl BiTemporalEpochTable {
             ingested_epoch: epoch,
             valid_from,
             invalid_at: EPOCH_ACTIVE,
+            invalidated_tx_epoch: EPOCH_ACTIVE,
             superseded_by: None,
             survival_omega_q16: omega_q16,
             trust_tier: input.signals.trust_tier,
@@ -3325,6 +3378,7 @@ impl BiTemporalEpochTable {
         if self.rows[slot].invalid_at == EPOCH_ACTIVE && self.rows[slot].valid_from > current_epoch
         {
             self.rows[slot].invalid_at = self.rows[slot].valid_from;
+            self.rows[slot].invalidated_tx_epoch = current_epoch;
             Ok(true)
         } else {
             Ok(false)
@@ -3365,21 +3419,29 @@ impl BiTemporalEpochTable {
                     ckpt,
                 ) {
                     Ok(_) => {}
-                    Err(BiTemporalError::ComponentTooLarge { .. }) => {
+                    Err(BiTemporalError::ComponentTooLarge {
+                        constraint_count,
+                        max_allowed,
+                    }) => {
                         // Never wedge `latest_epoch` advancement when an intermediate open-ended
                         // fact pushed a previously scheduled fact's component past
                         // `MAX_COMPONENT_CONSTRAINTS`: neutralize ONLY this unactivated scheduled
-                        // candidate (`[act_epoch, act_epoch)`) without mutating active facts!
+                        // candidate (`[act_epoch, act_epoch)`) with `superseded_by = None` and
+                        // record a dedicated `ScheduledActivationSkip` (never a bogus logical MUC
+                        // contradiction receipt!).
                         if cand_slot < ckpt.prev_rows_len {
                             ckpt.mutated_rows.push((cand_slot, self.rows[cand_slot]));
                         }
                         self.rows[cand_slot].invalid_at = act_epoch;
-                        self.rows[cand_slot].superseded_by = Some(id);
-                        self.receipts.push(InvalidationReceipt {
-                            victim_id: id,
-                            killer_id: id,
+                        self.rows[cand_slot].invalidated_tx_epoch = act_epoch;
+                        self.rows[cand_slot].superseded_by = None;
+                        self.activation_skips.push(ScheduledActivationSkip {
+                            dense_id: id,
                             epoch: act_epoch,
-                            muc_fact_ids: vec![id],
+                            reason: ScheduledSkipReason::ComponentTooLarge {
+                                constraint_count,
+                                max_allowed,
+                            },
                         });
                     }
                     Err(other) => return Err(other),
@@ -3424,6 +3486,7 @@ impl BiTemporalEpochTable {
                     .push((anchor_slot, self.rows[anchor_slot]));
             }
             self.rows[anchor_slot].invalid_at = epoch;
+            self.rows[anchor_slot].invalidated_tx_epoch = epoch;
             self.rows[anchor_slot].superseded_by = Some(anchor_id);
             let receipt = InvalidationReceipt {
                 victim_id: anchor_id,
@@ -3585,6 +3648,7 @@ impl BiTemporalEpochTable {
                         .push((anchor_slot, self.rows[anchor_slot]));
                 }
                 self.rows[anchor_slot].invalid_at = epoch;
+                self.rows[anchor_slot].invalidated_tx_epoch = epoch;
                 self.rows[anchor_slot].superseded_by = Some(killer_id);
                 self.receipts.push(receipt.clone());
                 return Ok(vec![receipt]);
@@ -3602,6 +3666,7 @@ impl BiTemporalEpochTable {
                     .push((victim_slot, self.rows[victim_slot]));
             }
             self.rows[victim_slot].invalid_at = epoch;
+            self.rows[victim_slot].invalidated_tx_epoch = epoch;
             self.rows[victim_slot].superseded_by = Some(killer_id);
             self.receipts.push(receipt.clone());
             emitted.push(receipt);
@@ -4106,6 +4171,7 @@ pub fn encode_bitemporal_epoch_section(table: &BiTemporalEpochTable) -> Vec<u8> 
     let total_atoms: usize = table.constraints.iter().map(|c| c.atoms.len()).sum();
     let total_diffs: usize = table.constraints.iter().map(|c| c.diffs.len()).sum();
     let total_assertions: usize = table.constraints.iter().map(|c| c.assertions.len()).sum();
+    let num_skips = table.activation_skips.len();
 
     let total_bytes = HEADER_BYTES
         + num_rows * ROW_WIRE_BYTES
@@ -4117,6 +4183,9 @@ pub fn encode_bitemporal_epoch_section(table: &BiTemporalEpochTable) -> Vec<u8> 
         + total_atoms * CONSTRAINT_ATOM_BYTES
         + total_diffs * DIFF_WIRE_BYTES
         + total_assertions * ASSERTION_WIRE_BYTES
+        + num_rows * 4
+        + 4
+        + num_skips * SKIP_WIRE_BYTES
         + CRC_TRAILER_BYTES;
 
     let mut out = Vec::with_capacity(total_bytes);
@@ -4204,6 +4273,28 @@ pub fn encode_bitemporal_epoch_section(table: &BiTemporalEpochTable) -> Vec<u8> 
     for c in &table.constraints {
         for assertion in &c.assertions {
             out.extend_from_slice(&assertion.to_wire_bytes());
+        }
+    }
+
+    // Per-row transaction-time invalidation epoch (`num_rows * 4` bytes)
+    for r in &table.rows {
+        out.extend_from_slice(&r.invalidated_tx_epoch.to_le_bytes());
+    }
+
+    // Scheduled activation skips (`4 + num_skips * 28` bytes)
+    out.extend_from_slice(&(num_skips as u32).to_le_bytes());
+    for sk in &table.activation_skips {
+        out.extend_from_slice(&sk.dense_id.to_le_bytes());
+        out.extend_from_slice(&sk.epoch.to_le_bytes());
+        match sk.reason {
+            ScheduledSkipReason::ComponentTooLarge {
+                constraint_count,
+                max_allowed,
+            } => {
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&(constraint_count as u64).to_le_bytes());
+                out.extend_from_slice(&(max_allowed as u64).to_le_bytes());
+            }
         }
     }
 
@@ -4387,6 +4478,11 @@ pub fn decode_bitemporal_epoch_section(
         }
 
         let (survival_omega_q16, trust_tier, cues) = unpack_row_metadata(dense_id, raw_meta)?;
+        let default_inv_tx = if invalid_at == EPOCH_ACTIVE {
+            EPOCH_ACTIVE
+        } else {
+            invalid_at.max(ingested_epoch).min(latest_epoch)
+        };
 
         id_to_slot.insert(dense_id, i);
         rows.push(BiTemporalEpochRow {
@@ -4394,6 +4490,7 @@ pub fn decode_bitemporal_epoch_section(
             ingested_epoch,
             valid_from,
             invalid_at,
+            invalidated_tx_epoch: default_inv_tx,
             superseded_by,
             survival_omega_q16,
             trust_tier,
@@ -4479,6 +4576,7 @@ pub fn decode_bitemporal_epoch_section(
             id_to_slot,
             constraints,
             receipts,
+            activation_skips: Vec::new(),
             latest_epoch,
             decay_config,
             victim_policy: VictimSelectionPolicy::OlderEpochFirst,
@@ -4576,17 +4674,136 @@ pub fn decode_bitemporal_epoch_section(
                 expected: usize::MAX,
                 actual: bytes.len(),
             })?;
-    let expected_payload_end = assertions_start.checked_add(assertions_bytes).ok_or(
+    let inv_tx_start = assertions_start.checked_add(assertions_bytes).ok_or(
         BiTemporalCodecError::LengthMismatch {
             expected: usize::MAX,
             actual: bytes.len(),
         },
     )?;
+    let inv_tx_bytes = num_rows
+        .checked_mul(4)
+        .ok_or(BiTemporalCodecError::InvalidConstraintSection)?;
+    let skips_count_offset =
+        inv_tx_start
+            .checked_add(inv_tx_bytes)
+            .ok_or(BiTemporalCodecError::LengthMismatch {
+                expected: usize::MAX,
+                actual: bytes.len(),
+            })?;
+    let skips_start =
+        skips_count_offset
+            .checked_add(4)
+            .ok_or(BiTemporalCodecError::LengthMismatch {
+                expected: usize::MAX,
+                actual: bytes.len(),
+            })?;
+    if skips_start > payload_end {
+        return Err(BiTemporalCodecError::Truncated {
+            needed: wire_total_needed_with_crc(skips_start),
+            actual: bytes.len(),
+        });
+    }
+
+    let num_skips = read_u32_le(bytes, skips_count_offset)? as usize;
+    let skips_bytes =
+        num_skips
+            .checked_mul(SKIP_WIRE_BYTES)
+            .ok_or(BiTemporalCodecError::LengthMismatch {
+                expected: usize::MAX,
+                actual: bytes.len(),
+            })?;
+    let expected_payload_end =
+        skips_start
+            .checked_add(skips_bytes)
+            .ok_or(BiTemporalCodecError::LengthMismatch {
+                expected: usize::MAX,
+                actual: bytes.len(),
+            })?;
 
     if expected_payload_end != payload_end {
         return Err(BiTemporalCodecError::LengthMismatch {
             expected: wire_total_needed_with_crc(expected_payload_end),
             actual: bytes.len(),
+        });
+    }
+
+    for (i, row) in rows.iter_mut().enumerate() {
+        let inv_tx = read_u32_le(bytes, inv_tx_start + i * 4)?;
+        if row.invalid_at == EPOCH_ACTIVE {
+            if inv_tx != EPOCH_ACTIVE {
+                return Err(BiTemporalCodecError::InvalidConstraintSection);
+            }
+        } else {
+            if inv_tx == EPOCH_ACTIVE {
+                return Err(BiTemporalCodecError::InvalidConstraintSection);
+            }
+            if inv_tx > latest_epoch {
+                return Err(BiTemporalCodecError::EpochExceedsHeaderLatest {
+                    dense_id: row.dense_id,
+                    epoch: inv_tx,
+                    latest_epoch,
+                });
+            }
+            if inv_tx < row.ingested_epoch {
+                return Err(BiTemporalCodecError::InvalidConstraintSection);
+            }
+            if row.invalid_at > row.valid_from && inv_tx != row.invalid_at {
+                return Err(BiTemporalCodecError::InvalidConstraintSection);
+            }
+            if row.invalid_at == row.valid_from && inv_tx > row.valid_from {
+                return Err(BiTemporalCodecError::InvalidConstraintSection);
+            }
+        }
+        row.invalidated_tx_epoch = inv_tx;
+    }
+
+    let mut activation_skips = Vec::with_capacity(num_skips);
+    for s_idx in 0..num_skips {
+        let base = skips_start + s_idx * SKIP_WIRE_BYTES;
+        let dense_id = read_u32_le(bytes, base)?;
+        let epoch = read_u32_le(bytes, base + 4)?;
+        let reason_kind = read_u32_le(bytes, base + 8)?;
+        let cc_lo = read_u32_le(bytes, base + 12)? as u64;
+        let cc_hi = read_u32_le(bytes, base + 16)? as u64;
+        let ma_lo = read_u32_le(bytes, base + 20)? as u64;
+        let ma_hi = read_u32_le(bytes, base + 24)? as u64;
+        let cc_u64 = cc_lo | (cc_hi << 32);
+        let ma_u64 = ma_lo | (ma_hi << 32);
+
+        if dense_id == NONE_DENSE_ID_RAW
+            || epoch == EPOCH_ACTIVE
+            || epoch > latest_epoch
+            || reason_kind != 0
+        {
+            return Err(BiTemporalCodecError::InvalidConstraintSection);
+        }
+        let Some(&slot) = id_to_slot.get(&dense_id) else {
+            return Err(BiTemporalCodecError::InvalidConstraintSection);
+        };
+        let r = &rows[slot];
+        if r.valid_from != epoch
+            || r.invalid_at != epoch
+            || r.invalidated_tx_epoch != epoch
+            || r.superseded_by.is_some()
+        {
+            return Err(BiTemporalCodecError::InvalidConstraintSection);
+        }
+        let Ok(constraint_count) = usize::try_from(cc_u64) else {
+            return Err(BiTemporalCodecError::InvalidConstraintSection);
+        };
+        let Ok(max_allowed) = usize::try_from(ma_u64) else {
+            return Err(BiTemporalCodecError::InvalidConstraintSection);
+        };
+        if max_allowed == 0 || constraint_count <= max_allowed {
+            return Err(BiTemporalCodecError::InvalidConstraintSection);
+        }
+        activation_skips.push(ScheduledActivationSkip {
+            dense_id,
+            epoch,
+            reason: ScheduledSkipReason::ComponentTooLarge {
+                constraint_count,
+                max_allowed,
+            },
         });
     }
 
@@ -4644,6 +4861,7 @@ pub fn decode_bitemporal_epoch_section(
         id_to_slot,
         constraints,
         receipts,
+        activation_skips,
         latest_epoch,
         decay_config,
         victim_policy,

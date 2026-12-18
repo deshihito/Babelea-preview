@@ -8,9 +8,10 @@ use babelea::code::bitemporal_muc::{
     effective_half_life_q16, encode_bitemporal_epoch_section, epoch_var_key,
     evaluate_decayed_omega_q16, pow2_neg_q16, ActiveEpochFilter, BiTemporalCodecError,
     BiTemporalEpochTable, BiTemporalError, BiTemporalWindow, DecayConfig, EpochFactInput,
-    InvalidationReceipt, OperationalCues, SurvivalSignals, TrustTier, VictimSelectionPolicy,
-    BITEMPORAL_MAGIC, BITEMPORAL_WIRE_VERSION, BITEMPORAL_WIRE_VERSION_V1, EPOCH_ACTIVE,
-    MAX_COMPONENT_CONSTRAINTS, NO_FACT_SENTINEL, Q16_ONE, TAG_BITEMPORAL_EPOCH,
+    InvalidationReceipt, OperationalCues, ScheduledActivationSkip, ScheduledSkipReason,
+    SurvivalSignals, TrustTier, VictimSelectionPolicy, BITEMPORAL_MAGIC, BITEMPORAL_WIRE_VERSION,
+    BITEMPORAL_WIRE_VERSION_V1, EPOCH_ACTIVE, MAX_COMPONENT_CONSTRAINTS, NO_FACT_SENTINEL, Q16_ONE,
+    TAG_BITEMPORAL_EPOCH,
 };
 use babelea::code::constraint_atoms::{ConstraintOp, TypedConstraintAtom, UnitDimension};
 use babelea::code::unsat_engine::DifferenceConstraint;
@@ -2147,4 +2148,149 @@ fn round2_item_3_empty_legacy_v1_wire_is_unconditionally_read_only() {
         decoded_empty_v1.audit_active_consistency(0),
         Err(BiTemporalError::ReadOnlyLegacyV1Ledger)
     );
+}
+
+#[test]
+fn round3_finding_1_cancelled_and_skipped_scheduled_facts_preserve_historical_tx_visibility_across_wire(
+) {
+    // 1. Explicit pre-activation cancellation (`tx = 1` scheduled for `valid_from = 8`, cancelled at `tx = 3`)
+    let mut table = BiTemporalEpochTable::new();
+    table
+        .ingest_fact(
+            1,
+            EpochFactInput::new(50)
+                .with_valid_from(8)
+                .with_polarity(0x4242, 1, true),
+        )
+        .unwrap();
+
+    // Before cancellation: visible at `(valid_epoch >= 8, observed_tx >= 1)`
+    assert!(!table.is_bitemporally_visible_at(50, 8, 0));
+    assert!(!table.is_bitemporally_visible_at(50, 7, 2));
+    assert!(table.is_bitemporally_visible_at(50, 8, 1));
+    assert!(table.is_bitemporally_visible_at(50, 8, 2));
+    assert!(table.is_bitemporally_visible_at(50, 12, 2));
+
+    // Cancel at `tx = 3`
+    assert_eq!(table.cancel_scheduled_fact(3, 50), Ok(true));
+    let r50 = table.row(50).unwrap();
+    assert_eq!(r50.valid_from, 8);
+    assert_eq!(r50.invalid_at, 8);
+    assert_eq!(r50.invalidated_tx_epoch, 3);
+    assert_eq!(r50.superseded_by, None);
+
+    // Historical `observed_tx < 3` MUST still see #50 as scheduled for `[8, +inf)`!
+    for check_tbl in [
+        &table,
+        &BiTemporalEpochTable::decode_wire(&table.encode_wire()).unwrap(),
+    ] {
+        assert!(!check_tbl.is_bitemporally_visible_at(50, 8, 0));
+        assert!(!check_tbl.is_bitemporally_visible_at(50, 7, 2));
+        assert!(
+            check_tbl.is_bitemporally_visible_at(50, 8, 1),
+            "tx=1 (<3) historical visibility must survive cancellation & wire roundtrip"
+        );
+        assert!(
+            check_tbl.is_bitemporally_visible_at(50, 8, 2),
+            "tx=2 (<3) historical visibility must survive cancellation & wire roundtrip"
+        );
+        assert!(check_tbl.is_bitemporally_visible_at(50, 12, 2));
+        // At or after `tx = 3`, cancellation is known -> invisible!
+        assert!(!check_tbl.is_bitemporally_visible_at(50, 8, 3));
+        assert!(!check_tbl.is_bitemporally_visible_at(50, 8, 10));
+        assert!(!check_tbl.is_active_at(50, 8));
+    }
+
+    // Advance past `valid_from = 8` to `tx = 10` and re-verify wire parity
+    table.ingest_fact(10, EpochFactInput::new(60)).unwrap();
+    let decoded_at_10 = BiTemporalEpochTable::decode_wire(&table.encode_wire()).unwrap();
+    assert!(decoded_at_10.is_bitemporally_visible_at(50, 8, 2));
+    assert!(!decoded_at_10.is_bitemporally_visible_at(50, 8, 3));
+    assert!(!decoded_at_10.is_bitemporally_visible_at(50, 8, 10));
+}
+
+#[test]
+fn round3_finding_2_capacity_skipped_scheduled_fact_emits_skip_record_without_bogus_muc_receipt() {
+    let subj = 0x5150_9999;
+    let prop = 3u16;
+
+    let mut table = BiTemporalEpochTable::new();
+    let mut s_e5 = EpochFactInput::new(101).with_valid_from(5);
+    let mut s_e6 = EpochFactInput::new(102).with_valid_from(6);
+    let mut act_e2 = EpochFactInput::new(103);
+    for _ in 0..25_000 {
+        // All 3 facts assert the exact same compatible value `0x7777` (zero logical contradiction!)
+        s_e5 = s_e5.with_key_value(subj, prop, 0x7777);
+        s_e6 = s_e6.with_key_value(subj, prop, 0x7777);
+        act_e2 = act_e2.with_key_value(subj, prop, 0x7777);
+    }
+    table.ingest_fact(1, s_e5).unwrap();
+    table.ingest_fact(1, s_e6).unwrap();
+    table.ingest_fact(2, act_e2).unwrap();
+
+    // Advance to epoch 6 -> #102 is skipped due to 75,000 > 65,536 combined constraints
+    table.ingest_fact(6, EpochFactInput::new(200)).unwrap();
+
+    // 1. ZERO bogus logical MUC `InvalidationReceipt`s and `superseded_by == None`!
+    assert!(
+        table.receipts().is_empty(),
+        "capacity skip of satisfiable scheduled fact must NOT emit a logical MUC receipt"
+    );
+    let r102 = table.row(102).unwrap();
+    assert_eq!(r102.valid_from, 6);
+    assert_eq!(r102.invalid_at, 6);
+    assert_eq!(r102.invalidated_tx_epoch, 6);
+    assert_eq!(r102.superseded_by, None);
+
+    // 2. Recorded in `scheduled_activation_skips` AND preserves pre-skip historical tx visibility!
+    let expected_skip = ScheduledActivationSkip {
+        dense_id: 102,
+        epoch: 6,
+        reason: ScheduledSkipReason::ComponentTooLarge {
+            constraint_count: 75_000,
+            max_allowed: MAX_COMPONENT_CONSTRAINTS,
+        },
+    };
+    assert_eq!(table.scheduled_activation_skips(), &[expected_skip]);
+    assert_eq!(table.scheduled_skips_for_fact(102), vec![&expected_skip]);
+    assert!(table.is_bitemporally_visible_at(102, 6, 2));
+    assert!(table.is_bitemporally_visible_at(102, 6, 5));
+    assert!(!table.is_bitemporally_visible_at(102, 6, 6));
+
+    // 3. Full wire round-trip preserves `scheduled_activation_skips`, empty `receipts`, and 2D visibility!
+    let decoded = BiTemporalEpochTable::decode_wire(&table.encode_wire()).unwrap();
+    assert_eq!(decoded, table);
+    assert!(decoded.receipts().is_empty());
+    assert_eq!(decoded.scheduled_activation_skips(), &[expected_skip]);
+    assert!(decoded.is_bitemporally_visible_at(102, 6, 2));
+    assert!(!decoded.is_bitemporally_visible_at(102, 6, 6));
+
+    // 4. Contrast: a genuinely self-contradictory scheduled fact DOES emit a real MUC receipt
+    //    and ZERO `ScheduledActivationSkip` entries!
+    let mut mut_decoded = decoded;
+    mut_decoded
+        .ingest_fact(
+            6,
+            EpochFactInput::new(300)
+                .with_valid_from(7)
+                .with_polarity(0x9090, 1, true)
+                .with_polarity(0x9090, 1, false),
+        )
+        .unwrap();
+    mut_decoded
+        .ingest_fact(7, EpochFactInput::new(301))
+        .unwrap();
+    assert_eq!(mut_decoded.scheduled_activation_skips(), &[expected_skip]);
+    assert_eq!(
+        mut_decoded.receipts(),
+        &[InvalidationReceipt {
+            victim_id: 300,
+            killer_id: 300,
+            epoch: 7,
+            muc_fact_ids: vec![300],
+        }]
+    );
+    assert_eq!(mut_decoded.row(300).unwrap().superseded_by, Some(300));
+    assert!(mut_decoded.is_bitemporally_visible_at(300, 7, 6));
+    assert!(!mut_decoded.is_bitemporally_visible_at(300, 7, 7));
 }
