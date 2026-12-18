@@ -1101,7 +1101,8 @@ fn test_16_leading_and_trailing_conditional_guard_clauses_preserve_main_action()
 
     let long_guarded = format!(
         "Unless primary regional cluster maintenance ({}) is currently active across availability zones, emit a structured audit warning to the compliance stream, bypass the distributed read-through cache.",
-        "scheduled maintenance window with extended quorum draining and operator verification ".repeat(3)
+        "scheduled maintenance window with extended quorum draining and operator verification "
+            .repeat(3)
     );
     assert!(long_guarded.chars().count() > 320);
     let long_skel = extract_zero_llm_skeleton(
@@ -1559,6 +1560,159 @@ fn test_22_cjk_activity_chu_and_english_participial_guards_preserve_actions() {
         assert!(
             !ctx.contains("?COND"),
             "declarative {decl:?} falsely emitted ?COND: {ctx:?}"
+        );
+    }
+}
+
+#[test]
+fn test_23_round5_combined_cond_temp_past_observation_lexical_chu_and_noun_lists() {
+    let tok = O200kTokenizer::new();
+    let naive = NaiveTokenizer;
+
+    // 1. (#4971636894) Single-clause Japanese rule combining <activity>中は and 承認なしでは
+    // must retain BOTH ?COND and @TEMP (plus !NEG) when compressed in the DAG, and full text in FullSkeleton.
+    let combined_ja = "作業中は承認なしでは設定を変更しない。";
+    let full_combined = extract_zero_llm_skeleton(
+        combined_ja,
+        None,
+        None,
+        EscalationLevel::FullSkeleton,
+        128,
+        &tok,
+    );
+    assert!(
+        full_combined.contains("作業中は承認なしでは設定を変更しない"),
+        "FullSkeleton dropped combined rule: {full_combined:?}"
+    );
+    {
+        let mut dag = LosslessSummaryDag::new(2, 14).unwrap();
+        let mut bsrc = Vec::new();
+        dag.append_turn(&mut bsrc, combined_ja, &naive).unwrap();
+        let ctx = dag.render_active_context();
+        assert!(
+            ctx.contains("!NEG") && ctx.contains("?COND") && ctx.contains("@TEMP"),
+            "expected !NEG, ?COND, and @TEMP together for {combined_ja:?}, got: {ctx:?}"
+        );
+    }
+
+    // 2. (#4971637097) Past-tense observations with or without 読点 must NOT emit @TEMP,
+    // whereas operational rules with 読点 ("作業中は、設定を変更しない。") MUST emit @TEMP and keep action.
+    for past_obs in [
+        "作業中はサーバーが静かでした。",
+        "作業中は、サーバーが静かでした。",
+        "作業中はサーバーが静かだった。",
+        "作業中は、サーバーが静かだった。",
+        "メンテナンス中は、遅延が発生していました。",
+    ] {
+        let mut dag = LosslessSummaryDag::new(2, 14).unwrap();
+        let mut bsrc = Vec::new();
+        dag.append_turn(&mut bsrc, past_obs, &naive).unwrap();
+        let ctx = dag.render_active_context();
+        assert!(
+            !ctx.contains("@TEMP"),
+            "past observation {past_obs:?} falsely emitted @TEMP: {ctx:?}"
+        );
+    }
+    {
+        let active_with_comma = "作業中は、設定を変更しない。";
+        let mut dag = LosslessSummaryDag::new(2, 14).unwrap();
+        let mut bsrc = Vec::new();
+        dag.append_turn(&mut bsrc, active_with_comma, &naive)
+            .unwrap();
+        let ctx = dag.render_active_context();
+        assert!(
+            ctx.contains("@TEMP") && ctx.contains("!NEG"),
+            "active rule {active_with_comma:?} lost @TEMP or !NEG: {ctx:?}"
+        );
+        let full_rule = extract_zero_llm_skeleton(
+            active_with_comma,
+            None,
+            None,
+            EscalationLevel::FullSkeleton,
+            128,
+            &tok,
+        );
+        assert!(
+            full_rule.contains("作業中は") && full_rule.contains("設定を変更しない"),
+            "FullSkeleton lost guard or action on {active_with_comma:?}: {full_rule:?}"
+        );
+    }
+
+    // 3. (#4971637191) Lexical -中 words ("東京一極集中は...") vs genuine activity stem ("作業中は...").
+    for lexical in [
+        "東京一極集中は住宅価格を押し上げる。",
+        "一極集中はインフラ負荷を高める。",
+        "議論に熱中は禁物です。",
+    ] {
+        let mut dag = LosslessSummaryDag::new(2, 14).unwrap();
+        let mut bsrc = Vec::new();
+        dag.append_turn(&mut bsrc, lexical, &naive).unwrap();
+        let ctx = dag.render_active_context();
+        assert!(
+            !ctx.contains("@TEMP"),
+            "lexical -中 sentence {lexical:?} falsely emitted @TEMP: {ctx:?}"
+        );
+    }
+
+    // 4. (#4971637003) English coordinate noun lists ("Pending requests, completed jobs, and failed tasks total 12.")
+    // paired with sentence-initial and sentence-final participial conditional clauses.
+    for noun_list in [
+        "Pending requests, completed jobs, and failed tasks total 12.",
+        "Completed jobs, pending requests, and failed tasks total 12.",
+        "Completed jobs, failed tasks, and pending requests total 12.",
+        "Pending requests: 5, completed jobs: 7.",
+    ] {
+        let mut dag = LosslessSummaryDag::new(2, 14).unwrap();
+        let mut bsrc = Vec::new();
+        dag.append_turn(&mut bsrc, noun_list, &naive).unwrap();
+        let ctx = dag.render_active_context();
+        assert!(
+            !ctx.contains("?COND"),
+            "noun list {noun_list:?} falsely emitted ?COND: {ctx:?}"
+        );
+    }
+
+    for (cond_rule, guard_part, action_part) in [
+        (
+            "Pending approval, keep the service offline.",
+            "Pending approval",
+            "keep the service offline",
+        ),
+        (
+            "Keep the service offline, pending approval.",
+            "Keep the service offline",
+            "pending approval",
+        ),
+        (
+            "Pending security review, the endpoint remains disabled.",
+            "Pending security review",
+            "the endpoint remains disabled",
+        ),
+        (
+            "The endpoint remains disabled, pending security review.",
+            "The endpoint remains disabled",
+            "pending security review",
+        ),
+    ] {
+        let full = extract_zero_llm_skeleton(
+            cond_rule,
+            None,
+            None,
+            EscalationLevel::FullSkeleton,
+            128,
+            &tok,
+        );
+        assert!(
+            full.contains(guard_part) && full.contains(action_part),
+            "FullSkeleton for {cond_rule:?} missing part: {full:?}"
+        );
+        let mut dag = LosslessSummaryDag::new(2, 14).unwrap();
+        let mut bsrc = Vec::new();
+        dag.append_turn(&mut bsrc, cond_rule, &naive).unwrap();
+        let ctx = dag.render_active_context();
+        assert!(
+            ctx.contains("?COND"),
+            "CompactSignature for {cond_rule:?} missing ?COND: {ctx:?}"
         );
     }
 }

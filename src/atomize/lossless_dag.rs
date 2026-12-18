@@ -272,7 +272,10 @@ impl fmt::Display for DagError {
                 )
             }
             Self::TrailingBytes(n) => {
-                write!(f, "unexpected {n} trailing bytes in TAG_SUMMARY_DAG payload")
+                write!(
+                    f,
+                    "unexpected {n} trailing bytes in TAG_SUMMARY_DAG payload"
+                )
             }
             Self::Crc32Mismatch { expected, actual } => write!(
                 f,
@@ -2243,27 +2246,125 @@ fn is_katakana_activity_char(ch: char) -> bool {
     ('\u{30A1}'..='\u{30FA}').contains(&ch) || ch == 'ー'
 }
 
-#[inline]
-fn is_cjk_kanji_char(ch: char) -> bool {
-    ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+/// Japanese operational/verbal-noun activity stems that form temporal `<activity>中は`
+/// ("while <activity> is in progress") guards, avoiding lexical `-中` compounds such as
+/// `"一極集中は"`, `"熱中は"`, `"夢中は"`, `"命中は"`, or time/place nouns (`"午前中は"`, `"日中は"`).
+const CJK_ACTIVITY_CHU_STEMS: &[&str] = &[
+    "作業",
+    "処理",
+    "実行",
+    "移行",
+    "起動",
+    "再起動",
+    "停止",
+    "休止",
+    "中断",
+    "更新",
+    "変更",
+    "同期",
+    "圧縮",
+    "展開",
+    "検証",
+    "確認",
+    "調査",
+    "検査",
+    "監査",
+    "工事",
+    "保守",
+    "点検",
+    "修理",
+    "改修",
+    "復旧",
+    "障害",
+    "待機",
+    "準備",
+    "通信",
+    "接続",
+    "切断",
+    "転送",
+    "送信",
+    "受信",
+    "配信",
+    "配布",
+    "収集",
+    "集計",
+    "稼働",
+    "運用",
+    "運転",
+    "動作",
+    "計算",
+    "解析",
+    "分析",
+    "学習",
+    "推論",
+    "審査",
+    "承認",
+    "申請",
+    "制限",
+    "規制",
+    "凍結",
+    "閉鎖",
+    "封鎖",
+    "隔離",
+    "避難",
+    "充電",
+    "放電",
+    "給電",
+    "停電",
+    "録音",
+    "録画",
+    "放送",
+    "通話",
+    "会議",
+    "交渉",
+    "協議",
+    "審議",
+    "試験",
+    "実験",
+    "訓練",
+    "演習",
+    "削除",
+    "初期化",
+    "復元",
+    "構築",
+    "編成",
+    "移動",
+    "搬送",
+    "輸送",
+    "配送",
+    "清掃",
+    "消毒",
+];
+
+/// Returns `true` when the enclosing Japanese sentence ends in a past-tense observation
+/// predicate (`"でした"`, `"だった"`, `"ました"`, `"ていた"`, `"ていました"`, `"なかった"`),
+/// regardless of internal commas (e.g. both `"作業中はサーバーが静かでした。"` and
+/// `"作業中は、サーバーが静かでした。"`).
+fn is_cjk_past_observation_sentence(sentence: &str) -> bool {
+    let trimmed = sentence.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '。' | '．' | '.' | '」' | '』' | ')' | '）')
+    });
+    trimmed.ends_with("でした")
+        || trimmed.ends_with("だった")
+        || trimmed.ends_with("ました")
+        || trimmed.ends_with("ていた")
+        || trimmed.ends_with("ていました")
+        || trimmed.ends_with("なかった")
 }
 
 /// Match Japanese `<activity>中は` temporal guards (`"メンテナンス中は"`, `"作業中は"`, `"移行中は"`)
-/// when `"中は"` is preceded by 2+ Katakana characters or a 2+ Kanji activity stem, while
-/// excluding `"の中は"` (`"世の中は"`), 1-kanji spatial/time nouns (`"日中は"`, `"水中は"`, `"途中は"`),
-/// non-activity nouns (`"午前中は"`, `"世界中は"`), and single-clause past-tense observations.
-fn has_cjk_activity_chu_guard(s: &str, multi_clause: bool) -> bool {
+/// when `"中は"` is preceded by 2+ Katakana characters or an explicit activity stem, while
+/// excluding lexical `-中` compounds (`"東京一極集中は"`), `"の中は"` (`"世の中は"`), non-activity
+/// nouns (`"日中は"`, `"午前中は"`), and past-tense observation sentences.
+fn has_cjk_activity_chu_guard(clause: &str, sentence: &str) -> bool {
     const PAT: &str = "中は";
-    if !multi_clause {
-        let trimmed = s.trim_end_matches(['。', '．', '.', ' ']);
-        if trimmed.ends_with("でした") || trimmed.ends_with("だった") {
-            return false;
-        }
+    if is_cjk_past_observation_sentence(sentence) {
+        return false;
     }
     let mut search_from = 0usize;
-    while let Some(rel) = s[search_from..].find(PAT) {
+    while let Some(rel) = clause[search_from..].find(PAT) {
         let hit = search_from + rel;
-        let prefix = &s[..hit];
+        let prefix = &clause[..hit];
         let kata_run = prefix
             .chars()
             .rev()
@@ -2272,26 +2373,11 @@ fn has_cjk_activity_chu_guard(s: &str, multi_clause: bool) -> bool {
         if kata_run >= 2 {
             return true;
         }
-        let kanji_stem: Vec<char> = prefix
-            .chars()
-            .rev()
-            .take_while(|&c| is_cjk_kanji_char(c))
-            .collect();
-        if kanji_stem.len() >= 2 {
-            let last_two = [kanji_stem[1], kanji_stem[0]];
-            let excluded = matches!(
-                last_two,
-                ['午', '前']
-                    | ['真', '夜']
-                    | ['一', '日']
-                    | ['一', '年']
-                    | ['世', '界']
-                    | ['日', '本']
-                    | ['全', '国']
-            );
-            if !excluded {
-                return true;
-            }
+        if CJK_ACTIVITY_CHU_STEMS
+            .iter()
+            .any(|stem| prefix.ends_with(stem))
+        {
+            return true;
         }
         search_from = hit + PAT.len();
     }
@@ -2337,12 +2423,383 @@ fn has_cjk_nakereba_conditional(s: &str) -> bool {
     false
 }
 
-/// Returns extra scope flag (`SCOPE_CONDITIONAL` or `SCOPE_TEMPORAL_BOUND`, or `0` if none)
+const ENGLISH_CLAUSE_AUX_OR_MODAL_WORDS: &[&str] = &[
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "am",
+    "must",
+    "shall",
+    "should",
+    "will",
+    "would",
+    "can",
+    "cannot",
+    "could",
+    "may",
+    "might",
+    "ought",
+    "do",
+    "does",
+    "did",
+    "don't",
+    "doesn't",
+    "didn't",
+    "won't",
+    "can't",
+    "shouldn't",
+    "mustn't",
+    "isn't",
+    "aren't",
+    "wasn't",
+    "weren't",
+    "has",
+    "have",
+    "had",
+    "hasn't",
+    "haven't",
+    "hadn't",
+    "not",
+    "never",
+    "please",
+];
+
+const ENGLISH_IMPERATIVE_ACTION_VERBS: &[&str] = &[
+    "keep",
+    "allow",
+    "permit",
+    "grant",
+    "deny",
+    "reject",
+    "block",
+    "abort",
+    "cancel",
+    "stop",
+    "halt",
+    "pause",
+    "resume",
+    "suspend",
+    "defer",
+    "delay",
+    "hold",
+    "wait",
+    "retry",
+    "skip",
+    "omit",
+    "bypass",
+    "drop",
+    "drain",
+    "flush",
+    "clear",
+    "reset",
+    "close",
+    "shut",
+    "kill",
+    "terminate",
+    "disable",
+    "enable",
+    "lock",
+    "unlock",
+    "freeze",
+    "unfreeze",
+    "route",
+    "redirect",
+    "forward",
+    "switch",
+    "fail",
+    "fallback",
+    "return",
+    "send",
+    "emit",
+    "log",
+    "notify",
+    "alert",
+    "escalate",
+    "use",
+    "apply",
+    "enforce",
+    "require",
+    "verify",
+    "check",
+    "validate",
+    "run",
+    "execute",
+    "start",
+    "restart",
+    "reboot",
+    "roll",
+    "rollback",
+    "revert",
+    "restore",
+    "purge",
+    "evict",
+    "throttle",
+    "limit",
+    "cap",
+    "isolate",
+    "quarantine",
+    "mark",
+    "set",
+    "leave",
+    "stay",
+    "remain",
+    "continue",
+    "proceed",
+    "treat",
+    "make",
+    "put",
+    "take",
+    "give",
+];
+
+const ENGLISH_DECLARATIVE_FINITE_VERBS: &[&str] = &[
+    "remains",
+    "remain",
+    "stays",
+    "stay",
+    "becomes",
+    "become",
+    "continues",
+    "continue",
+    "fails",
+    "fail",
+    "stops",
+    "stop",
+    "blocks",
+    "block",
+    "rejects",
+    "reject",
+    "allows",
+    "allow",
+    "denies",
+    "deny",
+    "drops",
+    "drop",
+    "returns",
+    "return",
+    "routes",
+    "route",
+    "runs",
+    "run",
+    "uses",
+    "use",
+    "requires",
+    "require",
+    "needs",
+    "need",
+    "holds",
+    "hold",
+    "waits",
+    "wait",
+    "applies",
+    "apply",
+    "takes",
+    "take",
+];
+
+const ENGLISH_NON_IMPERATIVE_LEADING_WORDS: &[&str] = &[
+    "the", "a", "an", "this", "that", "these", "those", "all", "any", "no", "some", "each",
+    "every", "both", "many", "few", "more", "most", "other", "such", "old", "new", "open",
+    "active", "idle", "stale", "dead", "live", "raw", "bad", "good", "high", "low", "long",
+    "short", "full", "empty", "extra", "prior", "recent", "current", "local", "remote",
+];
+
+/// Heuristic check confirming that an English span looks like an independent main clause
+/// (imperative command or finite subject-predicate clause) rather than a bare coordinate
+/// noun-list item such as `"completed jobs"` or `"open sockets"`.
+fn is_english_independent_main_clause(raw_clause: &str) -> bool {
+    let mut s = raw_clause.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '.' | '!' | '?' | '"' | '\'' | '`' | ')' | '(')
+    });
+    for conj in ["then ", "but ", "yet "] {
+        if s.len() > conj.len() && s[..conj.len()].eq_ignore_ascii_case(conj) {
+            s = s[conj.len()..].trim_start();
+            break;
+        }
+    }
+    if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
+        return false;
+    }
+    let words: Vec<String> = s
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '-')
+        .filter(|w| !w.is_empty())
+        .take(16)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if words.len() < 2 {
+        return false;
+    }
+    if words
+        .iter()
+        .any(|w| ENGLISH_CLAUSE_AUX_OR_MODAL_WORDS.contains(&w.as_str()))
+    {
+        return true;
+    }
+    let w0 = words[0].as_str();
+    if matches!(w0, "we" | "you" | "they" | "it" | "he" | "she" | "there") {
+        return true;
+    }
+    let verb_idx = if w0.ends_with("ly") && words.len() >= 3 {
+        1
+    } else {
+        0
+    };
+    let v = words[verb_idx].as_str();
+    if ENGLISH_IMPERATIVE_ACTION_VERBS.contains(&v) {
+        return true;
+    }
+    if !v.ends_with("ed")
+        && !v.ends_with("ing")
+        && (!v.ends_with('s') || v.ends_with("ss"))
+        && !ENGLISH_NON_IMPERATIVE_LEADING_WORDS.contains(&v)
+        && words
+            .get(verb_idx + 1)
+            .map(String::as_str)
+            .is_some_and(|next_w| {
+                matches!(
+                    next_w,
+                    "the"
+                        | "a"
+                        | "an"
+                        | "this"
+                        | "that"
+                        | "these"
+                        | "those"
+                        | "all"
+                        | "any"
+                        | "it"
+                        | "them"
+                        | "to"
+                        | "from"
+                        | "into"
+                        | "onto"
+                        | "with"
+                        | "without"
+                ) || next_w.as_bytes()[0].is_ascii_digit()
+            })
+    {
+        return true;
+    }
+    if matches!(
+        w0,
+        "the" | "a" | "an" | "this" | "that" | "these" | "those" | "all" | "any" | "each" | "every"
+    ) && words.len() >= 3
+    {
+        if words[1..]
+            .iter()
+            .any(|w| ENGLISH_DECLARATIVE_FINITE_VERBS.contains(&w.as_str()))
+        {
+            return true;
+        }
+        if words.len() >= 4
+            && words[2..].iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "to" | "from"
+                        | "into"
+                        | "with"
+                        | "without"
+                        | "by"
+                        | "until"
+                        | "the"
+                        | "a"
+                        | "an"
+                )
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Confirms that a participial guard candidate (`"Pending ..."`, `"Given ..."`, `"Failing ..."`)
+/// is paired via comma/dash punctuation with a genuine independent main clause rather than
+/// forming part of a coordinate noun-phrase enumeration (`"Pending requests, completed jobs, and failed tasks total 12."`).
+fn has_paired_independent_main_clause(
+    sentence: &str,
+    raw_spans: &[(usize, usize)],
+    clause_idx: usize,
+) -> bool {
+    let m = raw_spans.len();
+    if m < 2 || clause_idx >= m {
+        return false;
+    }
+    let starts_with_coord_conj = |span: (usize, usize)| -> bool {
+        let t = sentence[span.0..span.1].trim_start();
+        (t.len() > 4 && t[..4].eq_ignore_ascii_case("and "))
+            || (t.len() > 3 && t[..3].eq_ignore_ascii_case("or "))
+    };
+    let is_comma_or_dash_gap = |left_end: usize, right_start: usize| -> bool {
+        if left_end > right_start || right_start > sentence.len() {
+            return false;
+        }
+        let gap = &sentence[left_end..right_start];
+        (gap.contains(',') || gap.contains('—') || gap.contains('–'))
+            && !gap.contains(':')
+            && !gap.contains(';')
+    };
+
+    if starts_with_coord_conj(raw_spans[clause_idx]) {
+        return false;
+    }
+    if clause_idx == 0 {
+        if !is_comma_or_dash_gap(raw_spans[0].1, raw_spans[1].0) {
+            return false;
+        }
+        if starts_with_coord_conj(raw_spans[1]) {
+            return false;
+        }
+        is_english_independent_main_clause(&sentence[raw_spans[1].0..raw_spans[1].1])
+    } else {
+        if !is_comma_or_dash_gap(raw_spans[clause_idx - 1].1, raw_spans[clause_idx].0) {
+            return false;
+        }
+        let prev = &sentence[raw_spans[clause_idx - 1].0..raw_spans[clause_idx - 1].1];
+        let first = &sentence[raw_spans[0].0..raw_spans[0].1];
+        if clause_idx + 1 < m && starts_with_coord_conj(raw_spans[m - 1]) {
+            return is_english_independent_main_clause(first)
+                && is_english_independent_main_clause(prev);
+        }
+        is_english_independent_main_clause(prev) || is_english_independent_main_clause(first)
+    }
+}
+
+/// Returns extra scope flags (`SCOPE_CONDITIONAL` and/or `SCOPE_TEMPORAL_BOUND`, or `0` if none)
 /// contributed by subordinate guard syntax not covered by `span_scope::scan_guard_triggers`.
-fn detect_subordinate_guard_flag(clause: &str, multi_clause: bool) -> u16 {
-    let mut s = clause.trim_start_matches(|c: char| {
+fn detect_subordinate_guard_flag(
+    clause: &str,
+    sentence: &str,
+    raw_spans: &[(usize, usize)],
+    clause_idx: usize,
+) -> u16 {
+    let mut flags = 0u16;
+    let raw_trimmed = clause.trim_start_matches(|c: char| {
         c.is_whitespace() || matches!(c, '-' | '*' | '"' | '\'' | '`' | '「' | '『')
     });
+    let raw_lower: String = raw_trimmed
+        .chars()
+        .take(24)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let raw_lb = raw_lower.as_bytes();
+    if raw_spans.len() >= 2 {
+        for &prefix in MULTICLAUSE_PARTICIPIAL_GUARD_PREFIXES {
+            let pb = prefix.as_bytes();
+            if raw_lb.starts_with(pb)
+                && (raw_lb.len() == pb.len() || !raw_lb[pb.len()].is_ascii_alphanumeric())
+                && has_paired_independent_main_clause(sentence, raw_spans, clause_idx)
+            {
+                flags |= SCOPE_CONDITIONAL;
+                break;
+            }
+        }
+    }
+
+    let mut s = raw_trimmed;
     let lower_head: String = s.chars().take(32).collect::<String>().to_ascii_lowercase();
     for conj in ["and ", "or ", "but ", "yet "] {
         if lower_head.starts_with(conj) {
@@ -2355,30 +2812,24 @@ fn detect_subordinate_guard_flag(clause: &str, multi_clause: bool) -> u16 {
     for &prefix in SUBORDINATE_GUARD_PREFIXES {
         let pb = prefix.as_bytes();
         if lb.starts_with(pb) && (lb.len() == pb.len() || !lb[pb.len()].is_ascii_alphanumeric()) {
-            return SCOPE_CONDITIONAL;
-        }
-    }
-    if multi_clause {
-        for &prefix in MULTICLAUSE_PARTICIPIAL_GUARD_PREFIXES {
-            let pb = prefix.as_bytes();
-            if lb.starts_with(pb) && (lb.len() == pb.len() || !lb[pb.len()].is_ascii_alphanumeric())
-            {
-                return SCOPE_CONDITIONAL;
-            }
+            flags |= SCOPE_CONDITIONAL;
+            break;
         }
     }
     if s.contains("なしでは") || s.contains("ないとき") || has_cjk_nakereba_conditional(s) {
-        return SCOPE_CONDITIONAL;
-    }
-    for suffix in ["間は", "際は", "時は", "ときは"] {
-        if has_contextual_cjk_noun_guard(s, suffix) {
-            return SCOPE_CONDITIONAL;
+        flags |= SCOPE_CONDITIONAL;
+    } else {
+        for suffix in ["間は", "際は", "時は", "ときは"] {
+            if has_contextual_cjk_noun_guard(s, suffix) {
+                flags |= SCOPE_CONDITIONAL;
+                break;
+            }
         }
     }
-    if has_cjk_activity_chu_guard(s, multi_clause) {
-        return SCOPE_TEMPORAL_BOUND;
+    if has_cjk_activity_chu_guard(s, sentence) {
+        flags |= SCOPE_TEMPORAL_BOUND;
     }
-    0
+    flags
 }
 
 fn clause_tail_has_salient_constraint(tail: &str) -> bool {
@@ -2661,15 +3112,15 @@ fn extract_skeletal_features(
                     !c.is_empty() && !matches!(c, "<base64>" | "<blob>")
                 })
                 .collect();
-            let multi_clause = raw_spans.len() >= 2;
             if feat.fallback_clause.is_none() && !raw_spans.is_empty() {
                 feat.fallback_clause = Some(truncate_utf8_chars(sentence.trim(), 120));
             }
             let mut clauses: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(raw_spans.len());
-            for (cs, ce) in raw_spans {
+            for (clause_idx, &(cs, ce)) in raw_spans.iter().enumerate() {
                 let clause = sentence[cs..ce].trim();
                 let (c_flags, _) = scan_guard_triggers(clause);
-                let sub_guard_flag = detect_subordinate_guard_flag(clause, multi_clause);
+                let sub_guard_flag =
+                    detect_subordinate_guard_flag(clause, sentence, &raw_spans, clause_idx);
                 if sub_guard_flag != 0 {
                     feat.scope_flags |= sub_guard_flag;
                 }
@@ -4147,5 +4598,84 @@ mod tests {
             full_paren.contains("500 connections"),
             "dropped parenthetical limit: {full_paren:?}"
         );
+    }
+
+    #[test]
+    fn round5_guard_flags_combine_cond_temp_and_reject_lexical_chu_observations_and_noun_lists() {
+        let tok = O200kTokenizer::new();
+
+        // #4971636894: Combined single-clause temporal (<activity>中は) + conditional (なしでは)
+        // must preserve !NEG, ?COND, AND @TEMP together.
+        let combined = "作業中は承認なしでは設定を変更しない。";
+        let sig_combined = build_compact_signature_for_dag(combined, 0, 24, &tok);
+        assert!(
+            sig_combined.contains("!NEG")
+                && sig_combined.contains("?COND")
+                && sig_combined.contains("@TEMP"),
+            "expected !NEG + ?COND + @TEMP on {combined:?}, got: {sig_combined:?}"
+        );
+
+        // #4971637097: Past-tense observations with or without読点 must suppress @TEMP,
+        // while active rules with読点 preserve @TEMP and their governed action.
+        for obs in [
+            "作業中はサーバーが静かでした。",
+            "作業中は、サーバーが静かでした。",
+            "メンテナンス中は、応答が遅延していました。",
+            "作業中は、異常はなかった。",
+        ] {
+            let sig = build_compact_signature_for_dag(obs, 0, 24, &tok);
+            assert!(
+                !sig.contains("@TEMP"),
+                "past observation {obs:?} falsely emitted @TEMP: {sig:?}"
+            );
+        }
+        let active_rule = "作業中は、設定を変更しない。";
+        let sig_rule = build_compact_signature_for_dag(active_rule, 0, 24, &tok);
+        assert!(
+            sig_rule.contains("@TEMP") && sig_rule.contains("!NEG"),
+            "active rule {active_rule:?} missing @TEMP or !NEG: {sig_rule:?}"
+        );
+
+        // #4971637191: Lexical -中 compounds ("東京一極集中は") must NOT emit @TEMP,
+        // paired against genuine activity stem ("作業中は").
+        for lexical_chu in [
+            "東京一極集中は住宅価格を押し上げる。",
+            "議論への熱中は視野を狭める。",
+            "矢の命中は 3 回です。",
+        ] {
+            let sig = build_compact_signature_for_dag(lexical_chu, 0, 24, &tok);
+            assert!(
+                !sig.contains("@TEMP"),
+                "lexical -中 noun {lexical_chu:?} falsely emitted @TEMP: {sig:?}"
+            );
+        }
+
+        // #4971637003: Coordinate noun enumerations starting with or containing "Pending ..."
+        // must NOT emit ?COND, while leading and trailing conditional clauses DO emit ?COND.
+        for noun_list in [
+            "Pending requests, completed jobs, and failed tasks total 12.",
+            "Completed jobs, pending requests, and failed tasks total 12.",
+            "Completed jobs, failed tasks, and pending requests total 12.",
+            "Pending requests, open sockets, and idle workers total 12.",
+            "Given parameters, default flags, and environment variables total 9.",
+            "Failing pods, evicted nodes, and stale endpoints total 4.",
+        ] {
+            let sig = build_compact_signature_for_dag(noun_list, 0, 24, &tok);
+            assert!(
+                !sig.contains("?COND"),
+                "coordinate noun list {noun_list:?} falsely emitted ?COND: {sig:?}"
+            );
+        }
+
+        for cond_sent in [
+            "Pending approval, keep the service offline.",
+            "Keep the service offline, pending approval.",
+        ] {
+            let sig = build_compact_signature_for_dag(cond_sent, 0, 24, &tok);
+            assert!(
+                sig.contains("?COND"),
+                "conditional rule {cond_sent:?} missing ?COND: {sig:?}"
+            );
+        }
     }
 }
