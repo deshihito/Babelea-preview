@@ -3,7 +3,7 @@
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions};
-use babelea::fact::{fact_id_for_source, Day, Fact, FactKind, SourceRef, TokenId};
+use babelea::fact::{fact_id_for_source, Day, Fact, FactId, FactKind, SourceRef, TokenId};
 use babelea::resolve::days_from_civil;
 use babelea::federated::epistemic_diff::TrustTier as EpistemicDiffTrustTier;
 use babelea::index::Index;
@@ -1643,4 +1643,143 @@ fn session_ring_dead_end_and_colliding_short_spans_never_hide_resident_completio
     }
     let tree_d = drafter_d.propose(&[20], &filter);
     assert_eq!(tree_d.nodes().first().map(|n| n.token), Some(30));
+}
+
+#[test]
+fn bpack_4000_superseded_entities_8000_facts_scales_linearly_under_500ms_with_exact_parity() {
+    let tok = O200kTokenizer::new();
+    let mut store = Store::new();
+    let mut index = Index::new();
+
+    const NUM_ENTITIES: usize = 4_000;
+    let mut sample_probes: Vec<(Vec<TokenId>, FactId, FactId)> = Vec::new();
+
+    for i in 0..NUM_ENTITIES {
+        // Unique capitalized entity name `Worker{i}x` so every entity hashes to its own O(1) slot bucket.
+        let subj = format!("Worker{i:04}x");
+        // Mix exact-predicate pairs (90%) and stemmed-predicate direct-Store pairs (10%) to exercise
+        // BOTH `by_exact_slot` and `by_subject_kind` O(N) hash-bucket paths!
+        let (old_stmt, new_stmt) = if i % 10 == 0 {
+            (
+                format!("{subj} worked in Kyoto from 2020 to 2030."),
+                format!("{subj} works in Osaka since 2025."),
+            )
+        } else {
+            (
+                format!("{subj} works in Kyoto (from 2020 to 2030)."),
+                format!("{subj} works in Osaka (from 2025)."),
+            )
+        };
+
+        let old_block = tok.encode_fact(&old_stmt);
+        let old_id = fact_id_for_source(&old_block, "batch-old", None);
+        let f_old = Fact {
+            id: old_id,
+            surface_tokens: old_block.tokens.clone(),
+            folded_tokens: Vec::new(),
+            word_hashes: Vec::new(),
+            block: old_block,
+            entities: Vec::new(),
+            kind: FactKind::Assertion,
+            valid_from: Some(2020),
+            valid_to: Some(2030),
+            validity_explicit: true,
+            recorded_at: 2020,
+            supersedes: None,
+            superseded_by: None,
+            subject: Some(subj.clone()),
+            predicate: Some("works in".to_string()),
+            predicate_token_seqs: Vec::new(),
+            predicate_ids: Vec::new(),
+            source: SourceRef {
+                pack: "batch-old".to_string(),
+                span: (0, old_stmt.len()),
+                title: None,
+            },
+            relation: None,
+            extra_relations: Vec::new(),
+            typed_edges: Vec::new(),
+            derived_from: Vec::new(),
+            derivation_depth: 0,
+        };
+
+        let new_block = tok.encode_fact(&new_stmt);
+        let new_id = fact_id_for_source(&new_block, "batch-new", None);
+        let f_new = Fact {
+            id: new_id,
+            surface_tokens: new_block.tokens.clone(),
+            folded_tokens: Vec::new(),
+            word_hashes: Vec::new(),
+            block: new_block,
+            entities: Vec::new(),
+            kind: FactKind::Assertion,
+            valid_from: Some(2025),
+            valid_to: None,
+            validity_explicit: true,
+            recorded_at: 2025,
+            supersedes: None,
+            superseded_by: None,
+            subject: Some(subj.clone()),
+            predicate: Some("works in".to_string()),
+            predicate_token_seqs: Vec::new(),
+            predicate_ids: Vec::new(),
+            source: SourceRef {
+                pack: "batch-new".to_string(),
+                span: (0, new_stmt.len()),
+                title: None,
+            },
+            relation: None,
+            extra_relations: Vec::new(),
+            typed_edges: Vec::new(),
+            derived_from: Vec::new(),
+            derivation_depth: 0,
+        };
+
+        index.add(&f_old);
+        store.insert(f_old);
+        index.add(&f_new);
+        store.insert(f_new);
+        store.apply_supersession(new_id, old_id);
+
+        if i % 250 == 0 || i == NUM_ENTITIES - 1 {
+            sample_probes.push((tok.encode_text(&subj), old_id, new_id));
+        }
+    }
+
+    assert_eq!(store.len(), NUM_ENTITIES * 2); // 8,000 facts (4,000 superseded)
+    let bpack_bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let bpack = Bpack::from_bytes(bpack_bytes).expect("open 8,000-fact bpack");
+
+    let t0 = Instant::now();
+    let global_bpack = GlobalSuffixIndex::build_from_bpack(&bpack, None, TrustTier::L2Verified);
+    let build_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    eprintln!(
+        "[v060_sw5_bpack_8k_supersession_scale] facts={} build_from_bpack_ms={build_ms:.2}",
+        bpack.num_facts()
+    );
+    assert!(
+        build_ms < 500.0,
+        "O(N) hash-bucketed build_from_bpack on 8,000 facts (4,000 superseded) took {build_ms:.2} ms (expected < 500 ms)"
+    );
+
+    let cfg = SuffixDrafterConfig::default().with_suffix_window(1, 64);
+    let drafter_bpack = InfiniteSuffixDrafter::from_global(global_bpack).with_config(cfg);
+    let drafter_store =
+        InfiniteSuffixDrafter::from_store(&store, TrustTier::L2Verified).with_config(cfg);
+
+    let f_2024 = ActiveEpochFilter::new(2024);
+    let f_2025 = ActiveEpochFilter::new(2025);
+    for (q_subj, old_id, new_id) in &sample_probes {
+        let ts_2024 = drafter_store.propose(q_subj, &f_2024);
+        let tb_2024 = drafter_bpack.propose(q_subj, &f_2024);
+        assert_eq!(ts_2024.nodes(), tb_2024.nodes());
+        assert_eq!(tb_2024.active_match_count(), 1);
+        assert!(tb_2024.nodes().iter().all(|n| n.source_fact_id == *old_id));
+
+        let ts_2025 = drafter_store.propose(q_subj, &f_2025);
+        let tb_2025 = drafter_bpack.propose(q_subj, &f_2025);
+        assert_eq!(ts_2025.nodes(), tb_2025.nodes());
+        assert_eq!(tb_2025.active_match_count(), 1);
+        assert!(tb_2025.nodes().iter().all(|n| n.source_fact_id == *new_id));
+    }
 }

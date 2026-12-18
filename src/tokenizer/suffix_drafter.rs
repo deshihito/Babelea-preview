@@ -44,6 +44,7 @@ use crate::ingest::biba_manifest::{
 use crate::ingest::media_deflate::crc32;
 use crate::serialize::draft_tree::{DraftNode, MAX_TREE_NODES};
 use crate::store::Store;
+use std::collections::HashMap;
 use std::fmt;
 
 /// `.bpack` v0.6.0 wire section tag for serialized [`GlobalSuffixIndex`] payloads.
@@ -1281,9 +1282,20 @@ impl GlobalSuffixIndex {
         default_tier: TrustTier,
         explicit_cutoffs: &[(FactId, i64)],
     ) -> Self {
+        let explicit_map: HashMap<FactId, i64> = if explicit_cutoffs.is_empty() {
+            HashMap::new()
+        } else {
+            let mut m = HashMap::with_capacity(explicit_cutoffs.len());
+            for &(fid, cutoff) in explicit_cutoffs {
+                m.insert(fid, cutoff);
+            }
+            m
+        };
+
         let n = bpack.num_facts();
+        let raw_scopes = bpack.raw_span_scope_slice();
         let mut raw_entries: Vec<RawBpackFact> = Vec::with_capacity(n as usize);
-        let mut any_superseded = false;
+        let mut any_unresolved_superseded = false;
         for dense_id in 0..n {
             if let Some(tomb) = tombstones {
                 if tomb.is_dead(dense_id) {
@@ -1299,14 +1311,20 @@ impl GlobalSuffixIndex {
             if toks.is_empty() {
                 continue;
             }
-            if meta_rec.is_superseded() {
-                any_superseded = true;
+            if meta_rec.is_superseded() && !explicit_map.contains_key(&meta_rec.fact_id_hash) {
+                any_unresolved_superseded = true;
             }
-            let recorded_at = bpack.fact_recorded_day(dense_id).unwrap_or(0);
-            let subj_hash32 = bpack
-                .fact_span_scope(dense_id)
-                .map(|s| s.subj_entity_hash32)
-                .unwrap_or(0);
+            let recorded_at = if meta_rec.recorded_at == i32::MIN {
+                0
+            } else {
+                meta_rec.recorded_at as Day
+            };
+            let scope_off = (dense_id as usize) * 16;
+            let subj_hash32 = if scope_off + 8 <= raw_scopes.len() {
+                read_u32_le(raw_scopes, scope_off + 4)
+            } else {
+                0
+            };
             raw_entries.push(RawBpackFact {
                 dense_id,
                 meta: meta_rec,
@@ -1316,8 +1334,8 @@ impl GlobalSuffixIndex {
             });
         }
 
-        let inferred_cutoffs = if any_superseded {
-            infer_bpack_superseder_cutoffs(bpack, tombstones, &raw_entries)
+        let inferred_cutoffs = if any_unresolved_superseded {
+            infer_bpack_superseder_cutoffs(bpack, tombstones, &raw_entries, &explicit_map)
         } else {
             Vec::new()
         };
@@ -1327,11 +1345,7 @@ impl GlobalSuffixIndex {
         for (idx, entry) in raw_entries.into_iter().enumerate() {
             let meta_rec = entry.meta;
             let valid_from = meta_rec.valid_from_day().unwrap_or(i64::MIN);
-            let explicit_override = explicit_cutoffs
-                .iter()
-                .rev()
-                .find(|&&(fid, _)| fid == meta_rec.fact_id_hash)
-                .map(|&(_, cutoff)| cutoff);
+            let explicit_override = explicit_map.get(&meta_rec.fact_id_hash).copied();
 
             let invalid_at = if let Some(cutoff) = explicit_override {
                 cutoff
@@ -2996,8 +3010,17 @@ struct DecodedSupersessionSlot {
     subject: Option<String>,
     subject_lower: Option<String>,
     predicate: Option<String>,
-    stemmed_pred_words: Vec<String>,
     relation: Option<RelationEdge>,
+}
+
+#[inline]
+fn fact_kind_discriminant(kind: crate::fact::FactKind) -> u8 {
+    match kind {
+        crate::fact::FactKind::Assertion => 0,
+        crate::fact::FactKind::Event => 1,
+        crate::fact::FactKind::Preference => 2,
+        crate::fact::FactKind::Instruction => 3,
+    }
 }
 
 fn is_temporal_or_frame_preposition(word: &str) -> bool {
@@ -3021,6 +3044,22 @@ fn is_temporal_or_frame_preposition(word: &str) -> bool {
             | "as"
             | "of"
     )
+}
+
+fn compute_stemmed_predicate_words(predicate: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(pred) = predicate {
+        for w in pred.split_whitespace() {
+            if is_temporal_or_frame_preposition(w) {
+                continue;
+            }
+            let stem = light_stem(w);
+            if !stem.is_empty() && !out.contains(&stem) {
+                out.push(stem);
+            }
+        }
+    }
+    out
 }
 
 fn extract_bpack_predicate_signature(
@@ -3125,12 +3164,31 @@ fn parse_bpack_relation(
     None
 }
 
-fn analyze_decoded_statement<T: BabeleaTokenizer>(
+struct NoopEntityTokenizer;
+
+impl BabeleaTokenizer for NoopEntityTokenizer {
+    fn id(&self) -> &str {
+        "noop:0"
+    }
+    fn encode_fact(&self, _text: &str) -> crate::fact::TokenBlock {
+        crate::fact::TokenBlock { tokens: Vec::new() }
+    }
+    fn encode_text(&self, _text: &str) -> Vec<TokenId> {
+        Vec::new()
+    }
+    fn decode(&self, _tokens: &[TokenId]) -> String {
+        String::new()
+    }
+    fn delimiter(&self) -> TokenId {
+        0
+    }
+}
+
+fn analyze_decoded_statement(
     statement: &str,
     recorded_at: Day,
-    tok: &T,
 ) -> DecodedSupersessionSlot {
-    let with_spans = extract_entities_with_spans(statement, tok);
+    let with_spans = extract_entities_with_spans(statement, &NoopEntityTokenizer);
     let entity_spans: Vec<(usize, usize)> = with_spans.iter().map(|(_, sp)| *sp).collect();
     let entities: Vec<Entity> = with_spans.into_iter().map(|(e, _)| e).collect();
     let subject = entities
@@ -3147,25 +3205,16 @@ fn analyze_decoded_statement<T: BabeleaTokenizer>(
         date_spans.push(c.span);
     }
     let predicate = extract_bpack_predicate_signature(statement, &entity_spans, &date_spans);
-    let mut stemmed_pred_words = Vec::new();
-    if let Some(ref pred) = predicate {
-        for w in pred.split_whitespace() {
-            if is_temporal_or_frame_preposition(w) {
-                continue;
-            }
-            let stem = light_stem(w);
-            if !stem.is_empty() && !stemmed_pred_words.contains(&stem) {
-                stemmed_pred_words.push(stem);
-            }
-        }
-    }
-    let relation = parse_bpack_relation(statement, clause.as_ref());
+    let relation = if crate::derive::derivation_enabled() {
+        parse_bpack_relation(statement, clause.as_ref())
+    } else {
+        None
+    };
 
     DecodedSupersessionSlot {
         subject,
         subject_lower,
         predicate,
-        stemmed_pred_words,
         relation,
     }
 }
@@ -3247,10 +3296,6 @@ fn bpack_should_supersede_exact(
     if !date_ok {
         return false;
     }
-    // Note: if `older` originally had `valid_to == None`, `Store::apply_supersession` wrote
-    // `older.valid_to = Some(new_vf)` while leaving `FLAG_EXPLICIT_VALIDITY` intact (e.g. `(from 2020)`).
-    // Even with `older.valid_to == Some(new_vf)`, `bpack_intervals_disjoint` checks `new_vf > old_vt`
-    // (`new_vf > new_vf == false`), so it never falsely rejects an open-ended `(from ...)` fact!
     if (bpack_validity_explicit(&newer.meta) || bpack_validity_explicit(&older.meta))
         && (bpack_intervals_disjoint(
             newer.meta.valid_from_day(),
@@ -3285,302 +3330,641 @@ fn shared_leading_tokens(a: &[TokenId], b: &[TokenId]) -> usize {
 }
 
 /// Infer the superseder's effective `valid_from` cutoff (`Some(sup_vf)`, or `Some(i64::MIN)` for
-/// a timeless replacement) for every `FLAG_SUPERSEDED` fact in `entries`.
+/// a timeless replacement) in $O(N)$ expected time for every unresolved `FLAG_SUPERSEDED` fact.
+/// Fast zero-alloc check whether `stmt_a` and `stmt_b` share the exact same leading capitalized
+/// single-token subject and identical ASCII lowercase frame words (after stripping any trailing
+/// parenthesized validity clause), avoiding full multilingual entity/date scanning on unambiguous
+/// 2-fact `(kind, subj_hash32)` pairs. Returns `false` whenever uncertain so full analysis runs.
+#[inline]
+fn strip_ascii_validity_clause(s: &str) -> Option<&str> {
+    let core = s.trim_end().strip_suffix('.').unwrap_or(s.trim_end());
+    if core.ends_with(')') {
+        let open = core.rfind('(')?;
+        let inner = core[open + 1..core.len() - 1].trim();
+        if inner.starts_with("from ") || inner.starts_with("until ") || inner.starts_with("on ") {
+            return Some(core[..open].trim_end());
+        }
+        return None;
+    }
+    Some(core)
+}
+
+fn fast_ascii_same_subject_and_frame(stmt_a: &str, stmt_b: &str) -> bool {
+    if !stmt_a.is_ascii() || !stmt_b.is_ascii() {
+        return false;
+    }
+    let (Some(ca), Some(cb)) = (
+        strip_ascii_validity_clause(stmt_a),
+        strip_ascii_validity_clause(stmt_b),
+    ) else {
+        return false;
+    };
+    let mut wa = ca.split_whitespace();
+    let mut wb = cb.split_whitespace();
+    let (Some(sa), Some(sb)) = (wa.next(), wb.next()) else {
+        return false;
+    };
+    if sa != sb || !sa.as_bytes()[0].is_ascii_uppercase() {
+        return false;
+    }
+
+    let extract_stems = |iter: std::str::SplitWhitespace<'_>| -> Option<Vec<String>> {
+        let mut prev_cap = true;
+        let mut stems = Vec::with_capacity(4);
+        for raw in iter {
+            let w = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if w.is_empty() {
+                return None;
+            }
+            if w.len() == 4 && w.bytes().all(|b| b.is_ascii_digit()) {
+                prev_cap = false;
+                continue;
+            }
+            if w.bytes().any(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            if w.as_bytes()[0].is_ascii_uppercase() {
+                if prev_cap {
+                    return None;
+                }
+                prev_cap = true;
+            } else {
+                prev_cap = false;
+                if matches!(
+                    w,
+                    "located" | "subclass" | "part" | "depends" | "requires" | "before"
+                ) {
+                    return None;
+                }
+                if is_temporal_or_frame_preposition(w) {
+                    continue;
+                }
+                let st = light_stem(w);
+                if !st.is_empty() && !stems.contains(&st) {
+                    stems.push(st);
+                }
+            }
+        }
+        if stems.is_empty() {
+            None
+        } else {
+            Some(stems)
+        }
+    };
+
+    match (extract_stems(wa), extract_stems(wb)) {
+        (Some(sa_stems), Some(sb_stems)) => sa_stems == sb_stems,
+        _ => false,
+    }
+}
+
 fn infer_bpack_superseder_cutoffs(
     bpack: &Bpack,
     tombstones: Option<&Tombstone>,
     entries: &[RawBpackFact],
+    explicit_map: &HashMap<FactId, i64>,
 ) -> Vec<Option<Day>> {
     let mut out = vec![None; entries.len()];
     if entries.is_empty() {
         return out;
     }
 
-    // 1. Collect explicit `EpistemicProofEdgeKind::Supersedes` (`rel_kind == 100`) edges if present.
-    let supersedes_rel_code = EpistemicProofEdgeKind::Supersedes.as_u8();
-    let explicit_rel_edges: Vec<_> = bpack
-        .all_relation_edges(tombstones)
-        .into_iter()
-        .filter(|e| e.rel_kind == supersedes_rel_code && e.direction == 0)
+    // Collect indices of `FLAG_SUPERSEDED` facts not already overridden by `explicit_map`.
+    let mut unresolved: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.meta.is_superseded() && !explicit_map.contains_key(&e.meta.fact_id_hash))
+        .map(|(i, _)| i)
         .collect();
+    if unresolved.is_empty() {
+        return out;
+    }
 
-    let decoder = resolve_bpack_decoder(bpack);
-    let decoded_slots: Option<Vec<DecodedSupersessionSlot>> = decoder.as_ref().map(|dec| {
-        entries
-            .iter()
-            .map(|e| {
-                let stmt = dec.decode(&e.tokens);
-                analyze_decoded_statement(&stmt, e.recorded_at, dec)
-            })
-            .collect()
-    });
-
-    for (old_idx, old_entry) in entries.iter().enumerate() {
-        if !old_entry.meta.is_superseded() {
-            continue;
+    // Tier 1: O(E) HashMap lookup over explicit `TAG_RELATION_CSR` `EpistemicProofEdgeKind::Supersedes` edges.
+    let supersedes_rel_code = EpistemicProofEdgeKind::Supersedes.as_u8();
+    let mut edge_cutoffs_by_dst: HashMap<u64, Vec<(u32, Day)>> = HashMap::new();
+    for edge in bpack.all_relation_edges(tombstones) {
+        if edge.rel_kind == supersedes_rel_code && edge.direction == 0 {
+            if let Some(sup_meta) = bpack.fact_meta(edge.fact_dense_id) {
+                let c = sup_meta.valid_from_day().unwrap_or(i64::MIN);
+                edge_cutoffs_by_dst
+                    .entry(edge.dst_entity_hash)
+                    .or_default()
+                    .push((edge.fact_dense_id, c));
+            }
         }
-        let old_fid = old_entry.meta.fact_id_hash;
-
-        // Tier 1: Explicit `TAG_RELATION_CSR` `Supersedes` edge targeting `old_fid`.
-        if !explicit_rel_edges.is_empty() {
-            let dec_hash = fnv1a(old_fid.to_string().as_bytes());
-            let hex_hash = fnv1a(format!("0x{old_fid:016x}").as_bytes());
-            let le_hash = fnv1a(&old_fid.to_le_bytes());
+    }
+    if !edge_cutoffs_by_dst.is_empty() {
+        let mut next_unresolved = Vec::with_capacity(unresolved.len());
+        for old_idx in unresolved {
+            let old_entry = &entries[old_idx];
+            let old_fid = old_entry.meta.fact_id_hash;
+            let probe_keys = [
+                old_fid,
+                fnv1a(old_fid.to_string().as_bytes()),
+                fnv1a(format!("0x{old_fid:016x}").as_bytes()),
+                fnv1a(&old_fid.to_le_bytes()),
+            ];
             let mut best_edge_cutoff: Option<Day> = None;
-            for edge in &explicit_rel_edges {
-                if edge.fact_dense_id == old_entry.dense_id {
-                    continue;
-                }
-                if edge.dst_entity_hash == old_fid
-                    || edge.dst_entity_hash == dec_hash
-                    || edge.dst_entity_hash == hex_hash
-                    || edge.dst_entity_hash == le_hash
-                {
-                    if let Some(sup_meta) = bpack.fact_meta(edge.fact_dense_id) {
-                        let c = sup_meta.valid_from_day().unwrap_or(i64::MIN);
-                        best_edge_cutoff = Some(match best_edge_cutoff {
-                            Some(prev) => prev.min(c),
-                            None => c,
-                        });
+            for key in probe_keys {
+                if let Some(list) = edge_cutoffs_by_dst.get(&key) {
+                    for &(sup_dense, c) in list {
+                        if sup_dense != old_entry.dense_id {
+                            best_edge_cutoff = Some(match best_edge_cutoff {
+                                Some(prev) => prev.min(c),
+                                None => c,
+                            });
+                        }
                     }
                 }
             }
-            if best_edge_cutoff.is_some() {
-                out[old_idx] = best_edge_cutoff;
-                continue;
+            if let Some(c) = best_edge_cutoff {
+                out[old_idx] = Some(c);
+            } else {
+                next_unresolved.push(old_idx);
+            }
+        }
+        unresolved = next_unresolved;
+        if unresolved.is_empty() {
+            return out;
+        }
+    }
+
+    // Tier 2: O(N) hash-bucketed text-slot inference when `.bpack` carries an invertible tokenizer.
+    if let Some(dec) = resolve_bpack_decoder(bpack) {
+        // Fast O(N) `TAG_SPAN_SCOPE` `(kind_u8, subj_hash32)` 2-fact pair resolution before full
+        // multilingual entity/date scanning when no tombstones hide intermediate superseders.
+        let no_tombstones = tombstones.is_none_or(|t| t.dead_count() == 0);
+        if no_tombstones && bpack.has_span_scope() {
+            let mut by_subj_hash: HashMap<(u8, u32), Vec<u32>> =
+                HashMap::with_capacity(entries.len());
+            for (idx, e) in entries.iter().enumerate() {
+                if e.subj_hash32 != 0 {
+                    by_subj_hash
+                        .entry((fact_kind_discriminant(e.meta.kind()), e.subj_hash32))
+                        .or_default()
+                        .push(idx as u32);
+                }
+            }
+            let mut still_unresolved = Vec::with_capacity(unresolved.len());
+            for old_idx in unresolved {
+                let old_e = &entries[old_idx];
+                let mut fast_cutoff: Option<Day> = None;
+                if old_e.subj_hash32 != 0 {
+                    let hkey = (fact_kind_discriminant(old_e.meta.kind()), old_e.subj_hash32);
+                    if let Some(bucket) = by_subj_hash.get(&hkey) {
+                        if bucket.len() == 2 {
+                            let peer_idx = if bucket[0] as usize == old_idx {
+                                bucket[1] as usize
+                            } else {
+                                bucket[0] as usize
+                            };
+                            let cand_e = &entries[peer_idx];
+                            if let (Some(ovf), Some(cvf)) =
+                                (old_e.meta.valid_from_day(), cand_e.meta.valid_from_day())
+                            {
+                                let date_ok = cvf > ovf
+                                    || (cvf == ovf
+                                        && (cand_e.recorded_at > old_e.recorded_at
+                                            || (cand_e.recorded_at == old_e.recorded_at
+                                                && cand_e.meta.fact_id_hash
+                                                    > old_e.meta.fact_id_hash)));
+                                let intervals_ok = !(bpack_validity_explicit(&old_e.meta)
+                                    || bpack_validity_explicit(&cand_e.meta))
+                                    || (!bpack_intervals_disjoint(
+                                        Some(cvf),
+                                        cand_e.meta.valid_to_day(),
+                                        Some(ovf),
+                                        old_e.meta.valid_to_day(),
+                                    ) && !bpack_interval_contains_exception(
+                                        Some(ovf),
+                                        old_e.meta.valid_to_day(),
+                                        Some(cvf),
+                                        cand_e.meta.valid_to_day(),
+                                    ));
+                                if date_ok && intervals_ok {
+                                    let s_old = dec.decode(&old_e.tokens);
+                                    let s_cand = dec.decode(&cand_e.tokens);
+                                    if fast_ascii_same_subject_and_frame(&s_old, &s_cand) {
+                                        fast_cutoff = Some(cvf);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(cvf) = fast_cutoff {
+                    out[old_idx] = Some(cvf);
+                } else {
+                    still_unresolved.push(old_idx);
+                }
+            }
+            unresolved = still_unresolved;
+            if unresolved.is_empty() {
+                return out;
             }
         }
 
-        // Tier 2: Invertible tokenizer exact `(subject, predicate_signature, kind)` match + stemmed slot fallback.
-        if let Some(ref slots) = decoded_slots {
-            let old_slot = &slots[old_idx];
+        // Pre-filter by precomputed `TAG_SPAN_SCOPE` `subj_hash32` when every remaining unresolved
+        // superseded fact carries a non-zero subject hash, decoding ONLY matching subject buckets!
+        let can_prefilter_by_subj_hash = bpack.has_span_scope()
+            && unresolved.iter().all(|&i| entries[i].subj_hash32 != 0);
+        let active_subj_hashes: std::collections::HashSet<(u8, u32)> = if can_prefilter_by_subj_hash {
+            unresolved
+                .iter()
+                .map(|&i| {
+                    (
+                        fact_kind_discriminant(entries[i].meta.kind()),
+                        entries[i].subj_hash32,
+                    )
+                })
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
 
-            // Tier 2A: Exact `ingest::should_supersede_fact` rule.
-            let mut best_exact: Option<(Day, FactId)> = None;
-            for (cand_idx, cand_entry) in entries.iter().enumerate() {
-                if cand_idx == old_idx {
-                    continue;
+        let slots: Vec<Option<DecodedSupersessionSlot>> = entries
+            .iter()
+            .map(|e| {
+                if can_prefilter_by_subj_hash
+                    && (e.subj_hash32 == 0
+                        || !active_subj_hashes
+                            .contains(&(fact_kind_discriminant(e.meta.kind()), e.subj_hash32)))
+                {
+                    return None;
                 }
-                if bpack_should_supersede_exact(
-                    cand_entry,
-                    &slots[cand_idx],
-                    old_entry,
-                    old_slot,
-                ) {
-                    if let Some(cvf) = cand_entry.meta.valid_from_day() {
-                        let key = (cvf, cand_entry.meta.fact_id_hash);
-                        if best_exact.is_none_or(|prev| key < prev) {
-                            best_exact = Some(key);
+                let stmt = dec.decode(&e.tokens);
+                Some(analyze_decoded_statement(&stmt, e.recorded_at))
+            })
+            .collect();
+
+        // Build `by_exact_slot: (subject, predicate_sig, kind_u8) -> Vec<u32>` in one O(N) pass.
+        let mut by_exact_slot: HashMap<(&str, Option<&str>, u8), Vec<u32>> =
+            HashMap::with_capacity(unresolved.len() * 2);
+        for (idx, entry) in entries.iter().enumerate() {
+            if let Some(ref slot) = slots[idx] {
+                if let Some(ref subj) = slot.subject {
+                    let key = (
+                        subj.as_str(),
+                        slot.predicate.as_deref(),
+                        fact_kind_discriminant(entry.meta.kind()),
+                    );
+                    by_exact_slot.entry(key).or_default().push(idx as u32);
+                }
+            }
+        }
+
+        // Tier 2A: Exact `ingest::should_supersede_fact` lookup restricted to matching slot bucket.
+        let mut after_exact = Vec::new();
+        for old_idx in unresolved {
+            let old_entry = &entries[old_idx];
+            let mut best_exact: Option<(Day, FactId)> = None;
+            if let Some(ref old_slot) = slots[old_idx] {
+                if let Some(ref subj) = old_slot.subject {
+                    let key = (
+                        subj.as_str(),
+                        old_slot.predicate.as_deref(),
+                        fact_kind_discriminant(old_entry.meta.kind()),
+                    );
+                    if let Some(bucket) = by_exact_slot.get(&key) {
+                        for &cand_u32 in bucket {
+                            let cand_idx = cand_u32 as usize;
+                            if cand_idx == old_idx {
+                                continue;
+                            }
+                            let Some(ref cand_slot) = slots[cand_idx] else {
+                                continue;
+                            };
+                            let cand_entry = &entries[cand_idx];
+                            if bpack_should_supersede_exact(
+                                cand_entry,
+                                cand_slot,
+                                old_entry,
+                                old_slot,
+                            ) {
+                                if let Some(cvf) = cand_entry.meta.valid_from_day() {
+                                    let ord_key = (cvf, cand_entry.meta.fact_id_hash);
+                                    if best_exact.is_none_or(|prev| ord_key < prev) {
+                                        best_exact = Some(ord_key);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
             if let Some((cvf, _)) = best_exact {
                 out[old_idx] = Some(cvf);
-                continue;
+            } else {
+                after_exact.push(old_idx);
             }
+        }
+        drop(by_exact_slot);
+        unresolved = after_exact;
+        if unresolved.is_empty() {
+            return out;
+        }
 
-            // Tier 2B: Direct `Store::apply_supersession` same-subject + stemmed-predicate / timeless slot match.
-            if let Some(ref old_subj_lc) = old_slot.subject_lower {
-                let old_vf = old_entry.meta.valid_from_day();
-                let old_vt = old_entry.meta.valid_to_day();
-                let has_exact_vt_stamp = old_vt.is_some_and(|vt| {
-                    entries.iter().enumerate().any(|(ci, ce)| {
-                        ci != old_idx
-                            && ce.meta.kind() == old_entry.meta.kind()
-                            && slots[ci].subject_lower.as_ref() == Some(old_subj_lc)
-                            && ce.meta.valid_from_day() == Some(vt)
-                    })
-                });
-
-                let mut best_stemmed_dated: Option<(usize, Day, FactId)> = None;
-                let mut best_subj_only_dated: Option<(Day, FactId)> = None;
-                let mut has_stemmed_timeless = false;
-                let mut has_subj_only_timeless = false;
-
-                for (cand_idx, cand_entry) in entries.iter().enumerate() {
-                    if cand_idx == old_idx || cand_entry.meta.kind() != old_entry.meta.kind() {
-                        continue;
-                    }
-                    let cand_slot = &slots[cand_idx];
-                    if cand_slot.subject_lower.as_ref() != Some(old_subj_lc) {
-                        continue;
-                    }
-
-                    let shared_stems = if old_slot.stemmed_pred_words.is_empty()
-                        && cand_slot.stemmed_pred_words.is_empty()
-                    {
-                        1usize
-                    } else {
-                        old_slot
-                            .stemmed_pred_words
-                            .iter()
-                            .filter(|w| cand_slot.stemmed_pred_words.contains(w))
-                            .count()
-                    };
-
-                    match cand_entry.meta.valid_from_day() {
-                        Some(cvf) => {
-                            let order_ok = match old_vf {
-                                Some(ovf) => {
-                                    cvf > ovf
-                                        || (cvf == ovf
-                                            && (!cand_entry.meta.is_superseded()
-                                                || cand_entry.recorded_at > old_entry.recorded_at))
-                                }
-                                None => !cand_entry.meta.is_superseded(),
-                            };
-                            if !order_ok {
-                                continue;
-                            }
-                            if let (Some(ovf), Some(cvt)) = (old_vf, cand_entry.meta.valid_to_day())
-                            {
-                                if cvt < ovf {
-                                    continue;
-                                }
-                            }
-                            if bpack_validity_explicit(&old_entry.meta)
-                                && bpack_validity_explicit(&cand_entry.meta)
-                                && (bpack_intervals_disjoint(
-                                    cand_entry.meta.valid_from_day(),
-                                    cand_entry.meta.valid_to_day(),
-                                    old_vf,
-                                    old_vt,
-                                ) || bpack_interval_contains_exception(
-                                    old_vf,
-                                    old_vt,
-                                    cand_entry.meta.valid_from_day(),
-                                    cand_entry.meta.valid_to_day(),
-                                ))
-                            {
-                                continue;
-                            }
-
-                            if shared_stems > 0 {
-                                let take = match best_stemmed_dated {
-                                    None => true,
-                                    Some((prev_stems, prev_vf, prev_fid)) => {
-                                        (cvf, std::cmp::Reverse(shared_stems), cand_entry.meta.fact_id_hash)
-                                            < (prev_vf, std::cmp::Reverse(prev_stems), prev_fid)
-                                    }
-                                };
-                                if take {
-                                    best_stemmed_dated =
-                                        Some((shared_stems, cvf, cand_entry.meta.fact_id_hash));
-                                }
-                            } else if !has_exact_vt_stamp {
-                                let key = (cvf, cand_entry.meta.fact_id_hash);
-                                if best_subj_only_dated.is_none_or(|prev| key < prev) {
-                                    best_subj_only_dated = Some(key);
-                                }
-                            }
-                        }
-                        None => {
-                            if !cand_entry.meta.is_superseded()
-                                && cand_entry.meta.valid_to_day().is_none()
-                            {
-                                if shared_stems > 0 {
-                                    has_stemmed_timeless = true;
-                                } else if !has_exact_vt_stamp {
-                                    has_subj_only_timeless = true;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some((_, cvf, _)) = best_stemmed_dated {
-                    out[old_idx] = Some(cvf);
-                    continue;
-                }
-                if has_stemmed_timeless {
-                    out[old_idx] = Some(i64::MIN);
-                    continue;
-                }
-                if let Some((cvf, _)) = best_subj_only_dated {
-                    out[old_idx] = Some(cvf);
-                    continue;
-                }
-                if has_subj_only_timeless {
-                    out[old_idx] = Some(i64::MIN);
-                    continue;
+        // Tier 2B (lazy): Build `by_subject_kind: (subject_lower, kind_u8) -> Vec<u32>` ONLY when
+        // direct `Store::apply_supersession` mutations left facts without an exact predicate match.
+        let mut by_subject_kind: HashMap<(&str, u8), Vec<u32>> =
+            HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            if let Some(ref slot) = slots[idx] {
+                if let Some(ref subj_lc) = slot.subject_lower {
+                    let key = (subj_lc.as_str(), fact_kind_discriminant(entry.meta.kind()));
+                    by_subject_kind.entry(key).or_default().push(idx as u32);
                 }
             }
         }
+        let mut stem_cache: HashMap<usize, Vec<String>> = HashMap::new();
 
-        // Tier 3: Token-space leading-prefix fallback (non-invertible `NaiveTokenizer` or raw synthetic token blocks).
+        let mut after_stemmed = Vec::new();
+        for old_idx in unresolved {
+            let old_entry = &entries[old_idx];
+            let mut resolved_cutoff: Option<Day> = None;
+
+            if let Some((old_slot, old_subj_lc)) = slots[old_idx]
+                .as_ref()
+                .and_then(|s| s.subject_lower.as_ref().map(|lc| (s, lc)))
+            {
+                let key = (
+                    old_subj_lc.as_str(),
+                    fact_kind_discriminant(old_entry.meta.kind()),
+                );
+                if let Some(bucket) = by_subject_kind.get(&key) {
+                    let old_vf = old_entry.meta.valid_from_day();
+                    let old_vt = old_entry.meta.valid_to_day();
+                    let has_exact_vt_stamp = old_vt.is_some_and(|vt| {
+                        bucket.iter().any(|&ci_u32| {
+                            let ci = ci_u32 as usize;
+                            ci != old_idx && entries[ci].meta.valid_from_day() == Some(vt)
+                        })
+                    });
+
+                    let old_stems = stem_cache
+                        .entry(old_idx)
+                        .or_insert_with(|| {
+                            compute_stemmed_predicate_words(old_slot.predicate.as_deref())
+                        })
+                        .clone();
+
+                    let mut best_stemmed_dated: Option<(usize, Day, FactId)> = None;
+                    let mut best_subj_only_dated: Option<(Day, FactId)> = None;
+                    let mut has_stemmed_timeless = false;
+                    let mut has_subj_only_timeless = false;
+
+                    for &cand_u32 in bucket {
+                        let cand_idx = cand_u32 as usize;
+                        if cand_idx == old_idx {
+                            continue;
+                        }
+                        let Some(ref cand_slot) = slots[cand_idx] else {
+                            continue;
+                        };
+                        let cand_entry = &entries[cand_idx];
+                        let cand_stems = stem_cache.entry(cand_idx).or_insert_with(|| {
+                            compute_stemmed_predicate_words(cand_slot.predicate.as_deref())
+                        });
+                        let shared_stems = if old_stems.is_empty() && cand_stems.is_empty() {
+                            1usize
+                        } else {
+                            old_stems
+                                .iter()
+                                .filter(|w| cand_stems.contains(w))
+                                .count()
+                        };
+
+                        match cand_entry.meta.valid_from_day() {
+                            Some(cvf) => {
+                                let order_ok = match old_vf {
+                                    Some(ovf) => {
+                                        cvf > ovf
+                                            || (cvf == ovf
+                                                && (!cand_entry.meta.is_superseded()
+                                                    || cand_entry.recorded_at
+                                                        > old_entry.recorded_at))
+                                    }
+                                    None => !cand_entry.meta.is_superseded(),
+                                };
+                                if !order_ok {
+                                    continue;
+                                }
+                                if let (Some(ovf), Some(cvt)) =
+                                    (old_vf, cand_entry.meta.valid_to_day())
+                                {
+                                    if cvt < ovf {
+                                        continue;
+                                    }
+                                }
+                                if bpack_validity_explicit(&old_entry.meta)
+                                    && bpack_validity_explicit(&cand_entry.meta)
+                                    && (bpack_intervals_disjoint(
+                                        cand_entry.meta.valid_from_day(),
+                                        cand_entry.meta.valid_to_day(),
+                                        old_vf,
+                                        old_vt,
+                                    ) || bpack_interval_contains_exception(
+                                        old_vf,
+                                        old_vt,
+                                        cand_entry.meta.valid_from_day(),
+                                        cand_entry.meta.valid_to_day(),
+                                    ))
+                                {
+                                    continue;
+                                }
+
+                                if shared_stems > 0 {
+                                    let take = match best_stemmed_dated {
+                                        None => true,
+                                        Some((prev_stems, prev_vf, prev_fid)) => {
+                                            (
+                                                cvf,
+                                                std::cmp::Reverse(shared_stems),
+                                                cand_entry.meta.fact_id_hash,
+                                            ) < (
+                                                prev_vf,
+                                                std::cmp::Reverse(prev_stems),
+                                                prev_fid,
+                                            )
+                                        }
+                                    };
+                                    if take {
+                                        best_stemmed_dated = Some((
+                                            shared_stems,
+                                            cvf,
+                                            cand_entry.meta.fact_id_hash,
+                                        ));
+                                    }
+                                } else if !has_exact_vt_stamp {
+                                    let ord_key = (cvf, cand_entry.meta.fact_id_hash);
+                                    if best_subj_only_dated.is_none_or(|prev| ord_key < prev) {
+                                        best_subj_only_dated = Some(ord_key);
+                                    }
+                                }
+                            }
+                            None => {
+                                if !cand_entry.meta.is_superseded()
+                                    && cand_entry.meta.valid_to_day().is_none()
+                                {
+                                    if shared_stems > 0 {
+                                        has_stemmed_timeless = true;
+                                    } else if !has_exact_vt_stamp {
+                                        has_subj_only_timeless = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    resolved_cutoff = if let Some((_, cvf, _)) = best_stemmed_dated {
+                        Some(cvf)
+                    } else if has_stemmed_timeless {
+                        Some(i64::MIN)
+                    } else if let Some((cvf, _)) = best_subj_only_dated {
+                        Some(cvf)
+                    } else if has_subj_only_timeless {
+                        Some(i64::MIN)
+                    } else {
+                        None
+                    };
+                }
+            }
+
+            if let Some(c) = resolved_cutoff {
+                out[old_idx] = Some(c);
+            } else {
+                after_stemmed.push(old_idx);
+            }
+        }
+        unresolved = after_stemmed;
+        if unresolved.is_empty() {
+            return out;
+        }
+    }
+
+    // Tier 3 (lazy): O(N) hash-bucketed token-prefix fallback for non-invertible vocabularies.
+    let mut by_prefix2: HashMap<(u8, TokenId, TokenId), Vec<u32>> =
+        HashMap::with_capacity(entries.len());
+    let mut by_prefix1: HashMap<(u8, TokenId), Vec<u32>> = HashMap::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let kind_u8 = fact_kind_discriminant(entry.meta.kind());
+        let t0 = entry.tokens[0];
+        by_prefix1.entry((kind_u8, t0)).or_default().push(idx as u32);
+        if entry.tokens.len() >= 2 {
+            by_prefix2
+                .entry((kind_u8, t0, entry.tokens[1]))
+                .or_default()
+                .push(idx as u32);
+        }
+    }
+
+    for old_idx in unresolved {
+        let old_entry = &entries[old_idx];
+        let kind_u8 = fact_kind_discriminant(old_entry.meta.kind());
         let old_vf = old_entry.meta.valid_from_day();
         let old_vt = old_entry.meta.valid_to_day();
         let mut best_tok_dated: Option<(usize, Day, FactId)> = None;
         let mut best_tok_timeless_lcp: usize = 0;
 
-        for (cand_idx, cand_entry) in entries.iter().enumerate() {
-            if cand_idx == old_idx || cand_entry.meta.kind() != old_entry.meta.kind() {
-                continue;
-            }
-            if old_entry.subj_hash32 != 0
-                && cand_entry.subj_hash32 != 0
-                && old_entry.subj_hash32 != cand_entry.subj_hash32
-            {
-                continue;
-            }
-            let lcp = shared_leading_tokens(&old_entry.tokens, &cand_entry.tokens);
-            if lcp == 0 {
-                continue;
-            }
+        let evaluate_bucket = |bucket: &[u32],
+                               require_lcp_eq_1: bool,
+                               best_dated: &mut Option<(usize, Day, FactId)>,
+                               best_timeless_lcp: &mut usize| {
+            for &cand_u32 in bucket {
+                let cand_idx = cand_u32 as usize;
+                if cand_idx == old_idx {
+                    continue;
+                }
+                let cand_entry = &entries[cand_idx];
+                if old_entry.subj_hash32 != 0
+                    && cand_entry.subj_hash32 != 0
+                    && old_entry.subj_hash32 != cand_entry.subj_hash32
+                {
+                    continue;
+                }
+                let lcp = shared_leading_tokens(&old_entry.tokens, &cand_entry.tokens);
+                if lcp == 0 || (require_lcp_eq_1 && lcp >= 2) {
+                    continue;
+                }
 
-            match cand_entry.meta.valid_from_day() {
-                Some(cvf) => {
-                    let order_ok = match old_vf {
-                        Some(ovf) => {
-                            cvf > ovf
-                                || (cvf == ovf
-                                    && (!cand_entry.meta.is_superseded()
-                                        || cand_entry.recorded_at > old_entry.recorded_at
-                                        || (cand_entry.recorded_at == old_entry.recorded_at
-                                            && cand_entry.meta.fact_id_hash
-                                                > old_entry.meta.fact_id_hash)))
+                match cand_entry.meta.valid_from_day() {
+                    Some(cvf) => {
+                        let order_ok = match old_vf {
+                            Some(ovf) => {
+                                cvf > ovf
+                                    || (cvf == ovf
+                                        && (!cand_entry.meta.is_superseded()
+                                            || cand_entry.recorded_at > old_entry.recorded_at
+                                            || (cand_entry.recorded_at == old_entry.recorded_at
+                                                && cand_entry.meta.fact_id_hash
+                                                    > old_entry.meta.fact_id_hash)))
+                            }
+                            None => !cand_entry.meta.is_superseded(),
+                        };
+                        if !order_ok {
+                            continue;
                         }
-                        None => !cand_entry.meta.is_superseded(),
-                    };
-                    if !order_ok {
-                        continue;
-                    }
-                    if (bpack_validity_explicit(&old_entry.meta)
-                        || bpack_validity_explicit(&cand_entry.meta))
-                        && (bpack_intervals_disjoint(
-                            cand_entry.meta.valid_from_day(),
-                            cand_entry.meta.valid_to_day(),
-                            old_vf,
-                            old_vt,
-                        ) || bpack_interval_contains_exception(
-                            old_vf,
-                            old_vt,
-                            cand_entry.meta.valid_from_day(),
-                            cand_entry.meta.valid_to_day(),
-                        ))
-                    {
-                        continue;
-                    }
-                    let take = match best_tok_dated {
-                        None => true,
-                        Some((prev_lcp, prev_vf, prev_fid)) => {
-                            (std::cmp::Reverse(lcp), cvf, cand_entry.meta.fact_id_hash)
-                                < (std::cmp::Reverse(prev_lcp), prev_vf, prev_fid)
+                        if (bpack_validity_explicit(&old_entry.meta)
+                            || bpack_validity_explicit(&cand_entry.meta))
+                            && (bpack_intervals_disjoint(
+                                cand_entry.meta.valid_from_day(),
+                                cand_entry.meta.valid_to_day(),
+                                old_vf,
+                                old_vt,
+                            ) || bpack_interval_contains_exception(
+                                old_vf,
+                                old_vt,
+                                cand_entry.meta.valid_from_day(),
+                                cand_entry.meta.valid_to_day(),
+                            ))
+                        {
+                            continue;
                         }
-                    };
-                    if take {
-                        best_tok_dated = Some((lcp, cvf, cand_entry.meta.fact_id_hash));
+                        let take = match *best_dated {
+                            None => true,
+                            Some((prev_lcp, prev_vf, prev_fid)) => {
+                                (std::cmp::Reverse(lcp), cvf, cand_entry.meta.fact_id_hash)
+                                    < (std::cmp::Reverse(prev_lcp), prev_vf, prev_fid)
+                            }
+                        };
+                        if take {
+                            *best_dated = Some((lcp, cvf, cand_entry.meta.fact_id_hash));
+                        }
+                    }
+                    None => {
+                        if !cand_entry.meta.is_superseded()
+                            && cand_entry.meta.valid_to_day().is_none()
+                            && lcp > *best_timeless_lcp
+                        {
+                            *best_timeless_lcp = lcp;
+                        }
                     }
                 }
-                None => {
-                    if !cand_entry.meta.is_superseded()
-                        && cand_entry.meta.valid_to_day().is_none()
-                        && lcp > best_tok_timeless_lcp
-                    {
-                        best_tok_timeless_lcp = lcp;
-                    }
-                }
+            }
+        };
+
+        let t0 = old_entry.tokens[0];
+        if old_entry.tokens.len() >= 2 {
+            if let Some(b2) = by_prefix2.get(&(kind_u8, t0, old_entry.tokens[1])) {
+                evaluate_bucket(
+                    b2,
+                    false,
+                    &mut best_tok_dated,
+                    &mut best_tok_timeless_lcp,
+                );
+            }
+        }
+        // Any dated match with `lcp >= 2` strictly outranks all `lcp == 1` candidates and all
+        // timeless candidates, so only fall back to `lcp == 1` entries in `by_prefix1` if needed.
+        if best_tok_dated.is_none() {
+            if let Some(b1) = by_prefix1.get(&(kind_u8, t0)) {
+                evaluate_bucket(
+                    b1,
+                    old_entry.tokens.len() >= 2,
+                    &mut best_tok_dated,
+                    &mut best_tok_timeless_lcp,
+                );
             }
         }
 
