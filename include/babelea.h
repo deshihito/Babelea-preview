@@ -1,9 +1,11 @@
 /*
- * Babelea v0.4.0 C-ABI / FFI Header (Phase 14, Sub-Issue #94)
+ * Babelea v0.4.0–v0.6.0 C-ABI / FFI Header (Phase 14 #94, Phase 16, Phase 21 #163)
  *
  * Zero-allocation C interface for llama.cpp, vLLM, and Babelea-Minidora
  * sampling loops:
  *   - Speculative continuation draft tree proposals (babelea_draft_propose)
+ *   - Two-stage MTP x Babelea grafted continuation draft tree + 128-bit causal
+ *     attention masks (babelea_mtp_graft_propose)
  *   - 25,000-byte (3,125 x uint64_t) allowed-vocabulary bitmask DFA
  *     (babelea_dfa_vocab_mask)
  *
@@ -39,11 +41,14 @@ extern "C" {
  * Fixed Buffer Capacities
  * ========================================================================= */
 
-#define BABELEA_VOCAB_200K_WORDS  ((size_t)3125u)
-#define BABELEA_VOCAB_200K_SIZE   ((size_t)200000u)
-#define BABELEA_VOCAB_200K_BYTES  ((size_t)25000u)
-#define BABELEA_MAX_TREE_NODES    ((size_t)128u)
-#define BABELEA_MAX_PROJECTION_RULES ((size_t)16u)
+#define BABELEA_VOCAB_200K_WORDS        ((size_t)3125u)
+#define BABELEA_VOCAB_200K_SIZE         ((size_t)200000u)
+#define BABELEA_VOCAB_200K_BYTES        ((size_t)25000u)
+#define BABELEA_MAX_TREE_NODES          ((size_t)128u)
+#define BABELEA_MAX_PROJECTION_RULES    ((size_t)16u)
+#define BABELEA_MTP_BRANCH_MAX_TOKENS   ((size_t)4u)
+#define BABELEA_MAX_MTP_BRANCHES        ((size_t)32u)
+#define BABELEA_MTP_SOURCE_FACT_ORD     ((uint16_t)0xFFFFu)
 
 /* =========================================================================
  * Grounded Decoding DFA States
@@ -84,6 +89,13 @@ typedef struct BabeleaDraftNode {
     uint16_t support_count;
     uint16_t source_fact_ord;
 } BabeleaDraftNode;
+
+typedef struct BabeleaMtpBranch {
+    uint32_t tokens[4];
+    uint8_t len;
+    uint8_t reserved;
+    uint16_t score_q8;
+} BabeleaMtpBranch;
 
 typedef struct BabeleaSpanInput {
     const uint8_t *span_id_ptr;
@@ -192,6 +204,42 @@ BabeleaDfaHandle *babelea_dfa_handle_new_bounded(
     size_t spans_len,
     uint32_t tokenizer_profile,
     size_t decoder_vocab_size
+);
+
+/* =========================================================================
+ * Phase 21 (v0.6.0, Sub-Issue #163): Two-Stage MTP x Babelea Tree Grafting
+ * ========================================================================= */
+
+/**
+ * Propose a two-stage MTP x Babelea grafted speculative continuation draft
+ * tree and 128-bit causal ancestor attention masks into caller-owned fixed
+ * buffers with zero heap allocations.
+ *
+ * - Pass cfg == NULL to use default DraftTreeConfig settings.
+ * - Pass mtp_branches == NULL with mtp_branches_len == 0 for pure arena
+ *   proposals; if mtp_branches_len > 0 and mtp_branches == NULL, fails closed
+ *   with BABELEA_ERR_NULL_PTR.
+ * - Every branch in mtp_branches must have 1 <= len <= 4; otherwise fails
+ *   closed with BABELEA_ERR_INVALID_LEN.
+ * - out_causal_mask_lo and out_causal_mask_hi are optional nullable output
+ *   buffers (each holding >= out_capacity uint64_t elements when non-null)
+ *   receiving the low 64 bits (nodes 0..63) and high 64 bits (nodes 64..127)
+ *   of each node's 128-bit causal ancestor mask.
+ * - Fails closed with BABELEA_ERR_BUFFER_TOO_SMALL if out_capacity is smaller
+ *   than the generated tree size.
+ */
+int32_t babelea_mtp_graft_propose(
+    const BabeleaDraftHandle *handle,
+    const uint32_t *prefix_tokens,
+    size_t prefix_len,
+    const BabeleaMtpBranch *mtp_branches,
+    size_t mtp_branches_len,
+    const BabeleaDraftConfig *cfg,
+    BabeleaDraftNode *out_nodes,
+    uint64_t *out_causal_mask_lo,
+    uint64_t *out_causal_mask_hi,
+    size_t out_capacity,
+    size_t *out_written
 );
 
 #ifdef __cplusplus

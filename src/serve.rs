@@ -857,6 +857,50 @@ fn tools_list_result() -> JsonVal {
     obj(vec![("tools", JsonVal::Arr(tools))])
 }
 
+fn tools_list_result_with_params(params: &JsonVal) -> JsonVal {
+    let base = tools_list_result();
+    let include_all = params
+        .get("include_all")
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(false);
+    let profile = params
+        .get("profile")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("");
+    let include_media = include_all
+        || params
+            .get("include_media")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false)
+        || matches!(profile, "media" | "all");
+    let include_infinite = include_all
+        || params
+            .get("include_infinite")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false)
+        || params
+            .get("include_extended")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false)
+        || matches!(profile, "infinite" | "v0.6.0" | "v060" | "all");
+
+    if !include_media && !include_infinite {
+        return base;
+    }
+    let mut tools = base
+        .get("tools")
+        .and_then(JsonVal::as_arr)
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    if include_media {
+        tools.extend(media_rpc::media_tool_schemas());
+    }
+    if include_infinite {
+        tools.extend(infinite_rpc::infinite_tool_schemas());
+    }
+    obj(vec![("tools", JsonVal::Arr(tools))])
+}
+
 #[derive(Debug)]
 enum DispatchError {
     UnknownTool(String),
@@ -2309,13 +2353,20 @@ fn dispatch_tool<T: Tokenizer>(
 
             Ok(web_search_result_to_json(&res, verified_provider.provider_name()))
         }
-        other => match sigma_rpc::try_dispatch_sigma_tool(engine, tokenizer, other, args) {
-            Some(Ok(val)) => Ok(val),
-            Some(Err(msg)) => Err(DispatchError::InvalidParams(msg)),
-            None => Err(DispatchError::UnknownTool(format!(
-                "unknown tool '{other}'"
-            ))),
-        },
+        other => {
+            if let Some(res) =
+                infinite_rpc::try_dispatch_infinite_tool(engine, tokenizer, other, args)
+            {
+                return res.map_err(DispatchError::InvalidParams);
+            }
+            match sigma_rpc::try_dispatch_sigma_tool(engine, tokenizer, other, args) {
+                Some(Ok(val)) => Ok(val),
+                Some(Err(msg)) => Err(DispatchError::InvalidParams(msg)),
+                None => Err(DispatchError::UnknownTool(format!(
+                    "unknown tool '{other}'"
+                ))),
+            }
+        }
     }
 }
 
@@ -2502,7 +2553,7 @@ pub fn handle_rpc_line<T: Tokenizer>(
             ]),
         ),
         "ping" => ok_response(id_val, obj(vec![])),
-        "tools/list" => ok_response(id_val, tools_list_result()),
+        "tools/list" => ok_response(id_val, tools_list_result_with_params(&params)),
         "tools/call" => {
             let tool_name = params.get("name").and_then(JsonVal::as_str).unwrap_or("");
             let args = params
@@ -2557,7 +2608,7 @@ pub fn handle_rpc_line<T: Tokenizer>(
                 ),
             }
         }
-        m if m.starts_with("babelea/") || sigma_rpc::is_sigma_rpc_method(m) => {
+        m if m.starts_with("babelea/") || sigma_rpc::is_sigma_rpc_method(m) || infinite_rpc::is_infinite_rpc_method(m) => {
             match dispatch_tool(engine, tokenizer, m, &params) {
                 Ok(payload) => ok_response(id_val, payload),
                 Err(DispatchError::UnknownTool(msg)) => err_response(id_val, -32601, &msg),
@@ -2953,3 +3004,4 @@ pub mod bproof;
 pub mod sigma_rpc;
 pub mod sigma_bench;
 pub mod media_rpc;
+pub mod infinite_rpc;
