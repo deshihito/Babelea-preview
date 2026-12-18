@@ -2030,12 +2030,20 @@ fn devin_round3_redirected_auto_compact_on_tombstoned_opaque_pack_is_crash_consi
         ids[0]
     };
 
-    // Bare `new.bpack` must NOT exist as an un-tombstoned pack; `new.bmanifest` is the commit point!
+    // `new.bmanifest` is committed FIRST, and `new.bpack` is materialized AFTERWARD as a valid
+    // 0-fact anchor stub so `new_path.exists()` is `true` for CLI callers (`babelea sync`, peer mounts)
+    // while holding ZERO dead facts even if opened directly without `new.bmanifest`!
     let new_mpath = manifest_path_for(&new_path);
     assert!(new_mpath.exists(), "new.bmanifest must be atomically committed");
     assert!(
-        !new_path.exists(),
-        "un-tombstoned bare new.bpack must NEVER be placed at anchor_path when dead_count > 0"
+        new_path.exists(),
+        "0-fact anchor stub must exist at new.bpack after manifest commit"
+    );
+    let stub_bp = Bpack::open_verified(&new_path).expect("valid 0-fact anchor stub");
+    assert_eq!(
+        stub_bp.num_facts(),
+        0,
+        "anchor stub at new.bpack must contain 0 facts so dead facts can never revive"
     );
 
     // 2. Reopen `OverlayEngine::open(&new_path, None)` (NO explicit tombstone path passed!):
@@ -2054,31 +2062,29 @@ fn devin_round3_redirected_auto_compact_on_tombstoned_opaque_pack_is_crash_consi
         assert_eq!(reopened.base().summary_dag_payload(), dag_payload.as_slice());
     }
 
-    // 3. Simulate a pre-manifest crash state (all staged `.s00000001.bpack`/`.btomb` and
-    //    `.s00000002.bpack` files exist on disk, BEFORE `new.bmanifest` is renamed into place):
-    //    `OverlayEngine::open(&new_path, None)` MUST return an error (`NotFound`) rather than
-    //    opening partial state or reviving tombstoned Fact A!
+    // 3a. Simulate deletion/absence of `new.bmanifest` AFTER Step C (0-fact stub present):
+    //     Fact A STILL cannot revive because `new.bpack` has 0 facts!
     let saved_manifest_bytes = fs::read(&new_mpath).unwrap();
+    let saved_stub_bytes = fs::read(&new_path).unwrap();
     fs::remove_file(&new_mpath).unwrap();
-    match OverlayEngine::open(&new_path, None) {
-        Err(err) => {
-            assert_eq!(
-                err.kind(),
-                io::ErrorKind::NotFound,
-                "pre-manifest crash state must fail cleanly with NotFound, got {err:?}"
-            );
-        }
-        Ok(partial) => {
-            assert!(
-                !partial.is_fact_alive(fact_a_id),
-                "pre-manifest crash state must NEVER revive tombstoned Fact A"
-            );
-        }
-    }
+    let stub_only_eng = OverlayEngine::open(&new_path, None).unwrap();
+    assert!(!stub_only_eng.is_fact_alive(fact_a_id));
+    assert_eq!(stub_only_eng.stats().total_live, 0);
+    drop(stub_only_eng);
 
-    // Restoring `new.bmanifest` (atomic commit completing) immediately recovers the full state,
-    // and `open_or_create_with_wal` ALSO respects `new.bmanifest` without overwriting it!
+    // 3b. Simulate a true pre-manifest crash state (BEFORE Step B `new.bmanifest` and Step C
+    //     `new.bpack` stub are written, while staged `.s00000001.bpack`/`.btomb` exist):
+    //     `OverlayEngine::open(&new_path, None)` fails cleanly with `NotFound`!
+    fs::remove_file(&new_path).unwrap();
+    assert_eq!(
+        OverlayEngine::open(&new_path, None).err().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    // Restoring `new.bmanifest` + `new.bpack` stub recovers full state, and
+    // `open_or_create_with_wal` respects `new.bmanifest` without overwriting it!
     fs::write(&new_mpath, &saved_manifest_bytes).unwrap();
+    fs::write(&new_path, &saved_stub_bytes).unwrap();
     let wal_path = dir.join("new.bwal");
     let recovered =
         OverlayEngine::open_or_create_with_wal(&new_path, None, Some(&wal_path), &tok)
@@ -2088,6 +2094,274 @@ fn devin_round3_redirected_auto_compact_on_tombstoned_opaque_pack_is_crash_consi
     assert!(recovered.is_fact_alive(fact_b_id));
     assert_eq!(recovered.stats().total_live, 2);
     assert!(recovered.base().has_summary_dag());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn devin_round4_explicit_tombstone_cli_flag_mirrors_into_manifest_btomb_without_wal() {
+    use babelea::OverlayEngine;
+
+    let tok = O200kTokenizer::default();
+    let atom = SentenceAtomizer;
+
+    let mut store = Store::new();
+    let mut index = Index::new();
+    for (idx, stmt) in [
+        "Fact Alpha carries revoked session token one.",
+        "Fact Bravo carries active session token two.",
+        "Fact Charlie carries active session token three.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        ingest_with_title(
+            &mut store,
+            &mut index,
+            &atom,
+            &tok,
+            stmt,
+            &format!("SessDoc{idx}"),
+            "auth",
+            20_800 + idx as i64,
+        );
+    }
+    let raw_base = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let opaque_bytes = attach_infinite_sections_to_bpack(
+        &raw_base,
+        &[(
+            TAG_SUMMARY_DAG,
+            &encode_infinite_section(TAG_SUMMARY_DAG, 0, 3, b"round4-mirror-tomb-dag").unwrap(),
+        )],
+    )
+    .unwrap();
+
+    let dir = unique_temp_path("round4_mirror_tomb", "d");
+    fs::create_dir_all(&dir).unwrap();
+    let old_path = dir.join("old.bpack");
+    let old_tomb = dir.join("old.btomb");
+    let new_path = dir.join("new.bpack");
+    let explicit_new_tomb = dir.join("new.btomb");
+    fs::write(&old_path, &opaque_bytes).unwrap();
+
+    let bp = Bpack::open(&old_path).unwrap();
+    let mut id_alpha = 0u64;
+    let mut id_bravo = 0u64;
+    let mut id_charlie = 0u64;
+    for d in 0..bp.num_facts() {
+        let txt = tok.decode(&bp.fact_tokens(d));
+        let fid = bp.fact_meta_v2(d).unwrap().fact_id_hash;
+        if txt.contains("Fact Alpha") {
+            id_alpha = fid;
+        } else if txt.contains("Fact Bravo") {
+            id_bravo = fid;
+        } else if txt.contains("Fact Charlie") {
+            id_charlie = fid;
+        }
+    }
+    drop(bp);
+    assert_ne!(id_alpha, 0);
+    assert_ne!(id_bravo, 0);
+    assert_ne!(id_charlie, 0);
+
+    // 1. Tombstone Fact Alpha on `old.bpack` and redirect auto-compact to `new.bpack`.
+    let id_delta = {
+        let mut eng = OverlayEngine::open(&old_path, Some(&old_tomb)).unwrap();
+        assert!(eng.tombstone_fact(id_alpha).unwrap());
+        eng.set_auto_compact(1, new_path.clone());
+        let ids = eng
+            .upsert_fact(
+                &tok,
+                "Fact Delta registers hardware-backed passkey four.",
+                "auth",
+                Some("SessDocDelta"),
+                vec![],
+                None,
+            )
+            .unwrap();
+        ids[0]
+    };
+
+    // 2. Open redirected `new.bpack` WITH explicit `--tombstone new.btomb` (NO WAL!) and
+    //    tombstone Fact Bravo in base shard 0.
+    {
+        let mut eng_with_flag =
+            OverlayEngine::open(&new_path, Some(&explicit_new_tomb)).expect("open with explicit btomb");
+        assert!(!eng_with_flag.is_fact_alive(id_alpha));
+        assert!(eng_with_flag.is_fact_alive(id_bravo));
+        assert!(eng_with_flag.tombstone_fact(id_bravo).expect("tombstone Fact Bravo"));
+        assert!(!eng_with_flag.is_fact_alive(id_bravo));
+    }
+    assert!(
+        explicit_new_tomb.exists(),
+        "explicit --tombstone new.btomb must also be written"
+    );
+
+    // 3. Reopen WITHOUT `--tombstone` (`None`) and WITHOUT WAL -> BOTH Fact Alpha and Fact Bravo
+    //    MUST stay dead while Fact Charlie, Fact Delta, and Tag 21 remain intact!
+    {
+        let eng_no_flag = OverlayEngine::open(&new_path, None).expect("open without btomb flag");
+        assert!(
+            !eng_no_flag.is_fact_alive(id_alpha),
+            "Fact Alpha must remain dead on OverlayEngine::open(new.bpack, None)"
+        );
+        assert!(
+            !eng_no_flag.is_fact_alive(id_bravo),
+            "Fact Bravo tombstoned under --tombstone new.btomb must ALSO remain dead on open(new.bpack, None)"
+        );
+        assert!(eng_no_flag.is_fact_alive(id_charlie));
+        assert!(eng_no_flag.is_fact_alive(id_delta));
+        assert_eq!(eng_no_flag.stats().total_live, 2);
+        assert!(eng_no_flag.base().has_summary_dag());
+    }
+
+    // 4. Reopen WITH `--tombstone new.btomb` (NO WAL) -> identical view (both dead, 2 live)!
+    {
+        let eng_flag_again =
+            OverlayEngine::open(&new_path, Some(&explicit_new_tomb)).expect("reopen with btomb flag");
+        assert!(!eng_flag_again.is_fact_alive(id_alpha));
+        assert!(!eng_flag_again.is_fact_alive(id_bravo));
+        assert!(eng_flag_again.is_fact_alive(id_charlie));
+        assert!(eng_flag_again.is_fact_alive(id_delta));
+        assert_eq!(eng_flag_again.stats().total_live, 2);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn devin_round4_babelea_sync_cli_recognizes_redirected_store_via_anchor_stub() {
+    use babelea::OverlayEngine;
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let tok = O200kTokenizer::default();
+
+    let dir = unique_temp_path("round4_cli_sync", "d");
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let policy_rs = src_dir.join("policy.rs");
+    fs::write(
+        &policy_rs,
+        "pub fn enforce_old_quota_v1() -> u32 {
+    100
+}
+
+pub fn obsolete_helper_v1() -> bool {
+    true
+}
+",
+    )
+    .unwrap();
+
+    let old_pack = dir.join("old.bpack");
+    let sync_manifest = dir.join("sync.json");
+
+    // 1. Initial `babelea sync` builds `old.bpack` + `sync.json` from `src/policy.rs`.
+    let out1 = Command::new(bin)
+        .args([
+            "sync",
+            src_dir.to_str().unwrap(),
+            old_pack.to_str().unwrap(),
+            "--manifest",
+            sync_manifest.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn babelea sync initial");
+    assert!(
+        out1.status.success(),
+        "initial sync failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // Attach opaque Tag 21 to `old.bpack`, tombstone one fact, and redirect auto-compact to `new.bpack`.
+    let old_with_dag = attach_infinite_sections_to_bpack(
+        &fs::read(&old_pack).unwrap(),
+        &[(TAG_SUMMARY_DAG, b"round4-sync-dag")],
+    )
+    .unwrap();
+    fs::write(&old_pack, &old_with_dag).unwrap();
+
+    let bp_old = Bpack::open(&old_pack).unwrap();
+    assert!(bp_old.num_facts() >= 2);
+    let dead_fid = bp_old.fact_meta_v2(0).unwrap().fact_id_hash;
+    drop(bp_old);
+
+    let new_pack = dir.join("new.bpack");
+    let old_tomb = dir.join("old.btomb");
+    let retained_delta_fid = {
+        let mut eng = OverlayEngine::open(&old_pack, Some(&old_tomb)).unwrap();
+        assert!(eng.tombstone_fact(dead_fid).unwrap());
+        eng.set_auto_compact(1, new_pack.clone());
+        let ids = eng
+            .upsert_fact(
+                &tok,
+                "External runtime audit fact survives incremental source sync.",
+                "runtime-audit",
+                Some("AuditNote"),
+                vec![],
+                None,
+            )
+            .unwrap();
+        ids[0]
+    };
+    assert!(new_pack.exists(), "0-fact anchor stub must exist at new.bpack");
+
+    // 2. Modify `src/policy.rs` (replacing `enforce_old_quota_v1` & `obsolete_helper_v1` with
+    //    `enforce_updated_quota_v2`) and run `babelea sync ./src new.bpack --manifest sync.json`!
+    //    Because `new.bpack` exists, `babelea sync` takes the incremental `OverlayEngine` path
+    //    (`initial = false`), retires all old `policy.rs` facts from the redirected manifest shard,
+    //    preserves `retained_delta_fid` from the overlay delta shard, and indexes `enforce_updated_quota_v2`!
+    fs::write(
+        &policy_rs,
+        "pub fn enforce_updated_quota_v2() -> u32 {
+    250
+}
+",
+    )
+    .unwrap();
+
+    let out2 = Command::new(bin)
+        .args([
+            "sync",
+            src_dir.to_str().unwrap(),
+            new_pack.to_str().unwrap(),
+            "--manifest",
+            sync_manifest.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn babelea sync incremental on redirected new.bpack");
+    assert!(
+        out2.status.success(),
+        "incremental sync on redirected new.bpack failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let synced_eng = OverlayEngine::open(&new_pack, None).expect("open synced new.bpack");
+    assert!(
+        synced_eng.is_fact_alive(retained_delta_fid),
+        "incremental sync must open redirected manifest (preserving overlay runtime-audit shard), not overwrite as initial build!"
+    );
+
+    let mut all_live_decoded = String::new();
+    for sh in synced_eng.shards() {
+        for d in 0..sh.bpack.num_facts() {
+            if !sh.tombstone.is_dead(d) {
+                all_live_decoded.push_str(&tok.decode(&sh.bpack.fact_tokens(d)));
+                all_live_decoded.push('\n');
+            }
+        }
+    }
+    assert!(
+        all_live_decoded.contains("enforce_updated_quota_v2"),
+        "modified policy.rs symbol must be live after babelea sync, got:\n{all_live_decoded}"
+    );
+    assert!(
+        !all_live_decoded.contains("enforce_old_quota_v1")
+            && !all_live_decoded.contains("obsolete_helper_v1"),
+        "stale policy.rs symbols must be retired after incremental babelea sync, got:\n{all_live_decoded}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
