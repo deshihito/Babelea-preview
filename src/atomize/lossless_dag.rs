@@ -2218,12 +2218,84 @@ const SUBORDINATE_GUARD_PREFIXES: &[&str] = &[
     "upon",
 ];
 
+/// Participial/conditional clause openers that act as subordinate guards when paired with
+/// a comma-separated main clause (`clause_count >= 2`), e.g. `"Pending approval, keep offline."`,
+/// `"Given a valid token, allow access."`, `"Failing verification, abort deployment."`.
+const MULTICLAUSE_PARTICIPIAL_GUARD_PREFIXES: &[&str] = &[
+    "pending",
+    "given",
+    "failing",
+    "provided",
+    "considering",
+    "notwithstanding",
+];
+
 #[inline]
 fn is_hiragana_attributive_before_guard(ch: char) -> bool {
     matches!(
         ch,
         'る' | 'う' | 'く' | 'ぐ' | 'す' | 'つ' | 'ぬ' | 'ぶ' | 'む' | 'い' | 'た' | 'だ' | 'な'
     )
+}
+
+#[inline]
+fn is_katakana_activity_char(ch: char) -> bool {
+    ('\u{30A1}'..='\u{30FA}').contains(&ch) || ch == 'ー'
+}
+
+#[inline]
+fn is_cjk_kanji_char(ch: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+}
+
+/// Match Japanese `<activity>中は` temporal guards (`"メンテナンス中は"`, `"作業中は"`, `"移行中は"`)
+/// when `"中は"` is preceded by 2+ Katakana characters or a 2+ Kanji activity stem, while
+/// excluding `"の中は"` (`"世の中は"`), 1-kanji spatial/time nouns (`"日中は"`, `"水中は"`, `"途中は"`),
+/// non-activity nouns (`"午前中は"`, `"世界中は"`), and single-clause past-tense observations.
+fn has_cjk_activity_chu_guard(s: &str, multi_clause: bool) -> bool {
+    const PAT: &str = "中は";
+    if !multi_clause {
+        let trimmed = s.trim_end_matches(['。', '．', '.', ' ']);
+        if trimmed.ends_with("でした") || trimmed.ends_with("だった") {
+            return false;
+        }
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = s[search_from..].find(PAT) {
+        let hit = search_from + rel;
+        let prefix = &s[..hit];
+        let kata_run = prefix
+            .chars()
+            .rev()
+            .take_while(|&c| is_katakana_activity_char(c))
+            .count();
+        if kata_run >= 2 {
+            return true;
+        }
+        let kanji_stem: Vec<char> = prefix
+            .chars()
+            .rev()
+            .take_while(|&c| is_cjk_kanji_char(c))
+            .collect();
+        if kanji_stem.len() >= 2 {
+            let last_two = [kanji_stem[1], kanji_stem[0]];
+            let excluded = matches!(
+                last_two,
+                ['午', '前']
+                    | ['真', '夜']
+                    | ['一', '日']
+                    | ['一', '年']
+                    | ['世', '界']
+                    | ['日', '本']
+                    | ['全', '国']
+            );
+            if !excluded {
+                return true;
+            }
+        }
+        search_from = hit + PAT.len();
+    }
+    false
 }
 
 /// Match CJK temporal/conditional relational nouns (`"間は"`, `"際は"`, `"時は"`, `"ときは"`)
@@ -2265,7 +2337,9 @@ fn has_cjk_nakereba_conditional(s: &str) -> bool {
     false
 }
 
-fn has_subordinate_guard_marker(clause: &str) -> bool {
+/// Returns extra scope flag (`SCOPE_CONDITIONAL` or `SCOPE_TEMPORAL_BOUND`, or `0` if none)
+/// contributed by subordinate guard syntax not covered by `span_scope::scan_guard_triggers`.
+fn detect_subordinate_guard_flag(clause: &str, multi_clause: bool) -> u16 {
     let mut s = clause.trim_start_matches(|c: char| {
         c.is_whitespace() || matches!(c, '-' | '*' | '"' | '\'' | '`' | '「' | '『')
     });
@@ -2281,18 +2355,30 @@ fn has_subordinate_guard_marker(clause: &str) -> bool {
     for &prefix in SUBORDINATE_GUARD_PREFIXES {
         let pb = prefix.as_bytes();
         if lb.starts_with(pb) && (lb.len() == pb.len() || !lb[pb.len()].is_ascii_alphanumeric()) {
-            return true;
+            return SCOPE_CONDITIONAL;
+        }
+    }
+    if multi_clause {
+        for &prefix in MULTICLAUSE_PARTICIPIAL_GUARD_PREFIXES {
+            let pb = prefix.as_bytes();
+            if lb.starts_with(pb) && (lb.len() == pb.len() || !lb[pb.len()].is_ascii_alphanumeric())
+            {
+                return SCOPE_CONDITIONAL;
+            }
         }
     }
     if s.contains("なしでは") || s.contains("ないとき") || has_cjk_nakereba_conditional(s) {
-        return true;
+        return SCOPE_CONDITIONAL;
     }
     for suffix in ["間は", "際は", "時は", "ときは"] {
         if has_contextual_cjk_noun_guard(s, suffix) {
-            return true;
+            return SCOPE_CONDITIONAL;
         }
     }
-    false
+    if has_cjk_activity_chu_guard(s, multi_clause) {
+        return SCOPE_TEMPORAL_BOUND;
+    }
+    0
 }
 
 fn clause_tail_has_salient_constraint(tail: &str) -> bool {
@@ -2568,25 +2654,29 @@ fn extract_skeletal_features(
         }
 
         for sentence in split_sentences_light(body_line) {
-            let raw_spans = split_skeletal_clauses(sentence);
+            let raw_spans: Vec<(usize, usize)> = split_skeletal_clauses(sentence)
+                .into_iter()
+                .filter(|&(cs, ce)| {
+                    let c = sentence[cs..ce].trim();
+                    !c.is_empty() && !matches!(c, "<base64>" | "<blob>")
+                })
+                .collect();
+            let multi_clause = raw_spans.len() >= 2;
+            if feat.fallback_clause.is_none() && !raw_spans.is_empty() {
+                feat.fallback_clause = Some(truncate_utf8_chars(sentence.trim(), 120));
+            }
             let mut clauses: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(raw_spans.len());
             for (cs, ce) in raw_spans {
                 let clause = sentence[cs..ce].trim();
-                if clause.is_empty() || matches!(clause, "<base64>" | "<blob>") {
-                    continue;
-                }
-                if feat.fallback_clause.is_none() {
-                    feat.fallback_clause = Some(truncate_utf8_chars(clause, 96));
-                }
                 let (c_flags, _) = scan_guard_triggers(clause);
-                let sub_guard = has_subordinate_guard_marker(clause);
-                if sub_guard {
-                    feat.scope_flags |= SCOPE_CONDITIONAL;
+                let sub_guard_flag = detect_subordinate_guard_flag(clause, multi_clause);
+                if sub_guard_flag != 0 {
+                    feat.scope_flags |= sub_guard_flag;
                 }
                 let c_ovr = contains_override_marker(clause);
                 let c_num = clause.bytes().any(|b| b.is_ascii_digit());
-                let is_guard =
-                    (c_flags & (SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND)) != 0 || sub_guard;
+                let is_guard = (c_flags & (SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND)) != 0
+                    || sub_guard_flag != 0;
                 let is_salient = c_flags != 0 || c_ovr || c_num || is_guard;
                 clauses.push((cs, ce, is_guard, is_salient));
             }

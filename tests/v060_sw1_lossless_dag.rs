@@ -1470,3 +1470,95 @@ fn test_21_parenthetical_numeric_limits_past_120_chars_preserved_in_full_summary
         "expected '500 connections' preserved via middle elision on >280-char sentence, got: {full_320:?}"
     );
 }
+
+#[test]
+fn test_22_cjk_activity_chu_and_english_participial_guards_preserve_actions() {
+    let tok = O200kTokenizer::new();
+
+    // 1. Positive guarded rules: Japanese <activity>中は and English Pending / Given / Failing
+    // must populate salient_clauses with BOTH condition and action (even when paired with a
+    // second numeric sentence so fallback_clause is not used!):
+    let guarded_cases = [
+        (
+            "メンテナンス中は、接続を拒否する。",
+            "メンテナンス中は",
+            "接続を拒否する",
+        ),
+        (
+            "作業中は、設定を変更しない。",
+            "作業中は",
+            "設定を変更しない",
+        ),
+        ("作業中は電源を切らない。", "作業中は", "電源を切らない"),
+        (
+            "Pending approval, keep the service offline.",
+            "Pending approval",
+            "keep the service offline",
+        ),
+        (
+            "Keep the service offline, pending approval.",
+            "Keep the service offline",
+            "pending approval",
+        ),
+        (
+            "Given a valid token, allow the request.",
+            "Given a valid token",
+            "allow the request",
+        ),
+        (
+            "Failing verification, abort the deployment.",
+            "Failing verification",
+            "abort the deployment",
+        ),
+        (
+            "Failing approval, abort the rollout.",
+            "Failing approval",
+            "abort the rollout",
+        ),
+    ];
+
+    for (rule, expected_guard, expected_action) in guarded_cases {
+        let standalone =
+            extract_zero_llm_skeleton(rule, None, None, EscalationLevel::FullSkeleton, 128, &tok);
+        assert!(
+            standalone.contains(expected_guard) && standalone.contains(expected_action),
+            "standalone rule {rule:?} lost guard or action: {standalone:?}"
+        );
+
+        // Also test alongside a second numeric sentence in the same turn (proving it enters
+        // `salient_clauses` directly rather than relying on `fallback_clause`):
+        let multi_sent_turn = format!("{rule} Retry limit is 3.");
+        let mut dag = LosslessSummaryDag::new(128, 192).unwrap();
+        let mut bsrc = Vec::new();
+        let lid = dag.append_turn(&mut bsrc, &multi_sent_turn, &tok).unwrap();
+        let leaf_sum = &dag.node(lid).unwrap().summary_text;
+        assert!(
+            leaf_sum.contains(expected_guard)
+                && leaf_sum.contains(expected_action)
+                && leaf_sum.contains("3"),
+            "multi-sentence turn {multi_sent_turn:?} lost guarded rule in leaf summary: {leaf_sum:?}"
+        );
+    }
+
+    // 2. Negative declarative sentences must NOT emit ?COND:
+    let naive = NaiveTokenizer;
+    for decl in [
+        "所要時間は 5 分です。",
+        "世の中は広い。",
+        "心の中は穏やかです。",
+        "日中は 25 度です。",
+        "午前中は 50 件でした。",
+        "Pending requests are 5.",
+        "Given parameters are 4.",
+        "Failing pods are 3.",
+    ] {
+        let mut dag = LosslessSummaryDag::new(2, 14).unwrap();
+        let mut bsrc = Vec::new();
+        dag.append_turn(&mut bsrc, decl, &naive).unwrap();
+        let ctx = dag.render_active_context();
+        assert!(
+            !ctx.contains("?COND"),
+            "declarative {decl:?} falsely emitted ?COND: {ctx:?}"
+        );
+    }
+}
