@@ -3476,3 +3476,4 @@ pub mod concept_csr;
 pub mod multi_phonetic;
 pub mod ppmi_csr;
 pub mod fertility_norm;
+pub mod polar_qjl;
