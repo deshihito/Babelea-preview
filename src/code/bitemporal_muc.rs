@@ -50,7 +50,8 @@ use crate::code::unsat_engine::{
 };
 pub use crate::federated::epistemic_diff::TrustTier;
 use crate::ingest::media_deflate::crc32;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 /// `.bpack` section tag for the Bi-Temporal Epoch CSR ledger (`TAG_BITEMPORAL_EPOCH = 22`).
@@ -868,7 +869,7 @@ impl BiTemporalEpochRow {
         if self.ingested_epoch > observed_ingested_epoch {
             return false;
         }
-        if self.valid_from > valid_epoch {
+        if self.valid_from >= self.invalid_at || self.valid_from > valid_epoch {
             return false;
         }
         self.invalid_at > valid_epoch || self.invalid_at > observed_ingested_epoch
@@ -1620,6 +1621,470 @@ fn bellman_ford_unbounded_at_day(
     None
 }
 
+#[inline]
+fn canonical_f32(v: f32) -> f32 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    canonical_f32(v).to_bits()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SweepLowerKey {
+    val_lo: f32,
+    strict_lo: bool,
+    idx: usize,
+}
+
+impl PartialEq for SweepLowerKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for SweepLowerKey {}
+impl PartialOrd for SweepLowerKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SweepLowerKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        canonical_f32(self.val_lo)
+            .total_cmp(&canonical_f32(other.val_lo))
+            .then_with(|| self.strict_lo.cmp(&other.strict_lo))
+            .then_with(|| self.idx.cmp(&other.idx))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SweepUpperKey {
+    val_hi: f32,
+    strict_hi: bool,
+    idx: usize,
+}
+
+impl PartialEq for SweepUpperKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for SweepUpperKey {}
+impl PartialOrd for SweepUpperKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SweepUpperKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        canonical_f32(self.val_hi)
+            .total_cmp(&canonical_f32(other.val_hi))
+            .then_with(|| (!self.strict_hi).cmp(&(!other.strict_hi)))
+            .then_with(|| self.idx.cmp(&other.idx))
+    }
+}
+
+/// $O(K \log K)$ interval endpoint sweep finding any day `t` where a `Ne(v)`, a non-strict
+/// `<= v` upper bound, and a non-strict `>= v` lower bound are simultaneously active.
+type DayWitnessInterval = (i16, i16, u32);
+type ValIntervalBuckets = HashMap<(u8, u32), Vec<DayWitnessInterval>>;
+
+fn find_overlapping_triple_sweep(
+    ne_intervals: &[DayWitnessInterval],
+    up_intervals: &[DayWitnessInterval],
+    lo_intervals: &[DayWitnessInterval],
+    subj_hash32: u32,
+    prop_id: u16,
+) -> Option<UnsatWitness> {
+    if ne_intervals.is_empty() || up_intervals.is_empty() || lo_intervals.is_empty() {
+        return None;
+    }
+
+    // Event tuple: `(day, phase_0_start_1_end, kind_0_ne_1_up_2_lo, idx_in_kind)`
+    let total_ivs = ne_intervals.len() + up_intervals.len() + lo_intervals.len();
+    let mut events: Vec<(i32, u8, u8, usize)> = Vec::with_capacity(total_ivs * 2);
+    for (idx, &(from_d, to_d, _)) in ne_intervals.iter().enumerate() {
+        events.push((from_d as i32, 0, 0, idx));
+        events.push((to_d as i32, 1, 0, idx));
+    }
+    for (idx, &(from_d, to_d, _)) in up_intervals.iter().enumerate() {
+        events.push((from_d as i32, 0, 1, idx));
+        events.push((to_d as i32, 1, 1, idx));
+    }
+    for (idx, &(from_d, to_d, _)) in lo_intervals.iter().enumerate() {
+        events.push((from_d as i32, 0, 2, idx));
+        events.push((to_d as i32, 1, 2, idx));
+    }
+    events.sort_unstable();
+
+    let mut active_ne: BTreeSet<usize> = BTreeSet::new();
+    let mut active_up: BTreeSet<usize> = BTreeSet::new();
+    let mut active_lo: BTreeSet<usize> = BTreeSet::new();
+
+    for (_day, phase, kind, idx) in events {
+        if phase == 0 {
+            match kind {
+                0 => {
+                    active_ne.insert(idx);
+                }
+                1 => {
+                    active_up.insert(idx);
+                }
+                _ => {
+                    active_lo.insert(idx);
+                }
+            }
+            if let (Some(&ne_i), Some(&up_i), Some(&lo_i)) = (
+                active_ne.iter().next(),
+                active_up.iter().next(),
+                active_lo.iter().next(),
+            ) {
+                let ne_iv = ne_intervals[ne_i];
+                let up_iv = up_intervals[up_i];
+                let lo_iv = lo_intervals[lo_i];
+                let ov_from = ne_iv.0.max(up_iv.0).max(lo_iv.0);
+                let ov_to = ne_iv.1.min(up_iv.1).min(lo_iv.1);
+                debug_assert!(ov_from <= ov_to);
+                let mut ids = vec![up_iv.2];
+                if !ids.contains(&lo_iv.2) {
+                    ids.push(lo_iv.2);
+                }
+                if !ids.contains(&ne_iv.2) {
+                    ids.push(ne_iv.2);
+                }
+                return Some(UnsatWitness {
+                    kind: UnsatKind::DisjointValueInterval {
+                        subj_hash32,
+                        prop_id,
+                        overlap_from_day: ov_from,
+                        overlap_to_day: ov_to,
+                    },
+                    witness_dense_ids: ids,
+                });
+            }
+        } else {
+            match kind {
+                0 => {
+                    active_ne.remove(&idx);
+                }
+                1 => {
+                    active_up.remove(&idx);
+                }
+                _ => {
+                    active_lo.remove(&idx);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// $O(G \log G)$ pairwise functional-clash and 3-way `Ne` point-pinch detector for large
+/// single-attribute groups (`G > 64`), preventing $O(N^2)$ / $O(N^3)$ stalls on thousands of
+/// compatible bounds (such as `1,024` `x != 10` + `1,024` `x <= 10`).
+fn check_large_group_functional_clash(
+    atoms: &[TypedConstraintAtom],
+    group_order: &[usize],
+    subj_hash32: u32,
+    prop_id: u16,
+) -> Option<UnsatWitness> {
+    let mut sv_atoms: Vec<&TypedConstraintAtom> = Vec::with_capacity(group_order.len());
+    let mut concrete_unit_mask: u8 = 0;
+    for &ord_idx in group_order {
+        let a = &atoms[ord_idx];
+        if a.is_single_valued() && a.op() != ConstraintOp::DiffLe {
+            let u = a.unit() as u8;
+            if u != 0 {
+                concrete_unit_mask |= 1 << u;
+            }
+            sv_atoms.push(a);
+        }
+    }
+    if sv_atoms.len() < 2 {
+        return None;
+    }
+
+    // Sub-pass A: 1D Helly interval + pinned-point-vs-Ne sweep per compatible unit slice.
+    let mut unit_passes: Vec<u8> = Vec::with_capacity(7);
+    if concrete_unit_mask == 0 {
+        unit_passes.push(0);
+    } else {
+        for u in 1..=6u8 {
+            if (concrete_unit_mask & (1 << u)) != 0 {
+                unit_passes.push(u);
+            }
+        }
+    }
+
+    for target_u in unit_passes {
+        let sub: Vec<&TypedConstraintAtom> = sv_atoms
+            .iter()
+            .copied()
+            .filter(|a| {
+                let u = a.unit() as u8;
+                u == 0 || u == target_u
+            })
+            .collect();
+        if sub.len() < 2 {
+            continue;
+        }
+        let mut events: Vec<(i32, u8, usize)> = Vec::with_capacity(sub.len() * 2);
+        for (i, a) in sub.iter().enumerate() {
+            events.push((a.valid_from_day as i32, 0, i));
+            events.push((a.valid_to_day as i32, 1, i));
+        }
+        events.sort_unstable();
+
+        let mut active_lowers: BTreeSet<SweepLowerKey> = BTreeSet::new();
+        let mut active_uppers: BTreeSet<SweepUpperKey> = BTreeSet::new();
+        let mut active_ne: HashMap<u32, BTreeSet<usize>> = HashMap::new();
+        let mut active_pinned: HashMap<u32, BTreeSet<usize>> = HashMap::new();
+
+        for (_day, phase, i) in events {
+            let a = sub[i];
+            if phase == 0 {
+                if a.op() == ConstraintOp::Ne {
+                    if a.val_lo.is_finite() {
+                        let v_bits = canonical_f32_bits(a.val_lo);
+                        if let Some(pset) = active_pinned.get(&v_bits) {
+                            if let Some(&p_idx) = pset.iter().next() {
+                                let (first_i, second_i) =
+                                    if p_idx < i { (p_idx, i) } else { (i, p_idx) };
+                                if let Some(w) =
+                                    check_pair_functional_clash(sub[first_i], sub[second_i])
+                                {
+                                    return Some(w);
+                                }
+                            }
+                        }
+                        active_ne.entry(v_bits).or_default().insert(i);
+                    }
+                } else {
+                    active_lowers.insert(SweepLowerKey {
+                        val_lo: a.val_lo,
+                        strict_lo: a.is_strict_lo(),
+                        idx: i,
+                    });
+                    active_uppers.insert(SweepUpperKey {
+                        val_hi: a.val_hi,
+                        strict_hi: a.is_strict_hi(),
+                        idx: i,
+                    });
+                    if let (Some(l_max), Some(u_min)) = (
+                        active_lowers.iter().next_back(),
+                        active_uppers.iter().next(),
+                    ) {
+                        if l_max.idx != u_min.idx {
+                            let (first_i, second_i) = if l_max.idx < u_min.idx {
+                                (l_max.idx, u_min.idx)
+                            } else {
+                                (u_min.idx, l_max.idx)
+                            };
+                            if let Some(w) =
+                                check_pair_functional_clash(sub[first_i], sub[second_i])
+                            {
+                                return Some(w);
+                            }
+                        }
+                    }
+                    if is_point_pinned_to(a, a.val_lo) {
+                        let v_bits = canonical_f32_bits(a.val_lo);
+                        if let Some(nset) = active_ne.get(&v_bits) {
+                            if let Some(&n_idx) = nset.iter().next() {
+                                let (first_i, second_i) =
+                                    if n_idx < i { (n_idx, i) } else { (i, n_idx) };
+                                if let Some(w) =
+                                    check_pair_functional_clash(sub[first_i], sub[second_i])
+                                {
+                                    return Some(w);
+                                }
+                            }
+                        }
+                        active_pinned.entry(v_bits).or_default().insert(i);
+                    }
+                }
+            } else if a.op() == ConstraintOp::Ne {
+                if a.val_lo.is_finite() {
+                    let v_bits = canonical_f32_bits(a.val_lo);
+                    if let Some(nset) = active_ne.get_mut(&v_bits) {
+                        nset.remove(&i);
+                        if nset.is_empty() {
+                            active_ne.remove(&v_bits);
+                        }
+                    }
+                }
+            } else {
+                active_lowers.remove(&SweepLowerKey {
+                    val_lo: a.val_lo,
+                    strict_lo: a.is_strict_lo(),
+                    idx: i,
+                });
+                active_uppers.remove(&SweepUpperKey {
+                    val_hi: a.val_hi,
+                    strict_hi: a.is_strict_hi(),
+                    idx: i,
+                });
+                if is_point_pinned_to(a, a.val_lo) {
+                    let v_bits = canonical_f32_bits(a.val_lo);
+                    if let Some(pset) = active_pinned.get_mut(&v_bits) {
+                        pset.remove(&i);
+                        if pset.is_empty() {
+                            active_pinned.remove(&v_bits);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if sv_atoms.len() < 3 {
+        return None;
+    }
+
+    // Sub-pass B: Bucketed + interval-deduplicated 3-way `Ne` point-pinch (`!= v`, `<= v`, `>= v`).
+    let mut ne_by_val: ValIntervalBuckets = HashMap::new();
+    let mut seen_ne: HashSet<(u8, u32, i16, i16)> = HashSet::new();
+    let mut candidate_v_bits: HashSet<u32> = HashSet::new();
+    let mut ne_keys_order: Vec<(u8, u32)> = Vec::new();
+
+    for &a in &sv_atoms {
+        if a.op() == ConstraintOp::Ne && a.val_lo.is_finite() {
+            let u_id = a.unit() as u8;
+            let v_bits = canonical_f32_bits(a.val_lo);
+            candidate_v_bits.insert(v_bits);
+            if seen_ne.insert((u_id, v_bits, a.valid_from_day, a.valid_to_day)) {
+                let entry = ne_by_val.entry((u_id, v_bits)).or_insert_with(|| {
+                    ne_keys_order.push((u_id, v_bits));
+                    Vec::new()
+                });
+                entry.push((a.valid_from_day, a.valid_to_day, a.dense_id));
+            }
+        }
+    }
+    if ne_keys_order.is_empty() {
+        return None;
+    }
+
+    let mut upper_by_val: ValIntervalBuckets = HashMap::new();
+    let mut lower_by_val: ValIntervalBuckets = HashMap::new();
+    let mut seen_up: HashSet<(u8, u32, i16, i16)> = HashSet::new();
+    let mut seen_lo: HashSet<(u8, u32, i16, i16)> = HashSet::new();
+
+    for &a in &sv_atoms {
+        if a.op() == ConstraintOp::Ne {
+            continue;
+        }
+        let u_id = a.unit() as u8;
+        if !a.is_strict_hi() && a.val_hi.is_finite() {
+            let v_bits = canonical_f32_bits(a.val_hi);
+            if candidate_v_bits.contains(&v_bits)
+                && seen_up.insert((u_id, v_bits, a.valid_from_day, a.valid_to_day))
+            {
+                upper_by_val.entry((u_id, v_bits)).or_default().push((
+                    a.valid_from_day,
+                    a.valid_to_day,
+                    a.dense_id,
+                ));
+            }
+        }
+        if !a.is_strict_lo() && a.val_lo.is_finite() {
+            let v_bits = canonical_f32_bits(a.val_lo);
+            if candidate_v_bits.contains(&v_bits)
+                && seen_lo.insert((u_id, v_bits, a.valid_from_day, a.valid_to_day))
+            {
+                lower_by_val.entry((u_id, v_bits)).or_default().push((
+                    a.valid_from_day,
+                    a.valid_to_day,
+                    a.dense_id,
+                ));
+            }
+        }
+    }
+
+    for (ne_unit, v_bits) in ne_keys_order {
+        let ne_ivs = &ne_by_val[&(ne_unit, v_bits)];
+        if ne_unit == 0 {
+            // Dimensionless `Ne(v)` is compatible with upper/lower bounds of any unit (0..=6).
+            let has_up = (0..=6u8).any(|u| upper_by_val.contains_key(&(u, v_bits)));
+            let has_lo = (0..=6u8).any(|u| lower_by_val.contains_key(&(u, v_bits)));
+            if !has_up || !has_lo {
+                continue;
+            }
+            let mut up_merged = Vec::new();
+            let mut lo_merged = Vec::new();
+            for u in 0..=6u8 {
+                if let Some(v) = upper_by_val.get(&(u, v_bits)) {
+                    up_merged.extend_from_slice(v);
+                }
+                if let Some(v) = lower_by_val.get(&(u, v_bits)) {
+                    lo_merged.extend_from_slice(v);
+                }
+            }
+            if let Some(w) =
+                find_overlapping_triple_sweep(ne_ivs, &up_merged, &lo_merged, subj_hash32, prop_id)
+            {
+                return Some(w);
+            }
+        } else {
+            // Concrete `Ne(v)` is compatible with `{0 (Dimensionless), ne_unit}`.
+            let up_exact = upper_by_val.get(&(ne_unit, v_bits));
+            let up_dim = upper_by_val.get(&(0, v_bits));
+            if up_exact.is_none() && up_dim.is_none() {
+                continue;
+            }
+            let lo_exact = lower_by_val.get(&(ne_unit, v_bits));
+            let lo_dim = lower_by_val.get(&(0, v_bits));
+            if lo_exact.is_none() && lo_dim.is_none() {
+                continue;
+            }
+            if up_dim.is_none() && lo_dim.is_none() {
+                // Zero-copy fast path when only exact unit is present!
+                if let Some(w) = find_overlapping_triple_sweep(
+                    ne_ivs,
+                    up_exact.unwrap(),
+                    lo_exact.unwrap(),
+                    subj_hash32,
+                    prop_id,
+                ) {
+                    return Some(w);
+                }
+            } else {
+                let mut up_merged = Vec::new();
+                if let Some(v) = up_exact {
+                    up_merged.extend_from_slice(v);
+                }
+                if let Some(v) = up_dim {
+                    up_merged.extend_from_slice(v);
+                }
+                let mut lo_merged = Vec::new();
+                if let Some(v) = lo_exact {
+                    lo_merged.extend_from_slice(v);
+                }
+                if let Some(v) = lo_dim {
+                    lo_merged.extend_from_slice(v);
+                }
+                if let Some(w) = find_overlapping_triple_sweep(
+                    ne_ivs,
+                    &up_merged,
+                    &lo_merged,
+                    subj_hash32,
+                    prop_id,
+                ) {
+                    return Some(w);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Exact heap-backed numeric interval & Bellman-Ford difference-constraint solver without the
 /// 256-constraint micro-solver truncation limit.
 fn check_unbounded_numeric_satisfiability(
@@ -1654,73 +2119,75 @@ fn check_unbounded_numeric_satisfiability(
             group_end += 1;
         }
 
-        for p in group_start..group_end {
-            let a = &atoms[order[p]];
-            for &q_ord in &order[(p + 1)..group_end] {
-                let b = &atoms[q_ord];
-                if b.valid_from_day > a.valid_to_day {
-                    break;
-                }
-                if let Some(witness) = check_pair_functional_clash(a, b) {
-                    return SatResult::Unsat(witness);
+        if group_end - group_start <= 64 {
+            for p in group_start..group_end {
+                let a = &atoms[order[p]];
+                for &q_ord in &order[(p + 1)..group_end] {
+                    let b = &atoms[q_ord];
+                    if b.valid_from_day > a.valid_to_day {
+                        break;
+                    }
+                    if let Some(witness) = check_pair_functional_clash(a, b) {
+                        return SatResult::Unsat(witness);
+                    }
                 }
             }
-        }
 
-        if group_end - group_start >= 3 {
-            for ne_idx in group_start..group_end {
-                let ne_atom = &atoms[order[ne_idx]];
-                if ne_atom.op() == ConstraintOp::Ne
-                    && ne_atom.is_single_valued()
-                    && ne_atom.val_lo.is_finite()
-                {
-                    let target = ne_atom.val_lo;
-                    for u_idx in group_start..group_end {
-                        let upper = &atoms[order[u_idx]];
-                        if u_idx != ne_idx
-                            && upper.is_single_valued()
-                            && upper.op() != ConstraintOp::Ne
-                            && upper.op() != ConstraintOp::DiffLe
-                            && !upper.is_strict_hi()
-                            && units_compatible(ne_atom.unit(), upper.unit())
-                            && upper.val_hi == target
-                        {
-                            for l_idx in group_start..group_end {
-                                let lower = &atoms[order[l_idx]];
-                                if l_idx != ne_idx
-                                    && l_idx != u_idx
-                                    && lower.is_single_valued()
-                                    && lower.op() != ConstraintOp::Ne
-                                    && lower.op() != ConstraintOp::DiffLe
-                                    && !lower.is_strict_lo()
-                                    && units_compatible(ne_atom.unit(), lower.unit())
-                                    && lower.val_lo == target
-                                {
-                                    let ov_from = ne_atom
-                                        .valid_from_day
-                                        .max(upper.valid_from_day)
-                                        .max(lower.valid_from_day);
-                                    let ov_to = ne_atom
-                                        .valid_to_day
-                                        .min(upper.valid_to_day)
-                                        .min(lower.valid_to_day);
-                                    if ov_from <= ov_to {
-                                        let mut ids = vec![upper.dense_id];
-                                        if !ids.contains(&lower.dense_id) {
-                                            ids.push(lower.dense_id);
+            if group_end - group_start >= 3 {
+                for ne_idx in group_start..group_end {
+                    let ne_atom = &atoms[order[ne_idx]];
+                    if ne_atom.op() == ConstraintOp::Ne
+                        && ne_atom.is_single_valued()
+                        && ne_atom.val_lo.is_finite()
+                    {
+                        let target = ne_atom.val_lo;
+                        for u_idx in group_start..group_end {
+                            let upper = &atoms[order[u_idx]];
+                            if u_idx != ne_idx
+                                && upper.is_single_valued()
+                                && upper.op() != ConstraintOp::Ne
+                                && upper.op() != ConstraintOp::DiffLe
+                                && !upper.is_strict_hi()
+                                && units_compatible(ne_atom.unit(), upper.unit())
+                                && upper.val_hi == target
+                            {
+                                for l_idx in group_start..group_end {
+                                    let lower = &atoms[order[l_idx]];
+                                    if l_idx != ne_idx
+                                        && l_idx != u_idx
+                                        && lower.is_single_valued()
+                                        && lower.op() != ConstraintOp::Ne
+                                        && lower.op() != ConstraintOp::DiffLe
+                                        && !lower.is_strict_lo()
+                                        && units_compatible(ne_atom.unit(), lower.unit())
+                                        && lower.val_lo == target
+                                    {
+                                        let ov_from = ne_atom
+                                            .valid_from_day
+                                            .max(upper.valid_from_day)
+                                            .max(lower.valid_from_day);
+                                        let ov_to = ne_atom
+                                            .valid_to_day
+                                            .min(upper.valid_to_day)
+                                            .min(lower.valid_to_day);
+                                        if ov_from <= ov_to {
+                                            let mut ids = vec![upper.dense_id];
+                                            if !ids.contains(&lower.dense_id) {
+                                                ids.push(lower.dense_id);
+                                            }
+                                            if !ids.contains(&ne_atom.dense_id) {
+                                                ids.push(ne_atom.dense_id);
+                                            }
+                                            return SatResult::Unsat(UnsatWitness {
+                                                kind: UnsatKind::DisjointValueInterval {
+                                                    subj_hash32: key.0,
+                                                    prop_id: key.1,
+                                                    overlap_from_day: ov_from,
+                                                    overlap_to_day: ov_to,
+                                                },
+                                                witness_dense_ids: ids,
+                                            });
                                         }
-                                        if !ids.contains(&ne_atom.dense_id) {
-                                            ids.push(ne_atom.dense_id);
-                                        }
-                                        return SatResult::Unsat(UnsatWitness {
-                                            kind: UnsatKind::DisjointValueInterval {
-                                                subj_hash32: key.0,
-                                                prop_id: key.1,
-                                                overlap_from_day: ov_from,
-                                                overlap_to_day: ov_to,
-                                            },
-                                            witness_dense_ids: ids,
-                                        });
                                     }
                                 }
                             }
@@ -1728,6 +2195,10 @@ fn check_unbounded_numeric_satisfiability(
                     }
                 }
             }
+        } else if let Some(witness) =
+            check_large_group_functional_clash(atoms, &order[group_start..group_end], key.0, key.1)
+        {
+            return SatResult::Unsat(witness);
         }
 
         group_start = group_end;
@@ -2339,8 +2810,8 @@ impl BiTemporalEpochTable {
         })
     }
 
-    /// Returns `true` iff this table was decoded from a legacy v1 wire payload with non-empty rows
-    /// (which lacked serialized constraints and therefore cannot accept new constraint mutations).
+    /// Returns `true` iff this table was decoded from a legacy v1 wire payload
+    /// (which lacked serialized constraints and victim-selection policy, making it read-only).
     #[inline]
     pub fn is_read_only_legacy_v1(&self) -> bool {
         self.read_only_v1
@@ -2675,6 +3146,10 @@ impl BiTemporalEpochTable {
             let empty_excluded = HashSet::new();
             self.resolve_muc_conflicts_for_anchor(input.dense_id, epoch, &empty_excluded, ckpt)?
         } else {
+            // Pre-flight check on future scheduling (`valid_from > epoch`): reject up front if
+            // combined connected-component constraint count at `valid_from` already exceeds
+            // `MAX_COMPONENT_CONSTRAINTS` so oversized scheduled batches never wedge the ledger.
+            self.preflight_check_scheduled_capacity_at(input.dense_id, valid_from)?;
             Vec::new()
         };
 
@@ -2738,6 +3213,124 @@ impl BiTemporalEpochTable {
         Ok(outcomes)
     }
 
+    /// Pre-flight capacity verification at `target_epoch` across all currently non-invalidated
+    /// rows whose `[r.valid_from, r.invalid_at)` covers `target_epoch` (including `scheduled_id`).
+    fn preflight_check_scheduled_capacity_at(
+        &self,
+        scheduled_id: u32,
+        target_epoch: u32,
+    ) -> Result<(), BiTemporalError> {
+        let Some(&sched_slot) = self.id_to_slot.get(&scheduled_id) else {
+            return Ok(());
+        };
+        let own_atoms = &self.constraints[sched_slot].atoms;
+        let own_diffs = &self.constraints[sched_slot].diffs;
+        let own_assertions = &self.constraints[sched_slot].assertions;
+        if own_atoms.is_empty() && own_diffs.is_empty() && own_assertions.is_empty() {
+            return Ok(());
+        }
+
+        let own_sym_keys: HashSet<(ConstraintNamespace, u32, u16)> =
+            own_assertions.iter().map(|a| a.domain_key()).collect();
+
+        let mut other_atoms = Vec::new();
+        let mut other_diffs = Vec::new();
+        let mut rel_sym_count = 0usize;
+
+        for (slot, row) in self.rows.iter().enumerate() {
+            if slot != sched_slot && row.is_active_at(target_epoch) {
+                other_atoms.extend_from_slice(&self.constraints[slot].atoms);
+                other_diffs.extend_from_slice(&self.constraints[slot].diffs);
+                if !own_sym_keys.is_empty() {
+                    for assertion in &self.constraints[slot].assertions {
+                        if own_sym_keys.contains(&assertion.domain_key()) {
+                            rel_sym_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let sym_total = own_assertions.len().saturating_add(rel_sym_count);
+        if sym_total > MAX_COMPONENT_CONSTRAINTS {
+            return Err(BiTemporalError::ComponentTooLarge {
+                constraint_count: sym_total,
+                max_allowed: MAX_COMPONENT_CONSTRAINTS,
+            });
+        }
+
+        if !own_atoms.is_empty() || !own_diffs.is_empty() {
+            let (rel_atoms, rel_diffs) = select_connected_numeric_neighborhood(
+                own_atoms,
+                own_diffs,
+                &other_atoms,
+                &other_diffs,
+            );
+            let num_total = own_atoms
+                .len()
+                .saturating_add(rel_atoms.len())
+                .saturating_add(own_diffs.len())
+                .saturating_add(rel_diffs.len());
+            if num_total > MAX_COMPONENT_CONSTRAINTS {
+                return Err(BiTemporalError::ComponentTooLarge {
+                    constraint_count: num_total,
+                    max_allowed: MAX_COMPONENT_CONSTRAINTS,
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Explicitly cancel a pending future-scheduled fact (`valid_from > current_epoch && invalid_at == EPOCH_ACTIVE`)
+    /// after advancing `latest_epoch` monotonically to `current_epoch` and reconciling any scheduled
+    /// activations up to `current_epoch`.
+    ///
+    /// Sets `invalid_at = valid_from` (empty `[valid_from, valid_from)` validity window) and returns
+    /// `Ok(true)` if `dense_id` was pending and cancelled, or `Ok(false)` if `dense_id` was unknown,
+    /// already cancelled/invalidated, or had already entered validity (`valid_from <= current_epoch`).
+    pub fn cancel_scheduled_fact(
+        &mut self,
+        current_epoch: u32,
+        dense_id: u32,
+    ) -> Result<bool, BiTemporalError> {
+        if self.read_only_v1 {
+            return Err(BiTemporalError::ReadOnlyLegacyV1Ledger);
+        }
+        if current_epoch == EPOCH_ACTIVE {
+            return Err(BiTemporalError::ReservedSentinelEpoch {
+                epoch: current_epoch,
+            });
+        }
+        if current_epoch < self.latest_epoch {
+            return Err(BiTemporalError::NonMonotonicEpoch {
+                latest_epoch: self.latest_epoch,
+                attempted_epoch: current_epoch,
+            });
+        }
+        if dense_id == NO_FACT_SENTINEL {
+            return Err(BiTemporalError::ReservedSentinelFactId { dense_id });
+        }
+
+        let prev_epoch = self.latest_epoch;
+        self.latest_epoch = current_epoch;
+        if current_epoch > prev_epoch {
+            let mut ckpt = self.begin_checkpoint();
+            self.reconcile_newly_activated_between(prev_epoch, current_epoch, &mut ckpt)?;
+        }
+
+        let Some(&slot) = self.id_to_slot.get(&dense_id) else {
+            return Ok(false);
+        };
+        if self.rows[slot].invalid_at == EPOCH_ACTIVE && self.rows[slot].valid_from > current_epoch
+        {
+            self.rows[slot].invalid_at = self.rows[slot].valid_from;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn reconcile_newly_activated_between(
         &mut self,
         prev_epoch: u32,
@@ -2762,15 +3355,35 @@ impl BiTemporalEpochTable {
         let mut unprocessed_siblings: HashSet<u32> =
             newly_active.iter().map(|&(_, _, id)| id).collect();
 
-        for (act_epoch, _slot, id) in newly_active {
+        for (act_epoch, cand_slot, id) in newly_active {
             unprocessed_siblings.remove(&id);
             if self.is_active_at(id, act_epoch) {
-                let _ = self.resolve_muc_conflicts_for_anchor(
+                match self.resolve_muc_conflicts_for_anchor(
                     id,
                     act_epoch,
                     &unprocessed_siblings,
                     ckpt,
-                )?;
+                ) {
+                    Ok(_) => {}
+                    Err(BiTemporalError::ComponentTooLarge { .. }) => {
+                        // Never wedge `latest_epoch` advancement when an intermediate open-ended
+                        // fact pushed a previously scheduled fact's component past
+                        // `MAX_COMPONENT_CONSTRAINTS`: neutralize ONLY this unactivated scheduled
+                        // candidate (`[act_epoch, act_epoch)`) without mutating active facts!
+                        if cand_slot < ckpt.prev_rows_len {
+                            ckpt.mutated_rows.push((cand_slot, self.rows[cand_slot]));
+                        }
+                        self.rows[cand_slot].invalid_at = act_epoch;
+                        self.rows[cand_slot].superseded_by = Some(id);
+                        self.receipts.push(InvalidationReceipt {
+                            victim_id: id,
+                            killer_id: id,
+                            epoch: act_epoch,
+                            muc_fact_ids: vec![id],
+                        });
+                    }
+                    Err(other) => return Err(other),
+                }
             }
         }
         Ok(())
@@ -3748,7 +4361,10 @@ pub fn decode_bitemporal_epoch_section(
                 latest_epoch,
             });
         }
-        if invalid_at != EPOCH_ACTIVE && invalid_at > latest_epoch {
+        if invalid_at != EPOCH_ACTIVE
+            && invalid_at > latest_epoch
+            && (invalid_at != valid_from || sup_raw != NONE_DENSE_ID_RAW)
+        {
             return Err(BiTemporalCodecError::EpochExceedsHeaderLatest {
                 dense_id,
                 epoch: invalid_at,
@@ -3866,7 +4482,7 @@ pub fn decode_bitemporal_epoch_section(
             latest_epoch,
             decay_config,
             victim_policy: VictimSelectionPolicy::OlderEpochFirst,
-            read_only_v1: num_rows > 0,
+            read_only_v1: true,
         });
     }
 

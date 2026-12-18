@@ -12,7 +12,7 @@ use babelea::code::bitemporal_muc::{
     BITEMPORAL_MAGIC, BITEMPORAL_WIRE_VERSION, BITEMPORAL_WIRE_VERSION_V1, EPOCH_ACTIVE,
     MAX_COMPONENT_CONSTRAINTS, NO_FACT_SENTINEL, Q16_ONE, TAG_BITEMPORAL_EPOCH,
 };
-use babelea::code::constraint_atoms::{ConstraintOp, UnitDimension};
+use babelea::code::constraint_atoms::{ConstraintOp, TypedConstraintAtom, UnitDimension};
 use babelea::code::unsat_engine::DifferenceConstraint;
 use babelea::ingest::media_deflate::crc32;
 
@@ -1727,4 +1727,424 @@ fn devin_finding_8_retroactive_same_valid_from_prioritizes_trust_tier_ahead_of_i
         assert_eq!(tie_out.receipts[0].victim_id, 40);
         assert!(tie_table.is_active_at(50, 3));
     }
+}
+
+#[test]
+fn round2_finding_1_scheduled_capacity_preflight_non_wedging_activation_and_cancellation() {
+    let subj = 0xABCD_1111;
+    let prop = 7u16;
+
+    // 1. Pre-flight rejection when scheduling two 32,769-constraint facts for epoch 5 at epoch 1:
+    let mut table = BiTemporalEpochTable::new();
+    let mut f1 = EpochFactInput::new(10).with_valid_from(5);
+    let mut f2 = EpochFactInput::new(11).with_valid_from(5);
+    for _ in 0..32_769 {
+        f1 = f1.with_key_value(subj, prop, 0x1234_5678);
+        f2 = f2.with_key_value(subj, prop, 0x1234_5678);
+    }
+    table.ingest_fact(1, f1).unwrap();
+    assert_eq!(
+        table.ingest_fact(1, f2),
+        Err(BiTemporalError::ComponentTooLarge {
+            constraint_count: 65_538,
+            max_allowed: MAX_COMPONENT_CONSTRAINTS,
+        })
+    );
+    assert!(table.row(11).is_none());
+
+    // Epoch 5 and Epoch 6 remain 100% usable for unrelated facts!
+    table
+        .ingest_fact(5, EpochFactInput::new(12).with_polarity(0x9999, 1, true))
+        .unwrap();
+    assert!(table.is_active_at(10, 5));
+    assert!(table.is_active_at(12, 5));
+    table
+        .ingest_fact(6, EpochFactInput::new(13).with_polarity(0x9998, 1, false))
+        .unwrap();
+    assert!(table.is_active_at(13, 6));
+
+    // 2. Dynamic overlap across epochs:
+    //    - Epoch 1: schedule 25,000 constraints for epoch 5 (#101, Ok) and 25,000 for epoch 6 (#102, Ok)
+    //    - Epoch 2: ingest active open-ended 25,000-constraint fact (#103, [2, +inf), Ok)
+    //    - Epoch 6: ingest unrelated fact (#200) -> #101 activates at 5 (50,000 <= 65,536),
+    //               #102 would push total to 75,000 > 65,536 at 6 and MUST be neutralized in place
+    //               (`valid_from == invalid_at == 6`) WITHOUT mutating active facts or wedging!
+    let mut dyn_table = BiTemporalEpochTable::new();
+    let mut s_e5 = EpochFactInput::new(101).with_valid_from(5);
+    let mut s_e6 = EpochFactInput::new(102).with_valid_from(6);
+    let mut act_e2 = EpochFactInput::new(103);
+    for _ in 0..25_000 {
+        s_e5 = s_e5.with_key_value(subj, prop, 0x7777);
+        s_e6 = s_e6.with_key_value(subj, prop, 0x7777);
+        act_e2 = act_e2.with_key_value(subj, prop, 0x7777);
+    }
+    dyn_table.ingest_fact(1, s_e5).unwrap();
+    dyn_table.ingest_fact(1, s_e6).unwrap();
+    dyn_table.ingest_fact(2, act_e2).unwrap();
+
+    let e6_out = dyn_table
+        .ingest_fact(
+            6,
+            EpochFactInput::new(200).with_polarity(0x4444_5555, 2, true),
+        )
+        .unwrap();
+    assert!(e6_out.receipts.is_empty());
+    assert_eq!(dyn_table.latest_epoch(), 6);
+
+    // #103 (epoch 2) and #101 (epoch 5) and #200 (epoch 6) are all active and untouched!
+    assert!(dyn_table.is_active_at(103, 6));
+    assert!(dyn_table.is_active_at(101, 6));
+    assert!(dyn_table.is_active_at(200, 6));
+
+    // Offending scheduled #102 was neutralized at activation (`[6, 6)`) without activating!
+    let r102 = dyn_table.row(102).unwrap();
+    assert_eq!(r102.valid_from, 6);
+    assert_eq!(r102.invalid_at, 6);
+    assert!(!dyn_table.is_active_at(102, 6));
+    assert!(!dyn_table.is_bitemporally_visible_at(102, 6, 6));
+    assert!(dyn_table.audit_active_consistency(6).unwrap().is_sat());
+
+    // Wire round-trip preserves neutralized scheduled row cleanly
+    let dyn_wire = dyn_table.encode_wire();
+    let dyn_decoded = BiTemporalEpochTable::decode_wire(&dyn_wire).unwrap();
+    assert_eq!(dyn_decoded, dyn_table);
+
+    // 3. Public `cancel_scheduled_fact` API:
+    let mut cancel_table = BiTemporalEpochTable::new();
+    cancel_table
+        .ingest_fact(1, EpochFactInput::new(10).with_polarity(0x3333, 1, true))
+        .unwrap();
+    cancel_table
+        .ingest_fact(
+            1,
+            EpochFactInput::new(50)
+                .with_valid_from(8)
+                .with_polarity(0x3333, 1, false),
+        )
+        .unwrap();
+
+    // Cancel #50 at epoch 3 (prior to valid_from = 8)
+    assert_eq!(cancel_table.cancel_scheduled_fact(3, 50), Ok(true));
+    assert_eq!(cancel_table.latest_epoch(), 3);
+    assert_eq!(cancel_table.row(50).unwrap().valid_from, 8);
+    assert_eq!(cancel_table.row(50).unwrap().invalid_at, 8);
+    assert_eq!(cancel_table.row(50).unwrap().superseded_by, None);
+    // Cancelling again, cancelling already-active #10, or cancelling unknown #999 returns Ok(false)
+    assert_eq!(cancel_table.cancel_scheduled_fact(3, 50), Ok(false));
+    assert_eq!(cancel_table.cancel_scheduled_fact(3, 10), Ok(false));
+    assert_eq!(cancel_table.cancel_scheduled_fact(3, 999), Ok(false));
+
+    // Wire round-trip while `latest_epoch (3) < cancelled valid_from (8)` MUST succeed!
+    let cancel_wire = cancel_table.encode_wire();
+    let mut cancel_decoded = BiTemporalEpochTable::decode_wire(&cancel_wire).unwrap();
+    assert_eq!(cancel_decoded, cancel_table);
+
+    // Advancing past epoch 8 never activates cancelled #50; #10 stays active!
+    cancel_decoded
+        .ingest_fact(10, EpochFactInput::new(60))
+        .unwrap();
+    assert!(cancel_decoded.is_active_at(10, 10));
+    assert!(!cancel_decoded.is_active_at(50, 8));
+    assert!(!cancel_decoded.is_active_at(50, 10));
+}
+
+#[test]
+fn round2_finding_2_large_compatible_ne_and_bound_groups_run_in_sub_50ms_n_log_n() {
+    use std::time::Instant;
+
+    let subj = 0xDEAD_1024;
+    let prop = 1u16;
+
+    // 1. Exact Devin Round-2 repro: 1,024 `x != 10` + 1,024 `x <= 10` (compatible, e.g. x = 9)
+    let t0 = Instant::now();
+    let mut single_fact_atoms = Vec::with_capacity(2_048);
+    for _ in 0..1_024 {
+        single_fact_atoms.push(TypedConstraintAtom::new(
+            1,
+            subj,
+            prop,
+            ConstraintOp::Ne,
+            UnitDimension::Dimensionless,
+            10.0,
+            10.0,
+            i16::MIN,
+            i16::MAX,
+        ));
+        single_fact_atoms.push(TypedConstraintAtom::new(
+            1,
+            subj,
+            prop,
+            ConstraintOp::Le,
+            UnitDimension::Dimensionless,
+            f32::NEG_INFINITY,
+            10.0,
+            i16::MIN,
+            i16::MAX,
+        ));
+    }
+    let mut table1 = BiTemporalEpochTable::new();
+    let out1 = table1
+        .ingest_fact(1, EpochFactInput::new(1).with_atoms(&single_fact_atoms))
+        .unwrap();
+    assert!(out1.receipts.is_empty());
+    assert!(table1.audit_active_consistency(1).unwrap().is_sat());
+    let elapsed1 = t0.elapsed();
+    assert!(
+        elapsed1.as_millis() < 50,
+        "1,024 Ne + 1,024 Le took {} ms (expected < 50 ms)",
+        elapsed1.as_millis()
+    );
+
+    // 2. All 3 buckets (`Ne`, `Upper`, `Lower`) populated with 1,024 distinct day windows, yet disjoint!
+    //    - 1,024 `x != 10` on days `1..=2000`
+    //    - 1,024 `x <= 10` on days `i..=i` for `i in 1..=1024`
+    //    - 1,024 `x >= 10` on days `(1025 + i)..=(1025 + i)` for `i in 1..=1024`
+    let t1 = Instant::now();
+    let mut disjoint_3bucket_atoms = Vec::with_capacity(3_072);
+    for i in 1..=1_024i16 {
+        disjoint_3bucket_atoms.push(TypedConstraintAtom::new(
+            1,
+            subj,
+            prop,
+            ConstraintOp::Ne,
+            UnitDimension::Dimensionless,
+            10.0,
+            10.0,
+            1,
+            2_000,
+        ));
+        disjoint_3bucket_atoms.push(TypedConstraintAtom::new(
+            1,
+            subj,
+            prop,
+            ConstraintOp::Le,
+            UnitDimension::Dimensionless,
+            f32::NEG_INFINITY,
+            10.0,
+            i,
+            i,
+        ));
+        disjoint_3bucket_atoms.push(TypedConstraintAtom::new(
+            1,
+            subj,
+            prop,
+            ConstraintOp::Ge,
+            UnitDimension::Dimensionless,
+            10.0,
+            f32::INFINITY,
+            1_025 + i,
+            1_025 + i,
+        ));
+    }
+    let mut table2 = BiTemporalEpochTable::new();
+    let out2 = table2
+        .ingest_fact(
+            1,
+            EpochFactInput::new(1).with_atoms(&disjoint_3bucket_atoms),
+        )
+        .unwrap();
+    assert!(out2.receipts.is_empty());
+    assert!(table2.audit_active_consistency(1).unwrap().is_sat());
+    let elapsed2 = t1.elapsed();
+    assert!(
+        elapsed2.as_millis() < 50,
+        "3,072-atom 3-bucket disjoint day sweep took {} ms (expected < 50 ms)",
+        elapsed2.as_millis()
+    );
+
+    // 3. Overlapping `!= 10`, `<= 10`, `>= 10` at day 500 inside a >256-atom group returns exact
+    //    3-witness `Unsat` and extracts exact 3-element MUC `[10, 20, 30]`!
+    let mut background_atoms = Vec::with_capacity(300);
+    for i in 1..=150i16 {
+        background_atoms.push(TypedConstraintAtom::new(
+            1,
+            subj,
+            prop,
+            ConstraintOp::Le,
+            UnitDimension::DurationSec,
+            f32::NEG_INFINITY,
+            10.0,
+            i,
+            i,
+        ));
+        background_atoms.push(TypedConstraintAtom::new(
+            1,
+            subj,
+            prop,
+            ConstraintOp::Ge,
+            UnitDimension::DurationSec,
+            10.0,
+            f32::INFINITY,
+            1_000 + i,
+            1_000 + i,
+        ));
+    }
+    let mut pinch_table = BiTemporalEpochTable::new();
+    pinch_table
+        .ingest_fact(1, EpochFactInput::new(1).with_atoms(&background_atoms))
+        .unwrap();
+    // #10: `x <= 10s` on days `400..=500`
+    pinch_table
+        .ingest_fact(
+            1,
+            EpochFactInput::new(10).with_atom(TypedConstraintAtom::new(
+                10,
+                subj,
+                prop,
+                ConstraintOp::Le,
+                UnitDimension::DurationSec,
+                f32::NEG_INFINITY,
+                10.0,
+                400,
+                500,
+            )),
+        )
+        .unwrap();
+    // #20: `x >= 10s` on days `500..=600`
+    pinch_table
+        .ingest_fact(
+            2,
+            EpochFactInput::new(20).with_atom(TypedConstraintAtom::new(
+                20,
+                subj,
+                prop,
+                ConstraintOp::Ge,
+                UnitDimension::DurationSec,
+                10.0,
+                f32::INFINITY,
+                500,
+                600,
+            )),
+        )
+        .unwrap();
+    assert!(pinch_table.audit_active_consistency(2).unwrap().is_sat());
+
+    // #30: Dimensionless `x != 10` on days `1..=2000` (overlaps both #10 and #20 at exact day 500!)
+    let pinch_out = pinch_table
+        .ingest_fact(
+            3,
+            EpochFactInput::new(30).with_atom(TypedConstraintAtom::new(
+                30,
+                subj,
+                prop,
+                ConstraintOp::Ne,
+                UnitDimension::Dimensionless,
+                10.0,
+                10.0,
+                1,
+                2_000,
+            )),
+        )
+        .unwrap();
+    assert_eq!(
+        pinch_out.receipts,
+        vec![InvalidationReceipt {
+            victim_id: 10,
+            killer_id: 30,
+            epoch: 3,
+            muc_fact_ids: vec![10, 20, 30],
+        }]
+    );
+    assert!(pinch_table.is_active_at(1, 3));
+    assert!(!pinch_table.is_active_at(10, 3));
+    assert!(pinch_table.is_active_at(20, 3));
+    assert!(pinch_table.is_active_at(30, 3));
+    assert!(pinch_table.audit_active_consistency(3).unwrap().is_sat());
+
+    // Also verify `-0.0` vs `+0.0` canonicalization in >256-atom 3-way point pinch!
+    let mut zero_table = BiTemporalEpochTable::new();
+    let mut zero_bg = Vec::with_capacity(260);
+    for i in 1..=260i16 {
+        zero_bg.push(TypedConstraintAtom::new(
+            1,
+            subj,
+            2,
+            ConstraintOp::Ne,
+            UnitDimension::Dimensionless,
+            99.0,
+            99.0,
+            i,
+            i,
+        ));
+    }
+    zero_table
+        .ingest_fact(1, EpochFactInput::new(1).with_atoms(&zero_bg))
+        .unwrap();
+    zero_table
+        .ingest_fact(
+            1,
+            EpochFactInput::new(2).with_numeric_range(
+                subj,
+                2,
+                ConstraintOp::Le,
+                UnitDimension::Dimensionless,
+                f32::NEG_INFINITY,
+                -0.0,
+            ),
+        )
+        .unwrap();
+    zero_table
+        .ingest_fact(
+            2,
+            EpochFactInput::new(3).with_numeric_range(
+                subj,
+                2,
+                ConstraintOp::Ge,
+                UnitDimension::Dimensionless,
+                0.0,
+                f32::INFINITY,
+            ),
+        )
+        .unwrap();
+    let zero_out = zero_table
+        .ingest_fact(
+            3,
+            EpochFactInput::new(4).with_numeric_range(
+                subj,
+                2,
+                ConstraintOp::Ne,
+                UnitDimension::Dimensionless,
+                -0.0,
+                -0.0,
+            ),
+        )
+        .unwrap();
+    assert_eq!(zero_out.receipts[0].muc_fact_ids, vec![2, 3, 4]);
+}
+
+#[test]
+fn round2_item_3_empty_legacy_v1_wire_is_unconditionally_read_only() {
+    let mut empty_v1 = Vec::new();
+    empty_v1.extend_from_slice(&BITEMPORAL_MAGIC);
+    empty_v1.extend_from_slice(&BITEMPORAL_WIRE_VERSION_V1.to_le_bytes());
+    empty_v1.extend_from_slice(&0u16.to_le_bytes());
+    empty_v1.extend_from_slice(&TAG_BITEMPORAL_EPOCH.to_le_bytes());
+    empty_v1.extend_from_slice(&0u32.to_le_bytes()); // num_rows = 0
+    empty_v1.extend_from_slice(&0u32.to_le_bytes()); // num_receipts = 0
+    empty_v1.extend_from_slice(&0u32.to_le_bytes()); // latest_epoch = 0
+    empty_v1.extend_from_slice(&16u32.to_le_bytes());
+    empty_v1.extend_from_slice(&32_768u32.to_le_bytes());
+    empty_v1.extend_from_slice(&0u32.to_le_bytes()); // 1 receipt CSR offset = 0
+    empty_v1.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+    resign_crc32(&mut empty_v1);
+
+    let mut decoded_empty_v1 = BiTemporalEpochTable::decode_wire(&empty_v1).unwrap();
+    assert!(decoded_empty_v1.is_empty());
+    assert!(decoded_empty_v1.is_read_only_legacy_v1());
+    assert_eq!(
+        decoded_empty_v1.ingest_fact(1, EpochFactInput::new(1)),
+        Err(BiTemporalError::ReadOnlyLegacyV1Ledger)
+    );
+    assert_eq!(
+        decoded_empty_v1.ingest_epoch_batch(1, &[EpochFactInput::new(1)]),
+        Err(BiTemporalError::ReadOnlyLegacyV1Ledger)
+    );
+    assert_eq!(
+        decoded_empty_v1.cancel_scheduled_fact(1, 1),
+        Err(BiTemporalError::ReadOnlyLegacyV1Ledger)
+    );
+    assert_eq!(
+        decoded_empty_v1.audit_active_consistency(0),
+        Err(BiTemporalError::ReadOnlyLegacyV1Ledger)
+    );
 }
