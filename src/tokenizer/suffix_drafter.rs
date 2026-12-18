@@ -1293,7 +1293,6 @@ impl GlobalSuffixIndex {
         };
 
         let n = bpack.num_facts();
-        let raw_scopes = bpack.raw_span_scope_slice();
         let mut raw_entries: Vec<RawBpackFact> = Vec::with_capacity(n as usize);
         let mut any_unresolved_superseded = false;
         for dense_id in 0..n {
@@ -1319,17 +1318,10 @@ impl GlobalSuffixIndex {
             } else {
                 meta_rec.recorded_at as Day
             };
-            let scope_off = (dense_id as usize) * 16;
-            let subj_hash32 = if scope_off + 8 <= raw_scopes.len() {
-                read_u32_le(raw_scopes, scope_off + 4)
-            } else {
-                0
-            };
             raw_entries.push(RawBpackFact {
                 dense_id,
                 meta: meta_rec,
                 recorded_at,
-                subj_hash32,
                 tokens: toks,
             });
         }
@@ -2926,7 +2918,6 @@ struct RawBpackFact {
     dense_id: u32,
     meta: FactMeta,
     recorded_at: Day,
-    subj_hash32: u32,
     tokens: Vec<TokenId>,
 }
 
@@ -3184,7 +3175,29 @@ impl BabeleaTokenizer for NoopEntityTokenizer {
     }
 }
 
-fn analyze_decoded_statement(
+const FAST_ASCII_FUNCTION_WORDS: [&str; 74] = [
+    "The", "A", "An", "This", "That", "These", "Those", "It", "Its", "He", "She", "They", "We",
+    "You", "His", "Her", "Their", "Our", "My", "Your", "In", "On", "At", "By", "For", "With",
+    "From", "To", "Of", "And", "But", "Or", "If", "When", "While", "As", "After", "Before",
+    "During", "However", "Then", "There", "Here", "Not", "No", "Do", "Does", "Did", "Is", "Are",
+    "Was", "Were", "Be", "Been", "Has", "Have", "Had", "Will", "Would", "Can", "Could", "May",
+    "Might", "Must", "Shall", "Should", "Who", "Whom", "Whose", "What", "Where", "Why", "How",
+    "Which",
+];
+
+const FAST_ASCII_RUN_TRIM_WORDS: [&str; 36] = [
+    "The", "A", "An", "This", "That", "It", "He", "She", "They", "We", "Is", "Are", "Was", "Were",
+    "Do", "Does", "Did", "Has", "Have", "Had", "Been", "Can", "Could", "Would", "Should", "Must",
+    "Might", "Shall", "Who", "Whom", "Whose", "What", "Where", "Why", "How", "Which",
+];
+
+const FAST_ASCII_MONTH_WORDS: [&str; 23] = [
+    "Jan", "January", "Feb", "February", "Mar", "March", "Apr", "April", "May", "Jun", "June",
+    "Jul", "July", "Aug", "August", "Sep", "September", "Oct", "October", "Nov", "November",
+    "Dec", "December",
+];
+
+fn analyze_decoded_statement_full(
     statement: &str,
     recorded_at: Day,
 ) -> DecodedSupersessionSlot {
@@ -3217,6 +3230,189 @@ fn analyze_decoded_statement(
         predicate,
         relation,
     }
+}
+
+/// Zero-regex $O(|s|)$ ASCII fast path reproducing [`analyze_decoded_statement_full`] bit-for-bit
+/// on standard ASCII prose statements while falling back (`None`) on non-ASCII text, `::` paths,
+/// month/relative-date expressions, mixed letter-digit identifiers, or leading numeric subjects.
+fn try_fast_ascii_analyze_decoded_statement(statement: &str) -> Option<DecodedSupersessionSlot> {
+    if !statement.is_ascii() || statement.contains("::") {
+        return None;
+    }
+    let clause = parse_validity_clause(statement);
+    let body_end = clause.as_ref().map(|c| c.span.0).unwrap_or(statement.len());
+    let body = &statement[..body_end];
+
+    let bytes = body.as_bytes();
+    let mut words: Vec<(usize, usize)> = Vec::with_capacity(12);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let s = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            if bytes[i] == b'/' || bytes[i] == b'(' || bytes[i] == b')' {
+                return None;
+            }
+            i += 1;
+        }
+        words.push((s, i));
+    }
+    if words.is_empty() {
+        return None;
+    }
+
+    // Qualify each word for proper-noun runs (`src/entities.rs:354-379`) and check for relative dates / months.
+    let mut qualifies: Vec<Option<&str>> = Vec::with_capacity(words.len());
+    for &(ws, we) in &words {
+        let raw = &body[ws..we];
+        let trimmed_alpha = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if trimmed_alpha.eq_ignore_ascii_case("today")
+            || trimmed_alpha.eq_ignore_ascii_case("yesterday")
+            || trimmed_alpha.eq_ignore_ascii_case("tomorrow")
+            || trimmed_alpha.eq_ignore_ascii_case("ago")
+            || trimmed_alpha.eq_ignore_ascii_case("next")
+            || trimmed_alpha.eq_ignore_ascii_case("last")
+        {
+            return None;
+        }
+        let core = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"']);
+        let core = core.strip_suffix("'s").unwrap_or(core);
+        if FAST_ASCII_MONTH_WORDS
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(core) || m.eq_ignore_ascii_case(trimmed_alpha))
+        {
+            return None;
+        }
+        if core.len() >= 2
+            && core.as_bytes()[0].is_ascii_uppercase()
+            && core.bytes().any(|b| b.is_ascii_alphabetic())
+            && core
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'\'')
+        {
+            qualifies.push(Some(core));
+        } else {
+            qualifies.push(None);
+        }
+    }
+
+    let mut removed_spans: Vec<(usize, usize)> = Vec::with_capacity(8);
+    let mut first_proper: Option<(usize, String)> = None;
+    let mut wi = 0usize;
+    while wi < words.len() {
+        if qualifies[wi].is_none() {
+            wi += 1;
+            continue;
+        }
+        let mut wj = wi;
+        while wj + 1 < words.len()
+            && qualifies[wj + 1].is_some()
+            && !body[words[wj].0..words[wj].1].ends_with([',', ';', '.', '!', '?'])
+        {
+            wj += 1;
+        }
+        let mut start = wi;
+        while start < wj
+            && FAST_ASCII_RUN_TRIM_WORDS.contains(&qualifies[start].unwrap_or(""))
+        {
+            start += 1;
+        }
+        let run_len = wj - start + 1;
+        let first_w = qualifies[start].unwrap_or("");
+        let lone_ok = first_w == "Will" || !FAST_ASCII_FUNCTION_WORDS.contains(&first_w);
+        if run_len >= 2 || lone_ok {
+            let ent_start = words[start].0;
+            let last_part = qualifies[wj].unwrap();
+            let ent_end = words[wj].0 + last_part.len();
+            removed_spans.push((ent_start, ent_end));
+            if first_proper.is_none() {
+                let surface = if run_len == 1 {
+                    last_part.to_string()
+                } else {
+                    let mut joined = String::with_capacity(ent_end - ent_start);
+                    for ( idx_k, item ) in qualifies[start..=wj].iter().enumerate() {
+                        if idx_k > 0 {
+                            joined.push(' ');
+                        }
+                        joined.push_str(item.unwrap());
+                    }
+                    joined
+                };
+                first_proper = Some((ent_start, surface));
+            }
+        }
+        wi = wj + 1;
+    }
+
+    let (first_ent_start, subject_str) = first_proper?;
+
+    // Inspect non-claimed digit runs in `body`: if any digit precedes `first_ent_start`, or mixes
+    // lowercase letters with digits (e.g. `db-v2` or `ed25519`), fall back to full analysis.
+    for &(ws, we) in &words {
+        let raw = &body[ws..we];
+        if !raw.bytes().any(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let claimed_by_proper = removed_spans.iter().any(|&(rs, re)| ws >= rs && ws < re);
+        if claimed_by_proper {
+            // If trailing non-claimed suffix of this word also has digits, fall back.
+            let proper_end = removed_spans
+                .iter()
+                .find(|&&(rs, re)| ws >= rs && ws < re)
+                .map(|&(_, re)| re)
+                .unwrap_or(we);
+            if proper_end < we && body[proper_end..we].bytes().any(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            continue;
+        }
+        if ws < first_ent_start {
+            return None;
+        }
+        let clean = raw.trim_matches(['.', ',', ';', ':', '!', '?', '"']);
+        if clean
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-' || b == b',' || b == b'.')
+        {
+            removed_spans.push((ws, we));
+        } else {
+            return None;
+        }
+    }
+
+    if let Some(c) = &clause {
+        removed_spans.push(c.span);
+    }
+    let predicate = extract_bpack_predicate_signature(statement, &removed_spans, &[]);
+    let subject_lower = Some(subject_str.to_ascii_lowercase());
+    let relation = if crate::derive::derivation_enabled() {
+        parse_bpack_relation(statement, clause.as_ref())
+    } else {
+        None
+    };
+
+    Some(DecodedSupersessionSlot {
+        subject: Some(subject_str),
+        subject_lower,
+        predicate,
+        relation,
+    })
+}
+
+#[inline]
+fn analyze_decoded_statement(
+    statement: &str,
+    recorded_at: Day,
+) -> DecodedSupersessionSlot {
+    if let Some(fast) = try_fast_ascii_analyze_decoded_statement(statement) {
+        return fast;
+    }
+    analyze_decoded_statement_full(statement, recorded_at)
 }
 
 #[inline]
@@ -3331,93 +3527,10 @@ fn shared_leading_tokens(a: &[TokenId], b: &[TokenId]) -> usize {
 
 /// Infer the superseder's effective `valid_from` cutoff (`Some(sup_vf)`, or `Some(i64::MIN)` for
 /// a timeless replacement) in $O(N)$ expected time for every unresolved `FLAG_SUPERSEDED` fact.
-/// Fast zero-alloc check whether `stmt_a` and `stmt_b` share the exact same leading capitalized
-/// single-token subject and identical ASCII lowercase frame words (after stripping any trailing
-/// parenthesized validity clause), avoiding full multilingual entity/date scanning on unambiguous
-/// 2-fact `(kind, subj_hash32)` pairs. Returns `false` whenever uncertain so full analysis runs.
-#[inline]
-fn strip_ascii_validity_clause(s: &str) -> Option<&str> {
-    let core = s.trim_end().strip_suffix('.').unwrap_or(s.trim_end());
-    if core.ends_with(')') {
-        let open = core.rfind('(')?;
-        let inner = core[open + 1..core.len() - 1].trim();
-        if inner.starts_with("from ") || inner.starts_with("until ") || inner.starts_with("on ") {
-            return Some(core[..open].trim_end());
-        }
-        return None;
-    }
-    Some(core)
-}
-
-fn fast_ascii_same_subject_and_frame(stmt_a: &str, stmt_b: &str) -> bool {
-    if !stmt_a.is_ascii() || !stmt_b.is_ascii() {
-        return false;
-    }
-    let (Some(ca), Some(cb)) = (
-        strip_ascii_validity_clause(stmt_a),
-        strip_ascii_validity_clause(stmt_b),
-    ) else {
-        return false;
-    };
-    let mut wa = ca.split_whitespace();
-    let mut wb = cb.split_whitespace();
-    let (Some(sa), Some(sb)) = (wa.next(), wb.next()) else {
-        return false;
-    };
-    if sa != sb || !sa.as_bytes()[0].is_ascii_uppercase() {
-        return false;
-    }
-
-    let extract_stems = |iter: std::str::SplitWhitespace<'_>| -> Option<Vec<String>> {
-        let mut prev_cap = true;
-        let mut stems = Vec::with_capacity(4);
-        for raw in iter {
-            let w = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            if w.is_empty() {
-                return None;
-            }
-            if w.len() == 4 && w.bytes().all(|b| b.is_ascii_digit()) {
-                prev_cap = false;
-                continue;
-            }
-            if w.bytes().any(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            if w.as_bytes()[0].is_ascii_uppercase() {
-                if prev_cap {
-                    return None;
-                }
-                prev_cap = true;
-            } else {
-                prev_cap = false;
-                if matches!(
-                    w,
-                    "located" | "subclass" | "part" | "depends" | "requires" | "before"
-                ) {
-                    return None;
-                }
-                if is_temporal_or_frame_preposition(w) {
-                    continue;
-                }
-                let st = light_stem(w);
-                if !st.is_empty() && !stems.contains(&st) {
-                    stems.push(st);
-                }
-            }
-        }
-        if stems.is_empty() {
-            None
-        } else {
-            Some(stems)
-        }
-    };
-
-    match (extract_stems(wa), extract_stems(wb)) {
-        (Some(sa_stems), Some(sb_stems)) => sa_stems == sb_stems,
-        _ => false,
-    }
-}
-
+///
+/// Candidate grouping relies strictly on decoded statement subjects/predicates (or leading token
+/// prefixes for non-invertible vocabularies), never excluding candidates via `TAG_SPAN_SCOPE`
+/// `subj_hash32` so mixed subject-hint and unhinted facts always pair consistently with [`Store`].
 fn infer_bpack_superseder_cutoffs(
     bpack: &Bpack,
     tombstones: Option<&Tombstone>,
@@ -3490,127 +3603,27 @@ fn infer_bpack_superseder_cutoffs(
         }
     }
 
-    // Tier 2: O(N) hash-bucketed text-slot inference when `.bpack` carries an invertible tokenizer.
+    // Tier 2: Single-pass O(N) decoded-statement indexing across ALL entries (no `subj_hash32` gating).
     if let Some(dec) = resolve_bpack_decoder(bpack) {
-        // Fast O(N) `TAG_SPAN_SCOPE` `(kind_u8, subj_hash32)` 2-fact pair resolution before full
-        // multilingual entity/date scanning when no tombstones hide intermediate superseders.
-        let no_tombstones = tombstones.is_none_or(|t| t.dead_count() == 0);
-        if no_tombstones && bpack.has_span_scope() {
-            let mut by_subj_hash: HashMap<(u8, u32), Vec<u32>> =
-                HashMap::with_capacity(entries.len());
-            for (idx, e) in entries.iter().enumerate() {
-                if e.subj_hash32 != 0 {
-                    by_subj_hash
-                        .entry((fact_kind_discriminant(e.meta.kind()), e.subj_hash32))
-                        .or_default()
-                        .push(idx as u32);
-                }
-            }
-            let mut still_unresolved = Vec::with_capacity(unresolved.len());
-            for old_idx in unresolved {
-                let old_e = &entries[old_idx];
-                let mut fast_cutoff: Option<Day> = None;
-                if old_e.subj_hash32 != 0 {
-                    let hkey = (fact_kind_discriminant(old_e.meta.kind()), old_e.subj_hash32);
-                    if let Some(bucket) = by_subj_hash.get(&hkey) {
-                        if bucket.len() == 2 {
-                            let peer_idx = if bucket[0] as usize == old_idx {
-                                bucket[1] as usize
-                            } else {
-                                bucket[0] as usize
-                            };
-                            let cand_e = &entries[peer_idx];
-                            if let (Some(ovf), Some(cvf)) =
-                                (old_e.meta.valid_from_day(), cand_e.meta.valid_from_day())
-                            {
-                                let date_ok = cvf > ovf
-                                    || (cvf == ovf
-                                        && (cand_e.recorded_at > old_e.recorded_at
-                                            || (cand_e.recorded_at == old_e.recorded_at
-                                                && cand_e.meta.fact_id_hash
-                                                    > old_e.meta.fact_id_hash)));
-                                let intervals_ok = !(bpack_validity_explicit(&old_e.meta)
-                                    || bpack_validity_explicit(&cand_e.meta))
-                                    || (!bpack_intervals_disjoint(
-                                        Some(cvf),
-                                        cand_e.meta.valid_to_day(),
-                                        Some(ovf),
-                                        old_e.meta.valid_to_day(),
-                                    ) && !bpack_interval_contains_exception(
-                                        Some(ovf),
-                                        old_e.meta.valid_to_day(),
-                                        Some(cvf),
-                                        cand_e.meta.valid_to_day(),
-                                    ));
-                                if date_ok && intervals_ok {
-                                    let s_old = dec.decode(&old_e.tokens);
-                                    let s_cand = dec.decode(&cand_e.tokens);
-                                    if fast_ascii_same_subject_and_frame(&s_old, &s_cand) {
-                                        fast_cutoff = Some(cvf);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(cvf) = fast_cutoff {
-                    out[old_idx] = Some(cvf);
-                } else {
-                    still_unresolved.push(old_idx);
-                }
-            }
-            unresolved = still_unresolved;
-            if unresolved.is_empty() {
-                return out;
-            }
-        }
-
-        // Pre-filter by precomputed `TAG_SPAN_SCOPE` `subj_hash32` when every remaining unresolved
-        // superseded fact carries a non-zero subject hash, decoding ONLY matching subject buckets!
-        let can_prefilter_by_subj_hash = bpack.has_span_scope()
-            && unresolved.iter().all(|&i| entries[i].subj_hash32 != 0);
-        let active_subj_hashes: std::collections::HashSet<(u8, u32)> = if can_prefilter_by_subj_hash {
-            unresolved
-                .iter()
-                .map(|&i| {
-                    (
-                        fact_kind_discriminant(entries[i].meta.kind()),
-                        entries[i].subj_hash32,
-                    )
-                })
-                .collect()
-        } else {
-            std::collections::HashSet::new()
-        };
-
-        let slots: Vec<Option<DecodedSupersessionSlot>> = entries
+        let slots: Vec<DecodedSupersessionSlot> = entries
             .iter()
             .map(|e| {
-                if can_prefilter_by_subj_hash
-                    && (e.subj_hash32 == 0
-                        || !active_subj_hashes
-                            .contains(&(fact_kind_discriminant(e.meta.kind()), e.subj_hash32)))
-                {
-                    return None;
-                }
                 let stmt = dec.decode(&e.tokens);
-                Some(analyze_decoded_statement(&stmt, e.recorded_at))
+                analyze_decoded_statement(&stmt, e.recorded_at)
             })
             .collect();
 
-        // Build `by_exact_slot: (subject, predicate_sig, kind_u8) -> Vec<u32>` in one O(N) pass.
+        // Build `by_exact_slot: (subject, predicate_sig, kind_u8) -> Vec<u32>` across all entries in O(N).
         let mut by_exact_slot: HashMap<(&str, Option<&str>, u8), Vec<u32>> =
-            HashMap::with_capacity(unresolved.len() * 2);
+            HashMap::with_capacity(entries.len());
         for (idx, entry) in entries.iter().enumerate() {
-            if let Some(ref slot) = slots[idx] {
-                if let Some(ref subj) = slot.subject {
-                    let key = (
-                        subj.as_str(),
-                        slot.predicate.as_deref(),
-                        fact_kind_discriminant(entry.meta.kind()),
-                    );
-                    by_exact_slot.entry(key).or_default().push(idx as u32);
-                }
+            if let Some(ref subj) = slots[idx].subject {
+                let key = (
+                    subj.as_str(),
+                    slots[idx].predicate.as_deref(),
+                    fact_kind_discriminant(entry.meta.kind()),
+                );
+                by_exact_slot.entry(key).or_default().push(idx as u32);
             }
         }
 
@@ -3618,35 +3631,31 @@ fn infer_bpack_superseder_cutoffs(
         let mut after_exact = Vec::new();
         for old_idx in unresolved {
             let old_entry = &entries[old_idx];
+            let old_slot = &slots[old_idx];
             let mut best_exact: Option<(Day, FactId)> = None;
-            if let Some(ref old_slot) = slots[old_idx] {
-                if let Some(ref subj) = old_slot.subject {
-                    let key = (
-                        subj.as_str(),
-                        old_slot.predicate.as_deref(),
-                        fact_kind_discriminant(old_entry.meta.kind()),
-                    );
-                    if let Some(bucket) = by_exact_slot.get(&key) {
-                        for &cand_u32 in bucket {
-                            let cand_idx = cand_u32 as usize;
-                            if cand_idx == old_idx {
-                                continue;
-                            }
-                            let Some(ref cand_slot) = slots[cand_idx] else {
-                                continue;
-                            };
-                            let cand_entry = &entries[cand_idx];
-                            if bpack_should_supersede_exact(
-                                cand_entry,
-                                cand_slot,
-                                old_entry,
-                                old_slot,
-                            ) {
-                                if let Some(cvf) = cand_entry.meta.valid_from_day() {
-                                    let ord_key = (cvf, cand_entry.meta.fact_id_hash);
-                                    if best_exact.is_none_or(|prev| ord_key < prev) {
-                                        best_exact = Some(ord_key);
-                                    }
+            if let Some(ref subj) = old_slot.subject {
+                let key = (
+                    subj.as_str(),
+                    old_slot.predicate.as_deref(),
+                    fact_kind_discriminant(old_entry.meta.kind()),
+                );
+                if let Some(bucket) = by_exact_slot.get(&key) {
+                    for &cand_u32 in bucket {
+                        let cand_idx = cand_u32 as usize;
+                        if cand_idx == old_idx {
+                            continue;
+                        }
+                        let cand_entry = &entries[cand_idx];
+                        if bpack_should_supersede_exact(
+                            cand_entry,
+                            &slots[cand_idx],
+                            old_entry,
+                            old_slot,
+                        ) {
+                            if let Some(cvf) = cand_entry.meta.valid_from_day() {
+                                let ord_key = (cvf, cand_entry.meta.fact_id_hash);
+                                if best_exact.is_none_or(|prev| ord_key < prev) {
+                                    best_exact = Some(ord_key);
                                 }
                             }
                         }
@@ -3665,16 +3674,13 @@ fn infer_bpack_superseder_cutoffs(
             return out;
         }
 
-        // Tier 2B (lazy): Build `by_subject_kind: (subject_lower, kind_u8) -> Vec<u32>` ONLY when
-        // direct `Store::apply_supersession` mutations left facts without an exact predicate match.
+        // Tier 2B (lazy): Build `by_subject_kind: (subject_lower, kind_u8) -> Vec<u32>` across all entries.
         let mut by_subject_kind: HashMap<(&str, u8), Vec<u32>> =
             HashMap::with_capacity(entries.len());
         for (idx, entry) in entries.iter().enumerate() {
-            if let Some(ref slot) = slots[idx] {
-                if let Some(ref subj_lc) = slot.subject_lower {
-                    let key = (subj_lc.as_str(), fact_kind_discriminant(entry.meta.kind()));
-                    by_subject_kind.entry(key).or_default().push(idx as u32);
-                }
+            if let Some(ref subj_lc) = slots[idx].subject_lower {
+                let key = (subj_lc.as_str(), fact_kind_discriminant(entry.meta.kind()));
+                by_subject_kind.entry(key).or_default().push(idx as u32);
             }
         }
         let mut stem_cache: HashMap<usize, Vec<String>> = HashMap::new();
@@ -3682,12 +3688,10 @@ fn infer_bpack_superseder_cutoffs(
         let mut after_stemmed = Vec::new();
         for old_idx in unresolved {
             let old_entry = &entries[old_idx];
+            let old_slot = &slots[old_idx];
             let mut resolved_cutoff: Option<Day> = None;
 
-            if let Some((old_slot, old_subj_lc)) = slots[old_idx]
-                .as_ref()
-                .and_then(|s| s.subject_lower.as_ref().map(|lc| (s, lc)))
-            {
+            if let Some(ref old_subj_lc) = old_slot.subject_lower {
                 let key = (
                     old_subj_lc.as_str(),
                     fact_kind_discriminant(old_entry.meta.kind()),
@@ -3719,12 +3723,9 @@ fn infer_bpack_superseder_cutoffs(
                         if cand_idx == old_idx {
                             continue;
                         }
-                        let Some(ref cand_slot) = slots[cand_idx] else {
-                            continue;
-                        };
                         let cand_entry = &entries[cand_idx];
                         let cand_stems = stem_cache.entry(cand_idx).or_insert_with(|| {
-                            compute_stemmed_predicate_words(cand_slot.predicate.as_deref())
+                            compute_stemmed_predicate_words(slots[cand_idx].predicate.as_deref())
                         });
                         let shared_stems = if old_stems.is_empty() && cand_stems.is_empty() {
                             1usize
@@ -3843,7 +3844,8 @@ fn infer_bpack_superseder_cutoffs(
         }
     }
 
-    // Tier 3 (lazy): O(N) hash-bucketed token-prefix fallback for non-invertible vocabularies.
+    // Tier 3 (lazy): O(N) hash-bucketed token-prefix fallback for non-invertible vocabularies
+    // (never rejecting candidates based on `TAG_SPAN_SCOPE` `subj_hash32`).
     let mut by_prefix2: HashMap<(u8, TokenId, TokenId), Vec<u32>> =
         HashMap::with_capacity(entries.len());
     let mut by_prefix1: HashMap<(u8, TokenId), Vec<u32>> = HashMap::with_capacity(entries.len());
@@ -3877,12 +3879,6 @@ fn infer_bpack_superseder_cutoffs(
                     continue;
                 }
                 let cand_entry = &entries[cand_idx];
-                if old_entry.subj_hash32 != 0
-                    && cand_entry.subj_hash32 != 0
-                    && old_entry.subj_hash32 != cand_entry.subj_hash32
-                {
-                    continue;
-                }
                 let lcp = shared_leading_tokens(&old_entry.tokens, &cand_entry.tokens);
                 if lcp == 0 || (require_lcp_eq_1 && lcp >= 2) {
                     continue;
@@ -3955,8 +3951,6 @@ fn infer_bpack_superseder_cutoffs(
                 );
             }
         }
-        // Any dated match with `lcp >= 2` strictly outranks all `lcp == 1` candidates and all
-        // timeless candidates, so only fall back to `lcp == 1` entries in `by_prefix1` if needed.
         if best_tok_dated.is_none() {
             if let Some(b1) = by_prefix1.get(&(kind_u8, t0)) {
                 evaluate_bucket(
@@ -4071,5 +4065,34 @@ mod tests {
             !SpanValidityMeta::new(5, 0, 100, TrustTier::L0Staging).is_active_at(&unquarantined),
             "expired L0Staging must still be rejected even when quarantine_l0 is false"
         );
+    }
+
+    #[test]
+    fn fast_ascii_slot_analyzer_matches_full_analyzer_exact_parity() {
+        let samples = [
+            "She told Alice to work in Kyoto (from 2020 to 2030).",
+            "She told Alice to work in Osaka (from 2025).",
+            "Worker0000x works in Kyoto (from 2020 to 2030).",
+            "Worker0000x worked in Kyoto from 2020 to 2030.",
+            "Worker0000x works in Osaka since 2025.",
+            "Alice Smith works in Tokyo on 2026-05-02.",
+            "Will Smith works at Kyoto University (from 2020).",
+            "Is Carol working in Osaka on 2026-05-01?",
+            "The capital of France is Paris (from 1945).",
+            "Newton's laboratory moved to Cambridge (on 1661).",
+            "In 2020 Alice worked in Kyoto.",
+            "Store::insert supersedes old fact.",
+            "Eiffel Tower opened (on 1889, May 6).",
+        ];
+        for s in samples {
+            let got = analyze_decoded_statement(s, 20_000);
+            let expected = analyze_decoded_statement_full(s, 20_000);
+            assert_eq!(got.subject, expected.subject, "subject mismatch on {s:?}");
+            assert_eq!(
+                got.subject_lower, expected.subject_lower,
+                "subject_lower mismatch on {s:?}"
+            );
+            assert_eq!(got.predicate, expected.predicate, "predicate mismatch on {s:?}");
+        }
     }
 }

@@ -1783,3 +1783,310 @@ fn bpack_4000_superseded_entities_8000_facts_scales_linearly_under_500ms_with_ex
         assert!(tb_2025.nodes().iter().all(|n| n.source_fact_id == *new_id));
     }
 }
+
+#[test]
+fn bpack_mixed_subject_hint_and_unhinted_successor_cutoff_parity() {
+    let tok = O200kTokenizer::new();
+    let day_2020 = days_from_civil(2020, 1, 1);
+    let day_2024 = days_from_civil(2024, 6, 1);
+    let day_2025 = days_from_civil(2025, 1, 1);
+    let day_2026 = days_from_civil(2026, 6, 1);
+    let day_2030 = days_from_civil(2030, 12, 31);
+
+    let mk_fact = |t: &dyn Tokenizer,
+                   stmt: &str,
+                   pack: &str,
+                   subj_hint: Option<&str>,
+                   vf: Option<Day>,
+                   vt: Option<Day>,
+                   rec: Day|
+     -> Fact {
+        let block = t.encode_fact(stmt);
+        let id = fact_id_for_source(&block, pack, None);
+        Fact {
+            id,
+            surface_tokens: block.tokens.clone(),
+            folded_tokens: Vec::new(),
+            word_hashes: Vec::new(),
+            block,
+            entities: Vec::new(),
+            kind: FactKind::Assertion,
+            valid_from: vf,
+            valid_to: vt,
+            validity_explicit: true,
+            recorded_at: rec,
+            supersedes: None,
+            superseded_by: None,
+            subject: subj_hint.map(ToString::to_string),
+            predicate: Some("she told to work in".to_string()),
+            predicate_token_seqs: Vec::new(),
+            predicate_ids: Vec::new(),
+            source: SourceRef {
+                pack: pack.to_string(),
+                span: (0, stmt.len()),
+                title: None,
+            },
+            relation: None,
+            extra_relations: Vec::new(),
+            typed_edges: Vec::new(),
+            derived_from: Vec::new(),
+            derivation_depth: 0,
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Tier 2A exact decoded-slot match with mixed subject hint (`TAG_SPAN_SCOPE`
+    //    stores `hash("alice")` on Fact 0 vs. `hash("she")` on unhinted Fact 1):
+    // -------------------------------------------------------------------------
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let f_kyoto = mk_fact(
+        &tok,
+        "She told Alice to work in Kyoto (from 2020 to 2030).",
+        "mixed-old",
+        Some("Alice"),
+        Some(day_2020),
+        Some(day_2030),
+        day_2020,
+    );
+    let f_osaka = mk_fact(
+        &tok,
+        "She told Alice to work in Osaka (from 2025).",
+        "mixed-new",
+        None,
+        Some(day_2025),
+        None,
+        day_2025,
+    );
+    let kyoto_id = f_kyoto.id;
+    let osaka_id = f_osaka.id;
+    let kyoto_toks = f_kyoto.block.tokens.clone();
+    let osaka_toks = f_osaka.block.tokens.clone();
+
+    index.add(&f_kyoto);
+    store.insert(f_kyoto);
+    index.add(&f_osaka);
+    store.insert(f_osaka);
+    store.apply_supersession(osaka_id, kyoto_id);
+    assert_eq!(store.get(kyoto_id).unwrap().superseded_by, Some(osaka_id));
+    assert_eq!(store.get(kyoto_id).unwrap().valid_to, Some(day_2030));
+
+    let bpack = Bpack::from_bytes(compile_to_bytes(
+        &store,
+        &index,
+        &tok,
+        &BuildOptions::default(),
+    ))
+    .expect("open mixed-hint bpack");
+    assert_eq!(bpack.num_facts(), 2);
+    let h0 = bpack.fact_span_scope(0).expect("scope 0").subj_entity_hash32;
+    let h1 = bpack.fact_span_scope(1).expect("scope 1").subj_entity_hash32;
+    assert!(
+        h0 != 0 && h1 != 0 && h0 != h1,
+        "TAG_SPAN_SCOPE must hold two distinct non-zero subj_entity_hash32 values ({h0:#x} vs {h1:#x})"
+    );
+
+    let drafter_store = InfiniteSuffixDrafter::from_store(&store, TrustTier::L2Verified);
+    let drafter_bpack = InfiniteSuffixDrafter::from_bpack(&bpack, None, TrustTier::L2Verified);
+
+    let prefix = tok.encode_text("She told Alice to work in");
+    let kyoto_tail = &kyoto_toks[prefix.len()..];
+    let osaka_tail = &osaka_toks[prefix.len()..];
+    assert!(!kyoto_tail.is_empty() && !osaka_tail.is_empty());
+
+    // At 2024: BOTH Store and Bpack draft Kyoto and exclude Osaka identically!
+    let ts_2024 = drafter_store.propose(&prefix, &ActiveEpochFilter::new(day_2024));
+    let tb_2024 = drafter_bpack.propose(&prefix, &ActiveEpochFilter::new(day_2024));
+    assert_eq!(ts_2024.nodes(), tb_2024.nodes());
+    assert_eq!(tb_2024.active_match_count(), 1);
+    assert_eq!(tb_2024.verify_greedy_continuation(kyoto_tail), kyoto_tail.len());
+    assert_eq!(tb_2024.verify_greedy_continuation(osaka_tail), 0);
+
+    // At 2025 and 2026: BOTH exclude Kyoto (0 leaked Kyoto tokens) and draft Osaka identically!
+    for day_post in [day_2025, day_2026] {
+        let f_post = ActiveEpochFilter::new(day_post);
+        let ts_post = drafter_store.propose(&prefix, &f_post);
+        let tb_post = drafter_bpack.propose(&prefix, &f_post);
+        assert_eq!(
+            ts_post.nodes(),
+            tb_post.nodes(),
+            "mixed subject-hint Store vs Bpack draft trees must match at day {day_post}"
+        );
+        assert_eq!(tb_post.active_match_count(), 1);
+        assert_eq!(
+            tb_post.verify_greedy_continuation(kyoto_tail),
+            0,
+            "superseded Kyoto fact must NOT leak into Bpack drafts when successor lacked subject hint"
+        );
+        assert_eq!(tb_post.verify_greedy_continuation(osaka_tail), osaka_tail.len());
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Tier 2B stemmed-predicate fallback (`worked` -> `works`) with mixed subject hint:
+    // -------------------------------------------------------------------------
+    let mut store_stem = Store::new();
+    let mut index_stem = Index::new();
+    let f_stem_old = mk_fact(
+        &tok,
+        "She told Alice that she worked in Kyoto from 2020 to 2030.",
+        "stem-old",
+        Some("Alice"),
+        Some(day_2020),
+        Some(day_2030),
+        day_2020,
+    );
+    let f_stem_new = mk_fact(
+        &tok,
+        "She told Alice that she works in Osaka since 2025.",
+        "stem-new",
+        None,
+        Some(day_2025),
+        None,
+        day_2025,
+    );
+    let stem_old_id = f_stem_old.id;
+    let stem_new_id = f_stem_new.id;
+    let stem_prefix = tok.encode_text("She told Alice that she");
+    let stem_old_tail = f_stem_old.block.tokens[stem_prefix.len()..].to_vec();
+    let stem_new_tail = f_stem_new.block.tokens[stem_prefix.len()..].to_vec();
+    index_stem.add(&f_stem_old);
+    store_stem.insert(f_stem_old);
+    index_stem.add(&f_stem_new);
+    store_stem.insert(f_stem_new);
+    store_stem.apply_supersession(stem_new_id, stem_old_id);
+
+    let bpack_stem = Bpack::from_bytes(compile_to_bytes(
+        &store_stem,
+        &index_stem,
+        &tok,
+        &BuildOptions::default(),
+    ))
+    .expect("open mixed-hint stemmed bpack");
+    let ds_stem = InfiniteSuffixDrafter::from_store(&store_stem, TrustTier::L2Verified);
+    let db_stem = InfiniteSuffixDrafter::from_bpack(&bpack_stem, None, TrustTier::L2Verified);
+    assert_eq!(
+        ds_stem.propose(&stem_prefix, &ActiveEpochFilter::new(day_2024)).nodes(),
+        db_stem.propose(&stem_prefix, &ActiveEpochFilter::new(day_2024)).nodes()
+    );
+    let tb_stem_2024 = db_stem.propose(&stem_prefix, &ActiveEpochFilter::new(day_2024));
+    assert_eq!(tb_stem_2024.active_match_count(), 1);
+    assert!(tb_stem_2024.nodes().iter().all(|n| n.source_fact_id == stem_old_id));
+    assert_eq!(
+        tb_stem_2024.verify_greedy_continuation(&stem_old_tail),
+        stem_old_tail.len()
+    );
+
+    let tb_stem_2026 = db_stem.propose(&stem_prefix, &ActiveEpochFilter::new(day_2026));
+    assert_eq!(
+        ds_stem.propose(&stem_prefix, &ActiveEpochFilter::new(day_2026)).nodes(),
+        tb_stem_2026.nodes()
+    );
+    assert_eq!(tb_stem_2026.active_match_count(), 1);
+    assert!(tb_stem_2026.nodes().iter().all(|n| n.source_fact_id == stem_new_id));
+    assert!(
+        db_stem
+            .propose(
+                &tok.encode_text("She told Alice that she worked"),
+                &ActiveEpochFilter::new(day_2026),
+            )
+            .is_empty(),
+        "superseded worked-in-Kyoto fact must be completely excluded at 2026"
+    );
+    assert_eq!(
+        tb_stem_2026.verify_greedy_continuation(&stem_new_tail),
+        stem_new_tail.len()
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Tier 3 non-invertible `u24` word-hash Tokenizer fallback with mixed subject hint:
+    // -------------------------------------------------------------------------
+    struct NonInvertibleU24Tokenizer;
+    impl Tokenizer for NonInvertibleU24Tokenizer {
+        fn id(&self) -> &str {
+            "opaque-u24-wordhash:test"
+        }
+        fn encode_fact(&self, text: &str) -> babelea::fact::TokenBlock {
+            babelea::fact::TokenBlock {
+                tokens: self.encode_text(text),
+            }
+        }
+        fn encode_text(&self, text: &str) -> Vec<TokenId> {
+            text.split_whitespace()
+                .map(|w| {
+                    let h = babelea::fact::fnv1a(w.as_bytes()) as u32 & U24_TOKEN_MASK;
+                    if h == 0 || h == self.delimiter() {
+                        1
+                    } else {
+                        h
+                    }
+                })
+                .collect()
+        }
+        fn decode(&self, tokens: &[TokenId]) -> String {
+            format!("<opaque:{}>", tokens.len())
+        }
+        fn delimiter(&self) -> TokenId {
+            U24_TOKEN_MASK
+        }
+    }
+
+    let opaque_tok = NonInvertibleU24Tokenizer;
+    let mut store_op = Store::new();
+    let mut index_op = Index::new();
+    let f_op_old = mk_fact(
+        &opaque_tok,
+        "She told Alice to work in Kyoto from 2020 to 2030",
+        "op-old",
+        Some("Alice"),
+        Some(day_2020),
+        Some(day_2030),
+        day_2020,
+    );
+    let f_op_new = mk_fact(
+        &opaque_tok,
+        "She told Alice to work in Osaka since 2025",
+        "op-new",
+        None,
+        Some(day_2025),
+        None,
+        day_2025,
+    );
+    let op_old_id = f_op_old.id;
+    let op_new_id = f_op_new.id;
+    let op_prefix = opaque_tok.encode_text("She told Alice to work in");
+    let op_old_tail = f_op_old.block.tokens[op_prefix.len()..].to_vec();
+    let op_new_tail = f_op_new.block.tokens[op_prefix.len()..].to_vec();
+    index_op.add(&f_op_old);
+    store_op.insert(f_op_old);
+    index_op.add(&f_op_new);
+    store_op.insert(f_op_new);
+    store_op.apply_supersession(op_new_id, op_old_id);
+
+    let bpack_op = Bpack::from_bytes(compile_to_bytes(
+        &store_op,
+        &index_op,
+        &opaque_tok,
+        &BuildOptions::default(),
+    ))
+    .expect("open opaque-vocab mixed-hint bpack");
+    let oh0 = bpack_op.fact_span_scope(0).unwrap().subj_entity_hash32;
+    let oh1 = bpack_op.fact_span_scope(1).unwrap().subj_entity_hash32;
+    assert!(oh0 != 0 && oh1 != 0 && oh0 != oh1);
+
+    let ds_op = InfiniteSuffixDrafter::from_store(&store_op, TrustTier::L2Verified);
+    let db_op = InfiniteSuffixDrafter::from_bpack(&bpack_op, None, TrustTier::L2Verified);
+    assert_eq!(
+        ds_op.propose(&op_prefix, &ActiveEpochFilter::new(day_2024)).nodes(),
+        db_op.propose(&op_prefix, &ActiveEpochFilter::new(day_2024)).nodes()
+    );
+    let tb_op_2026 = db_op.propose(&op_prefix, &ActiveEpochFilter::new(day_2026));
+    assert_eq!(
+        ds_op.propose(&op_prefix, &ActiveEpochFilter::new(day_2026)).nodes(),
+        tb_op_2026.nodes()
+    );
+    assert_eq!(tb_op_2026.verify_greedy_continuation(&op_old_tail), 0);
+    assert_eq!(
+        tb_op_2026.verify_greedy_continuation(&op_new_tail),
+        op_new_tail.len()
+    );
+}
