@@ -2661,3 +2661,260 @@ fn devin_r3_6_merged_duplicate_fact_fragments_retain_narrower_intersected_validi
         }
     }
 }
+
+#[test]
+fn devin_r4_1_legacy_covered_facts_node_hydrates_slot_from_sibling_dag_and_tail_without_csr() {
+    use babelea::repack::prefix_epoch_packer::TrackedFactMeta;
+
+    let tok = O200kTokenizer::new();
+    let frozen = sample_frozen_entries();
+    let cfg = EpochPackerConfig::new(560, 700, 380);
+
+    // 1. Empty CSR: one fragmented WarmDagNode carrying `#10 (db::host v1)` (tested both standalone
+    //    and alongside sibling `#12 (db::port v1)`), and one legacy `with_covered_facts(vec![10])`
+    //    WarmDagNode, tested in BOTH input orders (`[frag, legacy]` and `[legacy, frag]`).
+    for (legacy_first, include_sibling_frag) in [
+        (false, false),
+        (true, false),
+        (true, true),
+    ] {
+        let mut frags = vec![(
+            10,
+            "db::host".to_string(),
+            1,
+            TrustTier::L2Verified,
+            "#s10:FRAG_DB_HOST_V1_STALE".to_string(),
+        )];
+        let frag_summary = if include_sibling_frag {
+            frags.push((
+                12,
+                "db::port".to_string(),
+                1,
+                TrustTier::L2Verified,
+                "#s12:FRAG_DB_PORT_5432_ACTIVE".to_string(),
+            ));
+            "#s10:FRAG_DB_HOST_V1_STALE; #s12:FRAG_DB_PORT_5432_ACTIVE"
+        } else {
+            "#s10:FRAG_DB_HOST_V1_STALE"
+        };
+
+        let frag_node =
+            WarmDagNode::new(801, 0, 0, 0, "db", frag_summary).with_fact_fragments(frags);
+        let legacy_node = WarmDagNode::new(
+            802,
+            0,
+            0,
+            0,
+            "legacy_db",
+            "LEGACY_COVERED_ONLY_DB_HOST_V1_STALE_PROSE",
+        )
+        .with_covered_facts(vec![10]);
+
+        let seed_dag = if legacy_first {
+            vec![legacy_node, frag_node]
+        } else {
+            vec![frag_node, legacy_node]
+        };
+
+        let mut packer =
+            PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &seed_dag, &[], &tok)
+                .unwrap();
+
+        let w0 = packer.current_snapshot().warm_str().to_string();
+        assert!(w0.contains("FRAG_DB_HOST_V1_STALE"));
+        assert!(w0.contains("LEGACY_COVERED_ONLY_DB_HOST_V1_STALE_PROSE"));
+
+        let hydrated_legacy = packer
+            .active_warm_dag_nodes()
+            .iter()
+            .find(|n| n.node_id == 802)
+            .expect("legacy node #802 active at epoch 0");
+        assert!(
+            hydrated_legacy
+                .tracked_fact_meta
+                .iter()
+                .any(|m| m.fact_id == 10 && m.slot_key == "db::host" && m.version_serial == 1),
+            "legacy covered-facts node must hydrate slot metadata from sibling DAG node (legacy_first={legacy_first})"
+        );
+
+        // Ingest `#11 (db::host v2)` without explicit retraction/supersession and roll over!
+        packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new("user", "Promote db::host to v2 replica endpoint.")
+                    .with_item(
+                        TailFactItem::new(11, "DB_HOST_V2_AUTHORITATIVE")
+                            .with_slot("db::host", 2)
+                            .with_topic("db"),
+                    ),
+                &tok,
+            )
+            .unwrap();
+
+        let mut ep1_snap = None;
+        for t in 2..=25u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "assistant",
+                        format!("Padding turn {t} advancing toward rollover on r4_1 check."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                ep1_snap = Some(snap);
+                break;
+            }
+        }
+        let ep1 = ep1_snap.expect("must roll over to epoch 1");
+        assert_eq!(ep1.epoch, 1);
+        assert!(
+            !ep1.warm_str().contains("FRAG_DB_HOST_V1_STALE") && !ep1.warm_str().contains("#s10"),
+            "superseded #10 fragment must be dropped at epoch 1: {}",
+            ep1.warm_str()
+        );
+        assert!(
+            !ep1.warm_str()
+                .contains("LEGACY_COVERED_ONLY_DB_HOST_V1_STALE_PROSE"),
+            "legacy with_covered_facts(&[10]) node must also be dropped when db::host advances to v2 (legacy_first={legacy_first}, sibling={include_sibling_frag}): {}",
+            ep1.warm_str()
+        );
+        assert!(
+            ep1.warm_str().contains("DB_HOST_V2_AUTHORITATIVE"),
+            "winning db::host v2 (#11) must remain in EpochWarm: {}",
+            ep1.warm_str()
+        );
+        if include_sibling_frag {
+            assert!(ep1.warm_str().contains("FRAG_DB_PORT_5432_ACTIVE"));
+        }
+    }
+
+    // 2. Tail-sourced hydration: empty CSR and ONLY `with_covered_facts(vec![10])` seeded at epoch 0;
+    //    tail turns supply `#10 (db::host v1)` followed by `#11 (db::host v2)` before rollover.
+    {
+        let solo_legacy =
+            WarmDagNode::new(803, 0, 0, 0, "legacy_db", "SOLO_LEGACY_DB_HOST_V1_PROSE")
+                .with_covered_facts(vec![10]);
+        let mut packer = PrefixStableEpochPacker::try_new_with_tokenizer(
+            cfg,
+            &frozen,
+            &[solo_legacy],
+            &[],
+            &tok,
+        )
+        .unwrap();
+
+        packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new("user", "Restate #10 v1 and upgrade to #11 v2.")
+                    .with_item(
+                        TailFactItem::new(10, "TAIL_DB_HOST_V1")
+                            .with_slot("db::host", 1)
+                            .with_topic("db"),
+                    )
+                    .with_item(
+                        TailFactItem::new(11, "TAIL_DB_HOST_V2_WINNER")
+                            .with_slot("db::host", 2)
+                            .with_topic("db"),
+                    ),
+                &tok,
+            )
+            .unwrap();
+
+        let mut rolled = None;
+        for t in 2..=25u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "assistant",
+                        format!("Padding turn {t} triggering rollover for solo legacy hydration."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                rolled = Some(snap);
+                break;
+            }
+        }
+        let ep1 = rolled.expect("rollover 0->1");
+        assert!(!ep1.warm_str().contains("SOLO_LEGACY_DB_HOST_V1_PROSE"));
+        assert!(!ep1.warm_str().contains("TAIL_DB_HOST_V1"));
+        assert!(ep1.warm_str().contains("TAIL_DB_HOST_V2_WINNER"));
+    }
+
+    // 3. Explicit `tracked_fact_meta` already present on a legacy node MUST NOT be overwritten by
+    //    another node's metadata.
+    {
+        let sibling_frag = WarmDagNode::new(804, 0, 0, 0, "db", "#s10:FRAG_DB_HOST_V1")
+            .with_fact_fragments(vec![(
+                10,
+                "db::host".to_string(),
+                1,
+                TrustTier::L2Verified,
+                "#s10:FRAG_DB_HOST_V1".to_string(),
+            )]);
+        let explicit_legacy =
+            WarmDagNode::new(805, 0, 0, 0, "pinned", "EXPLICIT_DEDICATED_SLOT_SUMMARY")
+                .with_covered_facts(vec![10])
+                .with_tracked_fact_meta(vec![TrackedFactMeta::new(
+                    10,
+                    "pinned::custom_slot",
+                    1,
+                    TrustTier::L2Verified,
+                    0,
+                    None,
+                )]);
+
+        let mut packer = PrefixStableEpochPacker::try_new_with_tokenizer(
+            cfg,
+            &frozen,
+            &[sibling_frag, explicit_legacy],
+            &[],
+            &tok,
+        )
+        .unwrap();
+
+        let pinned_e0 = packer
+            .active_warm_dag_nodes()
+            .iter()
+            .find(|n| n.node_id == 805)
+            .expect("explicit legacy node #805");
+        assert_eq!(pinned_e0.tracked_fact_meta[0].slot_key, "pinned::custom_slot");
+
+        packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new("user", "Update db::host to v2.")
+                    .with_item(
+                        TailFactItem::new(11, "DB_HOST_V2_NEW")
+                            .with_slot("db::host", 2)
+                            .with_topic("db"),
+                    ),
+                &tok,
+            )
+            .unwrap();
+        let mut rolled = None;
+        for t in 2..=25u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "assistant",
+                        format!("Padding turn {t} for explicit tracked_fact_meta non-overwrite check."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                rolled = Some(snap);
+                break;
+            }
+        }
+        let ep1 = rolled.expect("rollover 0->1");
+        assert!(!ep1.warm_str().contains("FRAG_DB_HOST_V1"));
+        assert!(
+            ep1.warm_str().contains("EXPLICIT_DEDICATED_SLOT_SUMMARY"),
+            "explicit tracked_fact_meta on node #805 must not be overwritten by sibling db::host metadata: {}",
+            ep1.warm_str()
+        );
+    }
+}
