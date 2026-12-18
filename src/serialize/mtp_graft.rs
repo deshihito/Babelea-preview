@@ -636,20 +636,40 @@ pub trait SuffixContinuationSource {
         out: &mut SuffixProposalBuf,
     );
 
-    /// Optional [`ModalityVocabProjection`] mapping native multimodal decoder token IDs back to
-    /// canonical Babelea `u24` token IDs for [`ModalityPlane`] boundary verification.
+    /// Optional [`ModalityVocabProjection`] pinned on this source (`None` when unprojected or
+    /// operating directly in canonical Babelea `u24` token space).
     #[inline]
     fn vocab_projection(&self) -> Option<&ModalityVocabProjection> {
         None
     }
 
-    /// Projection-aware query entry point invoked by [`MtpGraftSynthesizer`].
+    /// Authoritative [`ModalityVocabProjection`] active on this source, if any.
     ///
-    /// Built-in [`DraftTreeArena`] and [`ArenaSuffixSource`] adapters override this so a
-    /// [`ModalityVocabProjection`] configured on either [`ArenaSuffixSource::with_projection`] or
-    /// [`MtpGraftSynthesizer::with_projection`] projects Babelea `u24` arena continuations into
-    /// decoder token IDs seamlessly, while custom decoder-space sources delegate directly to
-    /// [`Self::propose_into`].
+    /// Reconciled with [`MtpGraftSynthesizer::vocab_projection`] prior to Stage-1 suffix lookup so
+    /// suffix retrieval and [`ModalityPlane`] boundary verification always share one authoritative
+    /// vocabulary mapping.
+    #[inline]
+    fn active_vocab_projection(&self) -> Option<&ModalityVocabProjection> {
+        self.vocab_projection()
+    }
+
+    /// True when this source stores canonical Babelea `u24` tokens internally and can project
+    /// continuations dynamically through a synthesizer-supplied [`ModalityVocabProjection`]
+    /// (e.g. unprojected [`DraftTreeArena`] or [`ArenaSuffixSource`]).
+    #[inline]
+    fn supports_projection_override(&self) -> bool {
+        false
+    }
+
+    /// True if a wrapped/composite source holds conflicting internal [`ModalityVocabProjection`]
+    /// tables.
+    #[inline]
+    fn has_conflicting_vocab_projection(&self) -> bool {
+        false
+    }
+
+    /// Projection-aware query entry point invoked by [`MtpGraftSynthesizer`] with the reconciled
+    /// authoritative [`ModalityVocabProjection`] for the synthesis step.
     #[inline]
     fn propose_with_projection_into(
         &self,
@@ -658,10 +678,21 @@ pub trait SuffixContinuationSource {
         limits: SuffixQueryLimits,
         out: &mut SuffixProposalBuf,
     ) {
-        let _ = projection;
+        let own_proj = self
+            .active_vocab_projection()
+            .or_else(|| self.vocab_projection());
+        if let (Some(src_proj), Some(req_proj)) = (own_proj, projection) {
+            if src_proj != req_proj {
+                out.clear();
+                return;
+            }
+        }
         self.propose_into(query_prefix, limits, out);
     }
 }
+
+/// Alias for [`SuffixContinuationSource`].
+pub use SuffixContinuationSource as SuffixDraftSource;
 
 /// Compute a deterministic Q16 match quality score (`0..=65_536`) for a [`ContinuationDraftTree`]
 /// produced by [`DraftTreeArena`].
@@ -770,6 +801,12 @@ impl<'a> ArenaSuffixSource<'a> {
             .with_max_branch(limits.max_branch.min(base_branch))
             .with_max_nodes(limits.max_nodes.min(base_nodes));
 
+        if let (Some(src_proj), Some(req_proj)) = (self.projection, fallback_projection) {
+            if src_proj != req_proj {
+                return;
+            }
+        }
+
         let mut tmp_tree = ContinuationDraftTree::empty();
         match self.projection.or(fallback_projection) {
             Some(proj) => build_projected_continuation_draft_tree_into(
@@ -802,6 +839,16 @@ impl SuffixContinuationSource for ArenaSuffixSource<'_> {
     #[inline]
     fn vocab_projection(&self) -> Option<&ModalityVocabProjection> {
         self.projection
+    }
+
+    #[inline]
+    fn active_vocab_projection(&self) -> Option<&ModalityVocabProjection> {
+        self.projection
+    }
+
+    #[inline]
+    fn supports_projection_override(&self) -> bool {
+        self.projection.is_none()
     }
 
     #[inline]
@@ -855,6 +902,10 @@ impl<S: SuffixContinuationSource + ?Sized> SuffixContinuationSource
         limits: SuffixQueryLimits,
         out: &mut SuffixProposalBuf,
     ) {
+        if self.has_conflicting_vocab_projection() {
+            out.clear();
+            return;
+        }
         self.source
             .propose_with_projection_into(query_prefix, Some(self.projection), limits, out);
     }
@@ -862,6 +913,53 @@ impl<S: SuffixContinuationSource + ?Sized> SuffixContinuationSource
     #[inline]
     fn vocab_projection(&self) -> Option<&ModalityVocabProjection> {
         Some(self.projection)
+    }
+
+    #[inline]
+    fn active_vocab_projection(&self) -> Option<&ModalityVocabProjection> {
+        Some(self.projection)
+    }
+
+    #[inline]
+    fn supports_projection_override(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn has_conflicting_vocab_projection(&self) -> bool {
+        if self.source.has_conflicting_vocab_projection() {
+            return true;
+        }
+        let inner_proj = self
+            .source
+            .active_vocab_projection()
+            .or_else(|| self.source.vocab_projection());
+        match inner_proj {
+            Some(inner) => inner != self.projection,
+            None => false,
+        }
+    }
+
+    #[inline]
+    fn propose_with_projection_into(
+        &self,
+        query_prefix: &[TokenId],
+        projection: Option<&ModalityVocabProjection>,
+        limits: SuffixQueryLimits,
+        out: &mut SuffixProposalBuf,
+    ) {
+        if self.has_conflicting_vocab_projection() {
+            out.clear();
+            return;
+        }
+        if let Some(req_proj) = projection {
+            if req_proj != self.projection {
+                out.clear();
+                return;
+            }
+        }
+        self.source
+            .propose_with_projection_into(query_prefix, Some(self.projection), limits, out);
     }
 }
 
@@ -876,6 +974,11 @@ impl SuffixContinuationSource for DraftTreeArena {
         out: &mut SuffixProposalBuf,
     ) {
         ArenaSuffixSource::new(self).propose_into(query_prefix, limits, out);
+    }
+
+    #[inline]
+    fn supports_projection_override(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -1192,6 +1295,27 @@ pub enum GraftMaskError {
     },
 }
 
+/// Pre-synthesis validation error returned by [`MtpGraftSynthesizer::try_synthesize`],
+/// [`MtpGraftSynthesizer::try_synthesize_into`], and
+/// [`MtpGraftSynthesizer::try_synthesize_with_scratch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpGraftError {
+    /// [`MtpGraftSynthesizer`] and [`SuffixContinuationSource`] were configured with
+    /// conflicting [`ModalityVocabProjection`] mappings (or a wrapped source hierarchy
+    /// contained disagreeing projections).
+    ConflictingVocabProjection,
+}
+
+impl core::fmt::Display for MtpGraftError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ConflictingVocabProjection => f.write_str(
+                "conflicting ModalityVocabProjection between MtpGraftSynthesizer and SuffixContinuationSource",
+            ),
+        }
+    }
+}
+
 /// Validate strict topological ordering (`node.parent < idx as i16`), acyclic depths, and
 /// compute in $O(N)$ the 128-bit causal tree-attention ancestor bitmasks for `nodes`:
 ///
@@ -1269,6 +1393,21 @@ impl Default for GraftedDraftTree {
         Self::empty()
     }
 }
+
+impl PartialEq for GraftedDraftTree {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len
+            && self.max_depth_reached == other.max_depth_reached
+            && self.stats == other.stats
+            && self.nodes() == other.nodes()
+            && self.origins() == other.origins()
+            && self.step_probs_q16() == other.step_probs_q16()
+            && self.causal_masks() == other.causal_masks()
+    }
+}
+
+impl Eq for GraftedDraftTree {}
 
 impl GraftedDraftTree {
     /// Construct an empty stack-resident [`GraftedDraftTree`] with zero heap allocations.
@@ -1809,21 +1948,34 @@ impl GraftedDraftTree {
                 )
             };
 
-            // Enforce root branch slot reservation so non-overlapping `dominant_mtp_keep_branches`
-            // retain guaranteed root children alongside dominant suffix continuations.
+            // Enforce root branch slot reservation AND dynamic `uninserted_guaranteed_mtp_roots`
+            // node reservation so earlier multi-token suffix continuations (e.g. `[30, 31, 32, 33]`
+            // ahead of `[40]`) never starve guaranteed MTP root tokens before they are actually
+            // inserted into `self`.
             let mut is_unreserved_new_root = false;
-            if target_parent < 0 && sub.parent < 0 {
-                if let Some(ref res) = root_reservation {
-                    if self.find_existing_child(-1, sub.token).is_none()
-                        && !res.guaranteed_roots.contains(&sub.token)
-                    {
-                        if res.unreserved_used >= res.extra_unreserved_cap {
-                            s_idx += 1;
-                            continue;
-                        }
-                        is_unreserved_new_root = true;
+            let mut effective_node_cap = hard_node_cap;
+            if let Some(ref mut res) = root_reservation {
+                let is_root_candidate = target_parent < 0 && sub.parent < 0;
+                if is_root_candidate
+                    && self.find_existing_child(-1, sub.token).is_none()
+                    && !res.guaranteed_roots.contains(&sub.token)
+                {
+                    if res.unreserved_used >= res.extra_unreserved_cap {
+                        s_idx += 1;
+                        continue;
                     }
+                    is_unreserved_new_root = true;
                 }
+                let fulfills_pending_mtp_root =
+                    is_root_candidate && res.contains_pending_mtp_root(sub.token);
+                let held_for_future_mtp = res.tail_node_reserve
+                    + if fulfills_pending_mtp_root {
+                        res.pending_mtp_roots_len().saturating_sub(1)
+                    } else {
+                        res.pending_mtp_roots_len()
+                    };
+                effective_node_cap =
+                    hard_node_cap.min(cfg.max_nodes.saturating_sub(held_for_future_mtp));
             }
 
             let denom = sibling_support_sum[lp_slot].max(1) as u64;
@@ -1841,11 +1993,18 @@ impl GraftedDraftTree {
                 step_prob_q16,
                 cfg,
                 vocab_projection,
-                hard_node_cap,
+                effective_node_cap,
             ) {
-                if is_unreserved_new_root && self.child_count[MAX_TREE_NODES] > before_root_deg {
-                    if let Some(ref mut res) = root_reservation {
-                        res.unreserved_used += 1;
+                if let Some(ref mut res) = root_reservation {
+                    if target_parent < 0 && sub.parent < 0 {
+                        // Release the 1 reserved root node slot ONLY now that `sub.token` has
+                        // actually been inserted at depth 1 (root) in `GraftedDraftTree`.
+                        res.mark_root_inserted(sub.token);
+                        if is_unreserved_new_root
+                            && self.child_count[MAX_TREE_NODES] > before_root_deg
+                        {
+                            res.unreserved_used += 1;
+                        }
                     }
                 }
                 local_to_tree[s_idx] = tree_idx as i16;
@@ -1858,11 +2017,55 @@ impl GraftedDraftTree {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct RootBranchReservation<'a> {
     guaranteed_roots: &'a [TokenId],
     extra_unreserved_cap: usize,
     unreserved_used: usize,
+    pending_mtp_roots: &'a mut [TokenId; MAX_MTP_BRANCHES],
+    pending_mtp_roots_len: &'a mut usize,
+    tail_node_reserve: usize,
+}
+
+impl RootBranchReservation<'_> {
+    #[inline]
+    fn pending_mtp_roots_len(&self) -> usize {
+        *self.pending_mtp_roots_len
+    }
+
+    #[inline]
+    fn contains_pending_mtp_root(&self, tok: TokenId) -> bool {
+        let n = *self.pending_mtp_roots_len;
+        self.pending_mtp_roots[..n].contains(&tok)
+    }
+
+    #[inline]
+    fn mark_root_inserted(&mut self, tok: TokenId) {
+        remove_pending_token(self.pending_mtp_roots, self.pending_mtp_roots_len, tok);
+    }
+}
+
+#[inline]
+fn remove_pending_token(
+    buf: &mut [TokenId; MAX_MTP_BRANCHES],
+    len: &mut usize,
+    tok: TokenId,
+) -> bool {
+    let n = *len;
+    let mut i = 0;
+    while i < n {
+        if buf[i] == tok {
+            let mut j = i;
+            while j + 1 < n {
+                buf[j] = buf[j + 1];
+                j += 1;
+            }
+            *len = n - 1;
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 // ============================================================================
@@ -1950,22 +2153,53 @@ impl MtpGraftSynthesizer {
         self.vocab_projection.as_ref()
     }
 
-    /// Synthesize a unified [`GraftedDraftTree`] using caller-owned `scratch` and `out` buffers
-    /// (**zero heap allocations**).
-    pub fn synthesize_with_scratch<S: SuffixContinuationSource + ?Sized>(
+    /// Reconcile synthesizer-level and source-level [`ModalityVocabProjection`] settings into a
+    /// single authoritative projection prior to Stage-1 suffix lookup:
+    /// - If only `suffix_source` specifies a projection, adopts that source projection for all
+    ///   [`ModalityPlane`] boundary checks.
+    /// - If only `self` specifies a projection, uses it to project unprojected [`DraftTreeArena`] /
+    ///   [`ArenaSuffixSource`] queries and to validate decoder token IDs.
+    /// - If both specify projections and they differ (or `suffix_source` wraps conflicting inner
+    ///   projections), fails closed with [`MtpGraftError::ConflictingVocabProjection`].
+    #[inline]
+    pub fn reconcile_vocab_projection<'a, S: SuffixContinuationSource + ?Sized>(
+        &'a self,
+        suffix_source: &'a S,
+    ) -> Result<Option<&'a ModalityVocabProjection>, MtpGraftError> {
+        if suffix_source.has_conflicting_vocab_projection() {
+            return Err(MtpGraftError::ConflictingVocabProjection);
+        }
+        let src_proj = suffix_source
+            .active_vocab_projection()
+            .or_else(|| suffix_source.vocab_projection());
+        match (self.vocab_projection.as_ref(), src_proj) {
+            (None, None) => Ok(None),
+            (None, Some(sp)) => Ok(Some(sp)),
+            (Some(mp), None) => Ok(Some(mp)),
+            (Some(mp), Some(sp)) => {
+                if mp == sp {
+                    Ok(Some(mp))
+                } else {
+                    Err(MtpGraftError::ConflictingVocabProjection)
+                }
+            }
+        }
+    }
+
+    /// Fallible zero-heap-allocation synthesis into caller-owned `scratch` and `out` buffers,
+    /// failing closed with [`MtpGraftError::ConflictingVocabProjection`] before Stage-1 suffix
+    /// lookup if `self` and `suffix_source` specify disagreeing [`ModalityVocabProjection`] tables.
+    pub fn try_synthesize_with_scratch<S: SuffixContinuationSource + ?Sized>(
         &self,
         prefix_tokens: &[TokenId],
         mtp_branches: &[MtpLookaheadBranch],
         suffix_source: &S,
         scratch: &mut MtpGraftScratch,
         out: &mut GraftedDraftTree,
-    ) {
+    ) -> Result<(), MtpGraftError> {
         out.clear();
+        let active_proj = self.reconcile_vocab_projection(suffix_source)?;
         let cfg = self.cfg;
-        let active_proj = self
-            .vocab_projection
-            .as_ref()
-            .or_else(|| suffix_source.vocab_projection());
         let root_prev_tok = prefix_tokens.last().copied();
 
         // 1) Collect and rank up to `MAX_MTP_BRANCHES` valid MTP branches by
@@ -2033,10 +2267,15 @@ impl MtpGraftSynthesizer {
             && direct_score > 0
             && direct_score >= cfg.tau_score_q16;
 
+        let mut pending_mtp_roots = [0u32; MAX_MTP_BRANCHES];
+        let mut pending_mtp_roots_len = 0usize;
+
         if direct_dominant {
             // Mode 1A: Direct Suffix Dominance — reserve BOTH node count AND distinct root branch
-            // slots (`max_root_branch`) for the top `dominant_mtp_keep_branches` valid MTP branches,
-            // while accounting for root tokens shared between suffix and MTP (deduplication).
+            // slots (`max_root_branch`) for the top `dominant_mtp_keep_branches` valid MTP branches.
+            // Every distinct guaranteed MTP root receives 1 reserved node slot up front regardless
+            // of whether that token also appears later in the raw suffix proposal; the slot is only
+            // released at the exact moment that root token is actually inserted at depth 1.
             let keep_mtp = cfg.dominant_mtp_keep_branches.min(valid_mtp_len);
             let p_nodes = scratch.proposal_buf.nodes();
 
@@ -2063,9 +2302,10 @@ impl MtpGraftSynthesizer {
                     guaranteed_len = 1;
                 }
 
-                let mut seen_mtp_roots = [0u32; MAX_MTP_BRANCHES];
-                let mut seen_mtp_roots_len = 0usize;
-                let mut reserved_for_mtp = 0usize;
+                // Cap total MTP node reservation to at most half of `max_nodes` so primary suffix
+                // stays dominant (`max_nodes >= 2` reserves at least 1 slot when `keep_mtp >= 1`).
+                let max_reserve = cfg.max_nodes / 2;
+                let mut admitted_tail_tokens = 0usize;
 
                 let mut r = 0;
                 while r < keep_mtp {
@@ -2088,46 +2328,27 @@ impl MtpGraftSynthesizer {
                         let already_guaranteed = guaranteed_roots[..guaranteed_len].contains(&tok0);
                         let admitted = if already_guaranteed {
                             true
-                        } else if guaranteed_len < cfg.max_root_branch {
+                        } else if guaranteed_len < cfg.max_root_branch
+                            && pending_mtp_roots_len < max_reserve
+                        {
                             guaranteed_roots[guaranteed_len] = tok0;
                             guaranteed_len += 1;
+                            pending_mtp_roots[pending_mtp_roots_len] = tok0;
+                            pending_mtp_roots_len += 1;
                             true
                         } else {
                             false
                         };
 
                         if admitted {
-                            let in_suffix_roots = p_nodes.iter().any(|n| {
-                                n.parent < 0
-                                    && n.token == tok0
-                                    && is_legal_projected_edge(
-                                        root_prev_tok,
-                                        n.token,
-                                        cfg.modality_guard,
-                                        active_proj,
-                                    )
-                            });
-                            let root_node_cost = if in_suffix_roots
-                                || seen_mtp_roots[..seen_mtp_roots_len].contains(&tok0)
-                            {
-                                0
-                            } else {
-                                seen_mtp_roots[seen_mtp_roots_len] = tok0;
-                                seen_mtp_roots_len += 1;
-                                1
-                            };
-                            reserved_for_mtp += root_node_cost + (valid_steps - 1);
+                            admitted_tail_tokens += valid_steps - 1;
                         }
                     }
                     r += 1;
                 }
 
-                // Cap node reservation to at most half of `max_nodes` so primary budget stays dominant.
-                let max_reserve = cfg.max_nodes / 2;
-                if reserved_for_mtp > max_reserve {
-                    reserved_for_mtp = max_reserve;
-                }
-                let primary_suffix_cap = cfg.max_nodes.saturating_sub(reserved_for_mtp).max(1);
+                let tail_node_reserve =
+                    admitted_tail_tokens.min(max_reserve.saturating_sub(pending_mtp_roots_len));
                 let extra_unreserved_cap = cfg.max_root_branch.saturating_sub(guaranteed_len);
 
                 out.graft_proposal_subtree(
@@ -2137,11 +2358,14 @@ impl MtpGraftSynthesizer {
                     DraftNodeOrigin::DirectSuffix,
                     &cfg,
                     active_proj,
-                    primary_suffix_cap,
+                    cfg.max_nodes,
                     Some(RootBranchReservation {
                         guaranteed_roots: &guaranteed_roots[..guaranteed_len],
                         extra_unreserved_cap,
                         unreserved_used: 0,
+                        pending_mtp_roots: &mut pending_mtp_roots,
+                        pending_mtp_roots_len: &mut pending_mtp_roots_len,
+                        tail_node_reserve,
                     }),
                     &mut scratch.local_to_tree,
                 );
@@ -2163,8 +2387,9 @@ impl MtpGraftSynthesizer {
         }
 
         // 3) Insert MTP branches (in Direct Suffix Dominance this adds top MTP branches as
-        //    deduplicated root siblings; in Prose Fallback Mode it preserves 100% of valid
-        //    MTP branches cleanly without any wasted direct-suffix nodes).
+        //    deduplicated root siblings while protecting any still-uninserted guaranteed MTP root
+        //    slots from earlier branches' deeper tail tokens; in Prose Fallback Mode it preserves
+        //    100% of valid MTP branches cleanly without any wasted direct-suffix nodes).
         let mut rank = 0;
         while rank < valid_mtp_len {
             let br = &mtp_branches[sorted_mtp_indices[rank]];
@@ -2174,6 +2399,17 @@ impl MtpGraftSynthesizer {
 
             for (step, &tok) in toks.iter().enumerate() {
                 let step_prob = br.step_confidence_q16(step);
+                let is_pending_root =
+                    cur_parent < 0 && pending_mtp_roots[..pending_mtp_roots_len].contains(&tok);
+                let held_for_other_roots = if is_pending_root {
+                    pending_mtp_roots_len.saturating_sub(1)
+                } else {
+                    pending_mtp_roots_len
+                };
+                let step_node_cap = cfg.max_nodes.saturating_sub(held_for_other_roots);
+                if is_pending_root {
+                    remove_pending_token(&mut pending_mtp_roots, &mut pending_mtp_roots_len, tok);
+                }
                 match out.insert_or_merge_child(
                     cur_parent,
                     cur_prev_tok,
@@ -2184,7 +2420,7 @@ impl MtpGraftSynthesizer {
                     step_prob,
                     &cfg,
                     active_proj,
-                    cfg.max_nodes,
+                    step_node_cap,
                 ) {
                     Some(node_idx) => {
                         scratch.mtp_tip_indices[rank][step] = node_idx as i16;
@@ -2310,6 +2546,65 @@ impl MtpGraftSynthesizer {
         } else {
             GraftRoutingMode::MtpFallbackOnly
         };
+        Ok(())
+    }
+
+    /// Fallible zero-heap-allocation synthesis into a caller-owned [`GraftedDraftTree`].
+    #[inline]
+    pub fn try_synthesize_into<S: SuffixContinuationSource + ?Sized>(
+        &self,
+        prefix_tokens: &[TokenId],
+        mtp_branches: &[MtpLookaheadBranch],
+        suffix_source: &S,
+        out: &mut GraftedDraftTree,
+    ) -> Result<(), MtpGraftError> {
+        let mut scratch = MtpGraftScratch::new();
+        self.try_synthesize_with_scratch(
+            prefix_tokens,
+            mtp_branches,
+            suffix_source,
+            &mut scratch,
+            out,
+        )
+    }
+
+    /// Fallible zero-heap-allocation synthesis returning an owned [`GraftedDraftTree`] or
+    /// [`MtpGraftError::ConflictingVocabProjection`] when synthesizer and source projections
+    /// disagree.
+    #[inline]
+    pub fn try_synthesize<S: SuffixContinuationSource + ?Sized>(
+        &self,
+        prefix_tokens: &[TokenId],
+        mtp_branches: &[MtpLookaheadBranch],
+        suffix_source: &S,
+    ) -> Result<GraftedDraftTree, MtpGraftError> {
+        let mut out = GraftedDraftTree::empty();
+        self.try_synthesize_into(prefix_tokens, mtp_branches, suffix_source, &mut out)?;
+        Ok(out)
+    }
+
+    /// Synthesize a unified [`GraftedDraftTree`] using caller-owned `scratch` and `out` buffers
+    /// (**zero heap allocations**).
+    ///
+    /// Fails closed (leaving `out` empty with [`GraftRoutingMode::Empty`]) if `self` and
+    /// `suffix_source` specify conflicting [`ModalityVocabProjection`] mappings; prefer
+    /// [`Self::try_synthesize_with_scratch`] when explicit [`MtpGraftError`] reporting is needed.
+    #[inline]
+    pub fn synthesize_with_scratch<S: SuffixContinuationSource + ?Sized>(
+        &self,
+        prefix_tokens: &[TokenId],
+        mtp_branches: &[MtpLookaheadBranch],
+        suffix_source: &S,
+        scratch: &mut MtpGraftScratch,
+        out: &mut GraftedDraftTree,
+    ) {
+        let _ = self.try_synthesize_with_scratch(
+            prefix_tokens,
+            mtp_branches,
+            suffix_source,
+            scratch,
+            out,
+        );
     }
 
     /// Synthesize into a caller-owned [`GraftedDraftTree`] using stack-allocated scratch space

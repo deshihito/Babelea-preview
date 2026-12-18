@@ -26,9 +26,9 @@ use babelea::serialize::mtp_graft::{
     classify_modality_plane, classify_projected_modality_plane, compute_causal_attention_masks,
     is_legal_modality_transition, is_legal_projected_modality_transition, ArenaSuffixSource,
     DraftNodeOrigin, GraftMaskError, GraftRoutingMode, GraftedDraftTree, ModalityGuardPolicy,
-    MtpGraftConfig, MtpGraftScratch, MtpGraftSynthesizer, MtpLookaheadBranch,
-    ProjectedSuffixSource, SuffixContinuationSource, SuffixProposalBuf, SuffixQueryLimits,
-    MAX_MTP_BRANCHES, MAX_TOTAL_GRAFT_DEPTH, MAX_TREE_NODES, Q16_ONE,
+    MtpGraftConfig, MtpGraftError, MtpGraftScratch, MtpGraftSynthesizer, MtpLookaheadBranch,
+    ProjectedSuffixSource, SuffixContinuationSource, SuffixDraftSource, SuffixProposalBuf,
+    SuffixQueryLimits, MAX_MTP_BRANCHES, MAX_TOTAL_GRAFT_DEPTH, MAX_TREE_NODES, Q16_ONE,
 };
 use babelea::tokenizer::acoustic_rvq::AUDIO_RVQ_BASE;
 use babelea::tokenizer::multimodal::{
@@ -1208,4 +1208,246 @@ fn asymmetric_root_and_internal_branch_caps_preserve_deeper_suffix_forks() {
         tree_narrow_internal.verify_greedy_continuation(&[40, 50]),
         2
     );
+}
+
+#[test]
+fn guaranteed_mtp_root_not_starved_under_max_nodes_when_matching_suffix_root_appears_later() {
+    // Exact Devin Round-2 Finding #1 regression scenario:
+    // `max_nodes = 4`, 1 guaranteed MTP root (`MTP = [40]`), and suffix returns `[30, 31, 32, 33]`
+    // first followed by `[40]` second.
+    // Stage-1 suffix MUST reserve 1 node slot up front for `[40]` (preventing `[30, 31, 32, 33]`
+    // from consuming all 4 slots), then release that slot only when `[40]` itself is inserted at
+    // root (`[30, 31, 32]` + `[40]` = 4 nodes total)!
+    let custom_suffix =
+        |_prefix: &[TokenId], _limits: SuffixQueryLimits, out: &mut SuffixProposalBuf| {
+            out.clear();
+            out.push_chain(-1, &[30, 31, 32, 33], 4, 0);
+            out.push_chain(-1, &[40], 2, 1);
+            out.set_match_meta(2, 52_000);
+        };
+
+    let cfg = MtpGraftConfig::default()
+        .with_max_nodes(4)
+        .with_dominant_mtp_keep_branches(1)
+        .with_lookahead_grafting(false);
+    let synth = MtpGraftSynthesizer::new(cfg);
+    let mtp = [MtpLookaheadBranch::new(&[40], 58_000)];
+
+    let tree = synth.synthesize(&[1, 2], &mtp, &custom_suffix);
+    assert_full_tree_invariants(&tree, 4);
+    assert_eq!(tree.len(), 4);
+    assert_eq!(tree.verify_greedy_continuation(&[30, 31, 32]), 3);
+    assert_eq!(
+        tree.verify_greedy_continuation(&[30, 31, 32, 33]),
+        3,
+        "4th node of first suffix chain must be held back so guaranteed MTP root [40] fits"
+    );
+    assert_eq!(
+        tree.verify_greedy_continuation(&[40]),
+        1,
+        "guaranteed MTP root [40] MUST be present at root"
+    );
+    let root_40_idx = tree
+        .nodes()
+        .iter()
+        .position(|n| n.parent == -1 && n.token == 40)
+        .expect("root 40 must exist");
+    assert_eq!(
+        tree.node_origin(root_40_idx),
+        Some(DraftNodeOrigin::MergedMtpAndSuffix)
+    );
+
+    // Same scenario backed directly by `DraftTreeArena`:
+    let arena = DraftTreeArena::from_token_slices(&[
+        &[1u32, 2, 30, 31, 32, 33][..],
+        &[1u32, 2, 30, 31, 32, 33][..],
+        &[1u32, 2, 30, 31, 32, 33][..],
+        &[1u32, 2, 40][..],
+    ]);
+    let arena_tree = synth.synthesize(&[1, 2], &mtp, &arena);
+    assert_full_tree_invariants(&arena_tree, 4);
+    assert_eq!(arena_tree.len(), 4);
+    assert_eq!(arena_tree.verify_greedy_continuation(&[30, 31, 32]), 3);
+    assert_eq!(arena_tree.verify_greedy_continuation(&[40]), 1);
+
+    // When the first suffix chain is short (`[30, 31]`) and `[40, 41]` follows, inserting `[40]`
+    // releases its reserved root slot so `[41]` can use the remaining 4th node!
+    let short_first_arena = DraftTreeArena::from_token_slices(&[
+        &[1u32, 2, 30, 31][..],
+        &[1u32, 2, 30, 31][..],
+        &[1u32, 2, 40, 41][..],
+    ]);
+    let full_four_tree = synth.synthesize(&[1, 2], &mtp, &short_first_arena);
+    assert_full_tree_invariants(&full_four_tree, 4);
+    assert_eq!(full_four_tree.len(), 4);
+    assert_eq!(full_four_tree.verify_greedy_continuation(&[30, 31]), 2);
+    assert_eq!(full_four_tree.verify_greedy_continuation(&[40, 41]), 2);
+
+    // Also verify Stage-3 multi-root protection: with `max_nodes = 4` and 2 guaranteed MTP roots
+    // (`[50, 51, 52, 53]` and `[60]`) alongside dominant suffix `[30, 31]`, rank-0 MTP tail `51`
+    // must NOT consume rank-1 MTP's reserved root slot `60`!
+    let cfg_two_mtp = MtpGraftConfig::default()
+        .with_max_nodes(4)
+        .with_dominant_mtp_keep_branches(2)
+        .with_lookahead_grafting(false);
+    let arena_30_31 =
+        DraftTreeArena::from_token_slices(&[&[1u32, 2, 30, 31][..], &[1u32, 2, 30, 31][..]]);
+    let tree_two_mtp = MtpGraftSynthesizer::new(cfg_two_mtp).synthesize(
+        &[1, 2],
+        &[
+            MtpLookaheadBranch::new(&[50, 51, 52, 53], 62_000),
+            MtpLookaheadBranch::new(&[60], 58_000),
+        ],
+        &arena_30_31,
+    );
+    assert_full_tree_invariants(&tree_two_mtp, 4);
+    assert_eq!(tree_two_mtp.len(), 4);
+    assert_eq!(tree_two_mtp.verify_greedy_continuation(&[30, 31]), 2);
+    assert_eq!(tree_two_mtp.verify_greedy_continuation(&[50]), 1);
+    assert_eq!(tree_two_mtp.verify_greedy_continuation(&[60]), 1);
+}
+
+#[test]
+fn vocab_projection_reconciliation_unifies_single_projection_and_rejects_conflicts_before_synthesis(
+) {
+    use std::cell::Cell;
+
+    let vis_rule = ModalityProjectionRule::new(0x0010_0000, 200_000, 4096);
+    // Projection A maps framing (`0xF0_0000..0xF0_0020`) to `204_096..204_128` (`IMG_START = 204_096`).
+    let proj_204096 = ModalityVocabProjection::new(200_000)
+        .with_rule(vis_rule)
+        .unwrap()
+        .with_rule(ModalityProjectionRule::new(0x00F0_0000, 204_096, 32))
+        .unwrap();
+    // Projection B maps framing (`0xF0_0000..0xF0_0020`) to `204_128..204_160` (`IMG_START = 204_128`).
+    let proj_204128 = ModalityVocabProjection::new(200_000)
+        .with_rule(vis_rule)
+        .unwrap()
+        .with_rule(ModalityProjectionRule::new(0x00F0_0000, 204_128, 32))
+        .unwrap();
+
+    let arena = DraftTreeArena::from_token_slices(&[&[
+        100u32,
+        200,
+        IMG_START,
+        VISUAL_PATCH_BASE + 1,
+        IMG_END,
+        300,
+    ][..]]);
+
+    // (a) `ProjectedSuffixSource` with projection (`204_096`) + `MtpGraftSynthesizer` WITHOUT projection:
+    //     Synthesizer adopts `204_096` and accepts multimodal tag `204_096` -> `200_001` -> `204_097`!
+    let decoder_closure_204096 =
+        |q: &[TokenId], _lim: SuffixQueryLimits, out: &mut SuffixProposalBuf| {
+            out.clear();
+            if q.ends_with(&[100, 200]) {
+                out.push_chain(-1, &[204_096, 200_001, 204_097, 300], 3, 0);
+                out.set_match_meta(2, 55_000);
+            }
+        };
+    let projected_src_204096 = ProjectedSuffixSource::new(&decoder_closure_204096, &proj_204096);
+    assert_eq!(
+        projected_src_204096.active_vocab_projection(),
+        Some(&proj_204096)
+    );
+    assert!(!projected_src_204096.supports_projection_override());
+
+    let synth_unprojected = MtpGraftSynthesizer::default();
+    let tree_a = synth_unprojected
+        .try_synthesize(&[100, 200], &[], &projected_src_204096)
+        .expect("single source-level projection must succeed");
+    assert_full_tree_invariants(&tree_a, MAX_TREE_NODES);
+    assert_eq!(
+        tree_a.verify_greedy_continuation(&[204_096, 200_001, 204_097, 300]),
+        4,
+        "multimodal framing tag 204096 from ProjectedSuffixSource must be accepted"
+    );
+
+    // (b) `MtpGraftSynthesizer` with projection (`204_128`) + unprojected `ArenaSuffixSource`:
+    //     Projects arena continuations through `204_128` and accepts `204_128` -> `200_001` -> `204_129`!
+    let unprojected_arena_src = ArenaSuffixSource::new(&arena);
+    assert_eq!(unprojected_arena_src.active_vocab_projection(), None);
+    assert!(unprojected_arena_src.supports_projection_override());
+
+    let synth_204128 = MtpGraftSynthesizer::default().with_projection(&proj_204128);
+    let tree_b = synth_204128
+        .try_synthesize(&[100, 200], &[], &unprojected_arena_src)
+        .expect("synthesizer projection with unprojected ArenaSuffixSource must succeed");
+    assert_full_tree_invariants(&tree_b, MAX_TREE_NODES);
+    assert_eq!(
+        tree_b.verify_greedy_continuation(&[204_128, 200_001, 204_129, 300]),
+        4,
+        "unprojected ArenaSuffixSource must dynamically project & validate under synthesizer's 204128 projection"
+    );
+
+    // Identical projection on both synthesizer and source (`204_128 == 204_128`) also succeeds cleanly.
+    let matching_arena_src = ArenaSuffixSource::new(&arena).with_projection(&proj_204128);
+    let tree_same = synth_204128
+        .try_synthesize(&[100, 200], &[], &matching_arena_src)
+        .expect("matching synthesizer and source projections must succeed");
+    assert_eq!(
+        tree_same.verify_greedy_continuation(&[204_128, 200_001, 204_129, 300]),
+        4
+    );
+
+    // (c) `MtpGraftSynthesizer` with `204_128` + source fixed to `204_096` MUST fail closed with
+    //     `Err(MtpGraftError::ConflictingVocabProjection)` BEFORE running Stage-1 suffix lookup!
+    struct FixedDecoderSource<'a> {
+        proj: &'a ModalityVocabProjection,
+        calls: Cell<usize>,
+    }
+    impl SuffixDraftSource for FixedDecoderSource<'_> {
+        fn propose_into(
+            &self,
+            _query_prefix: &[TokenId],
+            _limits: SuffixQueryLimits,
+            out: &mut SuffixProposalBuf,
+        ) {
+            self.calls.set(self.calls.get() + 1);
+            out.clear();
+            out.push_chain(-1, &[204_096, 200_001, 204_097], 3, 0);
+            out.set_match_meta(2, 55_000);
+        }
+
+        fn active_vocab_projection(&self) -> Option<&ModalityVocabProjection> {
+            Some(self.proj)
+        }
+    }
+
+    let fixed_src = FixedDecoderSource {
+        proj: &proj_204096,
+        calls: Cell::new(0),
+    };
+    assert_eq!(
+        synth_204128.try_synthesize(&[100, 200], &[], &fixed_src),
+        Err(MtpGraftError::ConflictingVocabProjection)
+    );
+    assert_eq!(
+        fixed_src.calls.get(),
+        0,
+        "conflicting projection MUST fail before issuing any suffix query"
+    );
+
+    assert_eq!(
+        synth_204128.try_synthesize(&[100, 200], &[], &projected_src_204096),
+        Err(MtpGraftError::ConflictingVocabProjection)
+    );
+    let pinned_arena_204096 = ArenaSuffixSource::new(&arena).with_projection(&proj_204096);
+    assert_eq!(
+        synth_204128.try_synthesize(&[100, 200], &[], &pinned_arena_204096),
+        Err(MtpGraftError::ConflictingVocabProjection)
+    );
+
+    // Nested conflicting `ProjectedSuffixSource` wrappers also fail closed before synthesis.
+    let nested_conflict = ProjectedSuffixSource::new(&pinned_arena_204096, &proj_204128);
+    assert_eq!(
+        synth_unprojected.try_synthesize(&[100, 200], &[], &nested_conflict),
+        Err(MtpGraftError::ConflictingVocabProjection)
+    );
+
+    // Infallible `synthesize` wrapper also fails closed to an empty tree with zero source calls.
+    let fallback_empty = synth_204128.synthesize(&[100, 200], &[], &fixed_src);
+    assert!(fallback_empty.is_empty());
+    assert_eq!(fallback_empty.routing_mode(), GraftRoutingMode::Empty);
+    assert_eq!(fixed_src.calls.get(), 0);
 }
