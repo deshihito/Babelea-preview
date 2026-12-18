@@ -1119,32 +1119,27 @@ fn test_16_leading_and_trailing_conditional_guard_clauses_preserve_main_action()
 
     // Verify coupled conditional + main action survives multi-turn DAG Level-1 roll-ups,
     // while unrelated filler in separate sentences is still filtered out:
-    let mut dag = LosslessSummaryDag::new(120, 180).unwrap();
-    let mut bsrc = Vec::new();
-    dag.append_turn(
-        &mut bsrc,
+    let rollup_turns = [
         "Unless maintenance is active, bypass the cache. Unrelated chat about afternoon coffee pastries and weekend hiking plans in the mountains.",
-        &tok,
-    )
-    .unwrap();
-    dag.append_turn(
-        &mut bsrc,
         "Rotate session keys, when audit mode is enabled. Side note about sunny weather and casual lunch table reservations downtown today.",
-        &tok,
-    )
-    .unwrap();
-    dag.append_turn(
-        &mut bsrc,
         "Drop unverified packets, except during loopback diagnostics. Casual hallway conversation regarding office plants and ergonomic chairs.",
-        &tok,
-    )
-    .unwrap();
-    dag.append_turn(
-        &mut bsrc,
         "Whenever leader lease expires, halt local commits. Extra background chatter about team trivia night and board games.",
-        &tok,
-    )
-    .unwrap();
+    ];
+    let uncompacted_view_tokens = {
+        let mut probe_dag = LosslessSummaryDag::new(4096, 8192).unwrap();
+        let mut probe_bsrc = Vec::new();
+        for turn in rollup_turns {
+            probe_dag.append_turn(&mut probe_bsrc, turn, &tok).unwrap();
+        }
+        probe_dag.active_view_tokens(&tok)
+    };
+    let tau_hard = uncompacted_view_tokens.saturating_sub(2).max(16);
+    let tau_soft = uncompacted_view_tokens.saturating_sub(6).max(12);
+    let mut dag = LosslessSummaryDag::new(tau_soft, tau_hard).unwrap();
+    let mut bsrc = Vec::new();
+    for turn in rollup_turns {
+        dag.append_turn(&mut bsrc, turn, &tok).unwrap();
+    }
 
     assert!(
         dag.stats().level1_nodes_created >= 1,

@@ -323,15 +323,18 @@ fn resolve_engine_bound_root(engine: &OverlayEngine) -> Result<PathBuf, String> 
 fn reject_symlink_in_chain(path: &Path, root: &Path, field_name: &str) -> Result<(), String> {
     let mut cur = Some(path);
     while let Some(p) = cur {
+        if p == root {
+            break;
+        }
         if let Ok(meta) = std::fs::symlink_metadata(p) {
             if meta.file_type().is_symlink() {
                 return Err(format!(
                     "refusing '{field_name}': symlink paths are forbidden"
                 ));
             }
-        }
-        if p == root {
-            break;
+            if normalize_for_compare(p).as_deref() == Some(root) {
+                break;
+            }
         }
         cur = p.parent();
     }
@@ -386,10 +389,7 @@ pub fn resolve_confined_media_path(
     Ok(normalized)
 }
 
-fn resolve_bound_pack_path(
-    engine: &OverlayEngine,
-    allowed_root: &Path,
-) -> Result<PathBuf, String> {
+fn resolve_bound_pack_path(engine: &OverlayEngine, allowed_root: &Path) -> Result<PathBuf, String> {
     let Some(bound) = engine.bpack_path() else {
         return Err("missing 'pack_path' and server is not bound to a .bpack".to_string());
     };
@@ -433,9 +433,7 @@ fn resolve_writable_pack_path(
     }
     if let Ok(meta) = std::fs::metadata(&bound_pack) {
         if meta.permissions().readonly() {
-            return Err(
-                "refusing write to read-only bound .bpack".to_string(),
-            );
+            return Err("refusing write to read-only bound .bpack".to_string());
         }
     }
     Ok(bound_pack)
@@ -546,10 +544,7 @@ fn b64_val(b: u8) -> Option<u8> {
 
 /// Strict zero-dependency base64 decoder enforcing `max_bytes` before allocation.
 pub fn decode_base64_bounded(s: &str, max_bytes: usize, field: &str) -> Result<Vec<u8>, String> {
-    let cleaned: Vec<u8> = s
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Ok(Vec::new());
     }
@@ -558,12 +553,7 @@ pub fn decode_base64_bounded(s: &str, max_bytes: usize, field: &str) -> Result<V
             "invalid '{field}': base64 length must be a multiple of 4"
         ));
     }
-    let pad = cleaned
-        .iter()
-        .rev()
-        .take(2)
-        .filter(|&&b| b == b'=')
-        .count();
+    let pad = cleaned.iter().rev().take(2).filter(|&&b| b == b'=').count();
     let estimated = (cleaned.len() / 4) * 3 - pad;
     if estimated > max_bytes {
         return Err(format!(
@@ -718,9 +708,9 @@ fn parse_u32_token_array(val: &JsonVal, field: &str) -> Result<Vec<TokenId>, Str
 }
 
 fn parse_pcm_samples_array(val: &JsonVal) -> Result<Vec<i16>, String> {
-    let arr = val
-        .as_arr()
-        .ok_or_else(|| "field 'pcm_samples' must be an array of signed 16-bit integers".to_string())?;
+    let arr = val.as_arr().ok_or_else(|| {
+        "field 'pcm_samples' must be an array of signed 16-bit integers".to_string()
+    })?;
     if arr.is_empty() {
         return Err("field 'pcm_samples' must be non-empty".to_string());
     }
@@ -778,18 +768,10 @@ fn decode_ndjson_text(args: &JsonVal) -> Result<Option<String>, String> {
 }
 
 fn parse_and_validate_audio_window(args: &JsonVal, label: &str) -> Result<(usize, usize), String> {
-    let frame_len = parse_optional_usize_field(
-        args,
-        "frame_len",
-        "frame_samples",
-        DEFAULT_AUDIO_FRAME_LEN,
-    )?;
-    let hop_len = parse_optional_usize_field(
-        args,
-        "hop_len",
-        "hop_samples",
-        DEFAULT_AUDIO_HOP_LEN,
-    )?;
+    let frame_len =
+        parse_optional_usize_field(args, "frame_len", "frame_samples", DEFAULT_AUDIO_FRAME_LEN)?;
+    let hop_len =
+        parse_optional_usize_field(args, "hop_len", "hop_samples", DEFAULT_AUDIO_HOP_LEN)?;
     if !(MIN_AUDIO_FRAME_LEN..=MAX_AUDIO_FRAME_LEN).contains(&frame_len) {
         return Err(format!(
             "{label} 'frame_len'/'frame_samples' ({frame_len}) must be in {MIN_AUDIO_FRAME_LEN}..={MAX_AUDIO_FRAME_LEN}"
@@ -1178,7 +1160,9 @@ fn parse_plane_filter(args: &JsonVal) -> Result<Option<ModalityPlane>, String> {
         "geometry" | "geometry_time_series" | "timeseries" => {
             Ok(Some(ModalityPlane::GeometryTimeSeries))
         }
-        "vq" | "vq_tokens" | "vq_ndjson" | "external_vq_slots" => Ok(Some(ModalityPlane::ExternalVqSlots)),
+        "vq" | "vq_tokens" | "vq_ndjson" | "external_vq_slots" => {
+            Ok(Some(ModalityPlane::ExternalVqSlots))
+        }
         other => Err(format!(
             "invalid 'plane_filter' '{other}': expected all|text|visual|audio|geometry|vq"
         )),
@@ -1265,7 +1249,11 @@ fn max_fact_id_in_engine(engine: &OverlayEngine) -> FactId {
     max_id
 }
 
-fn fact_id_exists(candidate: FactId, existing_pack: Option<&Bpack>, engine: &OverlayEngine) -> bool {
+fn fact_id_exists(
+    candidate: FactId,
+    existing_pack: Option<&Bpack>,
+    engine: &OverlayEngine,
+) -> bool {
     if let Some(pack) = existing_pack {
         if pack.contains_fact_id(candidate) {
             return true;
@@ -1358,8 +1346,7 @@ fn handle_ingest_media<T: Tokenizer>(
     // BEFORE compacting the overlay or mutating .bsrc / .bpack on disk.
     let bfmi_path = pack_path.with_extension("bfmi");
     let raw_bfmi = bfmi_path.to_string_lossy();
-    let confined_bfmi =
-        resolve_confined_media_path(allowed_root, &raw_bfmi, "bfmi_path", "bfmi")?;
+    let confined_bfmi = resolve_confined_media_path(allowed_root, &raw_bfmi, "bfmi_path", "bfmi")?;
 
     let day64 = parse_optional_day_arg(args, "as_of_day")?.unwrap_or_else(current_utc_day);
     let recorded_at =
@@ -1562,7 +1549,10 @@ fn handle_ingest_media<T: Tokenizer>(
             ),
         ),
         ("fact_id", JsonVal::Str(fact_id.to_string())),
-        ("modality", JsonVal::Str(encoded.resolved_modality.to_string())),
+        (
+            "modality",
+            JsonVal::Str(encoded.resolved_modality.to_string()),
+        ),
         ("modality_code", JsonVal::UInt(encoded.modality_code as u64)),
         ("num_facts", JsonVal::UInt(final_pack.num_facts() as u64)),
         ("num_tokens", JsonVal::UInt(num_ingested_tokens as u64)),
@@ -1728,8 +1718,7 @@ fn handle_query_media<T: Tokenizer>(
         {
             let bytes = std::fs::read(&bfmi_path)
                 .map_err(|e| format!("failed to read confined .bfmi: {e}"))?;
-            let loaded =
-                BfmiIndex::from_bytes(bytes).map_err(|e| format!("invalid .bfmi: {e}"))?;
+            let loaded = BfmiIndex::from_bytes(bytes).map_err(|e| format!("invalid .bfmi: {e}"))?;
             validate_bfmi_against_bpack(&loaded, &pack)?;
             loaded
         } else {
@@ -1783,7 +1772,10 @@ fn handle_query_media<T: Tokenizer>(
             ("fact_id", JsonVal::Str(fact_id.to_string())),
             ("score", JsonVal::Num((score * 10000.0).round() / 10000.0)),
             ("num_tokens", JsonVal::UInt(fact_toks.len() as u64)),
-            ("modality_tags", JsonVal::Arr(collect_modality_tags(&fact_toks))),
+            (
+                "modality_tags",
+                JsonVal::Arr(collect_modality_tags(&fact_toks)),
+            ),
             ("has_media_anchors", JsonVal::Bool(!anchors.is_empty())),
             ("has_bsrc_span", JsonVal::Bool(span.is_some())),
             (
@@ -1828,110 +1820,111 @@ fn handle_query_media<T: Tokenizer>(
             Vec::new()
         };
 
-        let cert_opt: Option<BproofCertificate> =
-            if let Some(cert_hex_val) = args.get("certificate_hex") {
-                if !matches!(cert_hex_val, JsonVal::Null) {
-                    let s = cert_hex_val
-                        .as_str()
-                        .ok_or_else(|| "field 'certificate_hex' must be a string".to_string())?;
-                    let raw = decode_hex_bounded(s, MAX_MEDIA_PAYLOAD_BYTES, "certificate_hex")?;
-                    Some(
-                        BproofCertificate::from_bytes(&raw)
-                            .map_err(|e| format!("invalid BproofCertificate: {e}"))?,
-                    )
-                } else {
-                    return Err("field 'certificate_hex' cannot be null".to_string());
-                }
-            } else if let Some(bp_val) = args.get("bproof_path") {
-                if !matches!(bp_val, JsonVal::Null) {
-                    let s = bp_val
-                        .as_str()
-                        .ok_or_else(|| "field 'bproof_path' must be a string".to_string())?;
-                    let p = resolve_confined_media_path(allowed_root, s, "bproof_path", "bproof")?;
-                    let raw = std::fs::read(&p)
-                        .map_err(|e| format!("failed to read confined .bproof: {e}"))?;
-                    Some(
-                        BproofCertificate::from_bytes(&raw)
-                            .map_err(|e| format!("invalid .bproof certificate: {e}"))?,
-                    )
-                } else {
-                    return Err("field 'bproof_path' cannot be null".to_string());
-                }
+        let cert_opt: Option<BproofCertificate> = if let Some(cert_hex_val) =
+            args.get("certificate_hex")
+        {
+            if !matches!(cert_hex_val, JsonVal::Null) {
+                let s = cert_hex_val
+                    .as_str()
+                    .ok_or_else(|| "field 'certificate_hex' must be a string".to_string())?;
+                let raw = decode_hex_bounded(s, MAX_MEDIA_PAYLOAD_BYTES, "certificate_hex")?;
+                Some(
+                    BproofCertificate::from_bytes(&raw)
+                        .map_err(|e| format!("invalid BproofCertificate: {e}"))?,
+                )
             } else {
-                let mut provable_spans = Vec::new();
-                for s in bproof_span_inputs {
-                    if s.byte_len > usize::from(u16::MAX) {
-                        bproof_skipped_spans.push(obj(vec![
-                            ("fact_id", JsonVal::Str(s.fact_id.to_string())),
-                            ("byte_start", JsonVal::UInt(s.byte_start as u64)),
-                            ("byte_len", JsonVal::UInt(s.byte_len as u64)),
-                            (
-                                "reason",
-                                JsonVal::Str("span_exceeds_bproof_u16_max".to_string()),
-                            ),
-                        ]));
-                        continue;
-                    }
-                    let in_bounds = s
-                        .byte_start
-                        .checked_add(s.byte_len)
-                        .is_some_and(|end| end <= bsrc_bytes.len());
-                    if !in_bounds {
-                        bproof_skipped_spans.push(obj(vec![
-                            ("fact_id", JsonVal::Str(s.fact_id.to_string())),
-                            ("byte_start", JsonVal::UInt(s.byte_start as u64)),
-                            ("byte_len", JsonVal::UInt(s.byte_len as u64)),
-                            (
-                                "reason",
-                                JsonVal::Str("span_out_of_bsrc_bounds".to_string()),
-                            ),
-                        ]));
-                        continue;
-                    }
-                    provable_spans.push(s);
+                return Err("field 'certificate_hex' cannot be null".to_string());
+            }
+        } else if let Some(bp_val) = args.get("bproof_path") {
+            if !matches!(bp_val, JsonVal::Null) {
+                let s = bp_val
+                    .as_str()
+                    .ok_or_else(|| "field 'bproof_path' must be a string".to_string())?;
+                let p = resolve_confined_media_path(allowed_root, s, "bproof_path", "bproof")?;
+                let raw = std::fs::read(&p)
+                    .map_err(|e| format!("failed to read confined .bproof: {e}"))?;
+                Some(
+                    BproofCertificate::from_bytes(&raw)
+                        .map_err(|e| format!("invalid .bproof certificate: {e}"))?,
+                )
+            } else {
+                return Err("field 'bproof_path' cannot be null".to_string());
+            }
+        } else {
+            let mut provable_spans = Vec::new();
+            for s in bproof_span_inputs {
+                if s.byte_len > usize::from(u16::MAX) {
+                    bproof_skipped_spans.push(obj(vec![
+                        ("fact_id", JsonVal::Str(s.fact_id.to_string())),
+                        ("byte_start", JsonVal::UInt(s.byte_start as u64)),
+                        ("byte_len", JsonVal::UInt(s.byte_len as u64)),
+                        (
+                            "reason",
+                            JsonVal::Str("span_exceeds_bproof_u16_max".to_string()),
+                        ),
+                    ]));
+                    continue;
                 }
+                let in_bounds = s
+                    .byte_start
+                    .checked_add(s.byte_len)
+                    .is_some_and(|end| end <= bsrc_bytes.len());
+                if !in_bounds {
+                    bproof_skipped_spans.push(obj(vec![
+                        ("fact_id", JsonVal::Str(s.fact_id.to_string())),
+                        ("byte_start", JsonVal::UInt(s.byte_start as u64)),
+                        ("byte_len", JsonVal::UInt(s.byte_len as u64)),
+                        (
+                            "reason",
+                            JsonVal::Str("span_out_of_bsrc_bounds".to_string()),
+                        ),
+                    ]));
+                    continue;
+                }
+                provable_spans.push(s);
+            }
 
-                if provable_spans.is_empty() {
-                    bproof_note = Some(if ranked_hits.is_empty() {
-                        "omitted .bproof: no search hits to prove".to_string()
-                    } else if !bproof_skipped_spans.is_empty() {
-                        format!(
+            if provable_spans.is_empty() {
+                bproof_note = Some(if ranked_hits.is_empty() {
+                    "omitted .bproof: no search hits to prove".to_string()
+                } else if !bproof_skipped_spans.is_empty() {
+                    format!(
                             "omitted .bproof: {} hit span(s) skipped (exceeds .bproof u16::MAX=65535 byte limit or .bsrc bounds)",
                             bproof_skipped_spans.len()
                         )
-                    } else {
-                        "omitted .bproof: no hits have provable .bsrc spans".to_string()
-                    });
-                    None
                 } else {
-                    if !bproof_skipped_spans.is_empty() {
-                        bproof_note = Some(format!(
+                    "omitted .bproof: no hits have provable .bsrc spans".to_string()
+                });
+                None
+            } else {
+                if !bproof_skipped_spans.is_empty() {
+                    bproof_note = Some(format!(
                             "skipped {} unprovable span(s) exceeding .bproof u16::MAX=65535 byte limit or .bsrc bounds",
                             bproof_skipped_spans.len()
                         ));
-                    }
-                    let tree = BsrcMerkleTree::build(&bsrc_bytes);
-                    let day64 =
-                        parse_optional_day_arg(args, "as_of_day")?.unwrap_or_else(current_utc_day);
-                    let as_of_day = i32::try_from(day64)
-                        .map_err(|_| format!("'as_of_day' {day64} exceeds i32 bounds"))?;
-                    Some(
-                        BproofCertificate::issue(
-                            &tree,
-                            BproofIssueParams {
-                                manifest_gen: engine.manifest_generation(),
-                                as_of_day,
-                                modality: modality_code,
-                                conformal_alpha_q8: 13,
-                                min_trust_tier: TRUST_TIER_L1_CORROBORATED,
-                                unsat_checked: true,
-                            },
-                            &provable_spans,
-                        )
-                        .map_err(|e| format!("failed to issue media .bproof: {e}"))?,
-                    )
                 }
-            };
+                let tree = BsrcMerkleTree::build(&bsrc_bytes);
+                let day64 =
+                    parse_optional_day_arg(args, "as_of_day")?.unwrap_or_else(current_utc_day);
+                let as_of_day = i32::try_from(day64)
+                    .map_err(|_| format!("'as_of_day' {day64} exceeds i32 bounds"))?;
+                Some(
+                    BproofCertificate::issue(
+                        &tree,
+                        BproofIssueParams {
+                            manifest_gen: engine.manifest_generation(),
+                            as_of_day,
+                            modality: modality_code,
+                            conformal_alpha_q8: 13,
+                            min_trust_tier: TRUST_TIER_L1_CORROBORATED,
+                            unsat_checked: true,
+                        },
+                        &provable_spans,
+                    )
+                    .map_err(|e| format!("failed to issue media .bproof: {e}"))?,
+                )
+            }
+        };
 
         if let Some(cert) = cert_opt {
             let ctx = BproofVerifyContext {
@@ -1961,8 +1954,14 @@ fn handle_query_media<T: Tokenizer>(
                         None => JsonVal::Null,
                     },
                 ),
-                ("verified_spans", JsonVal::UInt(report.verified_spans as u64)),
-                ("within_100us_sla", JsonVal::Bool(report.elapsed_us() < 100.0)),
+                (
+                    "verified_spans",
+                    JsonVal::UInt(report.verified_spans as u64),
+                ),
+                (
+                    "within_100us_sla",
+                    JsonVal::Bool(report.elapsed_us() < 100.0),
+                ),
                 (
                     "digest_hex",
                     JsonVal::Str(hex_encode_32(&cert.commitment_digest())),
@@ -1984,7 +1983,10 @@ fn handle_query_media<T: Tokenizer>(
         ("mode", JsonVal::Str(mode)),
         ("pack_num_facts", JsonVal::UInt(pack.num_facts() as u64)),
         ("u24_arena", JsonVal::Bool(pack.is_u24_arena())),
-        ("query_token_count", JsonVal::UInt(query_tokens.len() as u64)),
+        (
+            "query_token_count",
+            JsonVal::UInt(query_tokens.len() as u64),
+        ),
         ("hit_count", JsonVal::UInt(hits_json.len() as u64)),
         ("hits", JsonVal::Arr(hits_json)),
         ("bproof", bproof_json),
@@ -2135,10 +2137,16 @@ fn handle_get_media_meta(
                 None => JsonVal::Null,
             },
         ),
-        ("num_media_anchors", JsonVal::UInt(anchors_json.len() as u64)),
+        (
+            "num_media_anchors",
+            JsonVal::UInt(anchors_json.len() as u64),
+        ),
         ("media_anchors", JsonVal::Arr(anchors_json)),
         ("num_tokens", JsonVal::UInt(fact_toks.len() as u64)),
-        ("modality_tags", JsonVal::Arr(collect_modality_tags(&fact_toks))),
+        (
+            "modality_tags",
+            JsonVal::Arr(collect_modality_tags(&fact_toks)),
+        ),
     ]))
 }
 

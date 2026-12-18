@@ -395,9 +395,9 @@ pub(crate) mod zero_dep_bijective {
     const NUM2_BASE: u32 = NUM3_BASE + 1_000; // 1256..1356 (100)
     const ALPHA3_BASE: u32 = NUM2_BASE + 100; // 1356..21039 (27^3 = 19,683)
     const ASCII2_BASE: u32 = ALPHA3_BASE + 19_683; // 21039..30255 (96^2 = 9,216)
-    // Bijective single-token mapping for all non-ASCII BMP characters
-    // (Cyrillic, Hangul, CJK, Greek, Arabic, Hebrew, Latin Extended, etc.),
-    // excluding UTF-16 surrogate range U+D800..=U+DFFF.
+                                                   // Bijective single-token mapping for all non-ASCII BMP characters
+                                                   // (Cyrillic, Hangul, CJK, Greek, Arabic, Hebrew, Latin Extended, etc.),
+                                                   // excluding UTF-16 surrogate range U+D800..=U+DFFF.
     const BMP_LOW_BASE: u32 = ASCII2_BASE + 9_216; // 30255..85423 (U+0080..=U+D7FF)
     const BMP_LOW_START: u32 = 0x0080;
     const BMP_LOW_END: u32 = 0xD7FF;
@@ -595,7 +595,7 @@ enum ZeroDepO200kBackend {
 /// `o200k_base` pre-tokenizer with [`O200K_DELIMITER`] when no `.bvocab` file is present.
 pub struct O200kTokenizer {
     #[cfg(feature = "tiktoken")]
-    bpe: tiktoken_rs::CoreBPE,
+    bpe: std::sync::Arc<tiktoken_rs::CoreBPE>,
     #[cfg(not(feature = "tiktoken"))]
     backend: ZeroDepO200kBackend,
 }
@@ -605,7 +605,14 @@ impl O200kTokenizer {
     pub fn try_new() -> Option<Self> {
         #[cfg(feature = "tiktoken")]
         {
-            tiktoken_rs::o200k_base().ok().map(|bpe| Self { bpe })
+            static CACHED_O200K: OnceLock<Option<std::sync::Arc<tiktoken_rs::CoreBPE>>> =
+                OnceLock::new();
+            CACHED_O200K
+                .get_or_init(|| tiktoken_rs::o200k_base().ok().map(std::sync::Arc::new))
+                .as_ref()
+                .map(|bpe| Self {
+                    bpe: std::sync::Arc::clone(bpe),
+                })
         }
         #[cfg(not(feature = "tiktoken"))]
         {
@@ -1206,9 +1213,8 @@ mod tests {
 
     #[test]
     fn bvocab_tokenizer_roundtrips_bytes_and_search_paths() {
-        let mut entries: Vec<(Vec<u8>, u32)> = (0u32..=255u32)
-            .map(|b| (vec![b as u8], b))
-            .collect();
+        let mut entries: Vec<(Vec<u8>, u32)> =
+            (0u32..=255u32).map(|b| (vec![b as u8], b)).collect();
         entries.push((b"Babelea".to_vec(), 256));
         let codec = bvocab::BvocabCodec::from_rank_entries(&entries, O200K_DELIMITER)
             .with_id("test-bvocab:1")
@@ -1233,10 +1239,8 @@ mod tests {
 
     #[test]
     fn discover_o200k_and_cl100k_reject_cross_model_bvocab() {
-        let dir = std::env::temp_dir().join(format!(
-            "babelea_tok_cross_model_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("babelea_tok_cross_model_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
 

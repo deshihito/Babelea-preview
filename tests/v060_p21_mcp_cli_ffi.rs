@@ -631,7 +631,10 @@ fn mcp_expand_bsrc_bsrcz_bproof_tamper_and_path_confinement() {
     );
     let resp = parse_json(&handle_rpc_line(&mut engine, &tok, &req).unwrap()).unwrap();
     let result = resp.get("result").unwrap();
-    assert_eq!(result.get("isError").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        result.get("isError").and_then(JsonVal::as_bool),
+        Some(false)
+    );
     let structured = result.get("structuredContent").unwrap();
     assert_eq!(
         structured.get("text").and_then(JsonVal::as_str),
@@ -651,7 +654,10 @@ fn mcp_expand_bsrc_bsrcz_bproof_tamper_and_path_confinement() {
     ))
     .unwrap();
     let z_res = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &z_args).unwrap();
-    assert_eq!(z_res.get("bsrc_compressed").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        z_res.get("bsrc_compressed").and_then(JsonVal::as_bool),
+        Some(true)
+    );
     assert_eq!(
         z_res.get("text").and_then(JsonVal::as_str),
         Some("Speculative MTP grafting merges 4-token lookahead branches into 128-bit masks.")
@@ -666,9 +672,8 @@ fn mcp_expand_bsrc_bsrcz_bproof_tamper_and_path_confinement() {
         fids[1], cert_hex
     ))
     .unwrap();
-    let tamper_err =
-        handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &tamper_args)
-            .expect_err("1-byte .bsrc tamper must fail closed during .bproof verification");
+    let tamper_err = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &tamper_args)
+        .expect_err("1-byte .bsrc tamper must fail closed during .bproof verification");
     assert!(tamper_err.contains("bproof verification failed"));
     BsrcStore::write(&bsrc_path, &full_source).unwrap();
 
@@ -695,9 +700,8 @@ fn mcp_expand_bsrc_bsrcz_bproof_tamper_and_path_confinement() {
         std::os::unix::fs::symlink(&outside_bsrc, &sym_path).unwrap();
         let sym_args =
             parse_json(r#"{"bsrc_path":"escape_link.bsrc","byte_offset":0,"byte_len":5}"#).unwrap();
-        let sym_err =
-            handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &sym_args)
-                .expect_err("symlink outside workspace root must be rejected");
+        let sym_err = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &sym_args)
+            .expect_err("symlink outside workspace root must be rejected");
         assert!(sym_err.contains("symlink") || sym_err.contains("outside"));
     }
 
@@ -746,9 +750,18 @@ fn mcp_epoch_compact_enforces_biba_l0_quarantine_prefix_identity_and_muc_audit()
     .unwrap();
     let c1 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &c1_args)
         .expect("epoch compact turn 1");
-    assert_eq!(c1.get("prefix_byte_identical").and_then(JsonVal::as_bool), Some(true));
-    assert_eq!(c1.get("l0_promoted_count").and_then(JsonVal::as_u64), Some(0));
-    assert_eq!(c1.get("quarantined_l0_count").and_then(JsonVal::as_u64), Some(1));
+    assert_eq!(
+        c1.get("prefix_byte_identical").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        c1.get("l0_promoted_count").and_then(JsonVal::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        c1.get("quarantined_l0_count").and_then(JsonVal::as_u64),
+        Some(1)
+    );
     let frozen1 = c1
         .get("frozen_prefix_text")
         .and_then(JsonVal::as_str)
@@ -778,8 +791,14 @@ fn mcp_epoch_compact_enforces_biba_l0_quarantine_prefix_identity_and_muc_audit()
     .unwrap();
     let c2 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &c2_args)
         .expect("epoch rollover turn 2");
-    assert_eq!(c2.get("prefix_byte_identical").and_then(JsonVal::as_bool), Some(true));
-    assert_eq!(c2.get("prefix_retention_bps").and_then(JsonVal::as_u64), Some(10_000));
+    assert_eq!(
+        c2.get("prefix_byte_identical").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        c2.get("prefix_retention_bps").and_then(JsonVal::as_u64),
+        Some(10_000)
+    );
     assert_eq!(
         c2.get("frozen_prefix_sha256_hex").and_then(JsonVal::as_str),
         Some(sha1.as_str())
@@ -813,7 +832,9 @@ fn mcp_epoch_compact_enforces_biba_l0_quarantine_prefix_identity_and_muc_audit()
     let muc_res =
         handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &muc_args).unwrap();
     assert_eq!(
-        muc_res.get("bitemporal_expired_count").and_then(JsonVal::as_u64),
+        muc_res
+            .get("bitemporal_expired_count")
+            .and_then(JsonVal::as_u64),
         Some(1)
     );
     assert_eq!(
@@ -851,7 +872,10 @@ fn mcp_draft_graft_proposes_lookahead_tree_and_excludes_l0_staging() {
         let poison_res =
             handle_infinite_rpc_method(&mut engine, &tok, "babelea_draft_graft", &check_poison)
                 .unwrap();
-        assert_eq!(poison_res.get("node_count").and_then(JsonVal::as_u64), Some(0));
+        assert_eq!(
+            poison_res.get("node_count").and_then(JsonVal::as_u64),
+            Some(0)
+        );
     }
 
     let full_toks =
@@ -897,8 +921,7 @@ fn mcp_draft_graft_proposes_lookahead_tree_and_excludes_l0_staging() {
     assert!(
         handle_infinite_rpc_method(&mut engine, &tok, "babelea_draft_graft", &bad_mtp).is_err()
     );
-    let bad_path =
-        parse_json(r#"{"pack_path":"../escape.bpack","prefix_tokens":[1,2]}"#).unwrap();
+    let bad_path = parse_json(r#"{"pack_path":"../escape.bpack","prefix_tokens":[1,2]}"#).unwrap();
     assert!(
         handle_infinite_rpc_method(&mut engine, &tok, "babelea_draft_graft", &bad_path).is_err()
     );
@@ -912,7 +935,10 @@ fn cli_compact_dag_expand_node_and_draft_bench_end_to_end() {
     let dir = temp_test_dir("cli_p21");
     let (pack_path, bsrc_path, full_source, fids) = build_fixture_pack_and_bsrc(&dir, "cli");
 
-    let help_out = Command::new(bin).arg("--help").output().expect("run --help");
+    let help_out = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run --help");
     assert!(help_out.status.success());
     let help_txt = String::from_utf8_lossy(&help_out.stdout);
     assert!(help_txt.contains("compact-dag"));
@@ -1047,7 +1073,10 @@ fn ffi_unaligned_output_buffers_and_partial_mask_pointers_zero_alloc() {
 
         let mut raw_nodes_bytes = vec![0u8; 1 + 16 * std::mem::size_of::<BabeleaDraftNode>()];
         let mut raw_lo_bytes = vec![0u8; 1 + 16 * std::mem::size_of::<u64>()];
-        let unaligned_nodes = raw_nodes_bytes.as_mut_ptr().add(1).cast::<BabeleaDraftNode>();
+        let unaligned_nodes = raw_nodes_bytes
+            .as_mut_ptr()
+            .add(1)
+            .cast::<BabeleaDraftNode>();
         let unaligned_lo = raw_lo_bytes.as_mut_ptr().add(1).cast::<u64>();
         let mut written = 0usize;
 
@@ -1206,7 +1235,8 @@ fn cli_human_readable_modes_and_bpack_compaction_output() {
 // ===========================================================================
 
 #[test]
-fn regression_sec_0001_raw_byte_range_expand_enforces_tombstone_expiration_coverage_and_min_biba_trust() {
+fn regression_sec_0001_raw_byte_range_expand_enforces_tombstone_expiration_coverage_and_min_biba_trust(
+) {
     use babelea::bpack::Tombstone;
     use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
 
@@ -1373,7 +1403,8 @@ fn regression_sec_0001_raw_byte_range_expand_enforces_tombstone_expiration_cover
 }
 
 #[test]
-fn regression_sec_0002_external_and_manifest_l0_pack_path_never_elevates_to_l2_in_compact_or_graft() {
+fn regression_sec_0002_external_and_manifest_l0_pack_path_never_elevates_to_l2_in_compact_or_graft()
+{
     use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
 
     let dir = temp_test_dir("sec_0002");
@@ -1499,7 +1530,8 @@ fn regression_sec_0002_external_and_manifest_l0_pack_path_never_elevates_to_l2_i
 }
 
 #[test]
-fn regression_sec_0003_external_bproof_on_raw_byte_range_enforces_exact_span_coverage_and_trust_floor() {
+fn regression_sec_0003_external_bproof_on_raw_byte_range_enforces_exact_span_coverage_and_trust_floor(
+) {
     use babelea::serve::bproof::{
         hex_encode, BproofCertificate, BproofIssueParams, BproofSpanInput, BsrcMerkleTree,
         TRUST_TIER_L1_CORROBORATED, TRUST_TIER_L2_VERIFIED,
@@ -1554,8 +1586,7 @@ fn regression_sec_0003_external_bproof_on_raw_byte_range_enforces_exact_span_cov
         cert_span0_multi_hex
     ))
     .unwrap();
-    let ok_res =
-        handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &ok_args).unwrap();
+    let ok_res = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &ok_args).unwrap();
     assert_eq!(
         ok_res
             .get("bproof")
@@ -1650,7 +1681,8 @@ fn regression_sec_0003_external_bproof_on_raw_byte_range_enforces_exact_span_cov
 }
 
 #[test]
-fn regression_bug_0001_dag_selector_expands_all_group_member_facts_and_fails_closed_out_of_bounds() {
+fn regression_bug_0001_dag_selector_expands_all_group_member_facts_and_fails_closed_out_of_bounds()
+{
     let bin = env!("CARGO_BIN_EXE_babelea");
     let dir = temp_test_dir("bug_0001");
     let tok = O200kTokenizer::new();
@@ -1728,7 +1760,10 @@ fn regression_bug_0001_dag_selector_expands_all_group_member_facts_and_fails_clo
     };
     let exp_g0_text = expected_group_text(g0_children);
     let exp_g1_text = expected_group_text(g1_children);
-    assert!(exp_g0_text.contains('\n'), "dag:0 must contain 2 joined facts");
+    assert!(
+        exp_g0_text.contains('\n'),
+        "dag:0 must contain 2 joined facts"
+    );
     assert_ne!(exp_g0_text, exp_g1_text);
 
     // 1. CLI `expand-node dag:0` and `dag:1` return ALL group members!
@@ -1781,8 +1816,10 @@ fn regression_bug_0001_dag_selector_expands_all_group_member_facts_and_fails_clo
         &mut engine,
         &tok,
         "babelea_expand",
-        &parse_json(r#"{"summary_node_id":"dag:1","tau_soft":26,"tau_hard":60,"include_bproof":true}"#)
-            .unwrap(),
+        &parse_json(
+            r#"{"summary_node_id":"dag:1","tau_soft":26,"tau_hard":60,"include_bproof":true}"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -1808,7 +1845,8 @@ fn regression_bug_0001_dag_selector_expands_all_group_member_facts_and_fails_clo
 }
 
 #[test]
-fn regression_bug_0002_epoch_compact_emits_patch_delta_frame_on_pinned_fact_replacement_with_identical_prefix() {
+fn regression_bug_0002_epoch_compact_emits_patch_delta_frame_on_pinned_fact_replacement_with_identical_prefix(
+) {
     let dir = temp_test_dir("bug_0002");
     let tok = O200kTokenizer::new();
 
@@ -1836,12 +1874,11 @@ fn regression_bug_0002_epoch_compact_emits_patch_delta_frame_on_pinned_fact_repl
     let mut engine = OverlayEngine::open(&pack_path, None).unwrap();
 
     // Turn 1: Pin `"port is 8080."` into Turn-1 frozen prefix.
-    let t1_args = parse_json(
-        r#"{"session_id":"patch-sess","query":"port","ledger_path":"patch.bkvl"}"#,
-    )
-    .unwrap();
-    let t1 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t1_args)
-        .unwrap();
+    let t1_args =
+        parse_json(r#"{"session_id":"patch-sess","query":"port","ledger_path":"patch.bkvl"}"#)
+            .unwrap();
+    let t1 =
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t1_args).unwrap();
     let prefix_t1 = t1
         .get("frozen_prefix_text")
         .and_then(JsonVal::as_str)
@@ -1856,13 +1893,20 @@ fn regression_bug_0002_epoch_compact_emits_patch_delta_frame_on_pinned_fact_repl
 
     // Supersede `"port is 8080."` with `"port is 8443."` in live store.
     let new_fids = engine
-        .upsert_fact(&tok, "port is 8443.", "net", None, Vec::new(), Some(base_fids[0]))
+        .upsert_fact(
+            &tok,
+            "port is 8443.",
+            "net",
+            None,
+            Vec::new(),
+            Some(base_fids[0]),
+        )
         .unwrap();
 
     // Turn 2: `frozen_prefix_text` MUST remain 100% byte-identical while `append_tail_text`
     // emits `[PATCH #s<old>->#s<new>] ... 8443`!
-    let t2 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t1_args)
-        .unwrap();
+    let t2 =
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t1_args).unwrap();
     assert_eq!(
         t2.get("prefix_byte_identical").and_then(JsonVal::as_bool),
         Some(true)
@@ -1876,7 +1920,10 @@ fn regression_bug_0002_epoch_compact_emits_patch_delta_frame_on_pinned_fact_repl
         Some(sha_t1.as_str())
     );
     assert_eq!(t2.get("patch_count").and_then(JsonVal::as_u64), Some(1));
-    let tail2 = t2.get("append_tail_text").and_then(JsonVal::as_str).unwrap();
+    let tail2 = t2
+        .get("append_tail_text")
+        .and_then(JsonVal::as_str)
+        .unwrap();
     let expected_patch_tag = format!("[PATCH #s{}->#s{}]", base_fids[0], new_fids[0]);
     assert!(
         tail2.contains(&expected_patch_tag) && tail2.contains("8443"),
@@ -1980,7 +2027,11 @@ fn regression_bug_0004_expand_include_bproof_passes_offline_verification_for_l2_
         ..BproofVerifyContext::default()
     };
     let rep = verify_bproof_offline(&cert, full_source.as_bytes(), &ctx);
-    assert!(rep.valid, "offline L2 verification must pass: {:?}", rep.reject_reason);
+    assert!(
+        rep.valid,
+        "offline L2 verification must pass: {:?}",
+        rep.reject_reason
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2038,10 +2089,16 @@ fn regression_bug_0005_epoch_compact_512_cap_never_starves_live_delta_or_query_m
         r#"{"session_id":"big-sess","query":"zelda_575 failover_mode","turn1_prefix_budget":256,"epoch_warm_budget":256}"#,
     )
     .unwrap();
-    let res = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &args)
+    let res =
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &args).unwrap();
+    let frozen = res
+        .get("frozen_prefix_text")
+        .and_then(JsonVal::as_str)
         .unwrap();
-    let frozen = res.get("frozen_prefix_text").and_then(JsonVal::as_str).unwrap();
-    let warm = res.get("epoch_warm_text").and_then(JsonVal::as_str).unwrap();
+    let warm = res
+        .get("epoch_warm_text")
+        .and_then(JsonVal::as_str)
+        .unwrap();
     let combined = format!("{frozen}\n{warm}");
     assert!(
         combined.contains("zelda_575") || combined.contains("7 ms"),
@@ -2070,15 +2127,31 @@ fn regression_bug_0006_epoch_compact_strictly_honors_small_and_zero_token_budget
             r#"{{"session_id":"tiny-{idx}","turn1_prefix_budget":{p_bud},"epoch_warm_budget":{w_bud},"delta_budget":{d_bud},"query":"Gateway TLS port"}}"#
         ))
         .unwrap();
-        let t1 =
-            handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t1_args)
-                .unwrap();
-        let p_txt = t1.get("frozen_prefix_text").and_then(JsonVal::as_str).unwrap();
-        let p_toks = t1.get("frozen_prefix_tokens").and_then(JsonVal::as_usize).unwrap();
+        let t1 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t1_args)
+            .unwrap();
+        let p_txt = t1
+            .get("frozen_prefix_text")
+            .and_then(JsonVal::as_str)
+            .unwrap();
+        let p_toks = t1
+            .get("frozen_prefix_tokens")
+            .and_then(JsonVal::as_usize)
+            .unwrap();
         let w_txt = t1.get("epoch_warm_text").and_then(JsonVal::as_str).unwrap();
-        let w_toks = t1.get("epoch_warm_tokens").and_then(JsonVal::as_usize).unwrap();
-        let real_p = if p_txt.is_empty() { 0 } else { tok.encode_text(p_txt).len() };
-        let real_w = if w_txt.is_empty() { 0 } else { tok.encode_text(w_txt).len() };
+        let w_toks = t1
+            .get("epoch_warm_tokens")
+            .and_then(JsonVal::as_usize)
+            .unwrap();
+        let real_p = if p_txt.is_empty() {
+            0
+        } else {
+            tok.encode_text(p_txt).len()
+        };
+        let real_w = if w_txt.is_empty() {
+            0
+        } else {
+            tok.encode_text(w_txt).len()
+        };
         assert!(
             p_toks <= p_bud && real_p <= p_bud,
             "turn1 prefix exceeded budget {p_bud}: declared={p_toks}, real={real_p}, text={p_txt:?}"
@@ -2088,12 +2161,21 @@ fn regression_bug_0006_epoch_compact_strictly_honors_small_and_zero_token_budget
             "epoch warm exceeded budget {w_bud}: declared={w_toks}, real={real_w}, text={w_txt:?}"
         );
 
-        let t2 =
-            handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t1_args)
-                .unwrap();
-        let d_txt = t2.get("append_tail_text").and_then(JsonVal::as_str).unwrap();
-        let d_toks = t2.get("append_tail_tokens").and_then(JsonVal::as_usize).unwrap();
-        let real_d = if d_txt.is_empty() { 0 } else { tok.encode_text(d_txt).len() };
+        let t2 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t1_args)
+            .unwrap();
+        let d_txt = t2
+            .get("append_tail_text")
+            .and_then(JsonVal::as_str)
+            .unwrap();
+        let d_toks = t2
+            .get("append_tail_tokens")
+            .and_then(JsonVal::as_usize)
+            .unwrap();
+        let real_d = if d_txt.is_empty() {
+            0
+        } else {
+            tok.encode_text(d_txt).len()
+        };
         assert!(
             d_toks <= d_bud && real_d <= d_bud,
             "delta tail exceeded budget {d_bud}: declared={d_toks}, real={real_d}, text={d_txt:?}"
@@ -2151,7 +2233,11 @@ fn regression_bug_0007_ffi_mtp_graft_reserves_mtp_root_against_deep_suffix_desce
         assert_eq!(alloc_calls, 0);
         assert_eq!(alloc_bytes, 0);
         assert_eq!(written, 4);
-        assert_valid_128bit_causal_tree(&nodes[..written], &mask_lo[..written], &mask_hi[..written]);
+        assert_valid_128bit_causal_tree(
+            &nodes[..written],
+            &mask_lo[..written],
+            &mask_hi[..written],
+        );
 
         let has_suffix_root = nodes[..written]
             .iter()
@@ -2172,9 +2258,7 @@ fn regression_bug_0007_ffi_mtp_graft_reserves_mtp_root_against_deep_suffix_desce
 
 #[test]
 fn regression_bug_0008_cli_expand_node_issue_proof_emits_proof_without_json_flag() {
-    use babelea::serve::bproof::{
-        verify_bproof_offline, BproofCertificate, BproofVerifyContext,
-    };
+    use babelea::serve::bproof::{verify_bproof_offline, BproofCertificate, BproofVerifyContext};
 
     let bin = env!("CARGO_BIN_EXE_babelea");
     let dir = temp_test_dir("bug_0008");
@@ -2282,8 +2366,8 @@ fn regression_r2_0001_pinned_fact_outside_top512_is_not_falsely_patched_and_incl
         r#"{"session_id":"r2-600","pack_path":"p600.bpack","ledger_path":"r2_600.bkvl","query":"OSPF","turn1_prefix_budget":32,"epoch_warm_budget":64,"delta_budget":96}"#,
     )
     .unwrap();
-    let t1 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t1_args)
-        .unwrap();
+    let t1 =
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t1_args).unwrap();
     let prefix_t1 = t1
         .get("frozen_prefix_text")
         .and_then(JsonVal::as_str)
@@ -2301,8 +2385,8 @@ fn regression_r2_0001_pinned_fact_outside_top512_is_not_falsely_patched_and_incl
         r#"{"session_id":"r2-600","pack_path":"p600.bpack","ledger_path":"r2_600.bkvl","query":"interfaces","turn1_prefix_budget":32,"epoch_warm_budget":64,"delta_budget":96}"#,
     )
     .unwrap();
-    let t2 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t2_args)
-        .unwrap();
+    let t2 =
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t2_args).unwrap();
     assert_eq!(
         t2.get("prefix_byte_identical").and_then(JsonVal::as_bool),
         Some(true)
@@ -2316,7 +2400,10 @@ fn regression_r2_0001_pinned_fact_outside_top512_is_not_falsely_patched_and_incl
         Some(0),
         "valid pinned fact #599 outside top-512 must NEVER be falsely patched over!"
     );
-    let tail_t2 = t2.get("append_tail_text").and_then(JsonVal::as_str).unwrap();
+    let tail_t2 = t2
+        .get("append_tail_text")
+        .and_then(JsonVal::as_str)
+        .unwrap();
     assert!(
         !tail_t2.contains("[PATCH"),
         "Turn 2 tail must not contain bogus [PATCH]: {tail_t2}"
@@ -2330,8 +2417,8 @@ fn regression_r2_0001_pinned_fact_outside_top512_is_not_falsely_patched_and_incl
     tomb.mark_dead(dense_599);
     tomb.save_to_path(&dir.join("p600.bpack.btomb")).unwrap();
 
-    let t3 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t2_args)
-        .unwrap();
+    let t3 =
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t2_args).unwrap();
     assert_eq!(
         t3.get("prefix_byte_identical").and_then(JsonVal::as_bool),
         Some(true)
@@ -2341,7 +2428,10 @@ fn regression_r2_0001_pinned_fact_outside_top512_is_not_falsely_patched_and_incl
         Some(1),
         "after tombstoning #599 in .btomb, Turn 3 must emit [PATCH]"
     );
-    let tail_t3 = t3.get("append_tail_text").and_then(JsonVal::as_str).unwrap();
+    let tail_t3 = t3
+        .get("append_tail_text")
+        .and_then(JsonVal::as_str)
+        .unwrap();
     let expected_patch = format!("[PATCH #s{fid_599}->#s{fid_10}]");
     assert!(
         tail_t3.contains(&expected_patch),
@@ -2349,8 +2439,8 @@ fn regression_r2_0001_pinned_fact_outside_top512_is_not_falsely_patched_and_incl
     );
 
     // Turn 4: Subsequent turn with unchanged tombstone must NOT re-emit a duplicate `[PATCH]`.
-    let t4 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t2_args)
-        .unwrap();
+    let t4 =
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &t2_args).unwrap();
     assert_eq!(t4.get("patch_count").and_then(JsonVal::as_u64), Some(0));
 
     // 2. Verify inclusive `valid_to` (`as_of_day == valid_to` is ACTIVE; `as_of_day == valid_to + 1` is EXPIRED)
@@ -2406,7 +2496,8 @@ fn regression_r2_0001_pinned_fact_outside_top512_is_not_falsely_patched_and_incl
         "valid_to = 20805 must expire at as_of_day = 20806"
     );
 
-    let cmp_20805 = parse_json(r#"{"session_id":"inc-ok","as_of_day":20805,"query":"certificate"}"#).unwrap();
+    let cmp_20805 =
+        parse_json(r#"{"session_id":"inc-ok","as_of_day":20805,"query":"certificate"}"#).unwrap();
     let res_20805 =
         handle_infinite_rpc_method(&mut bnd_engine, &tok, "babelea_epoch_compact", &cmp_20805)
             .unwrap();
@@ -2417,7 +2508,8 @@ fn regression_r2_0001_pinned_fact_outside_top512_is_not_falsely_patched_and_incl
         Some(0)
     );
 
-    let cmp_20806 = parse_json(r#"{"session_id":"inc-exp","as_of_day":20806,"query":"certificate"}"#).unwrap();
+    let cmp_20806 =
+        parse_json(r#"{"session_id":"inc-exp","as_of_day":20806,"query":"certificate"}"#).unwrap();
     let res_20806 =
         handle_infinite_rpc_method(&mut bnd_engine, &tok, "babelea_epoch_compact", &cmp_20806)
             .unwrap();
@@ -2487,7 +2579,10 @@ fn regression_r2_0002_cli_compact_dag_overwrite_clears_stale_btomb_and_blocks_in
         &tok,
         &[
             RawFact::plain(b_stmt0, (0, b_stmt0.len())),
-            RawFact::plain(b_stmt1, (b_stmt0.len() + 1, b_stmt0.len() + 1 + b_stmt1.len())),
+            RawFact::plain(
+                b_stmt1,
+                (b_stmt0.len() + 1, b_stmt0.len() + 1 + b_stmt1.len()),
+            ),
         ],
         "pack_b",
         20_805,
@@ -2515,7 +2610,10 @@ fn regression_r2_0002_cli_compact_dag_overwrite_clears_stale_btomb_and_blocks_in
         ])
         .output()
         .unwrap();
-    assert!(c_b.status.success(), "compact-dag Pack B -> out.bpack failed");
+    assert!(
+        c_b.status.success(),
+        "compact-dag Pack B -> out.bpack failed"
+    );
     assert!(
         !dir.join("out.bpack.btomb").exists() && !dir.join("out.btomb").exists(),
         "overwriting out.bpack with 0-tombstone Pack B must purge stale .btomb sidecars!"
@@ -2548,13 +2646,23 @@ fn regression_r2_0002_cli_compact_dag_overwrite_clears_stale_btomb_and_blocks_in
 
     let alias_pack = Command::new(bin)
         .current_dir(&dir)
-        .args(["compact-dag", "pack_b.bpack", "--out", "./sub/../pack_b.bpack"])
+        .args([
+            "compact-dag",
+            "pack_b.bpack",
+            "--out",
+            "./sub/../pack_b.bpack",
+        ])
         .output()
         .unwrap();
     assert!(!alias_pack.status.success());
     let alias_bsrc = Command::new(bin)
         .current_dir(&dir)
-        .args(["compact-dag", "pack_b.bpack", "--out", "./sub/../pack_b.bsrc"])
+        .args([
+            "compact-dag",
+            "pack_b.bpack",
+            "--out",
+            "./sub/../pack_b.bsrc",
+        ])
         .output()
         .unwrap();
     assert!(!alias_bsrc.status.success());
@@ -2748,7 +2856,10 @@ fn regression_r2_0004_non_contiguous_dag_expand_emits_null_single_range_and_exac
             Some(14),
             "{surface}: excerpt_byte_len must be 14 ('First.\\nSecond.')"
         );
-        let spans = val.get("spans").and_then(JsonVal::as_arr).expect("spans array");
+        let spans = val
+            .get("spans")
+            .and_then(JsonVal::as_arr)
+            .expect("spans array");
         assert_eq!(spans.len(), 2, "{surface}: expected 2 spans");
 
         // Reconstruct text directly from `bsrc[sp.bsrc_offset .. sp.bsrc_offset + sp.byte_len]`!
@@ -2758,10 +2869,7 @@ fn regression_r2_0004_non_contiguous_dag_expand_emits_null_single_range_and_exac
             let blen = sp.get("byte_len").and_then(JsonVal::as_usize).unwrap();
             let bend = sp.get("byte_end").and_then(JsonVal::as_usize).unwrap();
             assert_eq!(off + blen, bend);
-            assert_eq!(
-                sp.get("byte_offset").and_then(JsonVal::as_usize),
-                Some(off)
-            );
+            assert_eq!(sp.get("byte_offset").and_then(JsonVal::as_usize), Some(off));
             pieces.push(&full_src[off..bend]);
         }
         let reconstructed = pieces.join("\n");
@@ -2887,7 +2995,9 @@ fn regression_r2_0005_multishard_raw_byte_range_and_strict_external_bproof_fact_
             "babelea_expand",
             &parse_json(req).unwrap(),
         )
-        .expect_err("L0Staging shard .bsrc must fail closed even when pack_path is omitted or forged");
+        .expect_err(
+            "L0Staging shard .bsrc must fail closed even when pack_path is omitted or forged",
+        );
         assert!(
             err.contains("Biba") || err.contains("L0"),
             "unexpected error for L0 shard byte range: {err}"
@@ -2971,27 +3081,25 @@ fn regression_r2_0005_multishard_raw_byte_range_and_strict_external_bproof_fact_
         me0 - ms0
     ))
     .unwrap();
-    let rev_err = handle_infinite_rpc_method(
-        &mut engine,
-        &tok,
-        "babelea_expand",
-        &raw_with_anon_revoked,
-    )
-    .expect_err("fact_id == 0 external .bproof overlapping a tombstoned fact must fail closed");
+    let rev_err =
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &raw_with_anon_revoked)
+            .expect_err(
+                "fact_id == 0 external .bproof overlapping a tombstoned fact must fail closed",
+            );
     assert!(rev_err.contains("revoked_fact") || rev_err.contains("bproof"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn regression_r3_0001_unrelated_bound_shard_and_forged_pack_cannot_authorize_unindexed_bsrc_byte_range() {
+fn regression_r3_0001_unrelated_bound_shard_and_forged_pack_cannot_authorize_unindexed_bsrc_byte_range(
+) {
     let dir = temp_test_dir("r3_0001");
     let tok = O200kTokenizer::new();
     let (notes_pack, _, notes_src, _) = build_fixture_pack_and_bsrc(&dir, "notes");
 
     // Write an unindexed `.bsrc` file in the workspace root with NO companion `.bpack`.
-    let secret_text =
-        "UNINDEXED_CONFIDENTIAL_PAYLOAD_WITHOUT_ANY_BPACK_AUTHORIZATION_RECORD_9999.";
+    let secret_text = "UNINDEXED_CONFIDENTIAL_PAYLOAD_WITHOUT_ANY_BPACK_AUTHORIZATION_RECORD_9999.";
     BsrcStore::write(&dir.join("other_unindexed.bsrc"), secret_text).unwrap();
 
     // Also write a legitimate compressed `notes.bsrcz` sibling for `notes.bpack`.
@@ -3102,7 +3210,10 @@ fn regression_r3_0002_cli_compact_dag_preserves_manifest_referenced_and_sibling_
         shared_export_btomb.is_file(),
         "export.btomb referenced by source.bmanifest must NOT be deleted!"
     );
-    assert_eq!(std::fs::read(&shared_export_btomb).unwrap(), orig_export_btomb);
+    assert_eq!(
+        std::fs::read(&shared_export_btomb).unwrap(),
+        orig_export_btomb
+    );
 
     // Reopening `source.bpack` via `expand-node` MUST still reject `dense:0`!
     let src_d0 = Command::new(bin)
@@ -3200,7 +3311,8 @@ fn regression_r3_0002_cli_compact_dag_preserves_manifest_referenced_and_sibling_
 }
 
 #[test]
-fn regression_r3_0003_epoch_compact_emits_patch_after_babelea_compact_purges_superseded_pinned_fact() {
+fn regression_r3_0003_epoch_compact_emits_patch_after_babelea_compact_purges_superseded_pinned_fact(
+) {
     let dir = temp_test_dir("r3_0003");
     let tok = O200kTokenizer::new();
 
@@ -3239,8 +3351,8 @@ fn regression_r3_0003_epoch_compact_emits_patch_after_babelea_compact_purges_sup
         r#"{"session_id":"r3-comp","pack_path":"session.bpack","ledger_path":"r3.bkvl","query":"port","turn1_prefix_budget":32,"epoch_warm_budget":64,"delta_budget":96}"#,
     )
     .unwrap();
-    let t1 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &turn_args)
-        .unwrap();
+    let t1 =
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &turn_args).unwrap();
     let prefix_t1 = t1
         .get("frozen_prefix_text")
         .and_then(JsonVal::as_str)
@@ -3251,7 +3363,14 @@ fn regression_r3_0003_epoch_compact_emits_patch_after_babelea_compact_purges_sup
     // Supersede `"port is 8080."` with `"port is 8443."` AND invoke MCP `babelea_compact` so
     // `fid_old` is physically purged from `session.bpack` AND `engine.delta_store()` is cleared!
     let new_fids = engine
-        .upsert_fact(&tok, "port is 8443.", "net", None, Vec::new(), Some(fid_old))
+        .upsert_fact(
+            &tok,
+            "port is 8443.",
+            "net",
+            None,
+            Vec::new(),
+            Some(fid_old),
+        )
         .unwrap();
     let fid_new = new_fids[0];
     let compact_rpc = handle_rpc_line(
@@ -3277,8 +3396,8 @@ fn regression_r3_0003_epoch_compact_emits_patch_after_babelea_compact_purges_sup
 
     // Turn 2: `babelea_epoch_compact` MUST detect that `fid_old` was compacted out of `session.bpack`
     // and emit `[PATCH #s<fid_old>->#s<fid_new>]` while preserving Turn-1 prefix byte-identically!
-    let t2 = handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &turn_args)
-        .unwrap();
+    let t2 =
+        handle_infinite_rpc_method(&mut engine, &tok, "babelea_epoch_compact", &turn_args).unwrap();
     assert_eq!(
         t2.get("prefix_byte_identical").and_then(JsonVal::as_bool),
         Some(true)
@@ -3292,7 +3411,10 @@ fn regression_r3_0003_epoch_compact_emits_patch_after_babelea_compact_purges_sup
         Some(1),
         "must emit [PATCH] after babelea_compact physically purges superseded pinned fact"
     );
-    let tail_t2 = t2.get("append_tail_text").and_then(JsonVal::as_str).unwrap();
+    let tail_t2 = t2
+        .get("append_tail_text")
+        .and_then(JsonVal::as_str)
+        .unwrap();
     let expected_tag = format!("[PATCH #s{fid_old}->#s{fid_new}]");
     assert!(
         tail_t2.contains(&expected_tag) && tail_t2.contains("8443"),
@@ -3337,7 +3459,11 @@ fn regression_r3_0003_epoch_compact_emits_patch_after_babelea_compact_purges_sup
         next_mem_shard_id: 1,
         mem_entries: Vec::new(),
     };
-    std::fs::write(dir.join("other_pack.bmanifest"), other_man.encode().unwrap()).unwrap();
+    std::fs::write(
+        dir.join("other_pack.bmanifest"),
+        other_man.encode().unwrap(),
+    )
+    .unwrap();
 
     let switched_args = parse_json(
         r#"{"session_id":"r3-comp","pack_path":"other_pack.bpack","ledger_path":"r3.bkvl","query":"port","turn1_prefix_budget":32,"epoch_warm_budget":64,"delta_budget":96}"#,
@@ -3356,7 +3482,8 @@ fn regression_r3_0003_epoch_compact_emits_patch_after_babelea_compact_purges_sup
 }
 
 #[test]
-fn regression_r3_0004_cli_compact_dag_allows_same_stem_bpack_to_bpackz_export_with_or_without_btomb() {
+fn regression_r3_0004_cli_compact_dag_allows_same_stem_bpack_to_bpackz_export_with_or_without_btomb(
+) {
     use babelea::bpack::Tombstone;
     use babelea::bpack_compress::is_compressed_bpack;
 
@@ -3415,7 +3542,8 @@ fn regression_r3_0004_cli_compact_dag_allows_same_stem_bpack_to_bpackz_export_wi
 }
 
 #[test]
-fn regression_r3_0005_expand_include_bproof_succeeds_on_mixed_l2_l1_byte_range_with_explicit_l2_fact_id() {
+fn regression_r3_0005_expand_include_bproof_succeeds_on_mixed_l2_l1_byte_range_with_explicit_l2_fact_id(
+) {
     use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
 
     let dir = temp_test_dir("r3_0005");
@@ -3508,8 +3636,9 @@ fn regression_r3_0005_expand_include_bproof_succeeds_on_mixed_l2_l1_byte_range_w
         r#"{{"bsrc_path":"mixed.bsrc","byte_offset":0,"byte_len":{end_l1},"fact_id":"{fid_a}","include_bproof":true}}"#
     ))
     .unwrap();
-    let res = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &mixed_req)
-        .expect("mixed L2+L1 raw byte range with explicit L2 fact_id and include_bproof must succeed");
+    let res = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &mixed_req).expect(
+        "mixed L2+L1 raw byte range with explicit L2 fact_id and include_bproof must succeed",
+    );
     assert_eq!(
         res.get("trust_tier").and_then(JsonVal::as_str),
         Some("L1Corroborated")
@@ -3548,7 +3677,8 @@ fn regression_r3_0005_expand_include_bproof_succeeds_on_mixed_l2_l1_byte_range_w
 }
 
 #[test]
-fn regression_r4_0001_cold_restart_saved_ledger_blocks_cross_pack_false_patch_and_keeps_same_pack_compaction_patch() {
+fn regression_r4_0001_cold_restart_saved_ledger_blocks_cross_pack_false_patch_and_keeps_same_pack_compaction_patch(
+) {
     use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
     use babelea::serve::infinite_rpc::evict_infinite_session_ram_cache_for_test;
 
@@ -3673,8 +3803,14 @@ fn regression_r4_0001_cold_restart_saved_ledger_blocks_cross_pack_false_patch_an
             Some(0),
             "after cold restart, resuming ledger on unrelated b.bpack must NOT emit false [PATCH]"
         );
-        let tail = t2_cross.get("append_tail_text").and_then(JsonVal::as_str).unwrap();
-        assert!(!tail.contains("[PATCH"), "unexpected [PATCH] in tail: {tail}");
+        let tail = t2_cross
+            .get("append_tail_text")
+            .and_then(JsonVal::as_str)
+            .unwrap();
+        assert!(
+            !tail.contains("[PATCH"),
+            "unexpected [PATCH] in tail: {tail}"
+        );
     }
 
     // 2. Legacy `.bkvl` without `.bkvlo` sidecar (unknown origin): delete `.bkvlo`, wipe RAM again,
@@ -3717,7 +3853,14 @@ fn regression_r4_0001_cold_restart_saved_ledger_blocks_cross_pack_false_patch_an
         )
         .unwrap();
         let nf = eng_a
-            .upsert_fact(&tok, "port is 8443.", "pack_a", None, Vec::new(), Some(fid_8080))
+            .upsert_fact(
+                &tok,
+                "port is 8443.",
+                "pack_a",
+                None,
+                Vec::new(),
+                Some(fid_8080),
+            )
             .unwrap();
         let _ = handle_rpc_line(
             &mut eng_a,
@@ -3742,13 +3885,19 @@ fn regression_r4_0001_cold_restart_saved_ledger_blocks_cross_pack_false_patch_an
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(t2_same.get("patch_count").and_then(JsonVal::as_u64), Some(1));
+        assert_eq!(
+            t2_same.get("patch_count").and_then(JsonVal::as_u64),
+            Some(1)
+        );
         let tail = t2_same
             .get("append_tail_text")
             .and_then(JsonVal::as_str)
             .unwrap();
         let exp = format!("[PATCH #s{fid_8080}->#s{fid_8443}]");
-        assert!(tail.contains(&exp), "expected {exp} after cold restart, got: {tail}");
+        assert!(
+            tail.contains(&exp),
+            "expected {exp} after cold restart, got: {tail}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -3797,7 +3946,8 @@ fn regression_r4_0002_cli_compact_dag_rejects_nonexistent_bmanifest_and_btomb_ou
 }
 
 #[test]
-fn regression_r4_0003_cli_compact_dag_allows_overwriting_output_pack_with_own_bmanifest_in_same_dir() {
+fn regression_r4_0003_cli_compact_dag_allows_overwriting_output_pack_with_own_bmanifest_in_same_dir(
+) {
     use babelea::bpack_compress::is_compressed_bpack;
     use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
 
@@ -3876,7 +4026,8 @@ fn regression_r4_0003_cli_compact_dag_allows_overwriting_output_pack_with_own_bm
 }
 
 #[test]
-fn regression_r4_0004_expand_dense_multifact_bproof_coalesces_same_tier_and_enforces_symmetric_wire_limit() {
+fn regression_r4_0004_expand_dense_multifact_bproof_coalesces_same_tier_and_enforces_symmetric_wire_limit(
+) {
     use babelea::serve::infinite_rpc::MAX_BPROOF_WIRE_BYTES;
 
     let dir = temp_test_dir("r4_0004");
@@ -3889,7 +4040,10 @@ fn regression_r4_0004_expand_dense_multifact_bproof_coalesces_same_tier_and_enfo
     let mut raws = Vec::with_capacity(1024);
     let mut full_src = String::with_capacity(66_000);
     for i in 0..1024 {
-        let line = format!("Sensor node {:04} reports verified steady pressure {:04} kPa ok!!", i, i);
+        let line = format!(
+            "Sensor node {:04} reports verified steady pressure {:04} kPa ok!!",
+            i, i
+        );
         assert_eq!(line.len(), 63);
         let s = full_src.len();
         full_src.push_str(&line);
@@ -3956,4 +4110,128 @@ fn regression_r4_0004_expand_dense_multifact_bproof_coalesces_same_tier_and_enfo
     assert!(over_err.contains("wire limit") || over_err.contains("maximum"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_macos_symlinked_os_ancestor_above_bound_root_allows_multishard_expand_and_blocks_inner_symlink(
+) {
+    use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
+    use std::os::unix::fs::symlink;
+
+    let outer = temp_test_dir("macos_var_sim");
+    let private_var = outer.join("private_var");
+    let workspace_real = private_var.join("folders").join("ws");
+    std::fs::create_dir_all(&workspace_real).unwrap();
+    let var_link = outer.join("var_link");
+    symlink(&private_var, &var_link).unwrap();
+
+    // Open via `/.../var_link/folders/ws` (just like macOS `/var/folders/...` -> `/private/var/folders/...`).
+    let dir_via_os_symlink = var_link.join("folders").join("ws");
+    let tok = O200kTokenizer::new();
+
+    let s_l2 = "L2 sovereign gateway port is 8443.";
+    let s_l1 = "L1 regional standby port is 9443.";
+    let mixed_src = format!("{s_l2}\n{s_l1}\n");
+    let end_l2 = s_l2.len();
+    let start_l1 = end_l2 + 1;
+    let end_l1 = start_l1 + s_l1.len();
+
+    let mut st_l2 = Store::new();
+    let mut ix_l2 = Index::new();
+    let fids_l2 = ingest_raw_facts(
+        &mut st_l2,
+        &mut ix_l2,
+        &tok,
+        &[RawFact::plain(s_l2, (0, end_l2))],
+        "sim_l2",
+        20_805,
+    );
+    let fid_a = fids_l2[0];
+    let pack_l2 = dir_via_os_symlink.join("mixed.bpack");
+    write_bpack_with_source(
+        &pack_l2,
+        &st_l2,
+        &ix_l2,
+        &tok,
+        &BuildOptions::default(),
+        &mixed_src,
+    )
+    .unwrap();
+
+    let mut st_l1 = Store::new();
+    let mut ix_l1 = Index::new();
+    ingest_raw_facts(
+        &mut st_l1,
+        &mut ix_l1,
+        &tok,
+        &[RawFact::plain(s_l1, (start_l1, end_l1))],
+        "sim_l1",
+        20_805,
+    );
+    let pack_l1 = dir_via_os_symlink.join("mixed.s00000001.bpack");
+    write_bpack_with_source(
+        &pack_l1,
+        &st_l1,
+        &ix_l1,
+        &tok,
+        &BuildOptions::default(),
+        &mixed_src,
+    )
+    .unwrap();
+    BsrcStore::write(&dir_via_os_symlink.join("mixed.bsrc"), &mixed_src).unwrap();
+
+    let man = BmanifestV3 {
+        generation: 2,
+        next_shard_id: 2,
+        entries: vec![
+            BmanifestV3Entry {
+                shard_id: 0,
+                level: 0,
+                trust_tier: TrustTier::L2Verified,
+                origin_domain_bloom: 0,
+                bpack_rel: "mixed.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 1,
+                level: 0,
+                trust_tier: TrustTier::L1Corroborated,
+                origin_domain_bloom: 0,
+                bpack_rel: "mixed.s00000001.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+        ],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    std::fs::write(
+        dir_via_os_symlink.join("mixed.bmanifest"),
+        man.encode().unwrap(),
+    )
+    .unwrap();
+
+    let mut engine = OverlayEngine::open(&pack_l2, None).unwrap();
+    let req = parse_json(&format!(
+        r#"{{"bsrc_path":"mixed.bsrc","byte_offset":0,"byte_len":{end_l1},"fact_id":"{fid_a}","include_bproof":true}}"#
+    ))
+    .unwrap();
+    let res = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &req)
+        .expect("multi-shard expand must succeed when OS ancestor above bound root is a symlink");
+    assert_eq!(
+        res.get("trust_tier").and_then(JsonVal::as_str),
+        Some("L1Corroborated")
+    );
+
+    // Symlinks INSIDE the workspace (including self-links back to workspace_real) MUST still fail closed!
+    let inner_self_link = workspace_real.join("self_loop");
+    symlink(&workspace_real, &inner_self_link).unwrap();
+    let loop_req =
+        parse_json(r#"{"bsrc_path":"self_loop/mixed.bsrc","byte_offset":0,"byte_len":10}"#)
+            .unwrap();
+    let loop_err = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &loop_req)
+        .expect_err("intra-workspace self-symlink must fail closed");
+    assert!(loop_err.contains("symlink"), "unexpected error: {loop_err}");
+
+    let _ = std::fs::remove_dir_all(&outer);
 }
