@@ -2913,6 +2913,19 @@ impl Bpack {
         crate::bpack_infinite_wire::is_infinite_section_tag(tag) && self.sections.contains_key(&tag)
     }
 
+    /// Returns `true` if this pack carries any non-remappable opaque shard-global Infinite Context
+    /// extension section (`TAG_SUMMARY_DAG = 21`, `TAG_POLAR_QJL_INDEX = 23`, or
+    /// `TAG_SUFFIX_AUTOMATON = 24`).
+    ///
+    /// Note: `TAG_BITEMPORAL_EPOCH` (`22`) is losslessly remappable across dense-ID changes and
+    /// therefore does **not** return `true` on its own.
+    #[inline]
+    pub fn has_opaque_infinite_extensions(&self) -> bool {
+        OPAQUE_INFINITE_SECTION_TAGS
+            .iter()
+            .any(|tag| self.sections.contains_key(tag))
+    }
+
     /// Returns `true` if this pack carries `TAG_SUMMARY_DAG` (`tag = 21`).
     #[inline]
     pub fn has_summary_dag(&self) -> bool {

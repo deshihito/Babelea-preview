@@ -4502,7 +4502,12 @@ impl OverlayEngine {
         };
         if anchor_changed {
             let (opts, _) = self.unified_build_options();
-            if self.shards.len() == 1 && self.shards[0].tombstone.dead_count() == 0 {
+            let single_opaque_with_tomb = self.shards.len() == 1
+                && self.shards[0].tombstone.dead_count() > 0
+                && self.shards[0].bpack.has_opaque_infinite_extensions();
+            if self.shards.len() == 1
+                && (self.shards[0].tombstone.dead_count() == 0 || single_opaque_with_tomb)
+            {
                 if let Some(ref src_bp) = self.shards[0].bpack_path {
                     if src_bp.exists() && src_bp != anchor_path {
                         let tmp = PathBuf::from(format!(
@@ -4554,10 +4559,14 @@ impl OverlayEngine {
 
             let reopened = std::sync::Arc::new(Bpack::open(anchor_path)?);
             let nfacts = reopened.num_facts();
-            let clean_tomb = Tombstone::new(nfacts);
-            let new_tomb_path = if self.tombstone_path.is_some() {
+            let migrated_tomb = if single_opaque_with_tomb {
+                self.shards[0].tombstone.clone()
+            } else {
+                Tombstone::new(nfacts)
+            };
+            let new_tomb_path = if self.tombstone_path.is_some() || single_opaque_with_tomb {
                 let tp = anchor_path.with_extension("btomb");
-                clean_tomb.save_to_path(&tp)?;
+                migrated_tomb.save_to_path(&tp)?;
                 Some(tp)
             } else {
                 None
@@ -4572,7 +4581,7 @@ impl OverlayEngine {
                 origin_domain_bloom: migrated_bloom,
                 bpack: reopened,
                 bpack_path: Some(anchor_path.to_path_buf()),
-                tombstone: clean_tomb,
+                tombstone: migrated_tomb,
                 tombstone_path: new_tomb_path.clone(),
                 last_bpack_sig: file_signature(anchor_path),
                 last_tomb_sig: new_tomb_path.as_deref().and_then(file_signature),
@@ -4647,11 +4656,15 @@ impl OverlayEngine {
                     phonetic_index: std::sync::OnceLock::new(),
                 });
 
-                retired_files.extend(self.maybe_merge_tiered_shards_locked(
-                    tokenizer,
-                    anchor_path,
-                    &opts,
-                )?);
+                match self.maybe_merge_tiered_shards_locked(tokenizer, anchor_path, &opts) {
+                    Ok(files) => retired_files.extend(files),
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                        // Defense-in-depth: if automatic tiered merge hits a non-mergeable
+                        // opaque extension shard, skip only the merge and still persist `.bmanifest`
+                        // so the newly flushed delta shard is never left orphaned on disk.
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             self.delta_store = Store::new();
             self.delta_index = Index::new();
@@ -4698,12 +4711,21 @@ impl OverlayEngine {
             }
             let prev_shard_count = self.shards.len();
             let tail_last = self.shards.last().unwrap();
+            // Shards carrying non-remappable opaque Infinite Context sections (Tags 21, 23, 24)
+            // act as hard compaction boundaries so automatic tiered merges never fail or drop them,
+            // while plain delta shards after the boundary continue tier-merging among themselves.
+            if tail_last.bpack.has_opaque_infinite_extensions() {
+                break;
+            }
             let tail_level = tail_last.level;
             let tail_tier = tail_last.trust_tier;
             let mut run_start = self.shards.len() - 1;
             while run_start > 1
                 && self.shards[run_start - 1].level == tail_level
                 && self.shards[run_start - 1].trust_tier == tail_tier
+                && !self.shards[run_start - 1]
+                    .bpack
+                    .has_opaque_infinite_extensions()
             {
                 run_start -= 1;
             }
@@ -4719,10 +4741,13 @@ impl OverlayEngine {
                 .sum();
 
             while merge_start > 0 {
-                if self.shards[merge_start - 1].trust_tier != tail_tier {
+                let prev_sh = &self.shards[merge_start - 1];
+                if prev_sh.trust_tier != tail_tier
+                    || prev_sh.bpack.has_opaque_infinite_extensions()
+                {
                     break;
                 }
-                let prev_live = self.shards[merge_start - 1].live_facts();
+                let prev_live = prev_sh.live_facts();
                 if prev_live <= combined_live.saturating_mul(ratio) {
                     combined_live = combined_live.saturating_add(prev_live);
                     merge_start -= 1;
@@ -4740,12 +4765,16 @@ impl OverlayEngine {
                     .iter()
                     .map(|s| (s.bpack.as_ref(), Some(&s.tombstone)))
                     .collect();
-                merge_bpacks_partitioned_with_tokenizer(
+                match merge_bpacks_partitioned_with_tokenizer(
                     &inputs,
                     max_shard_facts,
                     Some(tokenizer),
                     opts,
-                )?
+                ) {
+                    Ok(parts) => parts,
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported => break,
+                    Err(e) => return Err(e),
+                }
             };
 
             let mut new_shards = Vec::with_capacity(partitions.len());

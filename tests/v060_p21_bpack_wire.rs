@@ -1726,3 +1726,216 @@ fn devin_finding3_lazy_mmap_open_skips_extension_crc_scan_during_normal_keyword_
     assert!(Bpack::open_verified(&corrupt_path).is_err());
     let _ = fs::remove_file(&corrupt_path);
 }
+
+#[test]
+fn devin_round2_auto_compact_treats_opaque_base_as_boundary_and_persists_manifest() {
+    use babelea::ingest::biba_manifest::BmanifestV3;
+    use babelea::overlay::manifest_path_for;
+    use babelea::OverlayEngine;
+
+    let tok = O200kTokenizer::default();
+    let atom = SentenceAtomizer;
+
+    // 1. Build an exact 8-fact base .bpack carrying opaque TAG_SUMMARY_DAG (21) (plus 23 & 24).
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let base_sentences = [
+        "Base shard fact zero anchors deterministic summary hierarchy.",
+        "Base shard fact one tracks SHA-256 commitment verification.",
+        "Base shard fact two indexes PolarQuant residual bitpacks.",
+        "Base shard fact three maintains Walsh-Hadamard isotropic signs.",
+        "Base shard fact four stores suffix automaton transition links.",
+        "Base shard fact five enforces twenty-four-bit arena alignment.",
+        "Base shard fact six isolates Biba L2Verified trust provenance.",
+        "Base shard fact seven seals sixty-four-byte FactMetaV2 cache lines.",
+    ];
+    for (idx, stmt) in base_sentences.iter().enumerate() {
+        ingest_with_title(
+            &mut store,
+            &mut index,
+            &atom,
+            &tok,
+            stmt,
+            &format!("BaseDoc{idx}"),
+            "core",
+            20_600 + idx as i64,
+        );
+    }
+    let raw_base = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let plain_base = Bpack::from_bytes(raw_base.clone()).unwrap();
+    assert_eq!(plain_base.num_facts(), 8);
+    assert!(!plain_base.has_opaque_infinite_extensions());
+
+    // Tag-22-only pack is dense-ID remappable and MUST NOT be classified as opaque!
+    let epoch_8 = vec![0u8; 8 * 8];
+    let tag22_only_bytes =
+        attach_infinite_sections_to_bpack(&raw_base, &[(TAG_BITEMPORAL_EPOCH, &epoch_8)]).unwrap();
+    let tag22_only_pack = Bpack::from_bytes(tag22_only_bytes.clone()).unwrap();
+    assert!(tag22_only_pack.has_bitemporal_epoch());
+    assert!(!tag22_only_pack.has_opaque_infinite_extensions());
+
+    let dag_payload = b"round2-8fact-base-summary-dag-payload";
+    let polar_payload = b"round2-8fact-base-polar-qjl-payload";
+    let sam_payload = b"round2-8fact-base-suffix-automaton-payload";
+    let opaque_base_bytes = attach_infinite_sections_to_bpack(
+        &raw_base,
+        &[
+            (
+                TAG_SUMMARY_DAG,
+                &encode_infinite_section(TAG_SUMMARY_DAG, 0x07, 8, dag_payload).unwrap(),
+            ),
+            (TAG_BITEMPORAL_EPOCH, &epoch_8),
+            (
+                TAG_POLAR_QJL_INDEX,
+                &encode_infinite_section(TAG_POLAR_QJL_INDEX, 0x03, 8, polar_payload).unwrap(),
+            ),
+            (
+                TAG_SUFFIX_AUTOMATON,
+                &encode_infinite_section(TAG_SUFFIX_AUTOMATON, 0x09, 8, sam_payload).unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let opaque_check = Bpack::from_bytes(opaque_base_bytes.clone()).unwrap();
+    assert_eq!(opaque_check.num_facts(), 8);
+    assert!(opaque_check.has_opaque_infinite_extensions());
+
+    // Isolate in a dedicated temp directory so we can also audit for zero orphaned shard files!
+    let dir = unique_temp_path("round2_autocompact_dir", "d");
+    fs::create_dir_all(&dir).unwrap();
+    let base_path = dir.join("knowledge.bpack");
+    fs::write(&base_path, &opaque_base_bytes).unwrap();
+
+    // 2. Open OverlayEngine with `--auto-compact 1` (threshold = 1, default fanout = 4, ratio = 4)
+    //    and ingest 5 distinct facts in the same L2Verified trust tier.
+    //    On the 4th flush, `combined_live * ratio = 4 * 4 = 16 >= 8 (base.live_facts())`:
+    //    automatic tiered merge MUST stop at the opaque base boundary, tier-merge the 4 plain
+    //    delta shards among themselves, and persist `.bmanifest` cleanly!
+    let delta_sentences = [
+        "Delta flush one adds distributed Raft lease heartbeat telemetry.",
+        "Delta flush two adds zero-copy mmap page-cache residency metrics.",
+        "Delta flush three adds submodular Lin-Bilmes knapsack budget bounds.",
+        "Delta flush four triggers fanout four tiered delta shard compaction.",
+        "Delta flush five appends post-merge trailing L1 overlay knowledge.",
+    ];
+    {
+        let mut eng = OverlayEngine::open(&base_path, None).expect("open base overlay");
+        eng.set_auto_compact(1, base_path.clone());
+        for (idx, stmt) in delta_sentences.iter().enumerate() {
+            let ids = eng
+                .upsert_fact(
+                    &tok,
+                    stmt,
+                    "core",
+                    Some(&format!("DeltaDoc{}", idx + 1)),
+                    vec![],
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("delta flush {} failed: {e}", idx + 1));
+            assert_eq!(ids.len(), 1);
+        }
+        assert_eq!(eng.stats().total_live, 13);
+        assert_eq!(eng.stats().delta_facts, 0);
+        // 8-fact opaque base shard[0] + tier-merged 4-fact delta shard[1] + 5th 1-fact delta shard[2]!
+        assert_eq!(
+            eng.num_shards(),
+            3,
+            "4 plain delta shards after opaque base boundary should tier-merge among themselves"
+        );
+        assert_eq!(eng.base().num_facts(), 8);
+        assert!(eng.base().has_summary_dag());
+        assert_eq!(eng.base().summary_dag_payload(), dag_payload.as_slice());
+        assert_eq!(eng.base().polar_qjl_payload(), polar_payload.as_slice());
+        assert_eq!(eng.base().suffix_automaton_payload(), sam_payload.as_slice());
+    }
+
+    // 3. Verify anchor .bpack bytes are 100% intact and zero orphaned .bpack shards exist on disk!
+    assert_eq!(
+        fs::read(&base_path).unwrap(),
+        opaque_base_bytes,
+        "opaque base .bpack on disk must remain byte-for-byte untouched across auto-compact flushes"
+    );
+    let mpath = manifest_path_for(&base_path);
+    assert!(mpath.exists(), ".bmanifest must be persisted after 4th & 5th auto-compact flushes");
+    let manifest = BmanifestV3::load_from_path(&mpath).expect("load persisted .bmanifest");
+    assert_eq!(manifest.entries.len(), 3);
+    let registered_bpacks: std::collections::HashSet<String> = manifest
+        .entries
+        .iter()
+        .map(|e| e.bpack_rel.clone())
+        .collect();
+    for entry in fs::read_dir(&dir).unwrap() {
+        let entry = entry.unwrap();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.ends_with(".bpack") {
+            assert!(
+                registered_bpacks.contains(&fname),
+                "found orphaned unregistered .bpack shard on disk: {fname} (registered: {registered_bpacks:?})"
+            );
+        }
+    }
+
+    // 4. Reopen OverlayEngine from disk: `.bmanifest` loads all 8 + 5 = 13 live facts AND Tag 21..=24!
+    let mut reopened = OverlayEngine::open(&base_path, None).expect("reopen overlay from manifest");
+    assert_eq!(reopened.stats().total_live, 13);
+    assert_eq!(reopened.num_shards(), 3);
+    assert!(reopened.base().has_summary_dag());
+    assert_eq!(reopened.base().summary_dag_payload(), dag_payload.as_slice());
+    assert_eq!(reopened.base().polar_qjl_payload(), polar_payload.as_slice());
+    assert_eq!(reopened.base().suffix_automaton_payload(), sam_payload.as_slice());
+
+    for sh in reopened.shards() {
+        sh.bpack.verify_integrity().expect("every reopened shard valid");
+    }
+    let mut found_all_statements = 0usize;
+    for sh in reopened.shards() {
+        for d in 0..sh.bpack.num_facts() {
+            if !sh.tombstone.is_dead(d) {
+                found_all_statements += 1;
+            }
+        }
+    }
+    assert_eq!(found_all_statements, 13);
+
+    // 5. Explicit user-invoked full compaction across opaque base + delta shards STILL fails closed
+    //    with `io::ErrorKind::Unsupported` before overwriting `base_path`!
+    let explicit_err = reopened
+        .compact_to_path(&tok, &base_path)
+        .expect_err("explicit full compaction across opaque base + delta must still fail closed");
+    assert_eq!(explicit_err.kind(), io::ErrorKind::Unsupported);
+    drop(reopened);
+    assert_eq!(fs::read(&base_path).unwrap(), opaque_base_bytes);
+
+    // 6. Contrast check: when the 8-fact base pack carries ONLY remappable TAG_BITEMPORAL_EPOCH (22)
+    //    (no opaque 21/23/24), `--auto-compact 1` DOES sweep the base shard into L2 on the 4th flush
+    //    and remaps TAG_BITEMPORAL_EPOCH cleanly across all merged facts!
+    let tag22_dir = unique_temp_path("round2_tag22_merge_dir", "d");
+    fs::create_dir_all(&tag22_dir).unwrap();
+    let tag22_path = tag22_dir.join("epoch_only.bpack");
+    fs::write(&tag22_path, &tag22_only_bytes).unwrap();
+    {
+        let mut eng22 = OverlayEngine::open(&tag22_path, None).unwrap();
+        eng22.set_auto_compact(1, tag22_path.clone());
+        for (idx, stmt) in delta_sentences.iter().enumerate() {
+            eng22
+                .upsert_fact(
+                    &tok,
+                    stmt,
+                    "core",
+                    Some(&format!("EpochDelta{}", idx + 1)),
+                    vec![],
+                    None,
+                )
+                .unwrap();
+        }
+        assert_eq!(eng22.stats().total_live, 13);
+        // Base (8) + 4 delta flushes swept into 12-fact L2 base shard[0], plus 5th flush shard[1]!
+        assert_eq!(eng22.num_shards(), 2);
+        assert_eq!(eng22.base().num_facts(), 12);
+        assert!(eng22.base().has_bitemporal_epoch());
+        assert_eq!(eng22.base().bitemporal_epoch_view().unwrap().record_count(), 12);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&tag22_dir);
+}
