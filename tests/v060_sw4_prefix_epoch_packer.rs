@@ -1903,3 +1903,761 @@ fn devin_r2_4_partial_and_full_fact_retraction_preserves_merged_dialogue_summary
         ep2.warm_str()
     );
 }
+
+#[test]
+fn devin_r3_1_expired_l0_staging_tail_fact_does_not_block_strict_rollover() {
+    let naive = NaiveTokenizer;
+    let frozen = sample_frozen_entries();
+
+    // 1. An epoch-0-only L0Staging tail fact (`valid_from=0, valid_to=Some(0)`) is already expired
+    //    at rollover to epoch 1 and MUST NOT trigger `BibaWarmPromotionBlocked` or wedge future turns.
+    let cfg = EpochPackerConfig::new(75, 115, 42).with_strict_biba(true);
+    let mut packer =
+        PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &[], &[], &naive).unwrap();
+
+    packer
+        .advance_turn_with_tokenizer(
+            TurnDeltaInput::new("user", "Stage ephemeral L0 scratch alongside verified state.")
+                .with_item(
+                    TailFactItem::new(10, "EPHEMERAL_EPOCH0_L0_SCRATCH")
+                        .with_slot("scratch::temp", 1)
+                        .with_trust_tier(TrustTier::L0Staging)
+                        .with_epoch_window(0, Some(0)),
+                )
+                .with_item(
+                    TailFactItem::new(11, "VERIFIED_PERSISTENT_STATE_V1")
+                        .with_slot("core::state", 1),
+                ),
+            &naive,
+        )
+        .unwrap();
+
+    let mut ep1_snap = None;
+    for t in 2..=15u64 {
+        let snap = packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new(
+                    "assistant",
+                    format!("Verified turn {t} pushing session cleanly across epoch 1 boundary."),
+                ),
+                &naive,
+            )
+            .expect("expired epoch-0 L0Staging fact must not block strict rollover");
+        if snap.rollover_occurred {
+            ep1_snap = Some(snap);
+            break;
+        }
+    }
+    let ep1 = ep1_snap.expect("must roll over to epoch 1");
+    assert_eq!(ep1.epoch, 1);
+    assert!(
+        !ep1.warm_str().contains("EPHEMERAL_EPOCH0_L0_SCRATCH") && !ep1.warm_str().contains("#s10"),
+        "expired L0 fact must not appear in Epoch 1 warm section: {}",
+        ep1.warm_str()
+    );
+    assert!(
+        ep1.warm_str().contains("VERIFIED_PERSISTENT_STATE_V1"),
+        "verified sibling fact #11 must promote cleanly: {}",
+        ep1.warm_str()
+    );
+
+    // Subsequent turns after rollover continue advancing without being wedged.
+    let post_roll = packer
+        .advance_turn_with_tokenizer(
+            TurnDeltaInput::new("user", "Post-rollover turn continues normally."),
+            &naive,
+        )
+        .unwrap();
+    assert!(post_roll.epoch >= 1);
+
+    // 2. Active (`0..None`) and future-scheduled (`2..None`) uncorroborated L0Staging facts MUST
+    //    still fail closed with `BibaWarmPromotionBlocked` in strict mode until corroborated.
+    for valid_from in [0u64, 2u64] {
+        let mut strict_packer =
+            PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &[], &[], &naive)
+                .unwrap();
+        strict_packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new("user", "Stage non-expired L0 candidate.")
+                    .with_item(
+                        TailFactItem::new(99, "NON_EXPIRED_UNCORROBORATED_L0")
+                            .with_trust_tier(TrustTier::L0Staging)
+                            .with_epoch_window(valid_from, None),
+                    ),
+                &naive,
+            )
+            .unwrap();
+
+        let mut saw_biba_err = false;
+        for t in 2..=15u64 {
+            match strict_packer.advance_turn_with_tokenizer(
+                TurnDeltaInput::new(
+                    "assistant",
+                    format!("Padding turn {t} pushing strict packer to rollover check."),
+                ),
+                &naive,
+            ) {
+                Ok(_) => {}
+                Err(EpochPackerError::BibaWarmPromotionBlocked {
+                    item_id: 99,
+                    tier: TrustTier::L0Staging,
+                    ..
+                }) => {
+                    saw_biba_err = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error for valid_from={valid_from}: {other:?}"),
+            }
+        }
+        assert!(
+            saw_biba_err,
+            "uncorroborated non-expired L0Staging fact (valid_from={valid_from}) must still block strict rollover"
+        );
+    }
+}
+
+#[test]
+fn devin_r3_2_future_scheduled_tail_facts_and_dag_fragments_activate_at_start_epoch() {
+    use babelea::repack::prefix_epoch_packer::WarmFactFragment;
+
+    let tok = O200kTokenizer::new();
+    let frozen = sample_frozen_entries();
+    let cfg = EpochPackerConfig::new(680, 820, 460);
+
+    // Seed at epoch 0:
+    //  - Mixed DAG node containing active #10 (0..None) and future-scheduled #20 (2..None)
+    //  - Future-only DAG node containing #21 (2..None)
+    //  - Active v1 CSR fact #15 on `sched::target` (0..None)
+    //  - Future-scheduled CSR fact #22 on `csr::future` (2..None)
+    let mixed_dag = WarmDagNode::new(
+        301,
+        0,
+        0,
+        0,
+        "ops",
+        "#s10:ACTIVE_OPS_E0; #s20:FUTURE_OPS_FRAG_E2",
+    )
+    .with_windowed_fact_fragments(vec![
+        WarmFactFragment::new(
+            10,
+            "ops::current",
+            1,
+            TrustTier::L2Verified,
+            "#s10:ACTIVE_OPS_E0",
+        )
+        .with_epoch_window(0, None),
+        WarmFactFragment::new(
+            20,
+            "ops::cutover",
+            1,
+            TrustTier::L2Verified,
+            "#s20:FUTURE_OPS_FRAG_E2",
+        )
+        .with_epoch_window(2, None),
+    ]);
+    let future_only_dag = WarmDagNode::new(302, 0, 0, 0, "maint", "#s21:FUTURE_ONLY_DAG_E2")
+        .with_windowed_fact_fragments(vec![
+            WarmFactFragment::new(
+                21,
+                "maint::window",
+                1,
+                TrustTier::L2Verified,
+                "#s21:FUTURE_ONLY_DAG_E2",
+            )
+            .with_epoch_window(2, None),
+        ]);
+    let seed_csr = vec![
+        WarmCsrFact::new(15, "sched::target", "SCHED_TARGET_V1_EPOCH0_AND_1").with_version(1),
+        WarmCsrFact::new(22, "csr::future", "SEEDED_FUTURE_CSR_E2").with_epoch_window(2, None),
+    ];
+
+    let mut packer = PrefixStableEpochPacker::try_new_with_tokenizer(
+        cfg,
+        &frozen,
+        &[mixed_dag, future_only_dag],
+        &seed_csr,
+        &tok,
+    )
+    .unwrap();
+
+    // Epoch 0 check: active #10 and #15 are rendered; future #20, #21, #22 are deferred & hidden.
+    let w0 = packer.current_snapshot().warm_str().to_string();
+    assert!(w0.contains("ACTIVE_OPS_E0"));
+    assert!(w0.contains("SCHED_TARGET_V1_EPOCH0_AND_1"));
+    for future_tok in [
+        "FUTURE_OPS_FRAG_E2",
+        "FUTURE_ONLY_DAG_E2",
+        "SEEDED_FUTURE_CSR_E2",
+    ] {
+        assert!(
+            !w0.contains(future_tok),
+            "future item '{future_tok}' must not render at epoch 0: {w0}"
+        );
+    }
+
+    // Add two future-scheduled tail facts (`valid_from_epoch = 2`) during epoch 0:
+    //  - #30 (`sched::target` v2, should NOT evict #15 at epoch 1, then win at epoch 2!)
+    //  - #31 (`sched::cancelled` v1, will be retracted during epoch 1 before activation!)
+    packer
+        .advance_turn_with_tokenizer(
+            TurnDeltaInput::new("user", "Schedule epoch-2 cutover and provisional maintenance.")
+                .with_item(
+                    TailFactItem::new(30, "SCHED_TARGET_V2_ACTIVATES_AT_E2")
+                        .with_slot("sched::target", 2)
+                        .with_topic("sched")
+                        .with_epoch_window(2, None),
+                )
+                .with_item(
+                    TailFactItem::new(31, "CANCELLED_BEFORE_E2_NEVER_APPEARS")
+                        .with_slot("sched::cancelled", 1)
+                        .with_topic("sched")
+                        .with_epoch_window(2, None),
+                ),
+            &tok,
+        )
+        .unwrap();
+
+    // Roll over 0 -> 1.
+    let mut ep1_snap = None;
+    for t in 2..=25u64 {
+        let snap = packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new(
+                    "assistant",
+                    format!("Epoch-0 filler turn {t} advancing session toward epoch 1 rollover."),
+                ),
+                &tok,
+            )
+            .unwrap();
+        if snap.rollover_occurred {
+            ep1_snap = Some(snap);
+            break;
+        }
+    }
+    let ep1 = ep1_snap.expect("rollover 0->1");
+    assert_eq!(ep1.epoch, 1);
+    assert!(ep1.warm_str().contains("ACTIVE_OPS_E0"));
+    assert!(
+        ep1.warm_str().contains("SCHED_TARGET_V1_EPOCH0_AND_1"),
+        "future v2 fact #30 must not evict active v1 fact #15 prematurely at epoch 1: {}",
+        ep1.warm_str()
+    );
+    for future_tok in [
+        "FUTURE_OPS_FRAG_E2",
+        "FUTURE_ONLY_DAG_E2",
+        "SEEDED_FUTURE_CSR_E2",
+        "SCHED_TARGET_V2_ACTIVATES_AT_E2",
+        "CANCELLED_BEFORE_E2_NEVER_APPEARS",
+    ] {
+        assert!(
+            !ep1.warm_str().contains(future_tok),
+            "future item '{future_tok}' must stay hidden at epoch 1: {}",
+            ep1.warm_str()
+        );
+    }
+
+    // Retract #31 during epoch 1, then roll over 1 -> 2.
+    packer
+        .advance_turn_with_tokenizer(
+            TurnDeltaInput::new("user", "Cancel scheduled item #31 before epoch 2.")
+                .invalidating(31),
+            &tok,
+        )
+        .unwrap();
+
+    let mut ep2_snap = None;
+    for t in 26..=55u64 {
+        let snap = packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new(
+                    "assistant",
+                    format!("Epoch-1 filler turn {t} advancing session toward epoch 2 rollover."),
+                ),
+                &tok,
+            )
+            .unwrap();
+        if snap.rollover_occurred {
+            ep2_snap = Some(snap);
+            break;
+        }
+    }
+    let ep2 = ep2_snap.expect("rollover 1->2");
+    assert_eq!(ep2.epoch, 2);
+    for expected_active in [
+        "ACTIVE_OPS_E0",
+        "FUTURE_OPS_FRAG_E2",
+        "FUTURE_ONLY_DAG_E2",
+        "SEEDED_FUTURE_CSR_E2",
+        "SCHED_TARGET_V2_ACTIVATES_AT_E2",
+    ] {
+        assert!(
+            ep2.warm_str().contains(expected_active),
+            "scheduled item '{expected_active}' must activate at epoch 2: {}",
+            ep2.warm_str()
+        );
+    }
+    assert!(
+        !ep2.warm_str().contains("SCHED_TARGET_V1_EPOCH0_AND_1"),
+        "activated v2 fact #30 must supersede v1 fact #15 at epoch 2: {}",
+        ep2.warm_str()
+    );
+    assert!(
+        !ep2.warm_str().contains("CANCELLED_BEFORE_E2_NEVER_APPEARS")
+            && !ep2.warm_str().contains("#s31"),
+        "retracted future item #31 must never appear at epoch 2: {}",
+        ep2.warm_str()
+    );
+}
+
+#[test]
+fn devin_r3_3_expiring_summary_fragment_preserves_open_ended_csr_record_with_same_fact_id() {
+    use babelea::repack::prefix_epoch_packer::WarmFactFragment;
+
+    let tok = O200kTokenizer::new();
+    let frozen = sample_frozen_entries();
+    let cfg = EpochPackerConfig::new(520, 660, 340);
+
+    // Fact #10 has an open-ended CSR record (`0..None`) AND an epoch-0-only DAG summary fragment
+    // (`0..Some(0)`), alongside open-ended sibling #11 (`0..None`).
+    let seed_dag = vec![WarmDagNode::new(
+        401,
+        0,
+        0,
+        0,
+        "auth",
+        "#s10:EPOCH0_SUMMARY_BANNER_FACT10; #s11:PERMANENT_SIBLING_FACT11",
+    )
+    .with_windowed_fact_fragments(vec![
+        WarmFactFragment::new(
+            10,
+            "auth::issuer",
+            1,
+            TrustTier::L2Verified,
+            "#s10:EPOCH0_SUMMARY_BANNER_FACT10",
+        )
+        .with_epoch_window(0, Some(0)),
+        WarmFactFragment::new(
+            11,
+            "auth::audience",
+            1,
+            TrustTier::L2Verified,
+            "#s11:PERMANENT_SIBLING_FACT11",
+        )
+        .with_epoch_window(0, None),
+    ])];
+    let seed_csr = vec![
+        WarmCsrFact::new(10, "auth::issuer", "OPEN_ENDED_CSR_FACT10_SURVIVES").with_version(1),
+        WarmCsrFact::new(11, "auth::audience", "OPEN_ENDED_CSR_FACT11_SURVIVES").with_version(1),
+    ];
+
+    let mut packer =
+        PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &seed_dag, &seed_csr, &tok)
+            .unwrap();
+
+    let w0 = packer.current_snapshot().warm_str().to_string();
+    assert!(w0.contains("EPOCH0_SUMMARY_BANNER_FACT10"));
+    assert!(w0.contains("OPEN_ENDED_CSR_FACT10_SURVIVES"));
+
+    // Roll over 0 -> 1: the epoch-0 summary fragment for #10 expires, while the open-ended CSR
+    // record for #10 MUST remain active with `valid_to_epoch == None`!
+    let mut ep1_snap = None;
+    for t in 1..=25u64 {
+        let snap = packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new(
+                    "user",
+                    format!("Turn {t} advancing past epoch 0 to test independent CSR window."),
+                ),
+                &tok,
+            )
+            .unwrap();
+        if snap.rollover_occurred {
+            ep1_snap = Some(snap);
+            break;
+        }
+    }
+    let ep1 = ep1_snap.expect("rollover 0->1");
+    assert_eq!(ep1.epoch, 1);
+    assert!(
+        !ep1.warm_str().contains("EPOCH0_SUMMARY_BANNER_FACT10"),
+        "expired epoch-0 summary fragment for #10 must be removed from [DAG]: {}",
+        ep1.warm_str()
+    );
+    assert!(
+        ep1.warm_str().contains("OPEN_ENDED_CSR_FACT10_SURVIVES"),
+        "open-ended CSR record for #10 must NOT be deleted when its summary fragment expires: {}",
+        ep1.warm_str()
+    );
+    assert!(ep1.warm_str().contains("PERMANENT_SIBLING_FACT11"));
+    let csr10 = packer
+        .active_warm_csr_facts()
+        .iter()
+        .find(|f| f.fact_id == 10)
+        .expect("CSR fact #10 must remain active");
+    assert_eq!(
+        csr10.valid_to_epoch, None,
+        "CSR fact #10 open-ended window must never be shrunk to the fragment's narrower window"
+    );
+
+    // Roll over 1 -> 2 to confirm CSR #10 continues surviving across further rollovers.
+    let mut ep2_snap = None;
+    for t in 26..=55u64 {
+        let snap = packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new(
+                    "assistant",
+                    format!("Turn {t} advancing to epoch 2 to confirm CSR #10 persistence."),
+                ),
+                &tok,
+            )
+            .unwrap();
+        if snap.rollover_occurred {
+            ep2_snap = Some(snap);
+            break;
+        }
+    }
+    let ep2 = ep2_snap.expect("rollover 1->2");
+    assert_eq!(ep2.epoch, 2);
+    assert!(ep2.warm_str().contains("OPEN_ENDED_CSR_FACT10_SURVIVES"));
+}
+
+#[test]
+fn devin_r3_4_doomed_non_regenerable_summary_does_not_eliminate_fallback_slot_candidate() {
+    use babelea::repack::prefix_epoch_packer::TrackedFactMeta;
+
+    let tok = O200kTokenizer::new();
+    let frozen = sample_frozen_entries();
+    let cfg = EpochPackerConfig::new(500, 640, 320);
+
+    // Case A: Non-regenerable summary covers `#10 (db::host v2)` and `#20 (net::policy v1)`.
+    //         `#20` is explicitly retracted while tail supplies fallback `#11 (db::host v1)`.
+    // Case B: Cascading fixed-point slot loss! `#20` is NOT retracted, but loses `net::policy` to
+    //         tail `#21 (net::policy v2)`, dooming the non-regenerable summary and allowing
+    //         fallback `#11 (db::host v1)` to win `db::host`!
+    for cascade_via_slot_loss in [false, true] {
+        let legacy_multi = WarmDagNode::new(
+            501,
+            1,
+            0,
+            0,
+            "rollup",
+            "LEGACY_ROLLUP_DB_HOST_V2_AND_NET_POLICY_V1",
+        )
+        .with_covered_facts(vec![10, 20])
+        .with_tracked_fact_meta(vec![
+            TrackedFactMeta::new(10, "db::host", 2, TrustTier::L2Verified, 0, None),
+            TrackedFactMeta::new(20, "net::policy", 1, TrustTier::L2Verified, 0, None),
+        ]);
+        assert!(!legacy_multi.is_fully_regenerable);
+
+        let mut packer = PrefixStableEpochPacker::try_new_with_tokenizer(
+            cfg,
+            &frozen,
+            &[legacy_multi],
+            &[],
+            &tok,
+        )
+        .unwrap();
+        assert!(
+            packer
+                .current_snapshot()
+                .warm_str()
+                .contains("LEGACY_ROLLUP_DB_HOST_V2_AND_NET_POLICY_V1")
+        );
+
+        let turn1 = if cascade_via_slot_loss {
+            TurnDeltaInput::new(
+                "user",
+                "Upgrade net::policy to v2 and register fallback db::host v1.",
+            )
+            .with_item(
+                TailFactItem::new(21, "NET_POLICY_V2_ACTIVE")
+                    .with_slot("net::policy", 2)
+                    .with_topic("net"),
+            )
+            .with_item(
+                TailFactItem::new(11, "FALLBACK_DB_HOST_V1_SURVIVES")
+                    .with_slot("db::host", 1)
+                    .with_topic("db"),
+            )
+        } else {
+            TurnDeltaInput::new(
+                "user",
+                "Retract net::policy #20 and register fallback db::host v1.",
+            )
+            .invalidating(20)
+            .with_item(
+                TailFactItem::new(11, "FALLBACK_DB_HOST_V1_SURVIVES")
+                    .with_slot("db::host", 1)
+                    .with_topic("db"),
+            )
+        };
+        packer.advance_turn_with_tokenizer(turn1, &tok).unwrap();
+
+        let mut rolled = None;
+        for t in 2..=25u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "assistant",
+                        format!("Padding turn {t} triggering rollover (cascade={cascade_via_slot_loss})."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                rolled = Some(snap);
+                break;
+            }
+        }
+        let ep1 = rolled.expect("must roll over to epoch 1");
+        assert_eq!(ep1.epoch, 1);
+        assert!(
+            !ep1.warm_str()
+                .contains("LEGACY_ROLLUP_DB_HOST_V2_AND_NET_POLICY_V1"),
+            "doomed non-regenerable summary must be dropped (cascade={cascade_via_slot_loss}): {}",
+            ep1.warm_str()
+        );
+        assert!(
+            ep1.warm_str().contains("FALLBACK_DB_HOST_V1_SURVIVES"),
+            "fallback db::host v1 (#11) must NOT be eliminated by doomed non-regenerable v2 (#10) (cascade={cascade_via_slot_loss}): {}",
+            ep1.warm_str()
+        );
+        if cascade_via_slot_loss {
+            assert!(ep1.warm_str().contains("NET_POLICY_V2_ACTIVE"));
+        }
+    }
+}
+
+#[test]
+fn devin_r3_5_repeated_dialogue_rollovers_coalesce_to_bounded_single_dialogue_segment() {
+    use babelea::repack::prefix_epoch_packer::WarmDagSegment;
+
+    let naive = NaiveTokenizer;
+    let frozen = sample_frozen_entries();
+    // Tight warm_budget forces `merge_oldest_dag_pair` across every rollover!
+    let cfg = EpochPackerConfig::new(82, 128, 44);
+    let mut packer =
+        PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &[], &[], &naive).unwrap();
+
+    // Seed two facts in Turn 1 so dialogue + fact mixed merges also occur, then retract #701 mid-run.
+    packer
+        .advance_turn_with_tokenizer(
+            TurnDeltaInput::new("user", "Kickoff architecture planning session turn 1.")
+                .with_item(
+                    TailFactItem::new(701, "TEMP_CACHE_REDIS")
+                        .with_slot("infra::cache", 1)
+                        .with_topic("infra"),
+                )
+                .with_item(
+                    TailFactItem::new(702, "PERM_QUEUE_NATS")
+                        .with_slot("infra::queue", 1)
+                        .with_topic("infra"),
+                ),
+            &naive,
+        )
+        .unwrap();
+
+    for t in 2..=75u64 {
+        let mut input = TurnDeltaInput::new(
+            if t % 2 == 0 { "assistant" } else { "user" },
+            format!("Continuous dialogue discussion turn {t} tracking long-horizon session state."),
+        );
+        if t == 25 {
+            input = input.invalidating(701);
+        }
+        let snap = packer.advance_turn_with_tokenizer(input, &naive).unwrap();
+        assert!(snap.tokens.warm_tokens <= cfg.warm_budget);
+
+        for node in packer.active_warm_dag_nodes() {
+            let dialogue_segs: Vec<&str> = node
+                .segments
+                .iter()
+                .filter_map(|seg| match seg {
+                    WarmDagSegment::Dialogue { text, .. } => Some(text.as_str()),
+                    WarmDagSegment::Fact(_) => None,
+                })
+                .collect();
+            assert!(
+                dialogue_segs.len() <= 1,
+                "turn {t}: DAG node #{} accumulated {} Dialogue segments (expected <= 1)",
+                node.node_id,
+                dialogue_segs.len()
+            );
+            if let Some(txt) = dialogue_segs.first() {
+                assert!(
+                    txt.chars().count() <= 512,
+                    "turn {t}: coalesced Dialogue segment exceeded 512 chars ({})",
+                    txt.chars().count()
+                );
+            }
+        }
+    }
+
+    assert!(
+        packer.rollover_count() >= 10,
+        "expected >= 10 rollovers across 75 turns, got {}",
+        packer.rollover_count()
+    );
+    assert!(
+        !packer.current_snapshot().warm_str().contains("TEMP_CACHE_REDIS"),
+        "retracted fact #701 must stay purged across multi-epoch coalesced merges"
+    );
+}
+
+#[test]
+fn devin_r3_6_merged_duplicate_fact_fragments_retain_narrower_intersected_validity_window() {
+    use babelea::repack::prefix_epoch_packer::{WarmDagSegment, WarmFactFragment};
+
+    let naive = NaiveTokenizer;
+    let frozen = sample_frozen_entries();
+
+    // Test both `valid_to = Some(0)` (expires on rollover 0->1) AND `valid_to = Some(1)` (survives
+    // rollover 0->1 with `Some(1)` intact, then expires on rollover 1->2 without being overwritten
+    // by the duplicate open-ended `0..None` fragment!).
+    for narrower_valid_to in [0u64, 1u64] {
+        // First node carries `#10` with open-ended `0..None`; second node carries the SAME `#10`
+        // with narrower `0..Some(narrower_valid_to)` (and padding text so 2 nodes exceed tight budget).
+        let open_node = WarmDagNode::new(
+            601,
+            0,
+            0,
+            0,
+            "cache",
+            "#s10:CACHE_LEASE_FACT10_OPEN_DUP_FRAGMENT",
+        )
+        .with_windowed_fact_fragments(vec![
+            WarmFactFragment::new(
+                10,
+                "cache::lease",
+                2,
+                TrustTier::L2Verified,
+                "#s10:CACHE_LEASE_FACT10_OPEN_DUP_FRAGMENT",
+            )
+            .with_epoch_window(0, None),
+        ]);
+        let narrow_node = WarmDagNode::new(
+            602,
+            0,
+            0,
+            0,
+            "cache",
+            "#s10:CACHE_LEASE_FACT10_BOUNDED; #s11:CACHE_SIBLING_PADDING_FRAGMENT_KEEP_ALIVE",
+        )
+        .with_windowed_fact_fragments(vec![
+            WarmFactFragment::new(
+                10,
+                "cache::lease",
+                2,
+                TrustTier::L2Verified,
+                "#s10:CACHE_LEASE_FACT10_BOUNDED",
+            )
+            .with_epoch_window(0, Some(narrower_valid_to)),
+            WarmFactFragment::new(
+                11,
+                "cache::region",
+                1,
+                TrustTier::L2Verified,
+                "#s11:CACHE_SIBLING_PADDING_FRAGMENT_KEEP_ALIVE",
+            )
+            .with_epoch_window(0, None),
+        ]);
+
+        let probe = PrefixStableEpochPacker::try_new_with_tokenizer(
+            EpochPackerConfig::new(140, 200, 90),
+            &frozen,
+            &[open_node.clone(), narrow_node.clone()],
+            &[],
+            &naive,
+        )
+        .unwrap();
+        assert_eq!(probe.active_warm_dag_nodes().len(), 2);
+        let tight_warm_budget = probe.current_snapshot().tokens.warm_tokens - 1;
+
+        let cfg = EpochPackerConfig::new(80, 120, tight_warm_budget);
+        let mut packer = PrefixStableEpochPacker::try_new_with_tokenizer(
+            cfg,
+            &frozen,
+            &[open_node, narrow_node],
+            &[],
+            &naive,
+        )
+        .unwrap();
+
+        assert_eq!(
+            packer.active_warm_dag_nodes().len(),
+            1,
+            "tight warm_budget must merge duplicate-FactId nodes at epoch 0"
+        );
+        let merged_e0 = &packer.active_warm_dag_nodes()[0];
+        let frag10_e0 = merged_e0
+            .segments
+            .iter()
+            .find_map(|s| match s {
+                WarmDagSegment::Fact(f) if f.fact_id == 10 => Some(f),
+                _ => None,
+            })
+            .expect("merged node at epoch 0 must contain segment for #10");
+        assert_eq!(
+            frag10_e0.valid_to_epoch,
+            Some(narrower_valid_to),
+            "deduplicated WarmFactFragment must synchronize narrower intersected valid_to_epoch"
+        );
+
+        // Roll over 0 -> 1 (with empty prompt_delta turns so no extra dialogue node crowds tight budget).
+        let mut ep1_snap = None;
+        for _ in 1..=30u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(TurnDeltaInput::new("user", ""), &naive)
+                .unwrap();
+            if snap.rollover_occurred {
+                ep1_snap = Some(snap);
+                break;
+            }
+        }
+        let ep1 = ep1_snap.expect("rollover 0->1");
+        assert_eq!(ep1.epoch, 1);
+
+        if narrower_valid_to == 0 {
+            assert!(
+                !ep1.warm_str().contains("CACHE_LEASE_FACT10") && !ep1.warm_str().contains("#s10"),
+                "duplicate fact #10 with intersected window 0..Some(0) must expire at epoch 1: {}",
+                ep1.warm_str()
+            );
+            assert!(ep1.warm_str().contains("CACHE_SIBLING_PADDING_FRAGMENT_KEEP_ALIVE"));
+        } else {
+            // For `0..Some(1)`, `#10` is still active at epoch 1 AND must retain `Some(1)` so it
+            // expires on rollover 1 -> 2!
+            assert!(ep1.warm_str().contains("#s10"));
+            let meta10_e1 = packer.active_warm_dag_nodes()[0]
+                .tracked_fact_meta
+                .iter()
+                .find(|m| m.fact_id == 10)
+                .expect("meta for #10 at epoch 1");
+            assert_eq!(
+                meta10_e1.valid_to_epoch,
+                Some(1),
+                "narrower intersected window Some(1) must not be overwritten by None on rollover 0->1"
+            );
+
+            let mut ep2_snap = None;
+            for _ in 31..=65u64 {
+                let snap = packer
+                    .advance_turn_with_tokenizer(TurnDeltaInput::new("assistant", ""), &naive)
+                    .unwrap();
+                if snap.rollover_occurred {
+                    ep2_snap = Some(snap);
+                    break;
+                }
+            }
+            let ep2 = ep2_snap.expect("rollover 1->2");
+            assert_eq!(ep2.epoch, 2);
+            assert!(
+                !ep2.warm_str().contains("CACHE_LEASE_FACT10") && !ep2.warm_str().contains("#s10"),
+                "duplicate fact #10 with intersected window 0..Some(1) must expire at epoch 2: {}",
+                ep2.warm_str()
+            );
+            assert!(ep2.warm_str().contains("CACHE_SIBLING_PADDING_FRAGMENT_KEEP_ALIVE"));
+        }
+    }
+}

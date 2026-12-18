@@ -23,10 +23,12 @@
 //! [`PrefixStableEpochPacker`] executes a transactional rollover (`epoch -> epoch + 1`):
 //! - Re-evaluates supersession links for all non-retracted, bi-temporally active, corroborated
 //!   items and filters out invalidated, expired, and slot-superseded items across both CSR facts
-//!   and ordered DAG summary segments,
-//! - Enforces the Biba `L0Staging` quarantine guard ([`BibaQuarantineMode`]),
-//! - Folds verified `AppendTail` slot winners into compacted `EpochWarm` DAG summaries and active
-//!   CSR facts strictly within `warm_budget <= tau_soft`,
+//!   and ordered DAG summary segments (preserving future-scheduled facts/segments until their
+//!   `valid_from_epoch`),
+//! - Enforces the Biba `L0Staging` quarantine guard ([`BibaQuarantineMode`]) on non-expired items,
+//! - Solves non-regenerable summary survival and slot-winner deduplication to a deterministic
+//!   fixed point, folding verified `AppendTail` slot winners into compacted `EpochWarm` DAG
+//!   summaries and active CSR facts strictly within `warm_budget <= tau_soft`,
 //! - Resets `AppendTail` to hold the incoming turn (deterministically truncating the incoming tail
 //!   slice on valid UTF-8 boundaries in $O(\log K)$ bounded-prefix steps if a single oversized turn
 //!   exceeds remaining `tau_hard` headroom).
@@ -44,6 +46,10 @@ use crate::tokenizer::Tokenizer;
 /// Canonical `subject::attribute` slot identifier used for deterministic ordering and monotonic
 /// slot-winner deduplication across `EpochWarm` CSR facts and `WarmDagNode` atomic fragments.
 pub type SlotKey = String;
+
+/// Hard upper bound on a single coalesced `WarmDagSegment::Dialogue` rollup string so repeated
+/// dialogue rollovers keep internal segment memory strictly $O(1)$.
+const MAX_COALESCED_DIALOGUE_CHARS: usize = 512;
 
 /// Conversion trait unifying [`crate::ingest::biba_manifest::TrustTier`] (`L0Staging..=L3Axiom`)
 /// and [`crate::federated::epistemic_diff::TrustTier`] (`L0..=L3`) into the canonical 5-level
@@ -86,9 +92,9 @@ pub fn longest_common_byte_prefix(a: &[u8], b: &[u8]) -> usize {
 /// physically forbidden and fails closed under every mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BibaQuarantineMode {
-    /// Fail closed with [`EpochPackerError::BibaWarmPromotionBlocked`] whenever an uncorroborated
-    /// `L0Staging` (or `ColdArchive`) item attempts to enter `EpochWarm` directly or during
-    /// epoch rollover, leaving packer state untouched.
+    /// Fail closed with [`EpochPackerError::BibaWarmPromotionBlocked`] whenever an uncorroborated,
+    /// non-expired `L0Staging` (or `ColdArchive`) item attempts to enter `EpochWarm` directly or
+    /// during epoch rollover, leaving packer state untouched.
     StrictFailClosed,
     /// Quarantine and evict uncorroborated `L0Staging` (or `ColdArchive`) items into the audit
     /// quarantine ledger during `EpochWarm` seeding or epoch rollover so `EpochWarm` remains
@@ -378,10 +384,13 @@ pub struct WarmFactFragment {
     pub slot_key: SlotKey,
     pub version_serial: u64,
     pub trust_tier: TrustTier,
-    /// First epoch at which this fact is valid (inclusive).
+    /// First epoch at which this fragment is valid (inclusive).
     pub valid_from_epoch: u64,
-    /// Optional final epoch at which this fact remains valid (inclusive; `None` = open-ended).
+    /// Optional final epoch at which this fragment remains valid (inclusive; `None` = open-ended).
     pub valid_to_epoch: Option<u64>,
+    /// `true` iff an explicit validity window was configured on this fragment (preventing
+    /// default-window hydration from overwriting an intentional per-fragment window).
+    pub has_explicit_window: bool,
     /// Compact atomic summary clause for this fact (e.g. `"#s10:Primary shard in Tokyo"`).
     pub fragment: String,
 }
@@ -402,6 +411,7 @@ impl WarmFactFragment {
             trust_tier: trust_tier.into_epoch_trust_tier(),
             valid_from_epoch: 0,
             valid_to_epoch: None,
+            has_explicit_window: false,
             fragment: fragment.into(),
         }
     }
@@ -410,15 +420,16 @@ impl WarmFactFragment {
     pub fn with_epoch_window(mut self, valid_from: u64, valid_to: Option<u64>) -> Self {
         self.valid_from_epoch = valid_from;
         self.valid_to_epoch = valid_to;
+        self.has_explicit_window = true;
         self
     }
 }
 
-/// Ordered regenerable summary segment inside a [`WarmDagNode`], preserving conversational
-/// dialogue summaries independently alongside structured atomic fact fragments across rollups.
+/// Ordered regenerable summary segment inside a [`WarmDagNode`], preserving bounded
+/// conversational dialogue summaries independently alongside structured atomic fact fragments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WarmDagSegment {
-    /// Conversational / turn-delta summary clause covering `epoch_start..=epoch_end`.
+    /// Bounded conversational / turn-delta summary clause covering `epoch_start..=epoch_end`.
     Dialogue {
         epoch_start: u64,
         epoch_end: u64,
@@ -447,14 +458,16 @@ pub struct TrackedFactMeta {
     pub slot_key: SlotKey,
     pub version_serial: u64,
     pub trust_tier: TrustTier,
-    /// First epoch at which this fact is valid (inclusive).
+    /// First epoch at which this fact representation is valid (inclusive).
     pub valid_from_epoch: u64,
-    /// Optional final epoch at which this fact remains valid (inclusive; `None` = open-ended).
+    /// Optional final epoch at which this fact representation remains valid (inclusive; `None` = open-ended).
     pub valid_to_epoch: Option<u64>,
+    /// `true` iff an explicit validity window was configured on this metadata record.
+    pub has_explicit_window: bool,
 }
 
 impl TrackedFactMeta {
-    /// Construct tracked per-fact slot & validity metadata.
+    /// Construct tracked per-fact slot & validity metadata with an explicit validity window.
     pub fn new(
         fact_id: FactId,
         slot_key: impl Into<String>,
@@ -470,6 +483,7 @@ impl TrackedFactMeta {
             trust_tier: trust_tier.into_epoch_trust_tier(),
             valid_from_epoch,
             valid_to_epoch,
+            has_explicit_window: true,
         }
     }
 }
@@ -489,20 +503,18 @@ pub struct WarmDagNode {
     pub topic_key: String,
     /// Compact deterministic summary statement.
     pub summary_text: String,
-    /// Sorted, deduplicated `FactId`s folded into this summary node.
+    /// Sorted, deduplicated `FactId`s currently active and folded into this summary node.
     pub covered_fact_ids: Vec<FactId>,
-    /// Atomic per-fact summary fragments `(fact_id, slot_key, version_serial, trust_tier, fragment)`.
+    /// Atomic per-fact summary fragments `(fact_id, slot_key, version_serial, trust_tier, fragment)`
+    /// currently active on this node.
     pub fact_fragments: Vec<(FactId, SlotKey, u64, TrustTier, String)>,
-    /// Ordered regenerable dialogue and bi-temporal fact segments used to reconstruct `summary_text`
-    /// without dropping unrelated dialogue segments when individual facts are retracted or superseded.
+    /// Ordered regenerable dialogue and bi-temporal fact segments (including future-pending fact
+    /// segments omitted from `summary_text` until `epoch >= valid_from_epoch`).
     pub segments: Vec<WarmDagSegment>,
     /// Known per-fact slot, version, and bi-temporal validity metadata retained even if this node
     /// is merged with a legacy unfragmented summary node (`is_fully_regenerable == false`).
     pub tracked_fact_meta: Vec<TrackedFactMeta>,
     /// `true` iff the entire `summary_text` can be deterministically regenerated from `segments`.
-    /// When `false` (legacy unfragmented node or mixed legacy+regenerable merge), any invalidated,
-    /// expired, or slot-superseded `FactId` in `covered_fact_ids` / `tracked_fact_meta` drops the
-    /// entire summary node so retracted/stale prose never leaks.
     pub is_fully_regenerable: bool,
     /// Deterministic retention priority in basis points (`10_000` = `1.0x`).
     pub priority_bp: u32,
@@ -568,8 +580,15 @@ impl WarmDagNode {
         let valid_from = self.source_epoch_start;
         let windowed: Vec<WarmFactFragment> = fragments
             .into_iter()
-            .map(|(fid, slot, ver, tier, text)| {
-                WarmFactFragment::new(fid, slot, ver, tier, text).with_epoch_window(valid_from, None)
+            .map(|(fid, slot, ver, tier, text)| WarmFactFragment {
+                fact_id: fid,
+                slot_key: slot,
+                version_serial: ver.max(1),
+                trust_tier: tier,
+                valid_from_epoch: valid_from,
+                valid_to_epoch: None,
+                has_explicit_window: false,
+                fragment: text,
             })
             .collect();
         self.with_windowed_fact_fragments(windowed)
@@ -586,8 +605,43 @@ impl WarmDagNode {
         ids.sort_unstable();
         ids.dedup();
 
-        let frag_id_set: BTreeSet<FactId> = fragments.iter().map(|f| f.fact_id).collect();
-        let legacy_tuples: Vec<(FactId, SlotKey, u64, TrustTier, String)> = fragments
+        let mut meta_map: BTreeMap<FactId, TrackedFactMeta> = self
+            .tracked_fact_meta
+            .into_iter()
+            .map(|m| (m.fact_id, m))
+            .collect();
+        for f in &fragments {
+            let cand = TrackedFactMeta {
+                fact_id: f.fact_id,
+                slot_key: f.slot_key.clone(),
+                version_serial: f.version_serial.max(1),
+                trust_tier: f.trust_tier,
+                valid_from_epoch: f.valid_from_epoch,
+                valid_to_epoch: f.valid_to_epoch,
+                has_explicit_window: f.has_explicit_window,
+            };
+            merge_tracked_meta_entry(&mut meta_map, cand);
+        }
+
+        // Deduplicate fragments by `fact_id` while syncing intersected validity windows.
+        let mut seen_fids = BTreeSet::new();
+        let mut dedup_frags: Vec<WarmFactFragment> = Vec::with_capacity(fragments.len());
+        for mut f in fragments {
+            if seen_fids.insert(f.fact_id) {
+                if let Some(m) = meta_map.get(&f.fact_id) {
+                    f.slot_key = m.slot_key.clone();
+                    f.version_serial = m.version_serial;
+                    f.trust_tier = m.trust_tier;
+                    f.valid_from_epoch = m.valid_from_epoch;
+                    f.valid_to_epoch = m.valid_to_epoch;
+                    f.has_explicit_window = m.has_explicit_window;
+                }
+                dedup_frags.push(f);
+            }
+        }
+
+        let frag_id_set: BTreeSet<FactId> = dedup_frags.iter().map(|f| f.fact_id).collect();
+        let legacy_tuples: Vec<(FactId, SlotKey, u64, TrustTier, String)> = dedup_frags
             .iter()
             .map(|f| {
                 (
@@ -599,31 +653,13 @@ impl WarmDagNode {
                 )
             })
             .collect();
-        let mut meta_map: BTreeMap<FactId, TrackedFactMeta> = self
-            .tracked_fact_meta
-            .into_iter()
-            .map(|m| (m.fact_id, m))
-            .collect();
-        for f in &fragments {
-            meta_map.insert(
-                f.fact_id,
-                TrackedFactMeta {
-                    fact_id: f.fact_id,
-                    slot_key: f.slot_key.clone(),
-                    version_serial: f.version_serial.max(1),
-                    trust_tier: f.trust_tier,
-                    valid_from_epoch: f.valid_from_epoch,
-                    valid_to_epoch: f.valid_to_epoch,
-                },
-            );
-        }
 
         let mut kept_dialogue: Vec<WarmDagSegment> = self
             .segments
             .into_iter()
             .filter(|s| matches!(s, WarmDagSegment::Dialogue { .. }))
             .collect();
-        for f in fragments {
+        for f in dedup_frags {
             kept_dialogue.push(WarmDagSegment::Fact(f));
         }
 
@@ -1009,6 +1045,24 @@ struct RecordedTailTurn {
     items: Vec<TailFactItem>,
 }
 
+/// Verified future-scheduled fact (`valid_from_epoch > current_epoch`) preserved outside rendered
+/// `EpochWarm` until a rollover reaches `epoch >= valid_from_epoch`.
+#[derive(Clone, Debug)]
+struct DeferredFutureFact {
+    fact_id: FactId,
+    slot_key: SlotKey,
+    version_serial: u64,
+    /// `Some(topic)` when originating from a `TailFactItem` (produces both CSR + DAG summary upon
+    /// activation); `None` when originating from an initial future-scheduled `WarmCsrFact` seed.
+    topic_key: Option<String>,
+    statement: String,
+    priority_bp: u32,
+    trust_tier: TrustTier,
+    supersedes_fact_id: Option<FactId>,
+    valid_from_epoch: u64,
+    valid_to_epoch: Option<u64>,
+}
+
 /// 3-Tier KV-Cache Prefix-Stable Epoch Packer (`Frozen` / `EpochWarm` / `AppendTail`).
 #[derive(Clone, Debug)]
 pub struct PrefixStableEpochPacker {
@@ -1028,6 +1082,10 @@ pub struct PrefixStableEpochPacker {
     active_warm_dag: Vec<WarmDagNode>,
     /// Active materialized CSR facts for `epoch`.
     active_warm_csr: Vec<WarmCsrFact>,
+    /// Future-scheduled facts (`valid_from_epoch > epoch`) awaiting activation.
+    deferred_future_facts: Vec<DeferredFutureFact>,
+    /// Future-scheduled DAG summary nodes awaiting activation (`valid_from_epoch > epoch`).
+    deferred_future_dag: Vec<WarmDagNode>,
     /// Complete concatenated prompt (`frozen_str + warm_str + tail_str`).
     rendered_prompt: String,
     /// Cached exact token breakdown of `rendered_prompt` under the active tokenizer.
@@ -1094,6 +1152,8 @@ impl PrefixStableEpochPacker {
 
         let empty_invalidated = BTreeSet::new();
         let mut quarantined_items = Vec::new();
+        let mut deferred_future_dag = Vec::new();
+        let mut deferred_future_facts = Vec::new();
         let (warm_str, warm_tokens, total_tokens, active_warm_dag, active_warm_csr) =
             materialize_epoch_warm(
                 0,
@@ -1106,6 +1166,8 @@ impl PrefixStableEpochPacker {
                 QuarantineReason::UncorroboratedWarmSeed,
                 tokenizer,
                 &mut quarantined_items,
+                &mut deferred_future_dag,
+                &mut deferred_future_facts,
             )?;
         let warm_digest = fnv1a(warm_str.as_bytes());
 
@@ -1137,6 +1199,8 @@ impl PrefixStableEpochPacker {
             warm_tokens,
             active_warm_dag,
             active_warm_csr,
+            deferred_future_facts,
+            deferred_future_dag,
             rendered_prompt,
             cached_tokens,
             tail_turns: Vec::new(),
@@ -1161,18 +1225,6 @@ impl PrefixStableEpochPacker {
     }
 
     /// Advance the session by one turn, measuring exact token budgets via `tokenizer`.
-    ///
-    /// - **Intra-epoch (`prospective_tokens <= tau_hard`)**: Appends `[TURN t ...]` bytes strictly
-    ///   to the end of `rendered_prompt`, guaranteeing `100.00%` byte-for-byte prefix preservation
-    ///   of all previously emitted `Frozen`, `EpochWarm`, and prior `AppendTail` bytes.
-    /// - **Epoch rollover (`prospective_tokens > tau_hard` with non-empty `AppendTail`)**:
-    ///   Transactionally increments `epoch -> epoch + 1`, resolves all corroborated supersession
-    ///   links after explicit retractions, filters invalidated, expired, and slot-superseded items,
-    ///   enforces the Biba `L0Staging` quarantine policy, folds verified `AppendTail` slot winners
-    ///   into compacted deterministic `EpochWarm` entries (`<= warm_budget <= tau_soft`), and
-    ///   places the new turn into the fresh `AppendTail` (deterministically truncating the incoming
-    ///   tail slice in $O(\log K)$ steps if a single oversized turn exceeds remaining `tau_hard`
-    ///   budget).
     pub fn advance_turn_with_tokenizer<T: Tokenizer + ?Sized>(
         &mut self,
         turn_input: TurnDeltaInput,
@@ -1256,20 +1308,27 @@ impl PrefixStableEpochPacker {
                 self.epoch,
                 next_epoch,
                 &self.invalidated_fact_ids,
+                &self.deferred_future_facts,
                 &self.tail_turns,
                 &turn_input,
                 &self.fact_corroborations,
             );
 
             let mut staged_quarantine = Vec::new();
-            let mut candidate_dag = self.active_warm_dag.clone();
+            let mut candidate_dag =
+                Vec::with_capacity(self.active_warm_dag.len() + self.deferred_future_dag.len());
+            candidate_dag.extend(self.active_warm_dag.iter().cloned());
+            candidate_dag.extend(self.deferred_future_dag.iter().cloned());
             let mut candidate_csr = self.active_warm_csr.clone();
+            let mut next_deferred_facts = Vec::new();
+            let mut next_deferred_dag = Vec::new();
             let mut next_dag_seq = self.next_dag_seq;
 
             fold_tail_into_warm_candidates(
                 self.epoch,
                 next_epoch,
                 &self.tail_turns,
+                &self.deferred_future_facts,
                 &next_invalidated,
                 &self.fact_corroborations,
                 &self.turn_corroborations,
@@ -1277,6 +1336,7 @@ impl PrefixStableEpochPacker {
                 &mut next_dag_seq,
                 &mut candidate_dag,
                 &mut candidate_csr,
+                &mut next_deferred_facts,
                 &mut staged_quarantine,
             )?;
 
@@ -1297,6 +1357,8 @@ impl PrefixStableEpochPacker {
                 QuarantineReason::UncorroboratedRolloverPromotion,
                 tokenizer,
                 &mut staged_quarantine,
+                &mut next_deferred_dag,
+                &mut next_deferred_facts,
             )?;
 
             let new_prefix_cap = self
@@ -1329,9 +1391,10 @@ impl PrefixStableEpochPacker {
             self.warm_tokens = new_warm_tokens;
             self.active_warm_dag = compacted_dag;
             self.active_warm_csr = compacted_csr;
+            self.deferred_future_facts = next_deferred_facts;
+            self.deferred_future_dag = next_deferred_dag;
             self.next_dag_seq = next_dag_seq;
             self.quarantined_items.extend(staged_quarantine);
-            // Commit explicit retractions and finalized rollover invalidations for `next_epoch`.
             self.invalidated_fact_ids = next_invalidated;
             self.tail_turns.clear();
 
@@ -1409,9 +1472,6 @@ impl PrefixStableEpochPacker {
     }
 
     fn record_turn_side_effects(&mut self, turn_num: u64, turn_input: &TurnDeltaInput) {
-        // Record ONLY explicit retractions here; `supersedes_fact_id` links are resolved at
-        // rollover (`resolve_rollover_invalidations`) after applying all explicit retractions so
-        // retracting a provisional/superseding item before rollover never deletes its old target.
         for &inv in &turn_input.invalidated_fact_ids {
             self.invalidated_fact_ids.insert(inv);
         }
@@ -1428,8 +1488,7 @@ impl PrefixStableEpochPacker {
     /// `promoted_tier >= TrustTier::L1Corroborated` backed by `independent_domains` witnesses.
     ///
     /// Records ONLY the trust/corroboration upgrade in the sidecar ledger (never mutating current
-    /// epoch bytes or pre-invalidating `supersedes_fact_id` targets before rollover, so retracting
-    /// `fact_id` prior to rollover leaves any superseded target intact).
+    /// epoch bytes or pre-invalidating `supersedes_fact_id` targets before rollover).
     pub fn corroborate_fact(
         &mut self,
         fact_id: FactId,
@@ -1642,6 +1701,16 @@ fn effective_turn_tier(base: TrustTier, corr: Option<&CorroborationRecord>) -> T
 }
 
 #[inline]
+fn is_epoch_window_expired(epoch: u64, valid_from_epoch: u64, valid_to_epoch: Option<u64>) -> bool {
+    valid_to_epoch.is_some_and(|max_ep| max_ep < valid_from_epoch || epoch > max_ep)
+}
+
+#[inline]
+fn is_epoch_window_future(epoch: u64, valid_from_epoch: u64, valid_to_epoch: Option<u64>) -> bool {
+    !is_epoch_window_expired(epoch, valid_from_epoch, valid_to_epoch) && epoch < valid_from_epoch
+}
+
+#[inline]
 fn is_epoch_window_active(epoch: u64, valid_from_epoch: u64, valid_to_epoch: Option<u64>) -> bool {
     valid_from_epoch <= epoch && !valid_to_epoch.is_some_and(|max_ep| epoch > max_ep)
 }
@@ -1685,14 +1754,46 @@ fn normalize_topic_key(raw_topic: &str, norm_slot: &str) -> String {
     }
 }
 
-/// Evaluate all `supersedes_fact_id` links across existing `tail_turns` and the incoming rollover
-/// turn AFTER applying all explicit retractions: a superseding item invalidates its `old_id` only
-/// when the superseding item itself is not retracted/invalidated, is bi-temporally active at
-/// `rollover_epoch`, has non-empty text, and has effective corroborated trust `>= L1Corroborated`.
+/// Merge a `TrackedFactMeta` into `map`, intersecting validity windows on duplicate `fact_id`
+/// while retaining the higher `(version_serial, trust_tier)` rank.
+fn merge_tracked_meta_entry(
+    map: &mut BTreeMap<FactId, TrackedFactMeta>,
+    mut cand: TrackedFactMeta,
+) {
+    cand.slot_key = normalize_slot_key(&cand.slot_key, cand.fact_id);
+    cand.version_serial = cand.version_serial.max(1);
+    if let Some(prev) = map.get(&cand.fact_id) {
+        let (vf, vt) = intersect_epoch_windows(
+            prev.valid_from_epoch,
+            prev.valid_to_epoch,
+            cand.valid_from_epoch,
+            cand.valid_to_epoch,
+        );
+        let explicit = prev.has_explicit_window || cand.has_explicit_window;
+        if slot_candidate_rank(prev.version_serial, prev.trust_tier, 0, prev.fact_id)
+            > slot_candidate_rank(cand.version_serial, cand.trust_tier, 0, cand.fact_id)
+        {
+            let mut kept = prev.clone();
+            kept.valid_from_epoch = vf;
+            kept.valid_to_epoch = vt;
+            kept.has_explicit_window = explicit;
+            map.insert(cand.fact_id, kept);
+            return;
+        }
+        cand.valid_from_epoch = vf;
+        cand.valid_to_epoch = vt;
+        cand.has_explicit_window = explicit;
+    }
+    map.insert(cand.fact_id, cand);
+}
+
+/// Evaluate all `supersedes_fact_id` links across newly activating `deferred_future_facts`,
+/// existing `tail_turns`, and the incoming rollover turn AFTER applying all explicit retractions.
 fn resolve_rollover_invalidations(
     completed_epoch: u64,
     rollover_epoch: u64,
     base_invalidated: &BTreeSet<FactId>,
+    deferred_future_facts: &[DeferredFutureFact],
     tail_turns: &[RecordedTailTurn],
     incoming_turn: &TurnDeltaInput,
     fact_corroborations: &BTreeMap<FactId, CorroborationRecord>,
@@ -1703,6 +1804,22 @@ fn resolve_rollover_invalidations(
     }
 
     let mut resolved = explicit_or_prior.clone();
+
+    for df in deferred_future_facts {
+        if explicit_or_prior.contains(&df.fact_id) {
+            continue;
+        }
+        if !is_epoch_window_active(rollover_epoch, df.valid_from_epoch, df.valid_to_epoch) {
+            continue;
+        }
+        if let Some(old_id) = df.supersedes_fact_id {
+            if effective_fact_tier(df.trust_tier, fact_corroborations.get(&df.fact_id))
+                >= TrustTier::L1Corroborated
+            {
+                resolved.insert(old_id);
+            }
+        }
+    }
 
     for rec in tail_turns {
         for item in &rec.items {
@@ -2008,10 +2125,80 @@ fn extract_turns_prefix(summary_text: &str) -> Option<&str> {
     }
 }
 
-/// Render deterministic `summary_text` from ordered `WarmDagSegment`s (`Dialogue` and/or `Fact`),
-/// ensuring conversational dialogue segments and structured fact segments never starve or erase
-/// each other when individual facts are retracted, expired, or superseded.
-fn render_segments_summary(
+/// Coalesce multiple `WarmDagSegment::Dialogue` segments into **at most one** bounded dialogue
+/// segment (`<= MAX_COALESCED_DIALOGUE_CHARS`) so repeated dialogue rollovers never accumulate
+/// unbounded segment histories in memory.
+fn coalesce_dialogue_segments(
+    dialogue_segs: Vec<WarmDagSegment>,
+    max_summary_chars: usize,
+) -> Option<WarmDagSegment> {
+    let mut pieces: Vec<(u64, u64, TrustTier, String)> = Vec::new();
+    for seg in dialogue_segs {
+        if let WarmDagSegment::Dialogue {
+            epoch_start,
+            epoch_end,
+            trust_tier,
+            text,
+        } = seg
+        {
+            let clean = collapse_inline_whitespace(&text);
+            if !clean.is_empty() {
+                pieces.push((epoch_start, epoch_end.max(epoch_start), trust_tier, clean));
+            }
+        }
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+
+    let cap = max_summary_chars.clamp(24, MAX_COALESCED_DIALOGUE_CHARS);
+    if pieces.len() == 1 {
+        let (s, e, tier, txt) = pieces.into_iter().next().unwrap();
+        return Some(WarmDagSegment::Dialogue {
+            epoch_start: s,
+            epoch_end: e,
+            trust_tier: tier,
+            text: truncate_chars_deterministic(&txt, cap),
+        });
+    }
+
+    let min_start = pieces.iter().map(|p| p.0).min().unwrap_or(0);
+    let max_end = pieces.iter().map(|p| p.1).max().unwrap_or(min_start);
+    let min_tier = pieces
+        .iter()
+        .map(|p| p.2)
+        .min()
+        .unwrap_or(TrustTier::L2Verified);
+    let k = pieces.len();
+    let per_cap = (cap.saturating_sub(12usize.saturating_mul(k)) / k).max(16);
+    let formatted: Vec<String> = pieces
+        .into_iter()
+        .map(|(ds, de, _, txt)| {
+            let body = truncate_chars_deterministic(&txt, per_cap);
+            if body.starts_with("[e") {
+                body
+            } else {
+                format!("[e{ds}..{de}] {body}")
+            }
+        })
+        .collect();
+    let coalesced = truncate_chars_deterministic(&formatted.join("; "), cap);
+    if coalesced.is_empty() {
+        None
+    } else {
+        Some(WarmDagSegment::Dialogue {
+            epoch_start: min_start,
+            epoch_end: max_end,
+            trust_tier: min_tier,
+            text: coalesced,
+        })
+    }
+}
+
+/// Render deterministic `summary_text` at `current_epoch` from ordered `WarmDagSegment`s
+/// (omitting any future-pending `Fact` segments whose `valid_from_epoch > current_epoch`).
+fn render_segments_summary_at_epoch(
+    current_epoch: u64,
     level: u8,
     source_epoch_start: u64,
     source_epoch_end: u64,
@@ -2038,7 +2225,9 @@ fn render_segments_summary(
                 }
             }
             WarmDagSegment::Fact(f) => {
-                if !f.fragment.is_empty() {
+                if !f.fragment.is_empty()
+                    && is_epoch_window_active(current_epoch, f.valid_from_epoch, f.valid_to_epoch)
+                {
                     fact_segs.push(f);
                 }
             }
@@ -2049,7 +2238,6 @@ fn render_segments_summary(
         return String::new();
     }
 
-    // Pure structured fact node
     if dialogue_segs.is_empty() {
         let joined: String = fact_segs
             .iter()
@@ -2068,7 +2256,6 @@ fn render_segments_summary(
         return truncate_chars_deterministic(&raw, max_summary_chars);
     }
 
-    // Pure conversational dialogue node
     if fact_segs.is_empty() {
         if dialogue_segs.len() == 1 && level == 0 {
             return truncate_chars_deterministic(dialogue_segs[0].2, max_summary_chars);
@@ -2087,17 +2274,17 @@ fn render_segments_summary(
         let parts: Vec<String> = dialogue_segs
             .iter()
             .map(|(ds, de, txt)| {
-                format!(
-                    "[e{ds}..{de}] {}",
-                    truncate_chars_deterministic(txt, per_cap)
-                )
+                let body = truncate_chars_deterministic(txt, per_cap);
+                if body.starts_with("[e") {
+                    body
+                } else {
+                    format!("[e{ds}..{de}] {body}")
+                }
             })
             .collect();
         return truncate_chars_deterministic(&parts.join("; "), max_summary_chars);
     }
 
-    // Mixed dialogue + structured fact rollup node: allocate fair half-budgets so both
-    // dialogue context and active fact fragments remain represented.
     let half_cap = (max_summary_chars.saturating_sub(24) / 2).max(20);
     let d_start = dialogue_segs
         .iter()
@@ -2130,8 +2317,14 @@ fn render_segments_summary(
         .join("; ");
     let fact_body = truncate_chars_deterministic(&fact_joined, half_cap);
 
+    let dial_framed = if dial_body.starts_with("[e") {
+        dial_body
+    } else {
+        format!("[e{d_start}..{d_end}] {dial_body}")
+    };
+
     let combined = format!(
-        "[e{d_start}..{d_end}] {dial_body}; [e{source_epoch_start}..{source_epoch_end}] {fact_body}"
+        "{dial_framed}; [e{source_epoch_start}..{source_epoch_end}] {fact_body}"
     );
     truncate_chars_deterministic(&combined, max_summary_chars)
 }
@@ -2149,13 +2342,15 @@ struct ValidatedTailFact {
     valid_to_epoch: Option<u64>,
 }
 
+type SlotRankKey = (u64, u8, u32, FactId);
+
 #[inline]
 fn slot_candidate_rank(
     version_serial: u64,
     trust_tier: TrustTier,
     priority_bp: u32,
     fact_id: FactId,
-) -> (u64, u8, u32, FactId) {
+) -> SlotRankKey {
     (
         version_serial.max(1),
         trust_tier.as_u8(),
@@ -2164,48 +2359,101 @@ fn slot_candidate_rank(
     )
 }
 
-/// Extract all known per-fact slot & bi-temporal validity metadata tracked on `node`.
+/// Extract all known per-fact slot & bi-temporal validity metadata tracked on `node`,
+/// intersecting validity windows whenever multiple representations exist for the same `FactId`.
 fn collect_node_tracked_meta(node: &WarmDagNode) -> BTreeMap<FactId, TrackedFactMeta> {
     let mut map: BTreeMap<FactId, TrackedFactMeta> = BTreeMap::new();
     for m in &node.tracked_fact_meta {
-        let norm_slot = normalize_slot_key(&m.slot_key, m.fact_id);
-        map.insert(
-            m.fact_id,
-            TrackedFactMeta {
-                fact_id: m.fact_id,
-                slot_key: norm_slot,
-                version_serial: m.version_serial.max(1),
-                trust_tier: m.trust_tier,
-                valid_from_epoch: m.valid_from_epoch,
-                valid_to_epoch: m.valid_to_epoch,
-            },
-        );
+        merge_tracked_meta_entry(&mut map, m.clone());
     }
     for seg in &node.segments {
         if let WarmDagSegment::Fact(f) = seg {
-            let norm_slot = normalize_slot_key(&f.slot_key, f.fact_id);
-            map.entry(f.fact_id).or_insert(TrackedFactMeta {
-                fact_id: f.fact_id,
-                slot_key: norm_slot,
-                version_serial: f.version_serial.max(1),
-                trust_tier: f.trust_tier,
-                valid_from_epoch: f.valid_from_epoch,
-                valid_to_epoch: f.valid_to_epoch,
-            });
+            merge_tracked_meta_entry(
+                &mut map,
+                TrackedFactMeta {
+                    fact_id: f.fact_id,
+                    slot_key: f.slot_key.clone(),
+                    version_serial: f.version_serial.max(1),
+                    trust_tier: f.trust_tier,
+                    valid_from_epoch: f.valid_from_epoch,
+                    valid_to_epoch: f.valid_to_epoch,
+                    has_explicit_window: f.has_explicit_window,
+                },
+            );
         }
     }
     for (fid, slot, ver, tier, _) in &node.fact_fragments {
-        let norm_slot = normalize_slot_key(slot, *fid);
-        map.entry(*fid).or_insert(TrackedFactMeta {
+        map.entry(*fid).or_insert_with(|| TrackedFactMeta {
             fact_id: *fid,
-            slot_key: norm_slot,
+            slot_key: normalize_slot_key(slot, *fid),
             version_serial: (*ver).max(1),
             trust_tier: *tier,
             valid_from_epoch: node.source_epoch_start,
             valid_to_epoch: None,
+            has_explicit_window: false,
         });
     }
     map
+}
+
+struct NonRegenSlotGroup {
+    immediately_discarded: bool,
+    active_meta: Vec<TrackedFactMeta>,
+}
+
+/// Solve slot-winner selection and non-regenerable `WarmDagNode` survival jointly to a fixed point
+/// so doomed non-regenerable summary nodes (discarded due to retraction, expiry, or losing another
+/// slot) never eliminate active fallback slot candidates!
+///
+/// Returns `(best_by_slot, non_regen_discarded_flags)`.
+fn solve_fixed_point_slot_winners(
+    independent_best: &BTreeMap<SlotKey, (SlotRankKey, FactId)>,
+    non_regen_groups: &[NonRegenSlotGroup],
+) -> (BTreeMap<SlotKey, (SlotRankKey, FactId)>, Vec<bool>) {
+    let mut discarded: Vec<bool> = non_regen_groups
+        .iter()
+        .map(|g| g.immediately_discarded)
+        .collect();
+
+    loop {
+        let mut best_by_slot = independent_best.clone();
+        for (idx, grp) in non_regen_groups.iter().enumerate() {
+            if discarded[idx] {
+                continue;
+            }
+            for meta in &grp.active_meta {
+                let rank =
+                    slot_candidate_rank(meta.version_serial, meta.trust_tier, 0, meta.fact_id);
+                match best_by_slot.get(&meta.slot_key) {
+                    Some(&(_, cur_id)) if cur_id == meta.fact_id => {}
+                    Some(&(cur_rank, _)) if cur_rank >= rank => {}
+                    _ => {
+                        best_by_slot.insert(meta.slot_key.clone(), (rank, meta.fact_id));
+                    }
+                }
+            }
+        }
+
+        let mut newly_discarded = false;
+        for (idx, grp) in non_regen_groups.iter().enumerate() {
+            if discarded[idx] {
+                continue;
+            }
+            let lost_slot = grp.active_meta.iter().any(|meta| {
+                best_by_slot
+                    .get(&meta.slot_key)
+                    .is_some_and(|&(_, win_id)| win_id != meta.fact_id)
+            });
+            if lost_slot {
+                discarded[idx] = true;
+                newly_discarded = true;
+            }
+        }
+
+        if !newly_discarded {
+            return (best_by_slot, discarded);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2213,6 +2461,7 @@ fn fold_tail_into_warm_candidates(
     completed_epoch: u64,
     next_epoch: u64,
     tail_turns: &[RecordedTailTurn],
+    prior_deferred_facts: &[DeferredFutureFact],
     invalidated_ids: &BTreeSet<FactId>,
     fact_corroborations: &BTreeMap<FactId, CorroborationRecord>,
     turn_corroborations: &BTreeMap<u64, CorroborationRecord>,
@@ -2220,6 +2469,7 @@ fn fold_tail_into_warm_candidates(
     next_dag_seq: &mut u64,
     dag_out: &mut Vec<WarmDagNode>,
     csr_out: &mut Vec<WarmCsrFact>,
+    deferred_facts_out: &mut Vec<DeferredFutureFact>,
     quarantined_out: &mut Vec<QuarantinedItemRecord>,
 ) -> Result<(), EpochPackerError> {
     let max_summary_chars = cfg.effective_max_dag_summary_chars();
@@ -2230,8 +2480,51 @@ fn fold_tail_into_warm_candidates(
     let mut dialogue_snippets: Vec<String> = Vec::new();
     let mut staged_tail_facts: Vec<ValidatedTailFact> = Vec::new();
 
-    // Pass 1: Enforce Biba quarantine across all tail dialogue turns and active tail facts,
-    // and filter tail facts by bi-temporal validity at `next_epoch`.
+    // Activate any previously deferred future facts whose `valid_from_epoch <= next_epoch`.
+    for df in prior_deferred_facts {
+        if invalidated_ids.contains(&df.fact_id) {
+            continue;
+        }
+        if is_epoch_window_expired(next_epoch, df.valid_from_epoch, df.valid_to_epoch) {
+            continue;
+        }
+        let eff_tier = effective_fact_tier(df.trust_tier, fact_corroborations.get(&df.fact_id));
+        if is_epoch_window_future(next_epoch, df.valid_from_epoch, df.valid_to_epoch) {
+            let mut updated = df.clone();
+            updated.trust_tier = eff_tier;
+            deferred_facts_out.push(updated);
+            continue;
+        }
+        // `df` is now active at `next_epoch`!
+        if let Some(ref topic) = df.topic_key {
+            staged_tail_facts.push(ValidatedTailFact {
+                fact_id: df.fact_id,
+                slot_key: df.slot_key.clone(),
+                version_serial: df.version_serial,
+                topic_key: topic.clone(),
+                statement: df.statement.clone(),
+                priority_bp: df.priority_bp,
+                trust_tier: eff_tier,
+                valid_from_epoch: df.valid_from_epoch,
+                valid_to_epoch: df.valid_to_epoch,
+            });
+        } else {
+            csr_out.push(WarmCsrFact {
+                fact_id: df.fact_id,
+                slot_key: df.slot_key.clone(),
+                version_serial: df.version_serial,
+                statement: df.statement.clone(),
+                priority_bp: df.priority_bp,
+                valid_from_epoch: df.valid_from_epoch,
+                valid_to_epoch: df.valid_to_epoch,
+                trust_tier: eff_tier,
+                is_invalidated: false,
+            });
+        }
+    }
+
+    // Pass 1: Filter already-expired tail facts BEFORE strict-mode Biba `L0Staging` rejection,
+    // enforce Biba on active/future items, and defer future-scheduled items (`next_epoch < valid_from`).
     for rec in tail_turns {
         let eff_turn_tier =
             effective_turn_tier(rec.turn_trust_tier, turn_corroborations.get(&rec.turn));
@@ -2279,6 +2572,15 @@ fn fold_tail_into_warm_candidates(
             if invalidated_ids.contains(&item.fact_id) {
                 continue;
             }
+            let valid_from_epoch = item.valid_from_epoch.unwrap_or(completed_epoch);
+            let valid_to_epoch = item.valid_to_epoch;
+
+            // Drop facts already expired at `next_epoch` BEFORE Biba `L0Staging` rejection so an
+            // epoch-scoped `L0Staging` item that does not carry into `next_epoch` never blocks rollover.
+            if is_epoch_window_expired(next_epoch, valid_from_epoch, valid_to_epoch) {
+                continue;
+            }
+
             let eff_tier =
                 effective_fact_tier(item.trust_tier, fact_corroborations.get(&item.fact_id));
 
@@ -2307,18 +2609,29 @@ fn fold_tail_into_warm_candidates(
                 }
             }
 
-            let valid_from_epoch = item.valid_from_epoch.unwrap_or(completed_epoch);
-            let valid_to_epoch = item.valid_to_epoch;
-            if !is_epoch_window_active(next_epoch, valid_from_epoch, valid_to_epoch) {
-                continue;
-            }
-
             let clean_stmt = collapse_inline_whitespace(&item.text);
             if clean_stmt.is_empty() {
                 continue;
             }
             let slot_key = normalize_slot_key(&item.slot_key, item.fact_id);
             let topic_key = normalize_topic_key(&item.topic_key, &slot_key);
+
+            if is_epoch_window_future(next_epoch, valid_from_epoch, valid_to_epoch) {
+                deferred_facts_out.push(DeferredFutureFact {
+                    fact_id: item.fact_id,
+                    slot_key,
+                    version_serial: item.version_serial.max(1),
+                    topic_key: Some(topic_key),
+                    statement: clean_stmt,
+                    priority_bp: item.priority_bp,
+                    trust_tier: eff_tier,
+                    supersedes_fact_id: item.supersedes_fact_id,
+                    valid_from_epoch,
+                    valid_to_epoch,
+                });
+                continue;
+            }
+
             staged_tail_facts.push(ValidatedTailFact {
                 fact_id: item.fact_id,
                 slot_key,
@@ -2333,11 +2646,9 @@ fn fold_tail_into_warm_candidates(
         }
     }
 
-    // Pass 2: Perform global slot-winner deduplication across ALL bi-temporally active EpochWarm
-    // CSR facts, bi-temporally active EpochWarm DAG tracked fact metadata/fragments, AND verified
-    // tail facts BEFORE building topic summaries.
-    type SlotRankKey = (u64, u8, u32, FactId);
-    let mut best_by_slot: BTreeMap<SlotKey, (SlotRankKey, FactId)> = BTreeMap::new();
+    // Pass 2: Solve global slot winners and non-regenerable DAG survival to a fixed point so
+    // doomed non-regenerable summaries never eliminate valid fallback tail candidates.
+    let mut independent_best: BTreeMap<SlotKey, (SlotRankKey, FactId)> = BTreeMap::new();
 
     for fact in csr_out.iter() {
         if fact.is_invalidated
@@ -2359,48 +2670,86 @@ fn fold_tail_into_warm_candidates(
             fact.priority_bp,
             fact.fact_id,
         );
-        match best_by_slot.get(&slot) {
+        match independent_best.get(&slot) {
             Some(&(cur_rank, _)) if cur_rank >= rank => {}
             _ => {
-                best_by_slot.insert(slot, (rank, fact.fact_id));
+                independent_best.insert(slot, (rank, fact.fact_id));
             }
         }
     }
 
+    let mut non_regen_groups: Vec<NonRegenSlotGroup> = Vec::new();
     for node in dag_out.iter() {
         if node.trust_tier <= TrustTier::L0Staging {
             continue;
         }
         let tracked = collect_node_tracked_meta(node);
-        for meta in tracked.values() {
-            if invalidated_ids.contains(&meta.fact_id) || meta.trust_tier <= TrustTier::L0Staging {
-                continue;
-            }
-            if !is_epoch_window_active(next_epoch, meta.valid_from_epoch, meta.valid_to_epoch) {
-                continue;
-            }
-            let rank =
-                slot_candidate_rank(meta.version_serial, meta.trust_tier, 0, meta.fact_id);
-            match best_by_slot.get(&meta.slot_key) {
-                Some(&(_, cur_id)) if cur_id == meta.fact_id => {}
-                Some(&(cur_rank, _)) if cur_rank >= rank => {}
-                _ => {
-                    best_by_slot.insert(meta.slot_key.clone(), (rank, meta.fact_id));
+        let mut all_cov: BTreeSet<FactId> = node.covered_fact_ids.iter().copied().collect();
+        all_cov.extend(tracked.keys().copied());
+
+        let backed_ids: BTreeSet<FactId> = node
+            .segments
+            .iter()
+            .filter_map(|s| match s {
+                WarmDagSegment::Fact(f) => Some(f.fact_id),
+                WarmDagSegment::Dialogue { .. } => None,
+            })
+            .chain(node.fact_fragments.iter().map(|f| f.0))
+            .collect();
+        let is_regen = node.is_fully_regenerable
+            && (all_cov.is_empty() || all_cov.iter().all(|id| backed_ids.contains(id)));
+
+        if is_regen {
+            for meta in tracked.values() {
+                if invalidated_ids.contains(&meta.fact_id)
+                    || meta.trust_tier <= TrustTier::L0Staging
+                {
+                    continue;
+                }
+                if !is_epoch_window_active(next_epoch, meta.valid_from_epoch, meta.valid_to_epoch) {
+                    continue;
+                }
+                let rank =
+                    slot_candidate_rank(meta.version_serial, meta.trust_tier, 0, meta.fact_id);
+                match independent_best.get(&meta.slot_key) {
+                    Some(&(_, cur_id)) if cur_id == meta.fact_id => {}
+                    Some(&(cur_rank, _)) if cur_rank >= rank => {}
+                    _ => {
+                        independent_best.insert(meta.slot_key.clone(), (rank, meta.fact_id));
+                    }
                 }
             }
+        } else {
+            let any_invalid_or_inactive = all_cov.iter().any(|id| invalidated_ids.contains(id))
+                || tracked.values().any(|m| {
+                    m.trust_tier <= TrustTier::L0Staging
+                        || !is_epoch_window_active(next_epoch, m.valid_from_epoch, m.valid_to_epoch)
+                });
+            let active_meta: Vec<TrackedFactMeta> = if any_invalid_or_inactive {
+                Vec::new()
+            } else {
+                tracked.into_values().collect()
+            };
+            non_regen_groups.push(NonRegenSlotGroup {
+                immediately_discarded: any_invalid_or_inactive,
+                active_meta,
+            });
         }
     }
 
     for tf in &staged_tail_facts {
         let rank =
             slot_candidate_rank(tf.version_serial, tf.trust_tier, tf.priority_bp, tf.fact_id);
-        match best_by_slot.get(&tf.slot_key) {
+        match independent_best.get(&tf.slot_key) {
             Some(&(cur_rank, _)) if cur_rank >= rank => {}
             _ => {
-                best_by_slot.insert(tf.slot_key.clone(), (rank, tf.fact_id));
+                independent_best.insert(tf.slot_key.clone(), (rank, tf.fact_id));
             }
         }
     }
+
+    let (best_by_slot, _discarded) =
+        solve_fixed_point_slot_winners(&independent_best, &non_regen_groups);
 
     // Deduplicate winning tail facts by `fact_id`.
     let mut best_tail_by_id: BTreeMap<FactId, ValidatedTailFact> = BTreeMap::new();
@@ -2433,7 +2782,7 @@ fn fold_tail_into_warm_candidates(
         }
     }
 
-    // Emit pure conversational dialogue summary node with an explicit `WarmDagSegment::Dialogue`.
+    // Emit pure conversational dialogue summary node with a bounded `WarmDagSegment::Dialogue`.
     if !dialogue_snippets.is_empty() {
         let tier = dialogue_min_tier.unwrap_or(TrustTier::L2Verified);
         let joined = dialogue_snippets.join("; ");
@@ -2522,6 +2871,7 @@ fn fold_tail_into_warm_candidates(
             trust_tier: tf.trust_tier,
             valid_from_epoch: tf.valid_from_epoch,
             valid_to_epoch: tf.valid_to_epoch,
+            has_explicit_window: true,
             fragment: fragment_str,
         });
     }
@@ -2535,7 +2885,12 @@ fn fold_tail_into_warm_candidates(
             .map(|f| f.fragment.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        let summary_raw = format!("turns={first_turn}..{last_turn} {joined}");
+        let summary_raw =
+            if first_turn > 0 && last_turn >= first_turn {
+                format!("turns={first_turn}..{last_turn} {joined}")
+            } else {
+                joined
+            };
         let summary_text = truncate_chars_deterministic(&summary_raw, max_summary_chars);
         if summary_text.is_empty() {
             continue;
@@ -2561,6 +2916,7 @@ fn fold_tail_into_warm_candidates(
                 trust_tier: f.trust_tier,
                 valid_from_epoch: f.valid_from_epoch,
                 valid_to_epoch: f.valid_to_epoch,
+                has_explicit_window: true,
             })
             .collect();
         let segments: Vec<WarmDagSegment> =
@@ -2604,6 +2960,41 @@ struct StagedDagNode<'a> {
     tracked_meta: BTreeMap<FactId, TrackedFactMeta>,
     all_covered_ids: BTreeSet<FactId>,
     is_regenerable: bool,
+    had_window_conditioned_segments: bool,
+}
+
+/// Extract future-pending `WarmDagSegment::Fact` fragments (`valid_from_epoch > epoch`) from an
+/// evicted `WarmDagNode` so tight-budget eviction at an earlier epoch never permanently discards
+/// future-scheduled fragments before their start epoch.
+fn extract_deferred_future_node(node: &WarmDagNode, epoch: u64) -> Option<WarmDagNode> {
+    let future_frags: Vec<WarmFactFragment> = node
+        .segments
+        .iter()
+        .filter_map(|s| match s {
+            WarmDagSegment::Fact(f)
+                if is_epoch_window_future(epoch, f.valid_from_epoch, f.valid_to_epoch) =>
+            {
+                Some(f.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    if future_frags.is_empty() {
+        return None;
+    }
+    Some(
+        WarmDagNode::new(
+            node.node_id,
+            node.level,
+            node.source_epoch_start,
+            node.source_epoch_end,
+            node.topic_key.clone(),
+            String::new(),
+        )
+        .with_priority_bp(node.priority_bp)
+        .with_trust_tier(node.trust_tier)
+        .with_windowed_fact_fragments(future_frags),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2618,17 +3009,27 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
     quarantine_reason: QuarantineReason,
     tokenizer: &T,
     quarantined_out: &mut Vec<QuarantinedItemRecord>,
+    deferred_dag_out: &mut Vec<WarmDagNode>,
+    deferred_facts_out: &mut Vec<DeferredFutureFact>,
 ) -> Result<MaterializedEpochWarm, EpochPackerError> {
     let max_summary_chars = cfg.effective_max_dag_summary_chars();
-    let mut inactive_ids: BTreeSet<FactId> = invalidated_ids.clone();
+    // Global `FactId` invalidation ONLY contains explicit retractions, corroborated supersession
+    // targets, `fact.is_invalidated`, and Biba-quarantined `L0Staging` items — NEVER per-representation
+    // bi-temporal window expiration or slot loss!
+    let mut globally_invalidated_ids: BTreeSet<FactId> = invalidated_ids.clone();
+    for fact in raw_csr {
+        if fact.is_invalidated {
+            globally_invalidated_ids.insert(fact.fact_id);
+        }
+    }
 
     // Pre-collect bi-temporal & slot metadata from non-invalidated, Biba-verified CSR records so
-    // any seeded `WarmDagNode` referencing the same `FactId` inherits its exact validity window
-    // and slot metadata BEFORE Compaction Pass 2 trims CSR records to fit `warm_budget`.
+    // any seeded `WarmDagNode` fragment lacking an explicit window (`!has_explicit_window`) can
+    // inherit its CSR record's default window before Compaction Pass 2 trims CSR records.
     let mut csr_hydration: BTreeMap<FactId, TrackedFactMeta> = BTreeMap::new();
     for fact in raw_csr {
         if fact.is_invalidated
-            || inactive_ids.contains(&fact.fact_id)
+            || globally_invalidated_ids.contains(&fact.fact_id)
             || fact.trust_tier <= TrustTier::L0Staging
             || collapse_inline_whitespace(&fact.statement).is_empty()
         {
@@ -2642,6 +3043,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             trust_tier: fact.trust_tier,
             valid_from_epoch: fact.valid_from_epoch,
             valid_to_epoch: fact.valid_to_epoch,
+            has_explicit_window: true,
         };
         let replace = match csr_hydration.get(&fact.fact_id) {
             None => true,
@@ -2690,8 +3092,6 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
         let norm_end_ep = node.source_epoch_end.max(node.source_epoch_start);
         let norm_topic = sanitize_identifier_key(&node.topic_key, "general");
 
-        // Build candidate segments from `node.segments`, falling back to `node.fact_fragments`,
-        // or wrapping a fact-free node's `summary_text` as a `Dialogue` segment.
         let raw_segments: Vec<WarmDagSegment> = if !node.segments.is_empty() {
             node.segments.clone()
         } else if !node.fact_fragments.is_empty() {
@@ -2705,6 +3105,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                         trust_tier: *tier,
                         valid_from_epoch: node.source_epoch_start,
                         valid_to_epoch: None,
+                        has_explicit_window: false,
                         fragment: text.clone(),
                     })
                 })
@@ -2725,7 +3126,10 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             Vec::new()
         };
 
-        let mut clean_segments: Vec<WarmDagSegment> = Vec::with_capacity(raw_segments.len());
+        let mut raw_dialogue_segs: Vec<WarmDagSegment> = Vec::new();
+        let mut clean_fact_segs: Vec<WarmFactFragment> = Vec::new();
+        let mut had_window_conditioned_segments = false;
+
         for seg in raw_segments {
             match seg {
                 WarmDagSegment::Dialogue {
@@ -2758,18 +3162,39 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                             }
                         }
                     }
-                    let clean_txt = collapse_inline_whitespace(&text);
-                    if !clean_txt.is_empty() {
-                        clean_segments.push(WarmDagSegment::Dialogue {
-                            epoch_start,
-                            epoch_end: epoch_end.max(epoch_start),
-                            trust_tier,
-                            text: clean_txt,
-                        });
-                    }
+                    raw_dialogue_segs.push(WarmDagSegment::Dialogue {
+                        epoch_start,
+                        epoch_end: epoch_end.max(epoch_start),
+                        trust_tier,
+                        text,
+                    });
                 }
                 WarmDagSegment::Fact(mut f) => {
-                    if inactive_ids.contains(&f.fact_id) {
+                    if globally_invalidated_ids.contains(&f.fact_id) {
+                        had_window_conditioned_segments = true;
+                        continue;
+                    }
+                    f.slot_key = normalize_slot_key(&f.slot_key, f.fact_id);
+                    f.version_serial = f.version_serial.max(1);
+                    if let Some(hyd) = csr_hydration.get(&f.fact_id) {
+                        if !f.has_explicit_window {
+                            f.valid_from_epoch = hyd.valid_from_epoch;
+                            f.valid_to_epoch = hyd.valid_to_epoch;
+                            f.has_explicit_window = true;
+                        }
+                        if f.slot_key == format!("fact::s{}", f.fact_id)
+                            && hyd.slot_key != f.slot_key
+                        {
+                            f.slot_key = hyd.slot_key.clone();
+                        }
+                        f.version_serial = f.version_serial.max(hyd.version_serial);
+                    }
+                    if f.valid_from_epoch > 0 || f.valid_to_epoch.is_some() {
+                        had_window_conditioned_segments = true;
+                    }
+                    // Drop already-expired fragments BEFORE Biba `L0Staging` rejection!
+                    if is_epoch_window_expired(epoch, f.valid_from_epoch, f.valid_to_epoch) {
+                        had_window_conditioned_segments = true;
                         continue;
                     }
                     if f.trust_tier <= TrustTier::L0Staging {
@@ -2792,66 +3217,35 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                                     reason: quarantine_reason,
                                     preview: truncate_chars_deterministic(&f.fragment, 64),
                                 });
-                                inactive_ids.insert(f.fact_id);
+                                globally_invalidated_ids.insert(f.fact_id);
+                                had_window_conditioned_segments = true;
                                 continue;
                             }
                         }
                     }
-                    f.slot_key = normalize_slot_key(&f.slot_key, f.fact_id);
-                    f.version_serial = f.version_serial.max(1);
-                    if let Some(hyd) = csr_hydration.get(&f.fact_id) {
-                        let (vf, vt) = intersect_epoch_windows(
-                            f.valid_from_epoch,
-                            f.valid_to_epoch,
-                            hyd.valid_from_epoch,
-                            hyd.valid_to_epoch,
-                        );
-                        f.valid_from_epoch = vf;
-                        f.valid_to_epoch = vt;
-                        if f.slot_key == format!("fact::s{}", f.fact_id)
-                            && hyd.slot_key != f.slot_key
-                        {
-                            f.slot_key = hyd.slot_key.clone();
-                        }
-                        f.version_serial = f.version_serial.max(hyd.version_serial);
-                    }
                     f.fragment = collapse_inline_whitespace(&f.fragment);
-                    clean_segments.push(WarmDagSegment::Fact(f));
+                    clean_fact_segs.push(f);
                 }
             }
         }
 
+        let mut clean_segments: Vec<WarmDagSegment> = Vec::with_capacity(1 + clean_fact_segs.len());
+        if let Some(coalesced_dial) = coalesce_dialogue_segments(raw_dialogue_segs, max_summary_chars)
+        {
+            clean_segments.push(coalesced_dial);
+        }
+        for f in clean_fact_segs {
+            clean_segments.push(WarmDagSegment::Fact(f));
+        }
+
         // Assemble and hydrate `tracked_meta` across `node.tracked_fact_meta`, `clean_segments`,
-        // and any `covered_fact_ids` matching `csr_hydration`.
+        // and any un-annotated `covered_fact_ids` matching `csr_hydration`.
         let mut tracked_meta: BTreeMap<FactId, TrackedFactMeta> = BTreeMap::new();
+        let mut had_expired_tracked_meta = false;
+
         for m in &node.tracked_fact_meta {
-            if inactive_ids.contains(&m.fact_id) {
+            if globally_invalidated_ids.contains(&m.fact_id) {
                 continue;
-            }
-            if m.trust_tier <= TrustTier::L0Staging {
-                match cfg.biba_mode {
-                    BibaQuarantineMode::StrictFailClosed => {
-                        return Err(EpochPackerError::BibaWarmPromotionBlocked {
-                            item_id: m.fact_id,
-                            tier: m.trust_tier,
-                            reason: format!(
-                                "DAG tracked fact #s{} has unverified tier {:?}",
-                                m.fact_id, m.trust_tier
-                            ),
-                        });
-                    }
-                    BibaQuarantineMode::QuarantineAndEvict => {
-                        quarantined_out.push(QuarantinedItemRecord {
-                            item_id: m.fact_id,
-                            attempted_epoch: epoch,
-                            tier: m.trust_tier,
-                            reason: quarantine_reason,
-                            preview: format!("#s{} slot={}", m.fact_id, m.slot_key),
-                        });
-                        inactive_ids.insert(m.fact_id);
-                        continue;
-                    }
-                }
             }
             let mut norm_m = TrackedFactMeta {
                 fact_id: m.fact_id,
@@ -2860,25 +3254,52 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                 trust_tier: m.trust_tier,
                 valid_from_epoch: m.valid_from_epoch,
                 valid_to_epoch: m.valid_to_epoch,
+                has_explicit_window: m.has_explicit_window,
             };
             if let Some(hyd) = csr_hydration.get(&m.fact_id) {
-                let (vf, vt) = intersect_epoch_windows(
-                    norm_m.valid_from_epoch,
-                    norm_m.valid_to_epoch,
-                    hyd.valid_from_epoch,
-                    hyd.valid_to_epoch,
-                );
-                norm_m.valid_from_epoch = vf;
-                norm_m.valid_to_epoch = vt;
+                if !norm_m.has_explicit_window {
+                    norm_m.valid_from_epoch = hyd.valid_from_epoch;
+                    norm_m.valid_to_epoch = hyd.valid_to_epoch;
+                    norm_m.has_explicit_window = true;
+                }
                 norm_m.version_serial = norm_m.version_serial.max(hyd.version_serial);
             }
-            tracked_meta.insert(norm_m.fact_id, norm_m);
+            if is_epoch_window_expired(epoch, norm_m.valid_from_epoch, norm_m.valid_to_epoch) {
+                had_expired_tracked_meta = true;
+                continue;
+            }
+            if norm_m.trust_tier <= TrustTier::L0Staging {
+                match cfg.biba_mode {
+                    BibaQuarantineMode::StrictFailClosed => {
+                        return Err(EpochPackerError::BibaWarmPromotionBlocked {
+                            item_id: norm_m.fact_id,
+                            tier: norm_m.trust_tier,
+                            reason: format!(
+                                "DAG tracked fact #s{} has unverified tier {:?}",
+                                norm_m.fact_id, norm_m.trust_tier
+                            ),
+                        });
+                    }
+                    BibaQuarantineMode::QuarantineAndEvict => {
+                        quarantined_out.push(QuarantinedItemRecord {
+                            item_id: norm_m.fact_id,
+                            attempted_epoch: epoch,
+                            tier: norm_m.trust_tier,
+                            reason: quarantine_reason,
+                            preview: format!("#s{} slot={}", norm_m.fact_id, norm_m.slot_key),
+                        });
+                        globally_invalidated_ids.insert(norm_m.fact_id);
+                        continue;
+                    }
+                }
+            }
+            merge_tracked_meta_entry(&mut tracked_meta, norm_m);
         }
 
         for seg in &clean_segments {
             if let WarmDagSegment::Fact(f) = seg {
-                tracked_meta.insert(
-                    f.fact_id,
+                merge_tracked_meta_entry(
+                    &mut tracked_meta,
                     TrackedFactMeta {
                         fact_id: f.fact_id,
                         slot_key: f.slot_key.clone(),
@@ -2886,8 +3307,24 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                         trust_tier: f.trust_tier,
                         valid_from_epoch: f.valid_from_epoch,
                         valid_to_epoch: f.valid_to_epoch,
+                        has_explicit_window: f.has_explicit_window,
                     },
                 );
+            }
+        }
+
+        // Sync any intersected window back onto `clean_segments` so `segments` and `tracked_meta`
+        // can never drift apart.
+        for seg in &mut clean_segments {
+            if let WarmDagSegment::Fact(f) = seg {
+                if let Some(m) = tracked_meta.get(&f.fact_id) {
+                    f.slot_key = m.slot_key.clone();
+                    f.version_serial = m.version_serial;
+                    f.trust_tier = m.trust_tier;
+                    f.valid_from_epoch = m.valid_from_epoch;
+                    f.valid_to_epoch = m.valid_to_epoch;
+                    f.has_explicit_window = m.has_explicit_window;
+                }
             }
         }
 
@@ -2903,18 +3340,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                 all_covered_ids.insert(f.fact_id);
             }
         }
-        for &fid in &all_covered_ids {
-            if let std::collections::btree_map::Entry::Vacant(slot) = tracked_meta.entry(fid) {
-                if let Some(hyd) = csr_hydration.get(&fid) {
-                    slot.insert(hyd.clone());
-                }
-            }
-        }
 
-        // Determine whether the entire summary text of `node` can be regenerated from `clean_segments`.
-        // Note: check against raw segment backing (including any facts quarantined above) so a
-        // fully-backed node whose `L0Staging` fragment was quarantined still regenerates cleanly
-        // from surviving segments rather than misclassifying as legacy.
         let backed_fact_ids: BTreeSet<FactId> = node
             .segments
             .iter()
@@ -2931,6 +3357,29 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             node.is_fully_regenerable && all_covered_ids.iter().all(|id| backed_fact_ids.contains(id))
         };
 
+        // For non-regenerable legacy nodes, hydrate un-annotated covered IDs from `csr_hydration`
+        // when no explicit metadata exists on the node.
+        if !is_regenerable {
+            for &fid in &all_covered_ids {
+                if !node.tracked_fact_meta.iter().any(|m| m.fact_id == fid)
+                    && !tracked_meta.contains_key(&fid)
+                {
+                    if let Some(hyd) = csr_hydration.get(&fid) {
+                        if is_epoch_window_expired(epoch, hyd.valid_from_epoch, hyd.valid_to_epoch)
+                        {
+                            had_expired_tracked_meta = true;
+                        } else {
+                            tracked_meta.insert(fid, hyd.clone());
+                        }
+                    }
+                }
+            }
+            if had_expired_tracked_meta {
+                // Non-regenerable node contains at least one expired fact -> permanently discard!
+                continue;
+            }
+        }
+
         staged_dag.push(StagedDagNode {
             raw: node,
             norm_end_ep,
@@ -2939,18 +3388,18 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             tracked_meta,
             all_covered_ids,
             is_regenerable,
+            had_window_conditioned_segments,
         });
     }
 
-    // 2. Biba quarantine check, ActiveEpochFilter, and canonical slot deduplication on CSR facts.
-    let mut slot_winners: BTreeMap<SlotKey, WarmCsrFact> = BTreeMap::new();
+    // 2. Biba quarantine check, per-CSR window check (expired dropped before Biba; future deferred),
+    //    and CSR-level slot deduplication.
+    let mut csr_slot_winners: BTreeMap<SlotKey, WarmCsrFact> = BTreeMap::new();
     for fact in raw_csr {
-        if fact.is_invalidated || inactive_ids.contains(&fact.fact_id) {
-            inactive_ids.insert(fact.fact_id);
+        if fact.is_invalidated || globally_invalidated_ids.contains(&fact.fact_id) {
             continue;
         }
-        if !is_epoch_window_active(epoch, fact.valid_from_epoch, fact.valid_to_epoch) {
-            inactive_ids.insert(fact.fact_id);
+        if is_epoch_window_expired(epoch, fact.valid_from_epoch, fact.valid_to_epoch) {
             continue;
         }
         if fact.trust_tier <= TrustTier::L0Staging {
@@ -2973,7 +3422,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                         reason: quarantine_reason,
                         preview: truncate_chars_deterministic(&fact.statement, 64),
                     });
-                    inactive_ids.insert(fact.fact_id);
+                    globally_invalidated_ids.insert(fact.fact_id);
                     continue;
                 }
             }
@@ -2981,9 +3430,31 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
         let norm_slot = normalize_slot_key(&fact.slot_key, fact.fact_id);
         let clean_stmt = collapse_inline_whitespace(&fact.statement);
         if clean_stmt.is_empty() {
-            inactive_ids.insert(fact.fact_id);
             continue;
         }
+        if is_epoch_window_future(epoch, fact.valid_from_epoch, fact.valid_to_epoch) {
+            let already_queued = deferred_facts_out.iter().any(|df| {
+                df.fact_id == fact.fact_id
+                    && df.topic_key.is_none()
+                    && df.valid_from_epoch == fact.valid_from_epoch
+            });
+            if !already_queued {
+                deferred_facts_out.push(DeferredFutureFact {
+                    fact_id: fact.fact_id,
+                    slot_key: norm_slot,
+                    version_serial: fact.version_serial.max(1),
+                    topic_key: None,
+                    statement: clean_stmt,
+                    priority_bp: fact.priority_bp,
+                    trust_tier: fact.trust_tier,
+                    supersedes_fact_id: None,
+                    valid_from_epoch: fact.valid_from_epoch,
+                    valid_to_epoch: fact.valid_to_epoch,
+                });
+            }
+            continue;
+        }
+
         let normalized_fact = WarmCsrFact {
             fact_id: fact.fact_id,
             slot_key: norm_slot.clone(),
@@ -3002,34 +3473,28 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             normalized_fact.priority_bp,
             normalized_fact.fact_id,
         );
-        match slot_winners.get(&norm_slot) {
-            None => {
-                slot_winners.insert(norm_slot, normalized_fact);
-            }
+        let replace = match csr_slot_winners.get(&norm_slot) {
+            None => true,
             Some(existing) => {
-                let existing_rank = slot_candidate_rank(
-                    existing.version_serial,
-                    existing.trust_tier,
-                    existing.priority_bp,
-                    existing.fact_id,
-                );
-                if new_rank > existing_rank {
-                    if existing.fact_id != normalized_fact.fact_id {
-                        inactive_ids.insert(existing.fact_id);
-                    }
-                    slot_winners.insert(norm_slot, normalized_fact);
-                } else if normalized_fact.fact_id != existing.fact_id {
-                    inactive_ids.insert(normalized_fact.fact_id);
-                }
+                new_rank
+                    > slot_candidate_rank(
+                        existing.version_serial,
+                        existing.trust_tier,
+                        existing.priority_bp,
+                        existing.fact_id,
+                    )
             }
+        };
+        if replace {
+            csr_slot_winners.insert(norm_slot, normalized_fact);
         }
     }
 
-    // 3. Apply bi-temporal ActiveEpochFilter and global slot-winner reconciliation across ALL
-    //    tracked per-fact metadata on `staged_dag` (covering both regenerable nodes AND mixed
-    //    legacy+regenerable merged nodes whose CSR records were previously trimmed).
-    type SlotRankKey = (u64, u8, u32, FactId);
-    let mut global_slot_winners: BTreeMap<SlotKey, (SlotRankKey, FactId)> = slot_winners
+    // Remove any CSR candidate whose `fact_id` was quarantined in Step 2.
+    csr_slot_winners.retain(|_, f| !globally_invalidated_ids.contains(&f.fact_id));
+
+    // 3. Solve global slot winners and non-regenerable DAG node survival jointly to a fixed point!
+    let mut independent_best: BTreeMap<SlotKey, (SlotRankKey, FactId)> = csr_slot_winners
         .iter()
         .map(|(slot, f)| {
             (
@@ -3042,53 +3507,111 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
         })
         .collect();
 
+    let mut non_regen_groups: Vec<NonRegenSlotGroup> = Vec::new();
+    let mut non_regen_group_idx_for_staged: Vec<Option<usize>> =
+        Vec::with_capacity(staged_dag.len());
+
     for snode in &staged_dag {
-        for meta in snode.tracked_meta.values() {
-            if inactive_ids.contains(&meta.fact_id) {
-                continue;
-            }
-            if !is_epoch_window_active(epoch, meta.valid_from_epoch, meta.valid_to_epoch) {
-                inactive_ids.insert(meta.fact_id);
-                continue;
-            }
-            let meta_rank =
-                slot_candidate_rank(meta.version_serial, meta.trust_tier, 0, meta.fact_id);
-            match global_slot_winners.get(&meta.slot_key).copied() {
-                None => {
-                    global_slot_winners.insert(meta.slot_key.clone(), (meta_rank, meta.fact_id));
-                }
-                Some((_, win_id)) if win_id == meta.fact_id => {}
-                Some((win_rank, win_id)) => {
-                    if meta_rank > win_rank {
-                        inactive_ids.insert(win_id);
-                        slot_winners.remove(&meta.slot_key);
-                        global_slot_winners
-                            .insert(meta.slot_key.clone(), (meta_rank, meta.fact_id));
-                    } else {
-                        inactive_ids.insert(meta.fact_id);
+        if snode.is_regenerable {
+            non_regen_group_idx_for_staged.push(None);
+            for seg in &snode.segments {
+                if let WarmDagSegment::Fact(f) = seg {
+                    if globally_invalidated_ids.contains(&f.fact_id) || f.fragment.is_empty() {
+                        continue;
+                    }
+                    if !is_epoch_window_active(epoch, f.valid_from_epoch, f.valid_to_epoch) {
+                        continue;
+                    }
+                    let rank = slot_candidate_rank(f.version_serial, f.trust_tier, 0, f.fact_id);
+                    match independent_best.get(&f.slot_key) {
+                        Some(&(_, cur_id)) if cur_id == f.fact_id => {}
+                        Some(&(cur_rank, _)) if cur_rank >= rank => {}
+                        _ => {
+                            independent_best.insert(f.slot_key.clone(), (rank, f.fact_id));
+                        }
                     }
                 }
             }
+        } else {
+            let any_globally_invalid = snode
+                .all_covered_ids
+                .iter()
+                .any(|id| globally_invalidated_ids.contains(id));
+            let any_future = !any_globally_invalid
+                && snode
+                    .tracked_meta
+                    .values()
+                    .any(|m| is_epoch_window_future(epoch, m.valid_from_epoch, m.valid_to_epoch));
+            let empty_text = collapse_inline_whitespace(&snode.raw.summary_text).is_empty();
+
+            // A non-regenerable node with future-pending tracked facts (and zero invalidated/expired
+            // facts) is excluded from `epoch` rendering/slots and deferred until `valid_from_epoch`.
+            let excluded_now = any_globally_invalid || any_future || empty_text;
+            let active_meta = if excluded_now {
+                Vec::new()
+            } else {
+                snode
+                    .tracked_meta
+                    .values()
+                    .filter(|m| is_epoch_window_active(epoch, m.valid_from_epoch, m.valid_to_epoch))
+                    .cloned()
+                    .collect()
+            };
+            let gidx = non_regen_groups.len();
+            non_regen_groups.push(NonRegenSlotGroup {
+                immediately_discarded: excluded_now,
+                active_meta,
+            });
+            non_regen_group_idx_for_staged.push(Some(gidx));
         }
     }
 
-    // 4. Filter and deterministically regenerate DAG summary nodes from surviving ordered segments
-    //    (or drop non-regenerable summary nodes containing any invalidated/expired/superseded `FactId`).
+    let (global_slot_winners, non_regen_discarded) =
+        solve_fixed_point_slot_winners(&independent_best, &non_regen_groups);
+
+    // Filter `clean_csr`: each CSR record survives iff it is not globally invalidated AND its
+    // `fact_id` won `global_slot_winners` for its `slot_key` (never killed by an expired DAG fragment!).
+    let mut clean_csr: Vec<WarmCsrFact> = csr_slot_winners
+        .into_values()
+        .filter(|f| {
+            !globally_invalidated_ids.contains(&f.fact_id)
+                && global_slot_winners
+                    .get(&f.slot_key)
+                    .is_some_and(|&(_, win_id)| win_id == f.fact_id)
+        })
+        .collect();
+
+    // 4. Filter and deterministically regenerate DAG summary nodes (deferring future-only nodes!).
     let mut clean_dag: Vec<WarmDagNode> = Vec::with_capacity(staged_dag.len());
-    for snode in staged_dag {
+    for (s_idx, snode) in staged_dag.into_iter().enumerate() {
         let node = snode.raw;
 
         if !snode.is_regenerable {
-            // Non-regenerable summary node (legacy unfragmented node, or mixed legacy+regenerable
-            // merged node): drop the entire node if ANY covered `FactId` is invalidated, expired,
-            // or superseded by a higher-ranked slot winner.
-            if snode
+            let any_globally_invalid = snode
                 .all_covered_ids
                 .iter()
-                .any(|id| inactive_ids.contains(id))
-            {
+                .any(|id| globally_invalidated_ids.contains(id));
+            if any_globally_invalid {
                 continue;
             }
+            let any_future = snode
+                .tracked_meta
+                .values()
+                .any(|m| is_epoch_window_future(epoch, m.valid_from_epoch, m.valid_to_epoch));
+            if any_future {
+                let mut deferred_copy = node.clone();
+                deferred_copy.is_fully_regenerable = false;
+                deferred_copy.covered_fact_ids = snode.all_covered_ids.into_iter().collect();
+                deferred_copy.tracked_fact_meta = snode.tracked_meta.into_values().collect();
+                deferred_dag_out.push(deferred_copy);
+                continue;
+            }
+
+            let gidx = non_regen_group_idx_for_staged[s_idx].expect("non-regen group index");
+            if non_regen_discarded[gidx] {
+                continue;
+            }
+
             let clean_summary =
                 truncate_chars_deterministic(&node.summary_text, max_summary_chars);
             if clean_summary.is_empty() {
@@ -3098,7 +3621,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                 .tracked_meta
                 .into_values()
                 .filter(|m| {
-                    !inactive_ids.contains(&m.fact_id)
+                    !globally_invalidated_ids.contains(&m.fact_id)
                         && is_epoch_window_active(epoch, m.valid_from_epoch, m.valid_to_epoch)
                         && global_slot_winners
                             .get(&m.slot_key)
@@ -3124,10 +3647,13 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
         }
 
         let mut seen_fact_ids: BTreeSet<FactId> = BTreeSet::new();
+        let mut active_fact_ids: BTreeSet<FactId> = BTreeSet::new();
         let mut surviving_segments: Vec<WarmDagSegment> =
             Vec::with_capacity(snode.segments.len());
-        let mut surviving_tuples: Vec<(FactId, SlotKey, u64, TrustTier, String)> = Vec::new();
+        let mut active_tuples: Vec<(FactId, SlotKey, u64, TrustTier, String)> = Vec::new();
         let mut surviving_meta: Vec<TrackedFactMeta> = Vec::new();
+        let mut active_renderable_count = 0usize;
+        let mut future_fact_count = 0usize;
 
         for seg in snode.segments {
             match seg {
@@ -3138,6 +3664,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                     text,
                 } => {
                     if !text.is_empty() {
+                        active_renderable_count += 1;
                         surviving_segments.push(WarmDagSegment::Dialogue {
                             epoch_start,
                             epoch_end,
@@ -3147,22 +3674,43 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                     }
                 }
                 WarmDagSegment::Fact(f) => {
-                    if inactive_ids.contains(&f.fact_id) {
+                    if globally_invalidated_ids.contains(&f.fact_id) || f.fragment.is_empty() {
                         continue;
                     }
-                    if !is_epoch_window_active(epoch, f.valid_from_epoch, f.valid_to_epoch) {
+                    if is_epoch_window_expired(epoch, f.valid_from_epoch, f.valid_to_epoch) {
                         continue;
                     }
+                    if is_epoch_window_future(epoch, f.valid_from_epoch, f.valid_to_epoch) {
+                        // Preserve future-pending segment stored on the node (omitted from
+                        // `summary_text` and active tuples until `epoch >= f.valid_from_epoch`!).
+                        if seen_fact_ids.insert(f.fact_id) {
+                            future_fact_count += 1;
+                            surviving_meta.push(TrackedFactMeta {
+                                fact_id: f.fact_id,
+                                slot_key: f.slot_key.clone(),
+                                version_serial: f.version_serial,
+                                trust_tier: f.trust_tier,
+                                valid_from_epoch: f.valid_from_epoch,
+                                valid_to_epoch: f.valid_to_epoch,
+                                has_explicit_window: f.has_explicit_window,
+                            });
+                            surviving_segments.push(WarmDagSegment::Fact(f));
+                        }
+                        continue;
+                    }
+                    // Active at `epoch`: must win `global_slot_winners` for its slot!
                     if !global_slot_winners
                         .get(&f.slot_key)
                         .is_some_and(|&(_, win_id)| win_id == f.fact_id)
                     {
                         continue;
                     }
-                    if f.fragment.is_empty() || !seen_fact_ids.insert(f.fact_id) {
+                    if !seen_fact_ids.insert(f.fact_id) {
                         continue;
                     }
-                    surviving_tuples.push((
+                    active_renderable_count += 1;
+                    active_fact_ids.insert(f.fact_id);
+                    active_tuples.push((
                         f.fact_id,
                         f.slot_key.clone(),
                         f.version_serial,
@@ -3176,6 +3724,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                         trust_tier: f.trust_tier,
                         valid_from_epoch: f.valid_from_epoch,
                         valid_to_epoch: f.valid_to_epoch,
+                        has_explicit_window: f.has_explicit_window,
                     });
                     surviving_segments.push(WarmDagSegment::Fact(f));
                 }
@@ -3186,7 +3735,30 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             continue;
         }
 
-        let surviving_fact_ids: Vec<FactId> = seen_fact_ids.into_iter().collect();
+        if active_renderable_count == 0 {
+            // Node currently holds ONLY future-pending segments (`epoch < valid_from_epoch`):
+            // defer outside rendered `EpochWarm` until its start epoch arrives!
+            if future_fact_count > 0 {
+                deferred_dag_out.push(WarmDagNode {
+                    node_id: node.node_id,
+                    level: node.level,
+                    source_epoch_start: node.source_epoch_start,
+                    source_epoch_end: snode.norm_end_ep,
+                    topic_key: snode.norm_topic,
+                    summary_text: node.summary_text.clone(),
+                    covered_fact_ids: Vec::new(),
+                    fact_fragments: Vec::new(),
+                    segments: surviving_segments,
+                    tracked_fact_meta: surviving_meta,
+                    is_fully_regenerable: true,
+                    priority_bp: node.priority_bp,
+                    trust_tier: node.trust_tier,
+                });
+            }
+            continue;
+        }
+
+        let active_fact_id_vec: Vec<FactId> = active_fact_ids.into_iter().collect();
         let raw_seg_count = if !node.segments.is_empty() {
             node.segments.len()
         } else if !node.fact_fragments.is_empty() {
@@ -3194,12 +3766,15 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
         } else {
             1
         };
-        let segments_changed = surviving_segments.len() != raw_seg_count
-            || surviving_fact_ids.len() != snode.all_covered_ids.len()
+        let needs_regeneration = surviving_segments.len() != raw_seg_count
+            || active_fact_id_vec.len() != snode.all_covered_ids.len()
+            || future_fact_count > 0
+            || snode.had_window_conditioned_segments
             || node.summary_text.trim().is_empty();
 
-        let (clean_summary, eff_tier) = if segments_changed {
-            let regenerated = render_segments_summary(
+        let (clean_summary, eff_tier) = if needs_regeneration {
+            let regenerated = render_segments_summary_at_epoch(
+                epoch,
                 node.level,
                 node.source_epoch_start,
                 snode.norm_end_ep,
@@ -3207,12 +3782,18 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                 &surviving_segments,
                 max_summary_chars,
             );
-            let min_seg_tier = surviving_segments
+            let min_active_seg_tier = surviving_segments
                 .iter()
+                .filter(|seg| match seg {
+                    WarmDagSegment::Dialogue { .. } => true,
+                    WarmDagSegment::Fact(f) => {
+                        is_epoch_window_active(epoch, f.valid_from_epoch, f.valid_to_epoch)
+                    }
+                })
                 .map(WarmDagSegment::trust_tier)
                 .min()
                 .unwrap_or(node.trust_tier);
-            (regenerated, min_seg_tier)
+            (regenerated, min_active_seg_tier)
         } else {
             (
                 truncate_chars_deterministic(&node.summary_text, max_summary_chars),
@@ -3221,6 +3802,23 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
         };
 
         if clean_summary.is_empty() {
+            if future_fact_count > 0 {
+                deferred_dag_out.push(WarmDagNode {
+                    node_id: node.node_id,
+                    level: node.level,
+                    source_epoch_start: node.source_epoch_start,
+                    source_epoch_end: snode.norm_end_ep,
+                    topic_key: snode.norm_topic,
+                    summary_text: String::new(),
+                    covered_fact_ids: Vec::new(),
+                    fact_fragments: Vec::new(),
+                    segments: surviving_segments,
+                    tracked_fact_meta: surviving_meta,
+                    is_fully_regenerable: true,
+                    priority_bp: node.priority_bp,
+                    trust_tier: node.trust_tier,
+                });
+            }
             continue;
         }
 
@@ -3231,8 +3829,8 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             source_epoch_end: snode.norm_end_ep,
             topic_key: snode.norm_topic,
             summary_text: clean_summary,
-            covered_fact_ids: surviving_fact_ids,
-            fact_fragments: surviving_tuples,
+            covered_fact_ids: active_fact_id_vec,
+            fact_fragments: active_tuples,
             segments: surviving_segments,
             tracked_fact_meta: surviving_meta,
             is_fully_regenerable: true,
@@ -3241,11 +3839,6 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
         });
     }
 
-    let mut clean_csr: Vec<WarmCsrFact> = slot_winners
-        .into_values()
-        .filter(|f| !inactive_ids.contains(&f.fact_id))
-        .collect();
-
     canonical_sort_warm(&mut clean_dag, &mut clean_csr);
 
     // Check if even an empty `[WARM e={epoch}]\n[/WARM]\n` envelope fits.
@@ -3253,6 +3846,11 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
     let Some((empty_warm_tokens, empty_combined_tokens)) =
         warm_section_fits(frozen_str, frozen_tokens, &empty_envelope, cfg, tokenizer)
     else {
+        for d in &clean_dag {
+            if let Some(def) = extract_deferred_future_node(d, epoch) {
+                deferred_dag_out.push(def);
+            }
+        }
         return Ok((String::new(), 0, frozen_tokens, Vec::new(), Vec::new()));
     };
 
@@ -3276,7 +3874,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
 
     // Compaction Pass 1: Hierarchically merge older DAG summary nodes into `level + 1` rollups.
     while clean_dag.len() >= 2 {
-        merge_oldest_dag_pair(&mut clean_dag, max_summary_chars);
+        merge_oldest_dag_pair(&mut clean_dag, epoch, max_summary_chars);
         canonical_sort_warm(&mut clean_dag, &mut clean_csr);
         let candidate = render_warm_section(epoch, &clean_dag, &clean_csr);
         if let Some((toks, combined_toks)) =
@@ -3359,29 +3957,39 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                     best_rendered = trial_str;
                     best_tokens = toks;
                     best_combined_tokens = combined_toks;
-                } else if accepted_dag.is_empty() {
-                    // Try tighter summary character caps so epoch lineage still fits tight budgets.
-                    for cap in [96usize, 48, 24] {
-                        let mut compact_node = node.clone();
-                        compact_node.summary_text =
-                            truncate_chars_deterministic(&node.summary_text, cap);
-                        let mut compact_dag = vec![compact_node];
-                        let mut compact_csr = accepted_csr.clone();
-                        canonical_sort_warm(&mut compact_dag, &mut compact_csr);
-                        let compact_str = render_warm_section(epoch, &compact_dag, &compact_csr);
-                        if let Some((toks, combined_toks)) = warm_section_fits(
-                            frozen_str,
-                            frozen_tokens,
-                            &compact_str,
-                            cfg,
-                            tokenizer,
-                        ) {
-                            accepted_dag = compact_dag;
-                            accepted_csr = compact_csr;
-                            best_rendered = compact_str;
-                            best_tokens = toks;
-                            best_combined_tokens = combined_toks;
-                            break;
+                } else {
+                    let mut admitted_compact = false;
+                    if accepted_dag.is_empty() {
+                        // Try tighter summary character caps so epoch lineage still fits tight budgets.
+                        for cap in [96usize, 48, 24] {
+                            let mut compact_node = node.clone();
+                            compact_node.summary_text =
+                                truncate_chars_deterministic(&node.summary_text, cap);
+                            let mut compact_dag = vec![compact_node];
+                            let mut compact_csr = accepted_csr.clone();
+                            canonical_sort_warm(&mut compact_dag, &mut compact_csr);
+                            let compact_str =
+                                render_warm_section(epoch, &compact_dag, &compact_csr);
+                            if let Some((toks, combined_toks)) = warm_section_fits(
+                                frozen_str,
+                                frozen_tokens,
+                                &compact_str,
+                                cfg,
+                                tokenizer,
+                            ) {
+                                accepted_dag = compact_dag;
+                                accepted_csr = compact_csr;
+                                best_rendered = compact_str;
+                                best_tokens = toks;
+                                best_combined_tokens = combined_toks;
+                                admitted_compact = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !admitted_compact {
+                        if let Some(def) = extract_deferred_future_node(&node, epoch) {
+                            deferred_dag_out.push(def);
                         }
                     }
                 }
@@ -3459,20 +4067,16 @@ where
     None
 }
 
-fn merge_oldest_dag_pair(dag: &mut Vec<WarmDagNode>, max_summary_chars: usize) {
+fn merge_oldest_dag_pair(
+    dag: &mut Vec<WarmDagNode>,
+    current_epoch: u64,
+    max_summary_chars: usize,
+) {
     if dag.len() < 2 {
         return;
     }
     dag.sort_by_key(|n| (n.level, n.source_epoch_start, n.priority_bp, n.node_id));
 
-    // Prefer keeping regenerable nodes paired with regenerable nodes (avoiding tainting a
-    // regenerable node with a legacy unfragmented node unless no homogeneous pair exists):
-    // 1. Both regenerable, same topic, same fact-bearing category.
-    // 2. Both regenerable, same fact-bearing category.
-    // 3. Both regenerable (e.g. dialogue + regenerable fact node -> remains `is_fully_regenerable = true`!).
-    // 4. Both non-regenerable, same topic.
-    // 5. Both non-regenerable.
-    // 6. Fallback: oldest pair `(0, 1)` (retaining all `tracked_fact_meta` on the merged node!).
     let pair_indices = find_dag_merge_pair(dag, |a, b| {
         a.is_fully_regenerable
             && b.is_fully_regenerable
@@ -3516,63 +4120,33 @@ fn merge_oldest_dag_pair(dag: &mut Vec<WarmDagNode>, max_summary_chars: usize) {
 
     let merged_is_regenerable = first.is_fully_regenerable && second.is_fully_regenerable;
 
-    // ALWAYS preserve known per-fact slot & bi-temporal validity metadata across both inputs,
-    // even when one input is a legacy unfragmented node (`!merged_is_regenerable`)!
+    // Intersect duplicate `fact_id` windows and retain the highest-ranked metadata across both nodes.
     let mut meta_map = collect_node_tracked_meta(&first);
-    for (fid, mut m) in collect_node_tracked_meta(&second) {
-        if let Some(prev) = meta_map.get(&fid) {
-            let (vf, vt) = intersect_epoch_windows(
-                prev.valid_from_epoch,
-                prev.valid_to_epoch,
-                m.valid_from_epoch,
-                m.valid_to_epoch,
-            );
-            m.valid_from_epoch = vf;
-            m.valid_to_epoch = vt;
-            if slot_candidate_rank(prev.version_serial, prev.trust_tier, 0, prev.fact_id)
-                > slot_candidate_rank(m.version_serial, m.trust_tier, 0, m.fact_id)
-            {
-                let mut kept = prev.clone();
-                kept.valid_from_epoch = vf;
-                kept.valid_to_epoch = vt;
-                meta_map.insert(fid, kept);
-                continue;
-            }
-        }
-        meta_map.insert(fid, m);
+    for (_, m) in collect_node_tracked_meta(&second) {
+        merge_tracked_meta_entry(&mut meta_map, m);
     }
     let merged_tracked_meta: Vec<TrackedFactMeta> = meta_map.values().cloned().collect();
 
-    let mut covered: Vec<FactId> = first
-        .covered_fact_ids
-        .iter()
-        .copied()
-        .chain(second.covered_fact_ids.iter().copied())
-        .chain(meta_map.keys().copied())
-        .collect();
-    covered.sort_unstable();
-    covered.dedup();
-
-    let (merged_segments, merged_fact_fragments, summary_text) = if merged_is_regenerable {
-        let mut dialogue_segs: Vec<WarmDagSegment> = Vec::new();
+    let (merged_segments, merged_fact_fragments, covered, summary_text) = if merged_is_regenerable {
+        let mut raw_dialogue_segs: Vec<WarmDagSegment> = Vec::new();
         let mut first_facts: Vec<WarmFactFragment> = Vec::new();
         let mut second_facts: Vec<WarmFactFragment> = Vec::new();
 
         for seg in first.segments {
             match seg {
-                WarmDagSegment::Dialogue { .. } => dialogue_segs.push(seg),
+                WarmDagSegment::Dialogue { .. } => raw_dialogue_segs.push(seg),
                 WarmDagSegment::Fact(f) => first_facts.push(f),
             }
         }
         for seg in second.segments {
             match seg {
-                WarmDagSegment::Dialogue { .. } => dialogue_segs.push(seg),
+                WarmDagSegment::Dialogue { .. } => raw_dialogue_segs.push(seg),
                 WarmDagSegment::Fact(f) => second_facts.push(f),
             }
         }
 
-        // Round-robin interleave `first_facts` and `second_facts` so multi-topic rollups fairly
-        // represent both merged branches under `max_summary_chars` without starving either.
+        // Round-robin interleave `first_facts` and `second_facts`, deduplicating by `fact_id` AND
+        // synchronizing each surviving fragment's intersected validity window & version from `meta_map`!
         let mut seen_fids = BTreeSet::new();
         let mut interleaved_facts: Vec<WarmFactFragment> =
             Vec::with_capacity(first_facts.len() + second_facts.len());
@@ -3584,20 +4158,39 @@ fn merge_oldest_dag_pair(dag: &mut Vec<WarmDagNode>, max_summary_chars: usize) {
             if next_a.is_none() && next_b.is_none() {
                 break;
             }
-            if let Some(fa) = next_a {
+            if let Some(mut fa) = next_a {
                 if seen_fids.insert(fa.fact_id) {
+                    if let Some(m) = meta_map.get(&fa.fact_id) {
+                        fa.slot_key = m.slot_key.clone();
+                        fa.version_serial = m.version_serial;
+                        fa.trust_tier = m.trust_tier;
+                        fa.valid_from_epoch = m.valid_from_epoch;
+                        fa.valid_to_epoch = m.valid_to_epoch;
+                        fa.has_explicit_window = m.has_explicit_window;
+                    }
                     interleaved_facts.push(fa);
                 }
             }
-            if let Some(fb) = next_b {
+            if let Some(mut fb) = next_b {
                 if seen_fids.insert(fb.fact_id) {
+                    if let Some(m) = meta_map.get(&fb.fact_id) {
+                        fb.slot_key = m.slot_key.clone();
+                        fb.version_serial = m.version_serial;
+                        fb.trust_tier = m.trust_tier;
+                        fb.valid_from_epoch = m.valid_from_epoch;
+                        fb.valid_to_epoch = m.valid_to_epoch;
+                        fb.has_explicit_window = m.has_explicit_window;
+                    }
                     interleaved_facts.push(fb);
                 }
             }
         }
 
-        let tuples: Vec<(FactId, SlotKey, u64, TrustTier, String)> = interleaved_facts
+        let active_tuples: Vec<(FactId, SlotKey, u64, TrustTier, String)> = interleaved_facts
             .iter()
+            .filter(|f| {
+                is_epoch_window_active(current_epoch, f.valid_from_epoch, f.valid_to_epoch)
+            })
             .map(|f| {
                 (
                     f.fact_id,
@@ -3609,10 +4202,21 @@ fn merge_oldest_dag_pair(dag: &mut Vec<WarmDagNode>, max_summary_chars: usize) {
             })
             .collect();
 
-        let mut all_segs = dialogue_segs;
+        let mut active_cov: Vec<FactId> = active_tuples.iter().map(|t| t.0).collect();
+        active_cov.sort_unstable();
+        active_cov.dedup();
+
+        // Coalesce all `Dialogue` segments into AT MOST ONE bounded `WarmDagSegment::Dialogue`!
+        let mut all_segs: Vec<WarmDagSegment> = Vec::with_capacity(1 + interleaved_facts.len());
+        if let Some(coalesced_dial) =
+            coalesce_dialogue_segments(raw_dialogue_segs, max_summary_chars)
+        {
+            all_segs.push(coalesced_dial);
+        }
         all_segs.extend(interleaved_facts.into_iter().map(WarmDagSegment::Fact));
 
-        let rendered = render_segments_summary(
+        let rendered = render_segments_summary_at_epoch(
+            current_epoch,
             next_level,
             start_ep,
             end_ep,
@@ -3620,8 +4224,18 @@ fn merge_oldest_dag_pair(dag: &mut Vec<WarmDagNode>, max_summary_chars: usize) {
             &all_segs,
             max_summary_chars,
         );
-        (all_segs, tuples, rendered)
+        (all_segs, active_tuples, active_cov, rendered)
     } else {
+        let mut covered: Vec<FactId> = first
+            .covered_fact_ids
+            .iter()
+            .copied()
+            .chain(second.covered_fact_ids.iter().copied())
+            .chain(meta_map.keys().copied())
+            .collect();
+        covered.sort_unstable();
+        covered.dedup();
+
         let half_cap = (max_summary_chars.saturating_sub(24) / 2).max(20);
         let combined_raw = format!(
             "[e{}..{}] {}; [e{}..{}] {}",
@@ -3633,7 +4247,7 @@ fn merge_oldest_dag_pair(dag: &mut Vec<WarmDagNode>, max_summary_chars: usize) {
             truncate_chars_deterministic(&second.summary_text, half_cap),
         );
         let rendered = truncate_chars_deterministic(&combined_raw, max_summary_chars);
-        (Vec::new(), Vec::new(), rendered)
+        (Vec::new(), Vec::new(), covered, rendered)
     };
 
     let node_id = fnv1a(
@@ -3830,8 +4444,6 @@ fn fit_single_turn_to_budget<T: Tokenizer + ?Sized>(
         }
     }
 
-    // Build header + truncation marker first and check whether `header + suffix` fits BEFORE
-    // materializing any full-body character index vector.
     let role = sanitize_identifier_key(&turn_input.role, "turn");
     let header = if turn_input.turn_trust_tier <= TrustTier::L0Staging {
         format!(
@@ -3854,9 +4466,6 @@ fn fit_single_turn_to_budget<T: Tokenizer + ?Sized>(
             return (min_framed, min_tail_toks, min_full_toks, true);
         }
 
-        // Bound the candidate body window via exponential search starting from a tight prefix cap
-        // `remaining_budget * 16` (minimum 64 bytes) so huge 50k+ char bodies never materialize
-        // full-length character vectors or long probe strings when remaining budget is modest.
         let mut best_fit: (String, usize, usize) = (min_framed, min_tail_toks, min_full_toks);
         let mut lo_byte = 0usize;
         let mut hi_byte =
@@ -3893,7 +4502,6 @@ fn fit_single_turn_to_budget<T: Tokenizer + ?Sized>(
             }
         }
 
-        // Binary search strictly over UTF-8 char boundaries in `body_flat[lo_byte..hi_byte]`.
         let window = &body_flat[lo_byte..hi_byte];
         let rel_ends: Vec<usize> = window
             .char_indices()
@@ -3902,8 +4510,6 @@ fn fit_single_turn_to_budget<T: Tokenizer + ?Sized>(
 
         if !rel_ends.is_empty() {
             let mut lo = 0usize;
-            // `rel_ends.last()` == `hi_byte` which was already tested and failed above, so search
-            // up to `rel_ends.len() - 1`.
             let mut hi = rel_ends.len().saturating_sub(1);
             while lo < hi {
                 let mid = lo + (hi - lo).div_ceil(2);
@@ -3921,9 +4527,6 @@ fn fit_single_turn_to_budget<T: Tokenizer + ?Sized>(
         return (best_fit.0, best_fit.1, best_fit.2, true);
     }
 
-    // Ultra-tight headroom fallback (`remaining_budget` is smaller than `header + suffix`):
-    // Bound candidate slice to at most `remaining_budget.saturating_mul(16).max(64)` UTF-8 bytes
-    // and run `O(log K)` binary search over UTF-8 character boundaries (never `O(L)` calls!).
     let cap_bytes =
         floor_char_boundary_idx(raw_turn_frame, remaining_budget.saturating_mul(16).max(64));
     let bounded_raw = &raw_turn_frame[..cap_bytes];
@@ -3951,7 +4554,6 @@ fn fit_single_turn_to_budget<T: Tokenizer + ?Sized>(
             return (cand, t_tok, f_tok, true);
         }
 
-        // Single-token edge case where trailing `\n` pushed a 1-character slice over 1 token.
         let single_char = bounded_raw[..raw_ends[0]].trim_end_matches('\n');
         if !single_char.is_empty() {
             if let Some((t_tok, f_tok)) = check_candidate(single_char) {
