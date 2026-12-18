@@ -2666,10 +2666,14 @@ fn remove_stale_cli_sidecar(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn collect_cli_manifest_referenced_paths_in_dir(
-    dir: &std::path::Path,
-    out: &mut Vec<std::path::PathBuf>,
-) {
+struct CliManifestRef {
+    manifest_path: std::path::PathBuf,
+    bpack_paths: Vec<std::path::PathBuf>,
+    btomb_paths: Vec<std::path::PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_cli_manifests_in_dir(dir: &std::path::Path) -> Vec<CliManifestRef> {
     use babelea::ingest::biba_manifest::BmanifestV3;
 
     let eff_dir = if dir.as_os_str().is_empty() {
@@ -2678,8 +2682,9 @@ fn collect_cli_manifest_referenced_paths_in_dir(
         dir
     };
     let Ok(rd) = std::fs::read_dir(eff_dir) else {
-        return;
+        return Vec::new();
     };
+    let mut refs = Vec::new();
     for dent in rd.flatten() {
         let mpath = dent.path();
         if !mpath
@@ -2692,26 +2697,84 @@ fn collect_cli_manifest_referenced_paths_in_dir(
         if !mpath.is_file() {
             continue;
         }
-        if !out.iter().any(|p| cli_paths_alias(p, &mpath)) {
-            out.push(mpath.clone());
-        }
+        let mut bpack_paths = Vec::new();
+        let mut btomb_paths = Vec::new();
         if let Ok(manifest) = BmanifestV3::load_from_path(&mpath) {
             for entry in &manifest.entries {
                 if !entry.bpack_rel.is_empty() {
-                    let bp = eff_dir.join(&entry.bpack_rel);
-                    if !out.iter().any(|p| cli_paths_alias(p, &bp)) {
-                        out.push(bp);
-                    }
+                    bpack_paths.push(eff_dir.join(&entry.bpack_rel));
                 }
                 if !entry.btomb_rel.is_empty() {
-                    let tp = eff_dir.join(&entry.btomb_rel);
-                    if !out.iter().any(|p| cli_paths_alias(p, &tp)) {
-                        out.push(tp);
-                    }
+                    btomb_paths.push(eff_dir.join(&entry.btomb_rel));
                 }
             }
         }
+        refs.push(CliManifestRef {
+            manifest_path: mpath,
+            bpack_paths,
+            btomb_paths,
+        });
     }
+    refs
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn append_manifest_refs_to_protected(
+    mrefs: &[CliManifestRef],
+    input_pack: &std::path::Path,
+    overwrite_pack_target: Option<&std::path::Path>,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    let mut push_unique = |cand: std::path::PathBuf| {
+        if !out.iter().any(|p| cli_paths_alias(p, &cand)) {
+            out.push(cand);
+        }
+    };
+    let target_own_manifest = overwrite_pack_target.map(babelea::overlay::manifest_path_for);
+
+    for mr in mrefs {
+        push_unique(mr.manifest_path.clone());
+        for tp in &mr.btomb_paths {
+            push_unique(tp.clone());
+        }
+        let manifest_owns_input = mr
+            .bpack_paths
+            .iter()
+            .any(|bp| cli_paths_alias(bp, input_pack))
+            || cli_paths_alias(
+                &mr.manifest_path,
+                &babelea::overlay::manifest_path_for(input_pack),
+            );
+        let is_target_own_manifest = target_own_manifest
+            .as_ref()
+            .is_some_and(|tm| cli_paths_alias(&mr.manifest_path, tm))
+            && !manifest_owns_input;
+
+        for bp in &mr.bpack_paths {
+            // Allow overwriting `--out <target>.bpack` when `<target>.bmanifest` is the output's
+            // own manifest (not referencing `input_pack`), whether `in_dir == out_dir` or not
+            // (`#4971705241`), while still protecting `input_pack` and any other store's shards!
+            if is_target_own_manifest
+                && overwrite_pack_target.is_some_and(|tgt| cli_paths_alias(bp, tgt))
+            {
+                continue;
+            }
+            push_unique(bp.clone());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_cli_pack_reserved_companion_paths(
+    pack_path: &std::path::Path,
+) -> [std::path::PathBuf; 5] {
+    [
+        babelea::overlay::manifest_path_for(pack_path),
+        std::path::PathBuf::from(format!("{}.btomb", pack_path.display())),
+        pack_path.with_extension("btomb"),
+        std::path::PathBuf::from(format!("{}.tomb", pack_path.display())),
+        pack_path.with_extension("tomb"),
+    ]
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2720,21 +2783,14 @@ fn collect_cli_pack_protected_paths(
     bsrc_path: &std::path::Path,
     tomb_override: Option<&std::path::Path>,
     extra_input: Option<&std::path::Path>,
+    overwrite_pack_target: Option<&std::path::Path>,
 ) -> Vec<std::path::PathBuf> {
     let mut protected = vec![pack_path.to_path_buf(), bsrc_path.to_path_buf()];
-    let primary_manifest = babelea::overlay::manifest_path_for(pack_path);
-    if std::fs::symlink_metadata(&primary_manifest).is_ok() {
-        protected.push(primary_manifest);
-    }
-    // Only add implicit input sidecars when they actually exist on disk so same-stem exports
-    // (e.g. `compact-dag notes.bpack --out notes.bpackz` with no `notes.btomb`) are not blocked
-    // by a hypothetical non-existent stem sidecar.
-    for implicit_sidecar in [
-        std::path::PathBuf::from(format!("{}.btomb", pack_path.display())),
-        pack_path.with_extension("btomb"),
-        std::path::PathBuf::from(format!("{}.tomb", pack_path.display())),
-        pack_path.with_extension("tomb"),
-    ] {
+    // Only add implicit input sidecars to general sidecar-collision checks when they actually
+    // exist on disk so `compact-dag notes.bpack --out notes.bpackz` (without `notes.btomb`) works.
+    // Direct `--out` / `--proof-out` target checks ALSO check `collect_cli_pack_reserved_companion_paths`
+    // unconditionally (`#4971705075`).
+    for implicit_sidecar in collect_cli_pack_reserved_companion_paths(pack_path) {
         if std::fs::symlink_metadata(&implicit_sidecar).is_ok() {
             protected.push(implicit_sidecar);
         }
@@ -2749,7 +2805,8 @@ fn collect_cli_pack_protected_paths(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    collect_cli_manifest_referenced_paths_in_dir(in_dir, &mut protected);
+    let in_mrefs = collect_cli_manifests_in_dir(in_dir);
+    append_manifest_refs_to_protected(&in_mrefs, pack_path, overwrite_pack_target, &mut protected);
     protected
 }
 
@@ -2776,6 +2833,7 @@ fn validate_cli_proof_out_path(
             | "bwal"
             | "bmem"
             | "bkvl"
+            | "bkvlo"
     ) {
         return Err(format!(
             "refusing --proof-out '{}' with reserved store/source extension '.{ext}'",
@@ -2879,37 +2937,75 @@ fn run_compact_dag_cmd(cli_args: &[String]) {
     }
 
     let bsrc_path = bsrc_override.unwrap_or_else(|| derive_sibling_bsrc_path(&pack_path));
-    let mut protected_inputs =
-        collect_cli_pack_protected_paths(&pack_path, &bsrc_path, tomb_override.as_deref(), None);
+    let out_is_pack_target = out_path.as_deref().filter(|op| {
+        op.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                let low = e.to_ascii_lowercase();
+                low == "bpack" || low == "bpackz"
+            })
+    });
+    let mut protected_inputs = collect_cli_pack_protected_paths(
+        &pack_path,
+        &bsrc_path,
+        tomb_override.as_deref(),
+        None,
+        out_is_pack_target,
+    );
     if let Some(op) = &out_path {
-        let out_dir = op
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let mut out_dir_manifest_paths = Vec::new();
-        collect_cli_manifest_referenced_paths_in_dir(out_dir, &mut out_dir_manifest_paths);
-        for mp in out_dir_manifest_paths {
-            // Do not block overwriting an existing `--out` pack merely because its own manifest
-            // lists it, UNLESS it aliases an input pack/bsrc/tombstone; DO protect every `.btomb`
-            // and `.bmanifest` referenced in `out_dir`!
-            let is_tomb_or_man = mp
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| {
-                    matches!(
-                        e.to_ascii_lowercase().as_str(),
-                        "btomb" | "tomb" | "bmanifest"
-                    )
-                });
-            if is_tomb_or_man && !protected_inputs.iter().any(|p| cli_paths_alias(p, &mp)) {
-                protected_inputs.push(mp);
-            }
-        }
-
         if let Err(e) = ensure_safe_cli_regular_output_target(op, "--out") {
             eprintln!("compact-dag error: {e}");
             std::process::exit(1);
         }
+        let out_ext = op
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // `#4971705075`: Never allow `--out` to target any reserved store sidecar, source, WAL,
+        // memory, ledger, or proof extension (even when that sidecar does not exist on disk yet!).
+        if matches!(
+            out_ext.as_str(),
+            "bmanifest"
+                | "btomb"
+                | "tomb"
+                | "bsrc"
+                | "bsrcz"
+                | "bwal"
+                | "bmem"
+                | "bkvl"
+                | "bkvlo"
+                | "bproof"
+        ) {
+            eprintln!(
+                "compact-dag error: refusing --out '{}' with reserved store/sidecar extension '.{out_ext}'",
+                op.display()
+            );
+            std::process::exit(1);
+        }
+        for reserved_in_sidecar in collect_cli_pack_reserved_companion_paths(&pack_path) {
+            if cli_paths_alias(op, &reserved_in_sidecar) {
+                eprintln!(
+                    "compact-dag error: refusing --out '{}' aliasing reserved companion path '{}'",
+                    op.display(),
+                    reserved_in_sidecar.display()
+                );
+                std::process::exit(1);
+            }
+        }
+
+        let out_dir = op
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let out_mrefs = collect_cli_manifests_in_dir(out_dir);
+        append_manifest_refs_to_protected(
+            &out_mrefs,
+            &pack_path,
+            out_is_pack_target,
+            &mut protected_inputs,
+        );
+
         for prot in &protected_inputs {
             if cli_paths_alias(op, prot) {
                 eprintln!(
@@ -3371,12 +3467,21 @@ fn run_expand_node_cmd(cli_args: &[String]) {
     }
 
     let bsrc_path = bsrc_override.unwrap_or_else(|| derive_sibling_bsrc_path(&pack_path));
-    let protected_inputs = collect_cli_pack_protected_paths(
+    let mut protected_inputs = collect_cli_pack_protected_paths(
         &pack_path,
         &bsrc_path,
         tomb_override.as_deref(),
         bproof_path.as_deref(),
+        None,
     );
+    for reserved_in_sidecar in collect_cli_pack_reserved_companion_paths(&pack_path) {
+        if !protected_inputs
+            .iter()
+            .any(|p| cli_paths_alias(p, &reserved_in_sidecar))
+        {
+            protected_inputs.push(reserved_in_sidecar);
+        }
+    }
     if let Some(out_p) = &proof_out_path {
         if let Err(e) = validate_cli_proof_out_path(out_p, &protected_inputs) {
             eprintln!("expand-node error: {e}");

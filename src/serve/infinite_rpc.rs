@@ -85,13 +85,103 @@ fn in_memory_session_ledgers() -> &'static Mutex<BTreeMap<String, KvMonotonicSes
 
 #[derive(Clone, Default)]
 struct SessionOriginMeta {
-    origin_key: Option<String>,
+    /// Per-fact canonical origin store key (e.g. `"pack::/abs/path/a.bpack"`), persisted alongside
+    /// `.bkvl` in `.bkvl.bkvlo` so cold restarts distinguish same-pack compaction from cross-pack
+    /// resumption (`#4971704873` & `#4971359060`).
+    fact_origins: HashMap<FactId, String>,
     fact_slots: HashMap<FactId, (String, String)>,
+}
+
+impl SessionOriginMeta {
+    fn encode_bkvlo(&self) -> Vec<u8> {
+        let mut fids: Vec<FactId> = self
+            .fact_origins
+            .keys()
+            .chain(self.fact_slots.keys())
+            .copied()
+            .collect();
+        fids.sort_unstable();
+        fids.dedup();
+
+        let mut out = String::from("BKVLO1\n");
+        for fid in fids {
+            let orig_hex = self
+                .fact_origins
+                .get(&fid)
+                .map(|s| hex_encode(s.as_bytes()))
+                .unwrap_or_default();
+            let (subj_hex, attr_hex) = self
+                .fact_slots
+                .get(&fid)
+                .map(|(s, a)| (hex_encode(s.as_bytes()), hex_encode(a.as_bytes())))
+                .unwrap_or_default();
+            out.push_str(&format!("{fid}\t{orig_hex}\t{subj_hex}\t{attr_hex}\n"));
+        }
+        out.into_bytes()
+    }
+
+    fn decode_bkvlo(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| "invalid UTF-8 in .bkvlo session origin sidecar".to_string())?;
+        let mut lines = text.lines();
+        let Some(header) = lines.next() else {
+            return Err("empty .bkvlo session origin sidecar".to_string());
+        };
+        if header.trim() != "BKVLO1" {
+            return Err("unrecognized .bkvlo session origin sidecar magic".to_string());
+        }
+        let mut meta = Self::default();
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() != 4 {
+                return Err("malformed record in .bkvlo session origin sidecar".to_string());
+            }
+            let fid = parts[0]
+                .parse::<FactId>()
+                .map_err(|_| "invalid FactId in .bkvlo session origin sidecar".to_string())?;
+            if !parts[1].is_empty() {
+                let raw = hex_decode(parts[1])
+                    .map_err(|e| format!("invalid origin hex in .bkvlo: {e}"))?;
+                let orig = String::from_utf8(raw)
+                    .map_err(|_| "invalid UTF-8 origin in .bkvlo".to_string())?;
+                meta.fact_origins.insert(fid, orig);
+            }
+            if !parts[2].is_empty() || !parts[3].is_empty() {
+                let raw_s =
+                    hex_decode(parts[2]).map_err(|e| format!("invalid slot hex in .bkvlo: {e}"))?;
+                let raw_a =
+                    hex_decode(parts[3]).map_err(|e| format!("invalid slot hex in .bkvlo: {e}"))?;
+                let s = String::from_utf8(raw_s)
+                    .map_err(|_| "invalid UTF-8 slot subject in .bkvlo".to_string())?;
+                let a = String::from_utf8(raw_a)
+                    .map_err(|_| "invalid UTF-8 slot attr in .bkvlo".to_string())?;
+                meta.fact_slots.insert(fid, (s, a));
+            }
+        }
+        Ok(meta)
+    }
 }
 
 fn in_memory_session_origin_meta() -> &'static Mutex<BTreeMap<String, SessionOriginMeta>> {
     static META_MAP: OnceLock<Mutex<BTreeMap<String, SessionOriginMeta>>> = OnceLock::new();
     META_MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Evicts matching process-local in-memory session ledgers and origin metadata (used in integration
+/// tests to simulate cold server process restarts without disturbing parallel test sessions).
+#[doc(hidden)]
+pub fn evict_infinite_session_ram_cache_for_test(key_substring: &str) {
+    in_memory_session_ledgers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| !k.contains(key_substring));
+    in_memory_session_origin_meta()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| !k.contains(key_substring));
 }
 
 fn session_ledger_cache_key(engine: &OverlayEngine, session_id: &str) -> String {
@@ -2197,15 +2287,34 @@ fn handle_expand_in_root<T: Tokenizer>(
             let s = cert_hex_val
                 .as_str()
                 .ok_or_else(|| format!("field '{field_name}' must be a string"))?;
-            if s.len() > MAX_BPROOF_WIRE_BYTES * 2 {
-                return Err(format!("field '{field_name}' exceeds maximum size"));
+            if s.trim().len() > MAX_BPROOF_WIRE_BYTES * 2 {
+                return Err(format!(
+                    "field '{field_name}' exceeds maximum wire limit ({MAX_BPROOF_WIRE_BYTES} bytes)"
+                ));
             }
             let raw = hex_decode(s).map_err(|e| format!("invalid '{field_name}': {e}"))?;
+            if raw.len() > MAX_BPROOF_WIRE_BYTES {
+                return Err(format!(
+                    "field '{field_name}' exceeds maximum wire limit ({MAX_BPROOF_WIRE_BYTES} bytes)"
+                ));
+            }
             BproofCertificate::from_bytes(&raw)
                 .map_err(|e| format!("invalid BproofCertificate: {e}"))?
         } else if let Some(bp) = &explicit_bproof_path {
+            let bmeta = std::fs::metadata(bp)
+                .map_err(|e| format!("failed to stat confined .bproof: {e}"))?;
+            if bmeta.len() > MAX_BPROOF_WIRE_BYTES as u64 {
+                return Err(format!(
+                    "confined .bproof exceeds maximum wire limit ({MAX_BPROOF_WIRE_BYTES} bytes)"
+                ));
+            }
             let raw = std::fs::read(bp)
                 .map_err(|e| format!("failed to read confined .bproof: {e}"))?;
+            if raw.len() > MAX_BPROOF_WIRE_BYTES {
+                return Err(format!(
+                    "confined .bproof exceeds maximum wire limit ({MAX_BPROOF_WIRE_BYTES} bytes)"
+                ));
+            }
             BproofCertificate::from_bytes(&raw)
                 .map_err(|e| format!("invalid .bproof certificate: {e}"))?
         } else {
@@ -2252,12 +2361,14 @@ fn handle_expand_in_root<T: Tokenizer>(
                     .unwrap_or_else(|| trust_tier_to_bproof_u8(plan.effective_trust_tier));
                 push_chunked_bproof_span(&mut span_inputs, plan.primary_fact_id, s, e, tier_u8);
             } else if plan.requested_intervals.len() == 1 {
-                // Multi-fact raw byte range (`#4971359244`): certify each covering fact span at its
-                // OWN live trust tier so mixed-tier ranges (`L2` + `L1`) satisfy per-fact
-                // `live_trust_tiers` verification, plus `fact_id = 0` descriptors ONLY for any
-                // inter-fact `\r`/`\n` delimiter gaps inside `[s, e)`!
+                // Multi-fact raw byte range (`#4971359244` & `#4971705351`):
+                // Build ordered `(start, end, fact_id, tier_u8)` segments over `[s, e)`, absorb
+                // inter-fact `\r`/`\n` gaps into adjacent same-tier neighbors, and coalesce
+                // contiguous same-tier segments (preserving `plan.primary_fact_id` attribution) so
+                // dense single-tier ranges (e.g. 1,024 facts in 64 KiB) collapse to 1 descriptor
+                // while mixed-tier (`L2` + `L1`) ranges preserve exact per-tier descriptors!
                 let (s, e) = plan.requested_intervals[0];
-                let mut covered_sub: Vec<(usize, usize)> = Vec::new();
+                let mut raw_cov: Vec<(usize, usize, FactId, u8)> = Vec::new();
                 for m in &plan.member_spans {
                     let ms = m.byte_start;
                     let me = ms.saturating_add(m.byte_len);
@@ -2268,25 +2379,66 @@ fn handle_expand_in_root<T: Tokenizer>(
                             .get(&m.fact_id)
                             .copied()
                             .unwrap_or_else(|| trust_tier_to_bproof_u8(m.trust_tier));
-                        push_chunked_bproof_span(&mut span_inputs, m.fact_id, cs, ce, tier_u8);
-                        covered_sub.push((cs, ce));
+                        raw_cov.push((cs, ce, m.fact_id, tier_u8));
                     }
                 }
-                covered_sub.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                raw_cov.sort_unstable_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+
                 let gap_tier_u8 = trust_tier_to_bproof_u8(plan.effective_trust_tier);
+                let mut segments: Vec<(usize, usize, FactId, u8)> = Vec::new();
                 let mut cursor = s;
-                for (cs, ce) in covered_sub {
-                    if ce <= cursor {
-                        continue;
-                    }
+                for (cs, ce, fid, tier_u8) in raw_cov {
                     if cs > cursor {
-                        let gap_end = cs.min(e);
-                        push_chunked_bproof_span(&mut span_inputs, 0, cursor, gap_end, gap_tier_u8);
+                        segments.push((cursor, cs.min(e), 0, gap_tier_u8));
                     }
+                    segments.push((cs, ce, fid, tier_u8));
                     cursor = cursor.max(ce);
                 }
                 if cursor < e {
-                    push_chunked_bproof_span(&mut span_inputs, 0, cursor, e, gap_tier_u8);
+                    segments.push((cursor, e, 0, gap_tier_u8));
+                }
+
+                // Absorb `fact_id == 0` `\r`/`\n` delimiter gaps into an adjacent neighbor of the
+                // matching `trust_tier` (or into a same-tier pair flanking the gap).
+                for idx in 0..segments.len() {
+                    if segments[idx].2 == 0 {
+                        let left_tier = idx
+                            .checked_sub(1)
+                            .and_then(|li| (segments[li].1 == segments[idx].0).then_some(segments[li].3));
+                        let right_tier = (idx + 1 < segments.len()
+                            && segments[idx].1 == segments[idx + 1].0)
+                            .then_some(segments[idx + 1].3);
+                        if let (Some(lt), Some(rt)) = (left_tier, right_tier) {
+                            if lt == rt && lt >= required_min_tier_u8 {
+                                segments[idx].3 = lt;
+                            }
+                        }
+                    }
+                }
+
+                let mut coalesced_segs: Vec<(usize, usize, FactId, u8)> =
+                    Vec::with_capacity(segments.len());
+                for (seg_s, seg_e, seg_fid, seg_tier) in segments {
+                    if let Some(last) = coalesced_segs.last_mut() {
+                        if seg_s <= last.1 && last.3 == seg_tier {
+                            last.1 = last.1.max(seg_e);
+                            if seg_fid == plan.primary_fact_id {
+                                last.2 = plan.primary_fact_id;
+                            } else if last.2 == 0 && seg_fid != 0 {
+                                last.2 = seg_fid;
+                            }
+                            continue;
+                        }
+                    }
+                    coalesced_segs.push((seg_s, seg_e, seg_fid, seg_tier));
+                }
+
+                for (seg_s, seg_e, seg_fid, seg_tier) in coalesced_segs {
+                    push_chunked_bproof_span(&mut span_inputs, seg_fid, seg_s, seg_e, seg_tier);
                 }
                 span_inputs.sort_by(|a, b| {
                     a.byte_start
@@ -2357,6 +2509,30 @@ fn handle_expand_in_root<T: Tokenizer>(
                     && !revoked_ids.contains(&sp.fact_id)
                 {
                     revoked_ids.push(sp.fact_id);
+                }
+                if is_external_proof {
+                    for pctx in &check_ctxs {
+                        for d in 0..pctx.pack.num_facts() {
+                            let Some((fs, fe)) = pctx.pack.fact_span(d) else {
+                                continue;
+                            };
+                            if fe <= fs || !(fs < sp_e && fe > sp_s) {
+                                continue;
+                            }
+                            let fid = pctx
+                                .pack
+                                .fact_meta_v2(d)
+                                .map_or(u64::from(d), |m| m.fact_id_hash);
+                            let dead = pctx.pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded())
+                                || (pctx.has_any_tombstone && pctx.tombstone.is_dead(d))
+                                || is_fact_dead_in_engine(engine, fid);
+                            if dead {
+                                return Err(format!(
+                                    "refusing .bsrc expansion: offline .bproof verification failed (revoked_fact {fid})"
+                                ));
+                            }
+                        }
+                    }
                 }
             } else if is_external_proof {
                 // If an external certificate supplies `fact_id == 0`, verify that no overlapping
@@ -2441,6 +2617,12 @@ fn handle_expand_in_root<T: Tokenizer>(
         .map_err(|e| format!("refusing .bsrc expansion: offline .bproof verification failed ({e})"))?;
 
         let cert_raw = cert.to_bytes();
+        if cert_raw.len() > MAX_BPROOF_WIRE_BYTES {
+            return Err(format!(
+                "issued .bproof certificate size ({} bytes) exceeds maximum wire limit ({MAX_BPROOF_WIRE_BYTES} bytes); request a narrower byte range",
+                cert_raw.len()
+            ));
+        }
         obj(vec![
             ("valid", JsonVal::Bool(true)),
             ("verified_spans", JsonVal::UInt(report.verified_spans as u64)),
@@ -3007,29 +3189,71 @@ fn handle_epoch_compact<T: Tokenizer>(
     } else {
         cache_key.clone()
     };
-    let mut working_ledger = if let Some(lp) = &ledger_path_opt {
+    let ledger_origin_sidecar_opt: Option<PathBuf> = if let Some(lp) = &ledger_path_opt {
+        let root = allowed_root
+            .and_then(normalize_for_compare)
+            .ok_or_else(|| "unable to canonicalize allowed root for ledger sidecar".to_string())?;
+        let sidecar = PathBuf::from(format!("{}.bkvlo", lp.display()));
+        reject_symlink_in_chain(&sidecar, &root, "ledger_origin_sidecar")?;
+        if let Ok(sm) = std::fs::symlink_metadata(&sidecar) {
+            if sm.file_type().is_symlink() || !sm.is_file() {
+                return Err(
+                    "refusing 'ledger_path': companion .bkvlo sidecar is a symlink or non-regular file"
+                        .to_string(),
+                );
+            }
+        }
+        Some(sidecar)
+    } else {
+        None
+    };
+
+    let (mut working_ledger, mut session_origin_meta) = if let Some(lp) = &ledger_path_opt {
         if lp.is_file() {
             let raw = std::fs::read(lp)
                 .map_err(|e| format!("failed to read confined .bkvl ledger: {e}"))?;
-            KvMonotonicSessionLedger::decode(&raw)
-                .map_err(|e| format!("invalid .bkvl ledger: {e}"))?
+            let decoded_ledger = KvMonotonicSessionLedger::decode(&raw)
+                .map_err(|e| format!("invalid .bkvl ledger: {e}"))?;
+            let loaded_meta = if let Some(sp) = &ledger_origin_sidecar_opt {
+                if sp.is_file() {
+                    let sraw = std::fs::read(sp).map_err(|e| {
+                        format!("failed to read confined .bkvlo session origin sidecar: {e}")
+                    })?;
+                    SessionOriginMeta::decode_bkvlo(&sraw)?
+                } else {
+                    // Legacy `.bkvl` without `.bkvlo`: keep `fact_origins` empty so unknown-origin
+                    // facts are NEVER treated as compacted on mere absence (`#4971704873`)!
+                    in_memory_session_origin_meta()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&session_meta_key)
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            } else {
+                SessionOriginMeta::default()
+            };
+            (decoded_ledger, loaded_meta)
         } else {
-            KvMonotonicSessionLedger::new()
+            (KvMonotonicSessionLedger::new(), SessionOriginMeta::default())
         }
     } else {
-        let guard = in_memory_session_ledgers()
+        let l = in_memory_session_ledgers()
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.get(&cache_key).cloned().unwrap_or_default()
-    };
-    let mut session_origin_meta = {
-        let guard = in_memory_session_origin_meta()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+            .unwrap_or_default();
+        let m = in_memory_session_origin_meta()
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.get(&session_meta_key).cloned().unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session_meta_key)
+            .cloned()
+            .unwrap_or_default();
+        (l, m)
     };
     if working_ledger.turn_count == 0 {
-        session_origin_meta.origin_key = None;
+        session_origin_meta.fact_origins.clear();
         session_origin_meta.fact_slots.clear();
     }
 
@@ -3474,16 +3698,21 @@ fn handle_epoch_compact<T: Tokenizer>(
             (engine as *const OverlayEngine) as usize
         ))
     };
-    let same_origin_store = !used_explicit_candidates
-        && match (&session_origin_meta.origin_key, &current_origin_key) {
-            (Some(prev), Some(curr)) => prev == curr,
-            (None, Some(_)) => true,
-            _ => false,
-        };
+    let is_confirmed_same_origin_for_fact = |fid: FactId| -> bool {
+        !used_explicit_candidates
+            && matches!(
+                (
+                    session_origin_meta.fact_origins.get(&fid),
+                    current_origin_key.as_ref()
+                ),
+                (Some(recorded), Some(curr)) if recorded == curr
+            )
+    };
 
     // Precompute confirmed-invalidated status for any active slot FactId tracked in `working_ledger`
     // directly against the authoritative backing `.bpack` / `OverlayEngine` (NEVER assuming a fact
-    // is dead merely because it fell outside a 512-item candidate slice!).
+    // is dead merely because it fell outside a 512-item candidate slice, and NEVER invalidating an
+    // unknown-origin or cross-pack fact on mere absence!).
     let mut confirmed_invalidated_cache: HashMap<FactId, bool> = HashMap::new();
     let mut unpatched_invalidated_by_slot: HashMap<(String, String), (FactId, u64)> =
         HashMap::new();
@@ -3492,6 +3721,7 @@ fn handle_epoch_compact<T: Tokenizer>(
         .iter()
         .chain(working_ledger.fact_version_serials.keys())
     {
+        let fact_same_origin = is_confirmed_same_origin_for_fact(tracked_fid);
         let is_inv = *confirmed_invalidated_cache
             .entry(tracked_fid)
             .or_insert_with(|| {
@@ -3500,7 +3730,7 @@ fn handle_epoch_compact<T: Tokenizer>(
                     None,
                     used_explicit_candidates,
                     explicit_pack_ctx_opt.as_ref(),
-                    same_origin_store,
+                    fact_same_origin,
                     &raw_items,
                     engine,
                     tokenizer,
@@ -3687,7 +3917,7 @@ fn handle_epoch_compact<T: Tokenizer>(
                             item.explicit_supersedes_fact_id,
                             used_explicit_candidates,
                             explicit_pack_ctx_opt.as_ref(),
-                            same_origin_store,
+                            is_confirmed_same_origin_for_fact(old_id),
                             &raw_items,
                             engine,
                             tokenizer,
@@ -3747,6 +3977,7 @@ fn handle_epoch_compact<T: Tokenizer>(
 
     let ledger: &mut KvMonotonicSessionLedger = &mut working_ledger;
     let pre_prefix_snapshot = ledger.pinned_prefix_bytes.clone();
+    let pre_fact_serials = ledger.fact_version_serials.clone();
     let had_prior_prefix = ledger.turn_count > 0;
 
     let kv_cfg = KvDeltaConfig {
@@ -3792,19 +4023,47 @@ fn handle_epoch_compact<T: Tokenizer>(
     };
 
     if action != "status" {
-        if session_origin_meta.origin_key.is_none() || same_origin_store {
-            if let Some(ok) = &current_origin_key {
-                session_origin_meta.origin_key = Some(ok.clone());
-            }
-        }
         for vc in &verified_candidates {
-            if ledger.fact_version_serials.contains_key(&vc.fact_id) {
+            if let Some(&after_ser) = ledger.fact_version_serials.get(&vc.fact_id) {
+                let newly_recorded_or_bumped = pre_fact_serials
+                    .get(&vc.fact_id)
+                    .is_none_or(|&prev_ser| after_ser > prev_ser);
+                if newly_recorded_or_bumped {
+                    if let Some(ok) = &current_origin_key {
+                        session_origin_meta
+                            .fact_origins
+                            .insert(vc.fact_id, ok.clone());
+                    }
+                } else if let Some(ok) = &current_origin_key {
+                    session_origin_meta
+                        .fact_origins
+                        .entry(vc.fact_id)
+                        .or_insert_with(|| ok.clone());
+                }
                 session_origin_meta
                     .fact_slots
                     .insert(vc.fact_id, (vc.subject.clone(), vc.attribute_key.clone()));
             }
         }
-        {
+
+        if let Some(lp) = &ledger_path_opt {
+            ledger
+                .save_atomic(lp)
+                .map_err(|e| format!("failed to persist confined .bkvl ledger: {e}"))?;
+            if let Some(sp) = &ledger_origin_sidecar_opt {
+                if let Ok(sm) = std::fs::symlink_metadata(sp) {
+                    if sm.file_type().is_symlink() || !sm.is_file() {
+                        return Err(
+                            "refusing to write companion .bkvlo sidecar: target is a symlink or non-regular file"
+                                .to_string(),
+                        );
+                    }
+                }
+                let encoded_meta = session_origin_meta.encode_bkvlo();
+                crate::bpack::write_bpack_bytes_atomic(sp, &encoded_meta).map_err(|e| {
+                    format!("failed to persist confined .bkvlo session origin sidecar: {e}")
+                })?;
+            }
             let mut mguard = in_memory_session_origin_meta()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -3815,13 +4074,20 @@ fn handle_epoch_compact<T: Tokenizer>(
                 }
             }
             mguard.insert(session_meta_key, session_origin_meta);
-        }
-
-        if let Some(lp) = &ledger_path_opt {
-            ledger
-                .save_atomic(lp)
-                .map_err(|e| format!("failed to persist confined .bkvl ledger: {e}"))?;
         } else {
+            {
+                let mut mguard = in_memory_session_origin_meta()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !mguard.contains_key(&session_meta_key)
+                    && mguard.len() >= MAX_INMEM_SESSION_LEDGERS
+                {
+                    if let Some(first_key) = mguard.keys().next().cloned() {
+                        mguard.remove(&first_key);
+                    }
+                }
+                mguard.insert(session_meta_key, session_origin_meta);
+            }
             let mut guard = in_memory_session_ledgers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());

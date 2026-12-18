@@ -3546,3 +3546,414 @@ fn regression_r3_0005_expand_include_bproof_succeeds_on_mixed_l2_l1_byte_range_w
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn regression_r4_0001_cold_restart_saved_ledger_blocks_cross_pack_false_patch_and_keeps_same_pack_compaction_patch() {
+    use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
+    use babelea::serve::infinite_rpc::evict_infinite_session_ram_cache_for_test;
+
+    let dir = temp_test_dir("r4_0001");
+    let tok = O200kTokenizer::new();
+
+    // Build `a.bpack` ("port is 8080.") and unrelated `b.bpack` ("port is 9090."), both L2Verified.
+    let a_stmt = "port is 8080.";
+    let mut a_store = Store::new();
+    let mut a_idx = Index::new();
+    let a_fids = ingest_raw_facts(
+        &mut a_store,
+        &mut a_idx,
+        &tok,
+        &[RawFact::plain(a_stmt, (0, a_stmt.len()))],
+        "pack_a",
+        20_805,
+    );
+    let fid_8080 = a_fids[0];
+    let a_pack = dir.join("a.bpack");
+    write_bpack_with_source(
+        &a_pack,
+        &a_store,
+        &a_idx,
+        &tok,
+        &BuildOptions::default(),
+        a_stmt,
+    )
+    .unwrap();
+    let a_man = BmanifestV3 {
+        generation: 1,
+        next_shard_id: 1,
+        entries: vec![BmanifestV3Entry {
+            shard_id: 0,
+            level: 0,
+            trust_tier: TrustTier::L2Verified,
+            origin_domain_bloom: 0,
+            bpack_rel: "a.bpack".to_string(),
+            btomb_rel: String::new(),
+        }],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    std::fs::write(dir.join("a.bmanifest"), a_man.encode().unwrap()).unwrap();
+
+    let b_stmt = "port is 9090.";
+    let mut b_store = Store::new();
+    let mut b_idx = Index::new();
+    ingest_raw_facts(
+        &mut b_store,
+        &mut b_idx,
+        &tok,
+        &[RawFact::plain(b_stmt, (0, b_stmt.len()))],
+        "pack_b",
+        20_805,
+    );
+    let b_pack = dir.join("b.bpack");
+    write_bpack_with_source(
+        &b_pack,
+        &b_store,
+        &b_idx,
+        &tok,
+        &BuildOptions::default(),
+        b_stmt,
+    )
+    .unwrap();
+    let b_man = BmanifestV3 {
+        generation: 1,
+        next_shard_id: 1,
+        entries: vec![BmanifestV3Entry {
+            shard_id: 0,
+            level: 0,
+            trust_tier: TrustTier::L2Verified,
+            origin_domain_bloom: 0,
+            bpack_rel: "b.bpack".to_string(),
+            btomb_rel: String::new(),
+        }],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    std::fs::write(dir.join("b.bmanifest"), b_man.encode().unwrap()).unwrap();
+
+    // 1. Turn 1 on `a.bpack` pins `"port is 8080."` into `r4_s1.bkvl` (and `r4_s1.bkvl.bkvlo`).
+    {
+        let mut eng1 = OverlayEngine::open(&a_pack, None).unwrap();
+        let t1 = handle_infinite_rpc_method(
+            &mut eng1,
+            &tok,
+            "babelea_epoch_compact",
+            &parse_json(
+                r#"{"session_id":"r4_0001_s1","pack_path":"a.bpack","ledger_path":"r4_s1.bkvl","query":"port","turn1_prefix_budget":32,"delta_budget":64}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(t1
+            .get("frozen_prefix_text")
+            .and_then(JsonVal::as_str)
+            .unwrap()
+            .contains("8080"));
+        assert!(dir.join("r4_s1.bkvl.bkvlo").is_file());
+    }
+
+    // Simulate cold server restart (wipe all RAM caches for `r4_0001` & open fresh `OverlayEngine`),
+    // then resume `r4_s1.bkvl` against unrelated `b.bpack`: MUST NOT emit a bogus `[PATCH]`!
+    evict_infinite_session_ram_cache_for_test("r4_0001");
+    evict_infinite_session_ram_cache_for_test("r4_s1.bkvl");
+    {
+        let mut eng2 = OverlayEngine::open(&b_pack, None).unwrap();
+        let t2_cross = handle_infinite_rpc_method(
+            &mut eng2,
+            &tok,
+            "babelea_epoch_compact",
+            &parse_json(
+                r#"{"session_id":"r4_0001_s1","pack_path":"b.bpack","ledger_path":"r4_s1.bkvl","query":"port","turn1_prefix_budget":32,"delta_budget":64}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            t2_cross.get("patch_count").and_then(JsonVal::as_u64),
+            Some(0),
+            "after cold restart, resuming ledger on unrelated b.bpack must NOT emit false [PATCH]"
+        );
+        let tail = t2_cross.get("append_tail_text").and_then(JsonVal::as_str).unwrap();
+        assert!(!tail.contains("[PATCH"), "unexpected [PATCH] in tail: {tail}");
+    }
+
+    // 2. Legacy `.bkvl` without `.bkvlo` sidecar (unknown origin): delete `.bkvlo`, wipe RAM again,
+    //    and resume against `b.bpack` -> unknown-origin fact MUST NOT be invalidated on mere absence!
+    std::fs::copy(dir.join("r4_s1.bkvl"), dir.join("r4_legacy.bkvl")).unwrap();
+    assert!(!dir.join("r4_legacy.bkvl.bkvlo").exists());
+    evict_infinite_session_ram_cache_for_test("r4_0001");
+    evict_infinite_session_ram_cache_for_test("r4_legacy.bkvl");
+    {
+        let mut eng_leg = OverlayEngine::open(&b_pack, None).unwrap();
+        let t_leg = handle_infinite_rpc_method(
+            &mut eng_leg,
+            &tok,
+            "babelea_epoch_compact",
+            &parse_json(
+                r#"{"session_id":"r4_0001_leg","pack_path":"b.bpack","ledger_path":"r4_legacy.bkvl","query":"port","turn1_prefix_budget":32,"delta_budget":64}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            t_leg.get("patch_count").and_then(JsonVal::as_u64),
+            Some(0),
+            "legacy .bkvl without recorded origin must not emit false [PATCH] on absence"
+        );
+    }
+
+    // 3. Same-origin `a.bpack` compacted via `babelea_compact`, followed by cold server restart:
+    //    `.bkvlo` confirms `fid_8080` originated in `a.bpack`, so `[PATCH #s8080->#s8443]` IS emitted!
+    let fid_8443 = {
+        let mut eng_a = OverlayEngine::open(&a_pack, None).unwrap();
+        let _ = handle_infinite_rpc_method(
+            &mut eng_a,
+            &tok,
+            "babelea_epoch_compact",
+            &parse_json(
+                r#"{"session_id":"r4_0001_same","pack_path":"a.bpack","ledger_path":"r4_same.bkvl","query":"port","turn1_prefix_budget":32,"delta_budget":64}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let nf = eng_a
+            .upsert_fact(&tok, "port is 8443.", "pack_a", None, Vec::new(), Some(fid_8080))
+            .unwrap();
+        let _ = handle_rpc_line(
+            &mut eng_a,
+            &tok,
+            r#"{"jsonrpc":"2.0","id":81,"method":"tools/call","params":{"name":"babelea_compact","arguments":{}}}"#,
+        )
+        .unwrap();
+        nf[0]
+    };
+
+    evict_infinite_session_ram_cache_for_test("r4_0001");
+    evict_infinite_session_ram_cache_for_test("r4_same.bkvl");
+    {
+        let mut eng_restarted = OverlayEngine::open(&a_pack, None).unwrap();
+        let t2_same = handle_infinite_rpc_method(
+            &mut eng_restarted,
+            &tok,
+            "babelea_epoch_compact",
+            &parse_json(
+                r#"{"session_id":"r4_0001_same","pack_path":"a.bpack","ledger_path":"r4_same.bkvl","query":"port","turn1_prefix_budget":32,"delta_budget":64}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(t2_same.get("patch_count").and_then(JsonVal::as_u64), Some(1));
+        let tail = t2_same
+            .get("append_tail_text")
+            .and_then(JsonVal::as_str)
+            .unwrap();
+        let exp = format!("[PATCH #s{fid_8080}->#s{fid_8443}]");
+        assert!(tail.contains(&exp), "expected {exp} after cold restart, got: {tail}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_r4_0002_cli_compact_dag_rejects_nonexistent_bmanifest_and_btomb_out_paths() {
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let dir = temp_test_dir("r4_0002");
+    let (pack_path, _, _, _) = build_fixture_pack_and_bsrc(&dir, "notes");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+    assert!(!dir.join("notes.bmanifest").exists());
+    assert!(!dir.join("notes.btomb").exists());
+
+    for bad_out in [
+        "notes.bmanifest",
+        "./sub/../notes.bmanifest",
+        "notes.btomb",
+        "./sub/../notes.btomb",
+        "notes.bpack.btomb",
+        "other.bmanifest",
+        "other.btomb",
+        "other.bwal",
+        "other.bkvl",
+        "other.bkvlo",
+        "other.bproof",
+    ] {
+        let out = Command::new(bin)
+            .current_dir(&dir)
+            .args(["compact-dag", "notes.bpack", "--out", bad_out])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "compact-dag must reject reserved store/sidecar --out '{bad_out}'"
+        );
+    }
+
+    assert!(!dir.join("notes.bmanifest").exists());
+    assert!(!dir.join("notes.btomb").exists());
+    OverlayEngine::open(&pack_path, None)
+        .expect("notes.bpack must remain cleanly openable by OverlayEngine");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_r4_0003_cli_compact_dag_allows_overwriting_output_pack_with_own_bmanifest_in_same_dir() {
+    use babelea::bpack_compress::is_compressed_bpack;
+    use babelea::ingest::biba_manifest::{BmanifestV3, BmanifestV3Entry};
+
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let dir = temp_test_dir("r4_0003");
+    let (source_pack, _, _, _) = build_fixture_pack_and_bsrc(&dir, "source");
+    let (export_pack, _, _, _) = build_fixture_pack_and_bsrc(&dir, "export");
+
+    // `export.bmanifest` in the SAME directory references `export.bpack` (output's own manifest!).
+    let exp_man = BmanifestV3 {
+        generation: 1,
+        next_shard_id: 1,
+        entries: vec![BmanifestV3Entry {
+            shard_id: 0,
+            level: 0,
+            trust_tier: TrustTier::L2Verified,
+            origin_domain_bloom: 0,
+            bpack_rel: "export.bpack".to_string(),
+            btomb_rel: String::new(),
+        }],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    std::fs::write(dir.join("export.bmanifest"), exp_man.encode().unwrap()).unwrap();
+
+    // 1. `compact-dag source.bpack --out export.bpack` MUST succeed when `export.bmanifest` is
+    //    `export.bpack`'s own manifest!
+    let c_ok = Command::new(bin)
+        .args([
+            "compact-dag",
+            source_pack.to_str().unwrap(),
+            "--out",
+            export_pack.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        c_ok.status.success(),
+        "output pack's own export.bmanifest in same dir must not block overwriting export.bpack: {}",
+        String::from_utf8_lossy(&c_ok.stderr)
+    );
+    assert!(is_compressed_bpack(&std::fs::read(&export_pack).unwrap()));
+
+    // 2. However, if ANOTHER store's `third.bmanifest` references `export.bpack` as a shard,
+    //    `compact-dag` MUST still protect `export.bpack`!
+    let third_man = BmanifestV3 {
+        generation: 1,
+        next_shard_id: 1,
+        entries: vec![BmanifestV3Entry {
+            shard_id: 0,
+            level: 0,
+            trust_tier: TrustTier::L2Verified,
+            origin_domain_bloom: 0,
+            bpack_rel: "export.bpack".to_string(),
+            btomb_rel: String::new(),
+        }],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    std::fs::write(dir.join("third.bmanifest"), third_man.encode().unwrap()).unwrap();
+    let c_blocked = Command::new(bin)
+        .args([
+            "compact-dag",
+            source_pack.to_str().unwrap(),
+            "--out",
+            export_pack.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !c_blocked.status.success(),
+        "export.bpack referenced by third.bmanifest must remain protected"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_r4_0004_expand_dense_multifact_bproof_coalesces_same_tier_and_enforces_symmetric_wire_limit() {
+    use babelea::serve::infinite_rpc::MAX_BPROOF_WIRE_BYTES;
+
+    let dir = temp_test_dir("r4_0004");
+    let tok = O200kTokenizer::new();
+
+    // Build Devin's exact scenario: 1,024 facts of 63 bytes each, separated by `\n`, so `[0, 65535)`
+    // spans 1,024 facts + 1,023 newline delimiters across 16 4KiB Merkle pages!
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let mut raws = Vec::with_capacity(1024);
+    let mut full_src = String::with_capacity(66_000);
+    for i in 0..1024 {
+        let line = format!("Sensor node {:04} reports verified steady pressure {:04} kPa ok!!", i, i);
+        assert_eq!(line.len(), 63);
+        let s = full_src.len();
+        full_src.push_str(&line);
+        let e = full_src.len();
+        full_src.push('\n');
+        raws.push(RawFact::plain(line, (s, e)));
+    }
+    assert!(full_src.len() >= 65_535);
+    ingest_raw_facts(&mut store, &mut index, &tok, &raws, "dense1024", 20_805);
+    let pack_path = dir.join("dense1024.bpack");
+    let bsrc_path = dir.join("dense1024.bsrc");
+    write_bpack_with_source(
+        &pack_path,
+        &store,
+        &index,
+        &tok,
+        &BuildOptions::default(),
+        &full_src,
+    )
+    .unwrap();
+    BsrcStore::write(&bsrc_path, &full_src).unwrap();
+
+    let mut engine = OverlayEngine::open(&pack_path, None).unwrap();
+
+    // 1. Issue `.bproof` over `[0, 65535)` covering all 1,024 facts: same-tier coalescing keeps
+    //    the certificate compact (well within `MAX_BPROOF_WIRE_BYTES`), AND re-submitting `bproof_hex`
+    //    on the exact same `[0, 65535)` range SUCCEEDS!
+    let issue_req =
+        parse_json(r#"{"byte_offset":0,"byte_len":65535,"include_bproof":true}"#).unwrap();
+    let issued_res = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &issue_req)
+        .expect("issuing .bproof over 1024-fact 65535-byte range must succeed");
+    let bp = issued_res.get("bproof").unwrap();
+    assert_eq!(bp.get("valid").and_then(JsonVal::as_bool), Some(true));
+    let cert_hex = bp.get("certificate_hex").and_then(JsonVal::as_str).unwrap();
+    assert!(
+        cert_hex.len() <= MAX_BPROOF_WIRE_BYTES * 2,
+        "issued certificate_hex length {} exceeded wire limit {}",
+        cert_hex.len(),
+        MAX_BPROOF_WIRE_BYTES * 2
+    );
+
+    let verify_req = parse_json(&format!(
+        r#"{{"byte_offset":0,"byte_len":65535,"bproof_hex":"{cert_hex}"}}"#
+    ))
+    .unwrap();
+    let verify_res = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &verify_req)
+        .expect("re-submitting issued 1024-fact certificate_hex via bproof_hex must succeed");
+    assert_eq!(
+        verify_res
+            .get("bproof")
+            .and_then(|b| b.get("valid"))
+            .and_then(JsonVal::as_bool),
+        Some(true)
+    );
+
+    // 2. Oversized external `.bproof` file (> `MAX_BPROOF_WIRE_BYTES`) on `bproof_path` is ALSO
+    //    rejected symmetrically!
+    let oversized_path = dir.join("oversized.bproof");
+    std::fs::write(&oversized_path, vec![0u8; MAX_BPROOF_WIRE_BYTES + 1]).unwrap();
+    let over_file_req =
+        parse_json(r#"{"byte_offset":0,"byte_len":63,"bproof_path":"oversized.bproof"}"#).unwrap();
+    let over_err = handle_infinite_rpc_method(&mut engine, &tok, "babelea_expand", &over_file_req)
+        .expect_err("oversized .bproof file must fail closed at MAX_BPROOF_WIRE_BYTES");
+    assert!(over_err.contains("wire limit") || over_err.contains("maximum"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
