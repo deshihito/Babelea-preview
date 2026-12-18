@@ -2918,3 +2918,291 @@ fn devin_r4_1_legacy_covered_facts_node_hydrates_slot_from_sibling_dag_and_tail_
         );
     }
 }
+
+#[test]
+fn devin_r5_1_cross_slot_version_serial_never_contaminates_csr_or_covered_fact_hydration() {
+    use babelea::repack::prefix_epoch_packer::TrackedFactMeta;
+
+    let tok = O200kTokenizer::new();
+    let frozen = sample_frozen_entries();
+    let cfg = EpochPackerConfig::new(620, 760, 420);
+
+    // Test across:
+    //  - CSR present (`#10 / db::host v1` in CSR) vs CSR empty (`#10 / db::host v1` in a DAG node)
+    //  - `#10 / pinned::custom_slot v100` on a fragmented DAG node vs a `with_tracked_fact_meta` node
+    for (use_csr_for_db_host, custom_is_fragmented) in [
+        (true, true),
+        (true, false),
+        (false, true),
+    ] {
+        let mut seed_dag: Vec<WarmDagNode> = Vec::new();
+        let seed_csr: Vec<WarmCsrFact> = if use_csr_for_db_host {
+            vec![WarmCsrFact::new(10, "db::host", "CSR_DB_HOST_V1_OLD").with_version(1)]
+        } else {
+            seed_dag.push(
+                WarmDagNode::new(901, 0, 0, 0, "db", "#s10:DAG_DB_HOST_V1_OLD")
+                    .with_fact_fragments(vec![(
+                        10,
+                        "db::host".to_string(),
+                        1,
+                        TrustTier::L2Verified,
+                        "#s10:DAG_DB_HOST_V1_OLD".to_string(),
+                    )]),
+            );
+            Vec::new()
+        };
+
+        let custom_node = if custom_is_fragmented {
+            WarmDagNode::new(902, 0, 0, 0, "pinned", "#s10:PINNED_CUSTOM_SLOT_V100_KEEP")
+                .with_fact_fragments(vec![(
+                    10,
+                    "pinned::custom_slot".to_string(),
+                    100,
+                    TrustTier::L2Verified,
+                    "#s10:PINNED_CUSTOM_SLOT_V100_KEEP".to_string(),
+                )])
+        } else {
+            WarmDagNode::new(902, 0, 0, 0, "pinned", "PINNED_CUSTOM_SLOT_V100_KEEP")
+                .with_covered_facts(vec![10])
+                .with_tracked_fact_meta(vec![TrackedFactMeta::new(
+                    10,
+                    "pinned::custom_slot",
+                    100,
+                    TrustTier::L2Verified,
+                    0,
+                    None,
+                )])
+        };
+        let legacy_covered_only = WarmDagNode::new(
+            903,
+            0,
+            0,
+            0,
+            "legacy_cov",
+            "LEGACY_COVERED_FACT10_PROSE",
+        )
+        .with_covered_facts(vec![10]);
+
+        seed_dag.push(custom_node);
+        seed_dag.push(legacy_covered_only);
+
+        let mut packer = PrefixStableEpochPacker::try_new_with_tokenizer(
+            cfg,
+            &frozen,
+            &seed_dag,
+            &seed_csr,
+            &tok,
+        )
+        .unwrap();
+
+        // At epoch 0, verify `db::host` on the hydrated `covered_fact_ids = [10]` node has `v = 1`
+        // (NEVER contaminated with `v = 100` from `pinned::custom_slot`!).
+        let leg_e0 = packer
+            .active_warm_dag_nodes()
+            .iter()
+            .find(|n| n.node_id == 903)
+            .expect("legacy covered-only node #903 active at epoch 0");
+        let db_meta = leg_e0
+            .tracked_fact_meta
+            .iter()
+            .find(|m| m.fact_id == 10 && m.slot_key == "db::host")
+            .expect("hydrated db::host meta on node #903");
+        assert_eq!(
+            db_meta.version_serial, 1,
+            "db::host version_serial must stay 1, never mixed with pinned::custom_slot v100"
+        );
+
+        // Add `#11 / db::host v2` and roll over to epoch 1!
+        packer
+            .advance_turn_with_tokenizer(
+                TurnDeltaInput::new("user", "Upgrade db::host from v1 to v2.")
+                    .with_item(
+                        TailFactItem::new(11, "DB_HOST_V2_PROMOTED_WINNER")
+                            .with_slot("db::host", 2)
+                            .with_topic("db"),
+                    ),
+                &tok,
+            )
+            .unwrap();
+
+        let mut rolled = None;
+        for t in 2..=25u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "assistant",
+                        format!("Padding turn {t} advancing session to rollover for r5_1."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                rolled = Some(snap);
+                break;
+            }
+        }
+        let ep1 = rolled.expect("must roll over to epoch 1");
+        assert_eq!(ep1.epoch, 1);
+        assert!(
+            ep1.warm_str().contains("DB_HOST_V2_PROMOTED_WINNER"),
+            "#11 / db::host v2 must win db::host and promote into EpochWarm (csr={use_csr_for_db_host}, frag_custom={custom_is_fragmented}): {}",
+            ep1.warm_str()
+        );
+        assert!(
+            !ep1.warm_str().contains("CSR_DB_HOST_V1_OLD")
+                && !ep1.warm_str().contains("DAG_DB_HOST_V1_OLD")
+                && !ep1.warm_str().contains("LEGACY_COVERED_FACT10_PROSE"),
+            "superseded db::host v1 representations and undecomposable covered_fact_ids=[10] node must drop: {}",
+            ep1.warm_str()
+        );
+        assert!(
+            ep1.warm_str().contains("PINNED_CUSTOM_SLOT_V100_KEEP"),
+            "custom-slot node (#10 / pinned::custom_slot v100) must remain active: {}",
+            ep1.warm_str()
+        );
+    }
+}
+
+#[test]
+fn devin_r5_2_disjoint_windows_across_separate_nodes_never_invert_or_prematurely_expire_active_summary()
+{
+    use babelea::repack::prefix_epoch_packer::WarmFactFragment;
+
+    let tok = O200kTokenizer::new();
+    let frozen = sample_frozen_entries();
+    let cfg = EpochPackerConfig::new(640, 780, 440);
+
+    // Test both `0..Some(0)` (active at epoch 0) and `0..Some(1)` (active at epochs 0 and 1)
+    // alongside a separate future-scheduled `2..None` node for the SAME FactId `#10` and a third
+    // `with_covered_facts(vec![10])` legacy summary node, across all node orderings!
+    for (active_valid_to, ordering) in [
+        (0u64, 0u8),
+        (0u64, 1u8),
+        (0u64, 2u8),
+        (1u64, 1u8),
+    ] {
+        let node_a = WarmDagNode::new(911, 0, 0, 0, "sched", "#s10:ACTIVE_EARLY_WINDOW_FRAG_A")
+            .with_windowed_fact_fragments(vec![
+                WarmFactFragment::new(
+                    10,
+                    "sched::plan",
+                    1,
+                    TrustTier::L2Verified,
+                    "#s10:ACTIVE_EARLY_WINDOW_FRAG_A",
+                )
+                .with_epoch_window(0, Some(active_valid_to)),
+            ]);
+        let node_b = WarmDagNode::new(912, 0, 0, 0, "sched_fut", "#s10:FUTURE_EPOCH2_FRAG_B")
+            .with_windowed_fact_fragments(vec![
+                WarmFactFragment::new(
+                    10,
+                    "sched::plan",
+                    1,
+                    TrustTier::L2Verified,
+                    "#s10:FUTURE_EPOCH2_FRAG_B",
+                )
+                .with_epoch_window(2, None),
+            ]);
+        let node_c = WarmDagNode::new(
+            913,
+            0,
+            0,
+            0,
+            "legacy_sched",
+            "COVERED_FACT10_EARLY_SUMMARY_NODE_C",
+        )
+        .with_covered_facts(vec![10]);
+
+        let seed_dag = match ordering {
+            0 => vec![node_a, node_b, node_c],
+            1 => vec![node_b, node_a, node_c],
+            _ => vec![node_c, node_b, node_a],
+        };
+
+        let mut packer =
+            PrefixStableEpochPacker::try_new_with_tokenizer(cfg, &frozen, &seed_dag, &[], &tok)
+                .unwrap();
+
+        // Epoch 0: BOTH `node_a` and `node_c` MUST be active (never inverted to `2..Some(0/1)`!),
+        // while `node_b` (`2..None`) stays deferred until epoch 2!
+        let w0 = packer.current_snapshot().warm_str().to_string();
+        assert!(
+            w0.contains("ACTIVE_EARLY_WINDOW_FRAG_A"),
+            "active early fragment node_a must render at epoch 0: {w0}"
+        );
+        assert!(
+            w0.contains("COVERED_FACT10_EARLY_SUMMARY_NODE_C"),
+            "covered_fact_ids=[10] node_c must NOT be prematurely expired by disjoint future node_b (valid_to={active_valid_to}, ord={ordering}): {w0}"
+        );
+        assert!(
+            !w0.contains("FUTURE_EPOCH2_FRAG_B"),
+            "future epoch-2 fragment node_b must remain hidden at epoch 0: {w0}"
+        );
+
+        // Roll over 0 -> 1.
+        let mut ep1_snap = None;
+        for t in 1..=25u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "user",
+                        format!("Epoch-0 turn {t} advancing toward epoch 1 rollover on r5_2."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                ep1_snap = Some(snap);
+                break;
+            }
+        }
+        let ep1 = ep1_snap.expect("rollover 0->1");
+        assert_eq!(ep1.epoch, 1);
+        assert!(!ep1.warm_str().contains("FUTURE_EPOCH2_FRAG_B"));
+
+        if active_valid_to == 0 {
+            assert!(!ep1.warm_str().contains("ACTIVE_EARLY_WINDOW_FRAG_A"));
+            assert!(!ep1.warm_str().contains("COVERED_FACT10_EARLY_SUMMARY_NODE_C"));
+        } else {
+            // For `0..Some(1)`, BOTH `node_a` and `node_c` must also survive rollover 0 -> 1!
+            assert!(
+                ep1.warm_str().contains("ACTIVE_EARLY_WINDOW_FRAG_A"),
+                "0..Some(1) node_a must remain active at epoch 1: {}",
+                ep1.warm_str()
+            );
+            assert!(
+                ep1.warm_str().contains("COVERED_FACT10_EARLY_SUMMARY_NODE_C"),
+                "0..Some(1) hydrated node_c must remain active at epoch 1: {}",
+                ep1.warm_str()
+            );
+        }
+
+        // Roll over 1 -> 2: early window (`0..Some(0)` or `0..Some(1)`) is now expired, while
+        // `node_b` (`2..None`) activates cleanly at epoch 2!
+        let mut ep2_snap = None;
+        for t in 26..=55u64 {
+            let snap = packer
+                .advance_turn_with_tokenizer(
+                    TurnDeltaInput::new(
+                        "assistant",
+                        format!("Epoch-1 turn {t} advancing toward epoch 2 rollover on r5_2."),
+                    ),
+                    &tok,
+                )
+                .unwrap();
+            if snap.rollover_occurred {
+                ep2_snap = Some(snap);
+                break;
+            }
+        }
+        let ep2 = ep2_snap.expect("rollover 1->2");
+        assert_eq!(ep2.epoch, 2);
+        assert!(!ep2.warm_str().contains("ACTIVE_EARLY_WINDOW_FRAG_A"));
+        assert!(!ep2.warm_str().contains("COVERED_FACT10_EARLY_SUMMARY_NODE_C"));
+        assert!(
+            ep2.warm_str().contains("FUTURE_EPOCH2_FRAG_B"),
+            "future fragment node_b must activate at epoch 2: {}",
+            ep2.warm_str()
+        );
+    }
+}

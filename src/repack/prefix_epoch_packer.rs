@@ -605,30 +605,31 @@ impl WarmDagNode {
         ids.sort_unstable();
         ids.dedup();
 
-        let mut meta_map: BTreeMap<FactId, TrackedFactMeta> = self
-            .tracked_fact_meta
-            .into_iter()
-            .map(|m| (m.fact_id, m))
-            .collect();
+        let mut meta_map: BTreeMap<FactSlotKey, TrackedFactMeta> = BTreeMap::new();
+        for m in self.tracked_fact_meta {
+            merge_same_node_tracked_meta_entry(&mut meta_map, m);
+        }
         for f in &fragments {
             let cand = TrackedFactMeta {
                 fact_id: f.fact_id,
-                slot_key: f.slot_key.clone(),
+                slot_key: normalize_slot_key(&f.slot_key, f.fact_id),
                 version_serial: f.version_serial.max(1),
                 trust_tier: f.trust_tier,
                 valid_from_epoch: f.valid_from_epoch,
                 valid_to_epoch: f.valid_to_epoch,
                 has_explicit_window: f.has_explicit_window,
             };
-            merge_tracked_meta_entry(&mut meta_map, cand);
+            merge_same_node_tracked_meta_entry(&mut meta_map, cand);
         }
 
-        // Deduplicate fragments by `fact_id` while syncing intersected validity windows.
-        let mut seen_fids = BTreeSet::new();
+        // Deduplicate fragments by `(fact_id, slot_key)` while syncing intra-node intersected windows.
+        let mut seen_keys: BTreeSet<FactSlotKey> = BTreeSet::new();
         let mut dedup_frags: Vec<WarmFactFragment> = Vec::with_capacity(fragments.len());
         for mut f in fragments {
-            if seen_fids.insert(f.fact_id) {
-                if let Some(m) = meta_map.get(&f.fact_id) {
+            let norm_slot = normalize_slot_key(&f.slot_key, f.fact_id);
+            let key = (f.fact_id, norm_slot);
+            if seen_keys.insert(key.clone()) {
+                if let Some(m) = meta_map.get(&key) {
                     f.slot_key = m.slot_key.clone();
                     f.version_serial = m.version_serial;
                     f.trust_tier = m.trust_tier;
@@ -1754,15 +1755,19 @@ fn normalize_topic_key(raw_topic: &str, norm_slot: &str) -> String {
     }
 }
 
-/// Merge a `TrackedFactMeta` into `map`, intersecting validity windows on duplicate `fact_id`
-/// while retaining the higher `(version_serial, trust_tier)` rank.
-fn merge_tracked_meta_entry(
-    map: &mut BTreeMap<FactId, TrackedFactMeta>,
+type FactSlotKey = (FactId, SlotKey);
+
+/// Merge a `TrackedFactMeta` into an intra-node `(FactId, SlotKey)` map, intersecting validity
+/// windows ONLY when two entries inside the SAME node share the exact same `(FactId, SlotKey)`
+/// while retaining the higher `(version_serial, trust_tier)` rank for that slot.
+fn merge_same_node_tracked_meta_entry(
+    map: &mut BTreeMap<FactSlotKey, TrackedFactMeta>,
     mut cand: TrackedFactMeta,
 ) {
     cand.slot_key = normalize_slot_key(&cand.slot_key, cand.fact_id);
     cand.version_serial = cand.version_serial.max(1);
-    if let Some(prev) = map.get(&cand.fact_id) {
+    let key = (cand.fact_id, cand.slot_key.clone());
+    if let Some(prev) = map.get(&key) {
         let (vf, vt) = intersect_epoch_windows(
             prev.valid_from_epoch,
             prev.valid_to_epoch,
@@ -1777,14 +1782,14 @@ fn merge_tracked_meta_entry(
             kept.valid_from_epoch = vf;
             kept.valid_to_epoch = vt;
             kept.has_explicit_window = explicit;
-            map.insert(cand.fact_id, kept);
+            map.insert(key, kept);
             return;
         }
         cand.valid_from_epoch = vf;
         cand.valid_to_epoch = vt;
         cand.has_explicit_window = explicit;
     }
-    map.insert(cand.fact_id, cand);
+    map.insert(key, cand);
 }
 
 /// Evaluate all `supersedes_fact_id` links across newly activating `deferred_future_facts`,
@@ -2359,16 +2364,16 @@ fn slot_candidate_rank(
     )
 }
 
-/// Extract all known per-fact slot & bi-temporal validity metadata tracked on `node`,
-/// intersecting validity windows whenever multiple representations exist for the same `FactId`.
-fn collect_node_tracked_meta(node: &WarmDagNode) -> BTreeMap<FactId, TrackedFactMeta> {
-    let mut map: BTreeMap<FactId, TrackedFactMeta> = BTreeMap::new();
+/// Extract all known per-(fact, slot) & bi-temporal validity metadata tracked on `node`,
+/// intersecting validity windows ONLY when multiple representations on the SAME node share `(FactId, SlotKey)`.
+fn collect_node_tracked_meta(node: &WarmDagNode) -> BTreeMap<FactSlotKey, TrackedFactMeta> {
+    let mut map: BTreeMap<FactSlotKey, TrackedFactMeta> = BTreeMap::new();
     for m in &node.tracked_fact_meta {
-        merge_tracked_meta_entry(&mut map, m.clone());
+        merge_same_node_tracked_meta_entry(&mut map, m.clone());
     }
     for seg in &node.segments {
         if let WarmDagSegment::Fact(f) = seg {
-            merge_tracked_meta_entry(
+            merge_same_node_tracked_meta_entry(
                 &mut map,
                 TrackedFactMeta {
                     fact_id: f.fact_id,
@@ -2383,40 +2388,153 @@ fn collect_node_tracked_meta(node: &WarmDagNode) -> BTreeMap<FactId, TrackedFact
         }
     }
     for (fid, slot, ver, tier, _) in &node.fact_fragments {
-        map.entry(*fid).or_insert_with(|| TrackedFactMeta {
-            fact_id: *fid,
-            slot_key: normalize_slot_key(slot, *fid),
-            version_serial: (*ver).max(1),
-            trust_tier: *tier,
-            valid_from_epoch: node.source_epoch_start,
-            valid_to_epoch: None,
-            has_explicit_window: false,
-        });
+        let norm_slot = normalize_slot_key(slot, *fid);
+        map.entry((*fid, norm_slot.clone()))
+            .or_insert_with(|| TrackedFactMeta {
+                fact_id: *fid,
+                slot_key: norm_slot,
+                version_serial: (*ver).max(1),
+                trust_tier: *tier,
+                valid_from_epoch: node.source_epoch_start,
+                valid_to_epoch: None,
+                has_explicit_window: false,
+            });
     }
     map
 }
 
-/// Overlay authoritative CSR-backed `TrackedFactMeta` onto `known_meta_by_id` without letting
-/// narrower per-fragment summary windows shrink CSR's own validity window.
-fn overlay_authoritative_csr_meta(
-    known_meta_by_id: &mut BTreeMap<FactId, TrackedFactMeta>,
-    csr_meta_by_id: &BTreeMap<FactId, TrackedFactMeta>,
-    invalidated_ids: &BTreeSet<FactId>,
+#[derive(Clone)]
+struct HydrationCandidate {
+    is_csr: bool,
+    priority_bp: u32,
+    meta: TrackedFactMeta,
+}
+
+fn push_hydration_candidate(
+    by_id: &mut BTreeMap<FactId, Vec<HydrationCandidate>>,
+    is_csr: bool,
+    priority_bp: u32,
+    mut meta: TrackedFactMeta,
 ) {
-    for (&fid, csr_m) in csr_meta_by_id {
-        if invalidated_ids.contains(&fid) {
-            continue;
-        }
-        let mut merged = csr_m.clone();
-        if let Some(existing) = known_meta_by_id.get(&fid) {
-            if merged.slot_key == format!("fact::s{fid}") && existing.slot_key != merged.slot_key {
-                merged.slot_key = existing.slot_key.clone();
-            }
-            merged.version_serial = merged.version_serial.max(existing.version_serial);
-            merged.trust_tier = merged.trust_tier.max(existing.trust_tier);
-        }
-        known_meta_by_id.insert(fid, merged);
+    meta.slot_key = normalize_slot_key(&meta.slot_key, meta.fact_id);
+    meta.version_serial = meta.version_serial.max(1);
+    by_id
+        .entry(meta.fact_id)
+        .or_default()
+        .push(HydrationCandidate {
+            is_csr,
+            priority_bp,
+            meta,
+        });
+}
+
+fn hydration_candidate_key(
+    target_epoch: u64,
+    cand: &HydrationCandidate,
+) -> (u8, u64, u8, u32, u8, u64, Reverse<u64>) {
+    let m = &cand.meta;
+    let active = is_epoch_window_active(target_epoch, m.valid_from_epoch, m.valid_to_epoch);
+    let future =
+        !active && is_epoch_window_future(target_epoch, m.valid_from_epoch, m.valid_to_epoch);
+    let window_tier = if active {
+        if cand.is_csr { 5 } else { 4 }
+    } else if future {
+        if cand.is_csr { 3 } else { 2 }
+    } else if cand.is_csr {
+        1
+    } else {
+        0
+    };
+    let (open_ended, end_ep) = match m.valid_to_epoch {
+        None => (1u8, u64::MAX),
+        Some(vt) => (0u8, vt),
+    };
+    (
+        window_tier,
+        m.version_serial,
+        m.trust_tier.as_u8(),
+        cand.priority_bp,
+        open_ended,
+        end_ep,
+        Reverse(m.valid_from_epoch),
+    )
+}
+
+/// Select the best `TrackedFactMeta` among candidates that already share the EXACT SAME
+/// `(FactId, SlotKey)` at `target_epoch` WITHOUT intersecting disjoint windows across separate nodes.
+fn select_best_meta_for_same_slot_at_epoch(
+    target_epoch: u64,
+    slot_cands: &[HydrationCandidate],
+) -> Option<TrackedFactMeta> {
+    slot_cands
+        .iter()
+        .max_by_key(|c| hydration_candidate_key(target_epoch, c))
+        .map(|c| c.meta.clone())
+}
+
+/// Hydrate an un-annotated `covered_fact_ids` entry (`fid`) at `target_epoch`:
+/// - Never mixes `version_serial` from one `SlotKey` into another `SlotKey`.
+/// - Never intersects disjoint validity windows across separate unmerged nodes.
+/// - Returns all distinct `(SlotKey, TrackedFactMeta)` entries active at `target_epoch` (or if
+///   none is active, future-pending entries; or if all are expired, expired entries).
+fn select_hydrated_metas_for_covered_fact(
+    target_epoch: u64,
+    fid: FactId,
+    candidates_by_id: &BTreeMap<FactId, Vec<HydrationCandidate>>,
+) -> Vec<TrackedFactMeta> {
+    let Some(cands) = candidates_by_id.get(&fid) else {
+        return Vec::new();
+    };
+    let mut by_slot: BTreeMap<SlotKey, Vec<HydrationCandidate>> = BTreeMap::new();
+    for c in cands {
+        by_slot
+            .entry(c.meta.slot_key.clone())
+            .or_default()
+            .push(c.clone());
     }
+
+    let mut per_slot_best: Vec<TrackedFactMeta> = Vec::with_capacity(by_slot.len());
+    for (_, slot_cands) in by_slot {
+        if let Some(best) = select_best_meta_for_same_slot_at_epoch(target_epoch, &slot_cands) {
+            per_slot_best.push(best);
+        }
+    }
+
+    let active: Vec<TrackedFactMeta> = per_slot_best
+        .iter()
+        .filter(|m| is_epoch_window_active(target_epoch, m.valid_from_epoch, m.valid_to_epoch))
+        .cloned()
+        .collect();
+    if !active.is_empty() {
+        return active;
+    }
+
+    let future: Vec<TrackedFactMeta> = per_slot_best
+        .iter()
+        .filter(|m| is_epoch_window_future(target_epoch, m.valid_from_epoch, m.valid_to_epoch))
+        .cloned()
+        .collect();
+    if !future.is_empty() {
+        return future;
+    }
+
+    per_slot_best
+}
+
+/// Pick a non-default `SlotKey` for a fragment that lacked an explicit slot (`fact::s{fid}`),
+/// preferring active CSR entries without copying `version_serial` across distinct slots.
+fn select_non_default_slot_at_epoch(
+    target_epoch: u64,
+    fid: FactId,
+    candidates_by_id: &BTreeMap<FactId, Vec<HydrationCandidate>>,
+) -> Option<SlotKey> {
+    let default_slot = format!("fact::s{fid}");
+    let cands = candidates_by_id.get(&fid)?;
+    cands
+        .iter()
+        .filter(|c| c.meta.slot_key != default_slot)
+        .max_by_key(|c| hydration_candidate_key(target_epoch, c))
+        .map(|c| c.meta.slot_key.clone())
 }
 
 struct NonRegenSlotGroup {
@@ -2502,7 +2620,7 @@ fn fold_tail_into_warm_candidates(
     let mut dialogue_min_tier: Option<TrustTier> = None;
     let mut dialogue_snippets: Vec<String> = Vec::new();
     let mut staged_tail_facts: Vec<ValidatedTailFact> = Vec::new();
-    let mut verified_expired_tail_meta: BTreeMap<FactId, TrackedFactMeta> = BTreeMap::new();
+    let mut verified_expired_tail_meta: Vec<TrackedFactMeta> = Vec::new();
 
     // Activate any previously deferred future facts whose `valid_from_epoch <= next_epoch`.
     for df in prior_deferred_facts {
@@ -2607,18 +2725,15 @@ fn fold_tail_into_warm_candidates(
                 if eff_tier > TrustTier::L0Staging
                     && !collapse_inline_whitespace(&item.text).is_empty()
                 {
-                    merge_tracked_meta_entry(
-                        &mut verified_expired_tail_meta,
-                        TrackedFactMeta {
-                            fact_id: item.fact_id,
-                            slot_key: normalize_slot_key(&item.slot_key, item.fact_id),
-                            version_serial: item.version_serial.max(1),
-                            trust_tier: eff_tier,
-                            valid_from_epoch,
-                            valid_to_epoch,
-                            has_explicit_window: true,
-                        },
-                    );
+                    verified_expired_tail_meta.push(TrackedFactMeta {
+                        fact_id: item.fact_id,
+                        slot_key: normalize_slot_key(&item.slot_key, item.fact_id),
+                        version_serial: item.version_serial.max(1),
+                        trust_tier: eff_tier,
+                        valid_from_epoch,
+                        valid_to_epoch,
+                        has_explicit_window: true,
+                    });
                 }
                 continue;
             }
@@ -2688,17 +2803,40 @@ fn fold_tail_into_warm_candidates(
         }
     }
 
-    // Pass 2a: Build unified `known_meta_by_id` across ALL CSR records, ALL `WarmDagNode`s
-    // (including deferred future nodes), deferred future facts, and verified tail items, then
-    // hydrate any un-annotated `covered_fact_ids` on `dag_out` without overwriting explicit meta.
-    let mut known_meta_by_id: BTreeMap<FactId, TrackedFactMeta> = BTreeMap::new();
+    // Pass 2a: Collect non-intersected per-`(FactId, SlotKey)` candidates across ALL CSR records,
+    // ALL `WarmDagNode`s, deferred future facts, and verified tail items, then hydrate un-annotated
+    // `covered_fact_ids` at `next_epoch` without cross-slot version mixing or disjoint window inversion.
+    let mut known_candidates_by_id: BTreeMap<FactId, Vec<HydrationCandidate>> = BTreeMap::new();
+    for fact in csr_out.iter() {
+        if fact.is_invalidated
+            || invalidated_ids.contains(&fact.fact_id)
+            || fact.trust_tier <= TrustTier::L0Staging
+            || collapse_inline_whitespace(&fact.statement).is_empty()
+        {
+            continue;
+        }
+        push_hydration_candidate(
+            &mut known_candidates_by_id,
+            true,
+            fact.priority_bp,
+            TrackedFactMeta {
+                fact_id: fact.fact_id,
+                slot_key: normalize_slot_key(&fact.slot_key, fact.fact_id),
+                version_serial: fact.version_serial.max(1),
+                trust_tier: fact.trust_tier,
+                valid_from_epoch: fact.valid_from_epoch,
+                valid_to_epoch: fact.valid_to_epoch,
+                has_explicit_window: true,
+            },
+        );
+    }
     for node in dag_out.iter() {
         if node.trust_tier <= TrustTier::L0Staging {
             continue;
         }
         for (_, meta) in collect_node_tracked_meta(node) {
             if !invalidated_ids.contains(&meta.fact_id) && meta.trust_tier > TrustTier::L0Staging {
-                merge_tracked_meta_entry(&mut known_meta_by_id, meta);
+                push_hydration_candidate(&mut known_candidates_by_id, false, node.priority_bp, meta);
             }
         }
     }
@@ -2708,8 +2846,10 @@ fn fold_tail_into_warm_candidates(
         }
         let eff_tier = effective_fact_tier(df.trust_tier, fact_corroborations.get(&df.fact_id));
         if eff_tier > TrustTier::L0Staging {
-            merge_tracked_meta_entry(
-                &mut known_meta_by_id,
+            push_hydration_candidate(
+                &mut known_candidates_by_id,
+                false,
+                df.priority_bp,
                 TrackedFactMeta {
                     fact_id: df.fact_id,
                     slot_key: df.slot_key.clone(),
@@ -2722,15 +2862,17 @@ fn fold_tail_into_warm_candidates(
             );
         }
     }
-    for (_, em) in verified_expired_tail_meta {
+    for em in verified_expired_tail_meta {
         if !invalidated_ids.contains(&em.fact_id) {
-            merge_tracked_meta_entry(&mut known_meta_by_id, em);
+            push_hydration_candidate(&mut known_candidates_by_id, false, 0, em);
         }
     }
     for tf in &staged_tail_facts {
         if !invalidated_ids.contains(&tf.fact_id) && tf.trust_tier > TrustTier::L0Staging {
-            merge_tracked_meta_entry(
-                &mut known_meta_by_id,
+            push_hydration_candidate(
+                &mut known_candidates_by_id,
+                false,
+                tf.priority_bp,
                 TrackedFactMeta {
                     fact_id: tf.fact_id,
                     slot_key: tf.slot_key.clone(),
@@ -2743,54 +2885,26 @@ fn fold_tail_into_warm_candidates(
             );
         }
     }
-    let mut fold_csr_meta: BTreeMap<FactId, TrackedFactMeta> = BTreeMap::new();
-    for fact in csr_out.iter() {
-        if fact.is_invalidated
-            || invalidated_ids.contains(&fact.fact_id)
-            || fact.trust_tier <= TrustTier::L0Staging
-            || collapse_inline_whitespace(&fact.statement).is_empty()
-        {
-            continue;
-        }
-        let cand_meta = TrackedFactMeta {
-            fact_id: fact.fact_id,
-            slot_key: normalize_slot_key(&fact.slot_key, fact.fact_id),
-            version_serial: fact.version_serial.max(1),
-            trust_tier: fact.trust_tier,
-            valid_from_epoch: fact.valid_from_epoch,
-            valid_to_epoch: fact.valid_to_epoch,
-            has_explicit_window: true,
-        };
-        let replace = match fold_csr_meta.get(&fact.fact_id) {
-            None => true,
-            Some(prev) => {
-                slot_candidate_rank(
-                    cand_meta.version_serial,
-                    cand_meta.trust_tier,
-                    fact.priority_bp,
-                    fact.fact_id,
-                ) >= slot_candidate_rank(prev.version_serial, prev.trust_tier, 0, prev.fact_id)
-            }
-        };
-        if replace {
-            fold_csr_meta.insert(fact.fact_id, cand_meta);
-        }
-    }
-    overlay_authoritative_csr_meta(&mut known_meta_by_id, &fold_csr_meta, invalidated_ids);
 
     for node in dag_out.iter_mut() {
         if node.trust_tier <= TrustTier::L0Staging {
             continue;
         }
         let existing = collect_node_tracked_meta(node);
-        let mut all_cov: BTreeSet<FactId> = node.covered_fact_ids.iter().copied().collect();
-        all_cov.extend(existing.keys().copied());
+        let existing_fids: BTreeSet<FactId> = existing
+            .keys()
+            .map(|(fid, _)| *fid)
+            .chain(node.tracked_fact_meta.iter().map(|m| m.fact_id))
+            .collect();
+        let all_cov: BTreeSet<FactId> = node.covered_fact_ids.iter().copied().collect();
         for fid in all_cov {
-            if !existing.contains_key(&fid)
-                && !node.tracked_fact_meta.iter().any(|m| m.fact_id == fid)
-            {
-                if let Some(hyd) = known_meta_by_id.get(&fid) {
-                    node.tracked_fact_meta.push(hyd.clone());
+            if !existing_fids.contains(&fid) {
+                for hyd in select_hydrated_metas_for_covered_fact(
+                    next_epoch,
+                    fid,
+                    &known_candidates_by_id,
+                ) {
+                    node.tracked_fact_meta.push(hyd);
                 }
             }
         }
@@ -2835,7 +2949,7 @@ fn fold_tail_into_warm_candidates(
         }
         let tracked = collect_node_tracked_meta(node);
         let mut all_cov: BTreeSet<FactId> = node.covered_fact_ids.iter().copied().collect();
-        all_cov.extend(tracked.keys().copied());
+        all_cov.extend(tracked.keys().map(|(fid, _)| *fid));
 
         let backed_ids: BTreeSet<FactId> = node
             .segments
@@ -3107,7 +3221,7 @@ struct StagedDagNode<'a> {
     norm_end_ep: u64,
     norm_topic: String,
     segments: Vec<WarmDagSegment>,
-    tracked_meta: BTreeMap<FactId, TrackedFactMeta>,
+    tracked_meta: BTreeMap<FactSlotKey, TrackedFactMeta>,
     all_covered_ids: BTreeSet<FactId>,
     is_regenerable: bool,
     had_window_conditioned_segments: bool,
@@ -3174,10 +3288,13 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
         }
     }
 
-    // Pre-collect bi-temporal & slot metadata from non-invalidated, Biba-verified CSR records so
-    // any seeded `WarmDagNode` fragment lacking an explicit window (`!has_explicit_window`) can
-    // inherit its CSR record's default window before Compaction Pass 2 trims CSR records.
-    let mut csr_hydration: BTreeMap<FactId, TrackedFactMeta> = BTreeMap::new();
+    // Pre-collect bi-temporal & slot metadata from non-invalidated, Biba-verified CSR records
+    // keyed strictly by `(FactId, SlotKey)` (without cross-slot version mixing or window intersection)
+    // so any seeded `WarmDagNode` fragment lacking an explicit window (`!has_explicit_window`) on the
+    // same `(FactId, SlotKey)` inherits its CSR record's default window.
+    let mut csr_candidates_by_id: BTreeMap<FactId, Vec<HydrationCandidate>> = BTreeMap::new();
+    let mut csr_candidates_by_fact_slot: BTreeMap<FactSlotKey, Vec<HydrationCandidate>> =
+        BTreeMap::new();
     for fact in raw_csr {
         if fact.is_invalidated
             || globally_invalidated_ids.contains(&fact.fact_id)
@@ -3189,31 +3306,31 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
         let norm_slot = normalize_slot_key(&fact.slot_key, fact.fact_id);
         let cand_meta = TrackedFactMeta {
             fact_id: fact.fact_id,
-            slot_key: norm_slot,
+            slot_key: norm_slot.clone(),
             version_serial: fact.version_serial.max(1),
             trust_tier: fact.trust_tier,
             valid_from_epoch: fact.valid_from_epoch,
             valid_to_epoch: fact.valid_to_epoch,
             has_explicit_window: true,
         };
-        let replace = match csr_hydration.get(&fact.fact_id) {
-            None => true,
-            Some(prev) => {
-                slot_candidate_rank(
-                    cand_meta.version_serial,
-                    cand_meta.trust_tier,
-                    fact.priority_bp,
-                    fact.fact_id,
-                ) >= slot_candidate_rank(prev.version_serial, prev.trust_tier, 0, prev.fact_id)
-            }
-        };
-        if replace {
-            csr_hydration.insert(fact.fact_id, cand_meta);
-        }
+        push_hydration_candidate(
+            &mut csr_candidates_by_id,
+            true,
+            fact.priority_bp,
+            cand_meta.clone(),
+        );
+        csr_candidates_by_fact_slot
+            .entry((fact.fact_id, norm_slot))
+            .or_default()
+            .push(HydrationCandidate {
+                is_csr: true,
+                priority_bp: fact.priority_bp,
+                meta: cand_meta,
+            });
     }
 
     // 1. Biba quarantine check and segment/metadata normalization on incoming DAG summary nodes.
-    let mut dag_pre_hydration_meta: BTreeMap<FactId, TrackedFactMeta> = BTreeMap::new();
+    let mut dag_pre_hydration_cands: Vec<(u32, TrackedFactMeta)> = Vec::new();
     let mut staged_dag: Vec<StagedDagNode<'_>> = Vec::with_capacity(raw_dag.len());
     for node in raw_dag {
         if node.trust_tier <= TrustTier::L0Staging {
@@ -3328,28 +3445,37 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                     }
                     f.slot_key = normalize_slot_key(&f.slot_key, f.fact_id);
                     f.version_serial = f.version_serial.max(1);
-                    if let Some(hyd) = csr_hydration.get(&f.fact_id) {
-                        if !f.has_explicit_window {
-                            f.valid_from_epoch = hyd.valid_from_epoch;
-                            f.valid_to_epoch = hyd.valid_to_epoch;
-                            f.has_explicit_window = true;
+                    if f.slot_key == format!("fact::s{}", f.fact_id) {
+                        if let Some(csr_slot) = select_non_default_slot_at_epoch(
+                            epoch,
+                            f.fact_id,
+                            &csr_candidates_by_id,
+                        ) {
+                            f.slot_key = csr_slot;
                         }
-                        if f.slot_key == format!("fact::s{}", f.fact_id)
-                            && hyd.slot_key != f.slot_key
+                    }
+                    if let Some(slot_cands) =
+                        csr_candidates_by_fact_slot.get(&(f.fact_id, f.slot_key.clone()))
+                    {
+                        if let Some(hyd) = select_best_meta_for_same_slot_at_epoch(epoch, slot_cands)
                         {
-                            f.slot_key = hyd.slot_key.clone();
+                            if !f.has_explicit_window {
+                                f.valid_from_epoch = hyd.valid_from_epoch;
+                                f.valid_to_epoch = hyd.valid_to_epoch;
+                                f.has_explicit_window = true;
+                            }
+                            f.version_serial = f.version_serial.max(hyd.version_serial);
                         }
-                        f.version_serial = f.version_serial.max(hyd.version_serial);
                     }
                     if f.valid_from_epoch > 0 || f.valid_to_epoch.is_some() {
                         had_window_conditioned_segments = true;
                     }
                     // Drop already-expired fragments BEFORE Biba `L0Staging` rejection, while
-                    // still recording verified slot/window metadata for cross-node hydration!
+                    // still recording verified slot/window metadata (un-intersected!) for cross-node hydration!
                     if is_epoch_window_expired(epoch, f.valid_from_epoch, f.valid_to_epoch) {
                         if f.trust_tier > TrustTier::L0Staging {
-                            merge_tracked_meta_entry(
-                                &mut dag_pre_hydration_meta,
+                            dag_pre_hydration_cands.push((
+                                node.priority_bp,
                                 TrackedFactMeta {
                                     fact_id: f.fact_id,
                                     slot_key: f.slot_key.clone(),
@@ -3359,7 +3485,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                                     valid_to_epoch: f.valid_to_epoch,
                                     has_explicit_window: f.has_explicit_window,
                                 },
-                            );
+                            ));
                         }
                         had_window_conditioned_segments = true;
                         continue;
@@ -3405,9 +3531,8 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             clean_segments.push(WarmDagSegment::Fact(f));
         }
 
-        // Assemble and hydrate `tracked_meta` across `node.tracked_fact_meta`, `clean_segments`,
-        // and any un-annotated `covered_fact_ids` matching `csr_hydration`.
-        let mut tracked_meta: BTreeMap<FactId, TrackedFactMeta> = BTreeMap::new();
+        // Assemble intra-node `tracked_meta` keyed strictly by `(FactId, SlotKey)`.
+        let mut tracked_meta: BTreeMap<FactSlotKey, TrackedFactMeta> = BTreeMap::new();
         let mut had_expired_tracked_meta = false;
 
         for m in &node.tracked_fact_meta {
@@ -3423,17 +3548,21 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                 valid_to_epoch: m.valid_to_epoch,
                 has_explicit_window: m.has_explicit_window,
             };
-            if let Some(hyd) = csr_hydration.get(&m.fact_id) {
-                if !norm_m.has_explicit_window {
-                    norm_m.valid_from_epoch = hyd.valid_from_epoch;
-                    norm_m.valid_to_epoch = hyd.valid_to_epoch;
-                    norm_m.has_explicit_window = true;
+            if let Some(slot_cands) =
+                csr_candidates_by_fact_slot.get(&(norm_m.fact_id, norm_m.slot_key.clone()))
+            {
+                if let Some(hyd) = select_best_meta_for_same_slot_at_epoch(epoch, slot_cands) {
+                    if !norm_m.has_explicit_window {
+                        norm_m.valid_from_epoch = hyd.valid_from_epoch;
+                        norm_m.valid_to_epoch = hyd.valid_to_epoch;
+                        norm_m.has_explicit_window = true;
+                    }
+                    norm_m.version_serial = norm_m.version_serial.max(hyd.version_serial);
                 }
-                norm_m.version_serial = norm_m.version_serial.max(hyd.version_serial);
             }
             if is_epoch_window_expired(epoch, norm_m.valid_from_epoch, norm_m.valid_to_epoch) {
                 if norm_m.trust_tier > TrustTier::L0Staging {
-                    merge_tracked_meta_entry(&mut dag_pre_hydration_meta, norm_m);
+                    dag_pre_hydration_cands.push((node.priority_bp, norm_m));
                 }
                 had_expired_tracked_meta = true;
                 continue;
@@ -3463,12 +3592,12 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                     }
                 }
             }
-            merge_tracked_meta_entry(&mut tracked_meta, norm_m);
+            merge_same_node_tracked_meta_entry(&mut tracked_meta, norm_m);
         }
 
         for seg in &clean_segments {
             if let WarmDagSegment::Fact(f) = seg {
-                merge_tracked_meta_entry(
+                merge_same_node_tracked_meta_entry(
                     &mut tracked_meta,
                     TrackedFactMeta {
                         fact_id: f.fact_id,
@@ -3483,11 +3612,10 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             }
         }
 
-        // Sync any intersected window back onto `clean_segments` so `segments` and `tracked_meta`
-        // can never drift apart.
+        // Sync any intra-node intersected window back onto `clean_segments` for matching `(FactId, SlotKey)`.
         for seg in &mut clean_segments {
             if let WarmDagSegment::Fact(f) = seg {
-                if let Some(m) = tracked_meta.get(&f.fact_id) {
+                if let Some(m) = tracked_meta.get(&(f.fact_id, f.slot_key.clone())) {
                     f.slot_key = m.slot_key.clone();
                     f.version_serial = m.version_serial;
                     f.trust_tier = m.trust_tier;
@@ -3531,7 +3659,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             if !globally_invalidated_ids.contains(&m.fact_id)
                 && m.trust_tier > TrustTier::L0Staging
             {
-                merge_tracked_meta_entry(&mut dag_pre_hydration_meta, m.clone());
+                dag_pre_hydration_cands.push((node.priority_bp, m.clone()));
             }
         }
 
@@ -3649,29 +3777,34 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
     // Remove any CSR candidate whose `fact_id` was quarantined in Step 2.
     csr_slot_winners.retain(|_, f| !globally_invalidated_ids.contains(&f.fact_id));
 
-    // 2.5. Build unified `known_meta_by_id` across ALL CSR records, ALL `WarmDagNode`s (regardless
-    //      of input order), and deferred future facts, then hydrate any un-annotated `covered_fact_ids`
-    //      without overwriting explicit metadata already present on a node.
-    let mut known_meta_by_id: BTreeMap<FactId, TrackedFactMeta> = BTreeMap::new();
-    for (fid, meta) in dag_pre_hydration_meta {
-        if !globally_invalidated_ids.contains(&fid) && meta.trust_tier > TrustTier::L0Staging {
-            merge_tracked_meta_entry(&mut known_meta_by_id, meta);
+    // 2.5. Collect non-intersected per-`(FactId, SlotKey)` candidates across ALL CSR records,
+    //      ALL `WarmDagNode`s (regardless of input order), and deferred future facts, then hydrate
+    //      un-annotated `covered_fact_ids` at `epoch` without cross-slot version mixing or disjoint
+    //      window intersection across separate nodes.
+    let mut known_candidates_by_id: BTreeMap<FactId, Vec<HydrationCandidate>> = BTreeMap::new();
+    for (&fid, cands) in &csr_candidates_by_id {
+        if globally_invalidated_ids.contains(&fid) {
+            continue;
         }
+        known_candidates_by_id
+            .entry(fid)
+            .or_default()
+            .extend(cands.iter().cloned());
     }
-    for snode in &staged_dag {
-        for m in snode.tracked_meta.values() {
-            if !globally_invalidated_ids.contains(&m.fact_id)
-                && m.trust_tier > TrustTier::L0Staging
-            {
-                merge_tracked_meta_entry(&mut known_meta_by_id, m.clone());
-            }
+    for (prio_bp, meta) in dag_pre_hydration_cands {
+        if !globally_invalidated_ids.contains(&meta.fact_id)
+            && meta.trust_tier > TrustTier::L0Staging
+        {
+            push_hydration_candidate(&mut known_candidates_by_id, false, prio_bp, meta);
         }
     }
     for df in deferred_facts_out.iter() {
         if !globally_invalidated_ids.contains(&df.fact_id) && df.trust_tier > TrustTier::L0Staging
         {
-            merge_tracked_meta_entry(
-                &mut known_meta_by_id,
+            push_hydration_candidate(
+                &mut known_candidates_by_id,
+                false,
+                df.priority_bp,
                 TrackedFactMeta {
                     fact_id: df.fact_id,
                     slot_key: df.slot_key.clone(),
@@ -3684,11 +3817,6 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             );
         }
     }
-    overlay_authoritative_csr_meta(
-        &mut known_meta_by_id,
-        &csr_hydration,
-        &globally_invalidated_ids,
-    );
 
     for snode in &mut staged_dag {
         if snode.is_regenerable {
@@ -3696,28 +3824,42 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                 if let WarmDagSegment::Fact(f) = seg {
                     let default_slot = format!("fact::s{}", f.fact_id);
                     if f.slot_key == default_slot {
-                        if let Some(hyd) = known_meta_by_id.get(&f.fact_id) {
-                            if hyd.slot_key != default_slot {
-                                f.slot_key = hyd.slot_key.clone();
-                                if let Some(tm) = snode.tracked_meta.get_mut(&f.fact_id) {
-                                    tm.slot_key = hyd.slot_key.clone();
-                                }
+                        if let Some(new_slot) = select_non_default_slot_at_epoch(
+                            epoch,
+                            f.fact_id,
+                            &known_candidates_by_id,
+                        ) {
+                            let old_key = (f.fact_id, f.slot_key.clone());
+                            f.slot_key = new_slot.clone();
+                            if let Some(mut tm) = snode.tracked_meta.remove(&old_key) {
+                                tm.slot_key = new_slot;
+                                merge_same_node_tracked_meta_entry(&mut snode.tracked_meta, tm);
                             }
                         }
                     }
                 }
             }
         } else {
+            let existing_fids: BTreeSet<FactId> = snode
+                .tracked_meta
+                .keys()
+                .map(|(fid, _)| *fid)
+                .chain(snode.raw.tracked_fact_meta.iter().map(|m| m.fact_id))
+                .collect();
             for &fid in &snode.all_covered_ids {
-                if !snode.raw.tracked_fact_meta.iter().any(|m| m.fact_id == fid)
-                    && !snode.tracked_meta.contains_key(&fid)
-                {
-                    if let Some(hyd) = known_meta_by_id.get(&fid) {
+                if !existing_fids.contains(&fid) {
+                    for hyd in select_hydrated_metas_for_covered_fact(
+                        epoch,
+                        fid,
+                        &known_candidates_by_id,
+                    ) {
                         if is_epoch_window_expired(epoch, hyd.valid_from_epoch, hyd.valid_to_epoch)
                         {
                             snode.had_expired_tracked_meta = true;
                         } else {
-                            snode.tracked_meta.insert(fid, hyd.clone());
+                            snode
+                                .tracked_meta
+                                .insert((hyd.fact_id, hyd.slot_key.clone()), hyd);
                         }
                     }
                 }
@@ -3879,7 +4021,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
             continue;
         }
 
-        let mut seen_fact_ids: BTreeSet<FactId> = BTreeSet::new();
+        let mut seen_fact_slots: BTreeSet<FactSlotKey> = BTreeSet::new();
         let mut active_fact_ids: BTreeSet<FactId> = BTreeSet::new();
         let mut surviving_segments: Vec<WarmDagSegment> =
             Vec::with_capacity(snode.segments.len());
@@ -3916,7 +4058,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                     if is_epoch_window_future(epoch, f.valid_from_epoch, f.valid_to_epoch) {
                         // Preserve future-pending segment stored on the node (omitted from
                         // `summary_text` and active tuples until `epoch >= f.valid_from_epoch`!).
-                        if seen_fact_ids.insert(f.fact_id) {
+                        if seen_fact_slots.insert((f.fact_id, f.slot_key.clone())) {
                             future_fact_count += 1;
                             surviving_meta.push(TrackedFactMeta {
                                 fact_id: f.fact_id,
@@ -3938,7 +4080,7 @@ fn materialize_epoch_warm<T: Tokenizer + ?Sized>(
                     {
                         continue;
                     }
-                    if !seen_fact_ids.insert(f.fact_id) {
+                    if !seen_fact_slots.insert((f.fact_id, f.slot_key.clone())) {
                         continue;
                     }
                     active_renderable_count += 1;
@@ -4353,10 +4495,10 @@ fn merge_oldest_dag_pair(
 
     let merged_is_regenerable = first.is_fully_regenerable && second.is_fully_regenerable;
 
-    // Intersect duplicate `fact_id` windows and retain the highest-ranked metadata across both nodes.
+    // Intersect duplicate `(fact_id, slot_key)` windows ONLY when merging two nodes into one node.
     let mut meta_map = collect_node_tracked_meta(&first);
     for (_, m) in collect_node_tracked_meta(&second) {
-        merge_tracked_meta_entry(&mut meta_map, m);
+        merge_same_node_tracked_meta_entry(&mut meta_map, m);
     }
     let merged_tracked_meta: Vec<TrackedFactMeta> = meta_map.values().cloned().collect();
 
@@ -4378,9 +4520,9 @@ fn merge_oldest_dag_pair(
             }
         }
 
-        // Round-robin interleave `first_facts` and `second_facts`, deduplicating by `fact_id` AND
-        // synchronizing each surviving fragment's intersected validity window & version from `meta_map`!
-        let mut seen_fids = BTreeSet::new();
+        // Round-robin interleave `first_facts` and `second_facts`, deduplicating by `(fact_id, slot_key)`
+        // AND synchronizing each surviving fragment's intersected validity window & version from `meta_map`!
+        let mut seen_keys: BTreeSet<FactSlotKey> = BTreeSet::new();
         let mut interleaved_facts: Vec<WarmFactFragment> =
             Vec::with_capacity(first_facts.len() + second_facts.len());
         let mut it_a = first_facts.into_iter();
@@ -4392,8 +4534,9 @@ fn merge_oldest_dag_pair(
                 break;
             }
             if let Some(mut fa) = next_a {
-                if seen_fids.insert(fa.fact_id) {
-                    if let Some(m) = meta_map.get(&fa.fact_id) {
+                let key = (fa.fact_id, normalize_slot_key(&fa.slot_key, fa.fact_id));
+                if seen_keys.insert(key.clone()) {
+                    if let Some(m) = meta_map.get(&key) {
                         fa.slot_key = m.slot_key.clone();
                         fa.version_serial = m.version_serial;
                         fa.trust_tier = m.trust_tier;
@@ -4405,8 +4548,9 @@ fn merge_oldest_dag_pair(
                 }
             }
             if let Some(mut fb) = next_b {
-                if seen_fids.insert(fb.fact_id) {
-                    if let Some(m) = meta_map.get(&fb.fact_id) {
+                let key = (fb.fact_id, normalize_slot_key(&fb.slot_key, fb.fact_id));
+                if seen_keys.insert(key.clone()) {
+                    if let Some(m) = meta_map.get(&key) {
                         fb.slot_key = m.slot_key.clone();
                         fb.version_serial = m.version_serial;
                         fb.trust_tier = m.trust_tier;
@@ -4464,7 +4608,7 @@ fn merge_oldest_dag_pair(
             .iter()
             .copied()
             .chain(second.covered_fact_ids.iter().copied())
-            .chain(meta_map.keys().copied())
+            .chain(meta_map.keys().map(|(fid, _)| *fid))
             .collect();
         covered.sort_unstable();
         covered.dedup();
