@@ -25,8 +25,17 @@
 //!      probability to expand deeply (`32..=64` tokens) on deterministic code, SQL, and JSON
 //!      continuations while shrinking depth and node budget automatically on high-entropy forks.
 
-use crate::bpack::{Bpack, Tombstone};
-use crate::fact::{FactId, TokenId};
+use crate::bpack::{Bpack, FactMeta, Tombstone, FLAG_EXPLICIT_VALIDITY};
+use crate::entities::extract_entities_with_spans;
+use crate::fact::{
+    fnv1a, Day, Entity, EpistemicProofEdgeKind, FactId, RelationEdge, RelationKind, TokenId,
+};
+use crate::ingest::{parse_validity_clause, ValidityClause};
+use crate::resolve::find_dates;
+use crate::text_norm::light_stem;
+use crate::tokenizer::{
+    BvocabTokenizer, O200kTokenizer, PluggableBpeTokenizer, Tokenizer as BabeleaTokenizer,
+};
 use crate::federated::epistemic_diff::TrustTier as EpistemicDiffTrustTier;
 pub use crate::ingest::biba_manifest::TrustTier;
 use crate::ingest::biba_manifest::{
@@ -70,7 +79,6 @@ const MAX_BRANCH_CAP: usize = 16;
 const SESSION_HASH_BITS: u32 = 13;
 const SESSION_HASH_BUCKETS: usize = 1 << SESSION_HASH_BITS; // 8,192 buckets
 const SESSION_HASH_MASK: usize = SESSION_HASH_BUCKETS - 1;
-const SESSION_MAX_CHAIN_PROBES: usize = 512;
 const DEFAULT_SESSION_RING_CAPACITY: usize = 16_384;
 const NO_SEQ: u64 = u64::MAX;
 
@@ -1234,7 +1242,7 @@ impl GlobalSuffixIndex {
             let superseder_vf = fact
                 .superseded_by
                 .and_then(|sup_id| store.get(sup_id))
-                .and_then(|sup_fact| sup_fact.valid_from);
+                .map(|sup_fact| sup_fact.valid_from.unwrap_or(i64::MIN));
             let (valid_from, invalid_at) = resolve_fact_validity_bounds(
                 fact.valid_from,
                 fact.valid_to,
@@ -1253,16 +1261,29 @@ impl GlobalSuffixIndex {
     }
 
     /// Build a [`GlobalSuffixIndex`] directly from a `.bpack` `u24` `TokenArena` and `FactMeta` table,
-    /// converting inclusive explicit `valid_to` bounds to half-open `[valid_from, valid_to + 1)` while
-    /// preserving exclusive supersession handover boundaries (`FLAG_SUPERSEDED`).
+    /// converting inclusive explicit `valid_to` bounds to half-open `[valid_from, valid_to + 1)` and
+    /// automatically recovering exact supersession handover cutoffs for `FLAG_SUPERSEDED` facts
+    /// (matching [`Self::build_from_store`] even when an explicit future `valid_to` survived
+    /// `Store::apply_supersession`).
     pub fn build_from_bpack(
         bpack: &Bpack,
         tombstones: Option<&Tombstone>,
         default_tier: TrustTier,
     ) -> Self {
+        Self::build_from_bpack_with_cutoffs(bpack, tombstones, default_tier, &[])
+    }
+
+    /// Build a [`GlobalSuffixIndex`] from a `.bpack` with optional explicit `(FactId, invalid_at)`
+    /// exclusive cutoff overrides layered on top of automatic `FLAG_SUPERSEDED` cutoff inference.
+    pub fn build_from_bpack_with_cutoffs(
+        bpack: &Bpack,
+        tombstones: Option<&Tombstone>,
+        default_tier: TrustTier,
+        explicit_cutoffs: &[(FactId, i64)],
+    ) -> Self {
         let n = bpack.num_facts();
-        let mut owned_spans: Vec<(Vec<TokenId>, SpanValidityMeta)> = Vec::with_capacity(n as usize);
-        let mut buf = Vec::new();
+        let mut raw_entries: Vec<RawBpackFact> = Vec::with_capacity(n as usize);
+        let mut any_superseded = false;
         for dense_id in 0..n {
             if let Some(tomb) = tombstones {
                 if tomb.is_dead(dense_id) {
@@ -1273,29 +1294,73 @@ impl GlobalSuffixIndex {
                 Some(m) => m,
                 None => continue,
             };
-            buf.clear();
-            bpack.fact_tokens_into(dense_id, &mut buf);
-            if buf.is_empty() {
+            let mut toks = Vec::new();
+            bpack.fact_tokens_into(dense_id, &mut toks);
+            if toks.is_empty() {
                 continue;
             }
-            let bpack_valid_to = match meta_rec.valid_to_day() {
-                Some(vt) if !meta_rec.is_superseded() && vt >= (i32::MAX as i64) => Some(i64::MAX),
-                other => other,
+            if meta_rec.is_superseded() {
+                any_superseded = true;
+            }
+            let recorded_at = bpack.fact_recorded_day(dense_id).unwrap_or(0);
+            let subj_hash32 = bpack
+                .fact_span_scope(dense_id)
+                .map(|s| s.subj_entity_hash32)
+                .unwrap_or(0);
+            raw_entries.push(RawBpackFact {
+                dense_id,
+                meta: meta_rec,
+                recorded_at,
+                subj_hash32,
+                tokens: toks,
+            });
+        }
+
+        let inferred_cutoffs = if any_superseded {
+            infer_bpack_superseder_cutoffs(bpack, tombstones, &raw_entries)
+        } else {
+            Vec::new()
+        };
+
+        let mut owned_spans: Vec<(Vec<TokenId>, SpanValidityMeta)> =
+            Vec::with_capacity(raw_entries.len());
+        for (idx, entry) in raw_entries.into_iter().enumerate() {
+            let meta_rec = entry.meta;
+            let valid_from = meta_rec.valid_from_day().unwrap_or(i64::MIN);
+            let explicit_override = explicit_cutoffs
+                .iter()
+                .rev()
+                .find(|&&(fid, _)| fid == meta_rec.fact_id_hash)
+                .map(|&(_, cutoff)| cutoff);
+
+            let invalid_at = if let Some(cutoff) = explicit_override {
+                cutoff
+            } else {
+                let bpack_valid_to = match meta_rec.valid_to_day() {
+                    Some(vt) if !meta_rec.is_superseded() && vt >= (i32::MAX as i64) => {
+                        Some(i64::MAX)
+                    }
+                    other => other,
+                };
+                let sup_vf = inferred_cutoffs.get(idx).copied().flatten();
+                let (_, resolved_end) = resolve_fact_validity_bounds(
+                    meta_rec.valid_from_day(),
+                    bpack_valid_to,
+                    meta_rec.is_superseded(),
+                    sup_vf,
+                );
+                resolved_end
             };
-            let (valid_from, invalid_at) = resolve_fact_validity_bounds(
-                meta_rec.valid_from_day(),
-                bpack_valid_to,
-                meta_rec.is_superseded(),
-                None,
-            );
+
             let span_meta = SpanValidityMeta::new(
                 meta_rec.fact_id_hash,
                 valid_from,
                 invalid_at,
                 default_tier,
             );
-            owned_spans.push((buf.clone(), span_meta));
+            owned_spans.push((entry.tokens, span_meta));
         }
+
         let borrowed: Vec<CorpusSpan<'_>> = owned_spans
             .iter()
             .map(|(toks, meta)| CorpusSpan::new(toks.as_slice(), *meta))
@@ -2026,22 +2091,28 @@ impl SessionSuffixRing {
             if need_new_span {
                 self.open_span(SpanValidityMeta::active_verified(0), true);
             }
-            self.push_tokens_into_current_span(tokens);
+            self.push_tokens_into_current_span(tokens, true);
             return;
         }
-        for (seg_idx, seg) in tokens.split(|&t| t > U24_TOKEN_MASK).enumerate() {
+        let mut iter = tokens.split(|&t| t > U24_TOKEN_MASK).peekable();
+        let mut seg_idx = 0usize;
+        while let Some(seg) = iter.next() {
+            let is_last_seg = iter.peek().is_none();
             if seg_idx > 0 && self.has_active_span {
                 self.spans[self.span_cursor].is_default_stream = false;
             }
+            seg_idx += 1;
             if seg.is_empty() {
                 continue;
             }
             let need_new_span =
                 !self.has_active_span || !self.spans[self.span_cursor].is_default_stream;
             if need_new_span {
-                self.open_span(SpanValidityMeta::active_verified(0), true);
+                self.open_span(SpanValidityMeta::active_verified(0), is_last_seg);
+            } else if !is_last_seg {
+                self.spans[self.span_cursor].is_default_stream = false;
             }
-            self.push_tokens_into_current_span(seg);
+            self.push_tokens_into_current_span(seg, is_last_seg);
         }
     }
 
@@ -2053,7 +2124,7 @@ impl SessionSuffixRing {
         }
         if tokens.iter().all(|&t| t <= U24_TOKEN_MASK) {
             self.open_span(meta, false);
-            self.push_tokens_into_current_span(tokens);
+            self.push_tokens_into_current_span(tokens, false);
             return;
         }
         for seg in tokens.split(|&t| t > U24_TOKEN_MASK) {
@@ -2061,7 +2132,7 @@ impl SessionSuffixRing {
                 continue;
             }
             self.open_span(meta, false);
-            self.push_tokens_into_current_span(seg);
+            self.push_tokens_into_current_span(seg, false);
         }
     }
 
@@ -2087,7 +2158,10 @@ impl SessionSuffixRing {
 
     fn open_span(&mut self, meta: SpanValidityMeta, is_default_stream: bool) {
         if self.has_active_span {
-            self.span_cursor = (self.span_cursor + 1) & self.span_mask;
+            let cur_sp = &self.spans[self.span_cursor];
+            if cur_sp.start_seq != cur_sp.end_seq {
+                self.span_cursor = (self.span_cursor + 1) & self.span_mask;
+            }
         } else {
             self.has_active_span = true;
         }
@@ -2101,35 +2175,44 @@ impl SessionSuffixRing {
         };
     }
 
-    fn push_tokens_into_current_span(&mut self, tokens: &[TokenId]) {
+    fn push_tokens_into_current_span(&mut self, tokens: &[TokenId], link_final_token: bool) {
         let span_slot = self.span_cursor as u32;
         let span_gen = self.spans[self.span_cursor].generation;
         let span_start = self.spans[self.span_cursor].start_seq;
+        let last_idx = tokens.len().saturating_sub(1);
 
-        for &tok in tokens {
+        for (idx, &tok) in tokens.iter().enumerate() {
             let seq = self.write_seq;
             let slot_idx = (seq as usize) & self.cap_mask;
+            // Closed isolated spans (`append_span`) can never produce a continuation past their
+            // terminal token (`cont_seq == end_seq`), so skipping hash-chain insertion for that
+            // dead-end slot keeps `head1/head2/head4` completely free of non-continuable tails
+            // while still storing the token in `self.slots` as the continuation of `idx - 1`.
+            let link_in_hash = link_final_token || idx < last_idx;
 
-            let b1 = session_hash1(tok);
-            let prev1 = self.head1[b1];
-            self.head1[b1] = seq;
-
+            let mut prev1 = NO_SEQ;
             let mut prev2 = NO_SEQ;
-            if seq > span_start {
-                let t_m1 = self.token_at_seq_unchecked(seq - 1);
-                let b2 = session_hash2(t_m1, tok);
-                prev2 = self.head2[b2];
-                self.head2[b2] = seq;
-            }
-
             let mut prev4 = NO_SEQ;
-            if seq >= span_start + 3 {
-                let t_m1 = self.token_at_seq_unchecked(seq - 1);
-                let t_m2 = self.token_at_seq_unchecked(seq - 2);
-                let t_m3 = self.token_at_seq_unchecked(seq - 3);
-                let b4 = session_hash4(t_m3, t_m2, t_m1, tok);
-                prev4 = self.head4[b4];
-                self.head4[b4] = seq;
+            if link_in_hash {
+                let b1 = session_hash1(tok);
+                prev1 = self.head1[b1];
+                self.head1[b1] = seq;
+
+                if seq > span_start {
+                    let t_m1 = self.token_at_seq_unchecked(seq - 1);
+                    let b2 = session_hash2(t_m1, tok);
+                    prev2 = self.head2[b2];
+                    self.head2[b2] = seq;
+                }
+
+                if seq >= span_start + 3 {
+                    let t_m1 = self.token_at_seq_unchecked(seq - 1);
+                    let t_m2 = self.token_at_seq_unchecked(seq - 2);
+                    let t_m3 = self.token_at_seq_unchecked(seq - 3);
+                    let b4 = session_hash4(t_m3, t_m2, t_m1, tok);
+                    prev4 = self.head4[b4];
+                    self.head4[b4] = seq;
+                }
             }
 
             self.slots[slot_idx] = SessionTokenSlot {
@@ -2241,18 +2324,24 @@ impl SessionSuffixRing {
     ) {
         let mut cur = head_seq;
         let mut probes = 0usize;
+        let max_probes = self.slots.len();
         let qlen = rev_query.len();
 
-        while cur != NO_SEQ && cur >= min_live && probes < SESSION_MAX_CHAIN_PROBES {
+        while cur != NO_SEQ && cur >= min_live && probes < max_probes {
             probes += 1;
             let slot = self.slots[(cur as usize) & self.cap_mask];
             if slot.seq != cur {
                 break;
             }
-            cur = match order {
+            let next_cur = match order {
                 4 => slot.prev_seq4,
                 2 => slot.prev_seq2,
                 _ => slot.prev_seq1,
+            };
+            cur = if next_cur != NO_SEQ && next_cur >= slot.seq {
+                NO_SEQ
+            } else {
+                next_cur
             };
 
             let sp = match self.live_span_for_slot(&slot) {
@@ -2372,6 +2461,39 @@ impl InfiniteSuffixDrafter {
             DEFAULT_SESSION_RING_CAPACITY,
             SuffixDrafterConfig::default(),
         )
+    }
+
+    /// Construct a drafter directly from an in-memory [`Store`] with default session capacity and config.
+    pub fn from_store(store: &Store, default_tier: TrustTier) -> Self {
+        Self::from_global(GlobalSuffixIndex::build_from_store(store, default_tier))
+    }
+
+    /// Construct a drafter directly from a `.bpack` with automatic `FLAG_SUPERSEDED` handover cutoff recovery.
+    pub fn from_bpack(
+        bpack: &Bpack,
+        tombstones: Option<&Tombstone>,
+        default_tier: TrustTier,
+    ) -> Self {
+        Self::from_global(GlobalSuffixIndex::build_from_bpack(
+            bpack,
+            tombstones,
+            default_tier,
+        ))
+    }
+
+    /// Construct a drafter from a `.bpack` with explicit `(FactId, invalid_at)` exclusive cutoff overrides.
+    pub fn from_bpack_with_cutoffs(
+        bpack: &Bpack,
+        tombstones: Option<&Tombstone>,
+        default_tier: TrustTier,
+        explicit_cutoffs: &[(FactId, i64)],
+    ) -> Self {
+        Self::from_global(GlobalSuffixIndex::build_from_bpack_with_cutoffs(
+            bpack,
+            tombstones,
+            default_tier,
+            explicit_cutoffs,
+        ))
     }
 
     /// Update configuration builder-style.
@@ -2784,6 +2906,692 @@ fn compute_adaptive_budgets(
     };
 
     (eff_depth, eff_nodes)
+}
+
+struct RawBpackFact {
+    dense_id: u32,
+    meta: FactMeta,
+    recorded_at: Day,
+    subj_hash32: u32,
+    tokens: Vec<TokenId>,
+}
+
+enum BpackTextDecoder {
+    O200k(O200kTokenizer),
+    Bvocab(BvocabTokenizer),
+    Pluggable(PluggableBpeTokenizer),
+}
+
+impl BabeleaTokenizer for BpackTextDecoder {
+    fn id(&self) -> &str {
+        match self {
+            Self::O200k(t) => t.id(),
+            Self::Bvocab(t) => t.id(),
+            Self::Pluggable(t) => t.id(),
+        }
+    }
+
+    fn encode_fact(&self, text: &str) -> crate::fact::TokenBlock {
+        match self {
+            Self::O200k(t) => t.encode_fact(text),
+            Self::Bvocab(t) => t.encode_fact(text),
+            Self::Pluggable(t) => t.encode_fact(text),
+        }
+    }
+
+    fn encode_text(&self, text: &str) -> Vec<TokenId> {
+        match self {
+            Self::O200k(t) => t.encode_text(text),
+            Self::Bvocab(t) => t.encode_text(text),
+            Self::Pluggable(t) => t.encode_text(text),
+        }
+    }
+
+    fn decode(&self, tokens: &[TokenId]) -> String {
+        match self {
+            Self::O200k(t) => t.decode(tokens),
+            Self::Bvocab(t) => t.decode(tokens),
+            Self::Pluggable(t) => t.decode(tokens),
+        }
+    }
+
+    fn delimiter(&self) -> TokenId {
+        match self {
+            Self::O200k(t) => t.delimiter(),
+            Self::Bvocab(t) => t.delimiter(),
+            Self::Pluggable(t) => t.delimiter(),
+        }
+    }
+}
+
+fn resolve_bpack_decoder(bpack: &Bpack) -> Option<BpackTextDecoder> {
+    let tok_hash = bpack.header().tokenizer_hash;
+    if tok_hash == fnv1a(b"naive-fnv:0") {
+        return None;
+    }
+    if let Some(o200k) = O200kTokenizer::try_new() {
+        if bpack.verify_tokenizer(&o200k) {
+            return Some(BpackTextDecoder::O200k(o200k));
+        }
+    }
+    if let Ok(Some(env_tok)) = BvocabTokenizer::load_from_env() {
+        if bpack.verify_tokenizer(&env_tok) {
+            return Some(BpackTextDecoder::Bvocab(env_tok));
+        }
+    }
+    if let Some(cl_tok) = BvocabTokenizer::discover_cl100k() {
+        if bpack.verify_tokenizer(&cl_tok) {
+            return Some(BpackTextDecoder::Bvocab(cl_tok));
+        }
+    }
+    if let Ok(cl_bpe) = PluggableBpeTokenizer::cl100k_base() {
+        if bpack.verify_tokenizer(&cl_bpe) {
+            return Some(BpackTextDecoder::Pluggable(cl_bpe));
+        }
+    }
+    None
+}
+
+struct DecodedSupersessionSlot {
+    subject: Option<String>,
+    subject_lower: Option<String>,
+    predicate: Option<String>,
+    stemmed_pred_words: Vec<String>,
+    relation: Option<RelationEdge>,
+}
+
+fn is_temporal_or_frame_preposition(word: &str) -> bool {
+    matches!(
+        word,
+        "from"
+            | "to"
+            | "since"
+            | "until"
+            | "till"
+            | "on"
+            | "in"
+            | "at"
+            | "by"
+            | "for"
+            | "during"
+            | "between"
+            | "after"
+            | "before"
+            | "through"
+            | "as"
+            | "of"
+    )
+}
+
+fn extract_bpack_predicate_signature(
+    statement: &str,
+    entity_spans: &[(usize, usize)],
+    date_spans: &[(usize, usize)],
+) -> Option<String> {
+    let mut spans: Vec<(usize, usize)> =
+        entity_spans.iter().chain(date_spans.iter()).copied().collect();
+    spans.sort_unstable();
+    let mut frame = String::new();
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        if start > cursor && start <= statement.len() {
+            frame.push_str(&statement[cursor..start]);
+            frame.push(' ');
+        }
+        cursor = cursor.max(end.min(statement.len()));
+    }
+    if cursor < statement.len() {
+        frame.push_str(&statement[cursor..]);
+    }
+    let words: Vec<String> = frame
+        .to_lowercase()
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        None
+    } else {
+        Some(words.join(" "))
+    }
+}
+
+fn parse_bpack_relation(
+    statement: &str,
+    clause: Option<&ValidityClause>,
+) -> Option<RelationEdge> {
+    let mut core = statement.trim_end();
+    if let Some(c) = clause {
+        if c.span.0 <= core.len() {
+            core = core[..c.span.0].trim_end();
+        }
+    }
+    let core = core.strip_suffix('.').unwrap_or(core);
+    for kind in [
+        RelationKind::LocatedIn,
+        RelationKind::BornIn,
+        RelationKind::DiedIn,
+        RelationKind::HeadquarteredIn,
+        RelationKind::CitizenOf,
+        RelationKind::CreatedBy,
+    ] {
+        let Some(pos) = core.find(kind.frame()) else {
+            continue;
+        };
+        let subject = core[..pos].trim();
+        let object = core[pos + kind.frame().len()..].trim();
+        if subject.is_empty()
+            || object.is_empty()
+            || object.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        return Some(RelationEdge {
+            kind,
+            subject: subject.to_string(),
+            object: object.to_string(),
+            label: None,
+        });
+    }
+    for (kind, prefix, last) in [
+        (RelationKind::Capital, "The capital of ", false),
+        (RelationKind::CountryOfOrigin, "The country of origin of ", true),
+    ] {
+        let Some(rest) = core.strip_prefix(prefix) else {
+            continue;
+        };
+        let split = if last {
+            rest.rsplit_once(" is ")
+        } else {
+            rest.split_once(" is ")
+        };
+        let Some((subject, object)) = split else {
+            continue;
+        };
+        let (subject, object) = (subject.trim(), object.trim());
+        if subject.is_empty()
+            || object.is_empty()
+            || object.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        return Some(RelationEdge {
+            kind,
+            subject: subject.to_string(),
+            object: object.to_string(),
+            label: None,
+        });
+    }
+    None
+}
+
+fn analyze_decoded_statement<T: BabeleaTokenizer>(
+    statement: &str,
+    recorded_at: Day,
+    tok: &T,
+) -> DecodedSupersessionSlot {
+    let with_spans = extract_entities_with_spans(statement, tok);
+    let entity_spans: Vec<(usize, usize)> = with_spans.iter().map(|(_, sp)| *sp).collect();
+    let entities: Vec<Entity> = with_spans.into_iter().map(|(e, _)| e).collect();
+    let subject = entities
+        .first()
+        .map(|e| e.surface.clone())
+        .or_else(|| statement.split_whitespace().next().map(|s| s.to_string()));
+    let subject_lower = subject.as_deref().map(|s| s.to_lowercase());
+
+    let date_matches = find_dates(statement, recorded_at);
+    let clause = parse_validity_clause(statement);
+    let mut date_spans: Vec<(usize, usize)> =
+        date_matches.iter().map(|m| (m.start, m.end)).collect();
+    if let Some(c) = &clause {
+        date_spans.push(c.span);
+    }
+    let predicate = extract_bpack_predicate_signature(statement, &entity_spans, &date_spans);
+    let mut stemmed_pred_words = Vec::new();
+    if let Some(ref pred) = predicate {
+        for w in pred.split_whitespace() {
+            if is_temporal_or_frame_preposition(w) {
+                continue;
+            }
+            let stem = light_stem(w);
+            if !stem.is_empty() && !stemmed_pred_words.contains(&stem) {
+                stemmed_pred_words.push(stem);
+            }
+        }
+    }
+    let relation = parse_bpack_relation(statement, clause.as_ref());
+
+    DecodedSupersessionSlot {
+        subject,
+        subject_lower,
+        predicate,
+        stemmed_pred_words,
+        relation,
+    }
+}
+
+#[inline]
+fn bpack_intervals_disjoint(
+    a_from: Option<Day>,
+    a_to: Option<Day>,
+    b_from: Option<Day>,
+    b_to: Option<Day>,
+) -> bool {
+    if let (Some(f), Some(t)) = (a_from, b_to) {
+        if f > t {
+            return true;
+        }
+    }
+    if let (Some(f), Some(t)) = (b_from, a_to) {
+        if f > t {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn bpack_interval_contains_exception(
+    outer_from: Option<Day>,
+    outer_to: Option<Day>,
+    inner_from: Option<Day>,
+    inner_to: Option<Day>,
+) -> bool {
+    let Some(inner_to) = inner_to else {
+        return false;
+    };
+    let from_ok = match (outer_from, inner_from) {
+        (None, _) => true,
+        (Some(o), Some(i)) => o <= i,
+        (Some(_), None) => false,
+    };
+    let to_ok = match outer_to {
+        None => true,
+        Some(o) => inner_to <= o,
+    };
+    from_ok && to_ok && !(outer_from == inner_from && outer_to == Some(inner_to))
+}
+
+#[inline]
+fn bpack_validity_explicit(meta: &FactMeta) -> bool {
+    (meta.kind_flags & FLAG_EXPLICIT_VALIDITY) != 0
+}
+
+fn bpack_should_supersede_exact(
+    newer: &RawBpackFact,
+    newer_slot: &DecodedSupersessionSlot,
+    older: &RawBpackFact,
+    older_slot: &DecodedSupersessionSlot,
+) -> bool {
+    if newer.meta.fact_id_hash == older.meta.fact_id_hash
+        || newer_slot.subject.is_none()
+        || newer_slot.subject != older_slot.subject
+        || newer_slot.predicate != older_slot.predicate
+        || newer.meta.kind() != older.meta.kind()
+    {
+        return false;
+    }
+    let (Some(new_vf), Some(old_vf)) = (newer.meta.valid_from_day(), older.meta.valid_from_day())
+    else {
+        return false;
+    };
+    let date_ok = if new_vf > old_vf {
+        true
+    } else if new_vf == old_vf {
+        newer.recorded_at > older.recorded_at
+            || (newer.recorded_at == older.recorded_at
+                && newer.meta.fact_id_hash > older.meta.fact_id_hash)
+    } else {
+        false
+    };
+    if !date_ok {
+        return false;
+    }
+    // Note: if `older` originally had `valid_to == None`, `Store::apply_supersession` wrote
+    // `older.valid_to = Some(new_vf)` while leaving `FLAG_EXPLICIT_VALIDITY` intact (e.g. `(from 2020)`).
+    // Even with `older.valid_to == Some(new_vf)`, `bpack_intervals_disjoint` checks `new_vf > old_vt`
+    // (`new_vf > new_vf == false`), so it never falsely rejects an open-ended `(from ...)` fact!
+    if (bpack_validity_explicit(&newer.meta) || bpack_validity_explicit(&older.meta))
+        && (bpack_intervals_disjoint(
+            newer.meta.valid_from_day(),
+            newer.meta.valid_to_day(),
+            older.meta.valid_from_day(),
+            older.meta.valid_to_day(),
+        ) || bpack_interval_contains_exception(
+            older.meta.valid_from_day(),
+            older.meta.valid_to_day(),
+            newer.meta.valid_from_day(),
+            newer.meta.valid_to_day(),
+        ))
+    {
+        return false;
+    }
+    if crate::derive::derivation_enabled() {
+        if let (Some(new_rel), Some(old_rel)) = (&newer_slot.relation, &older_slot.relation) {
+            if new_rel.kind.is_multi_valued()
+                && new_rel.kind == old_rel.kind
+                && new_rel.object != old_rel.object
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn shared_leading_tokens(a: &[TokenId], b: &[TokenId]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Infer the superseder's effective `valid_from` cutoff (`Some(sup_vf)`, or `Some(i64::MIN)` for
+/// a timeless replacement) for every `FLAG_SUPERSEDED` fact in `entries`.
+fn infer_bpack_superseder_cutoffs(
+    bpack: &Bpack,
+    tombstones: Option<&Tombstone>,
+    entries: &[RawBpackFact],
+) -> Vec<Option<Day>> {
+    let mut out = vec![None; entries.len()];
+    if entries.is_empty() {
+        return out;
+    }
+
+    // 1. Collect explicit `EpistemicProofEdgeKind::Supersedes` (`rel_kind == 100`) edges if present.
+    let supersedes_rel_code = EpistemicProofEdgeKind::Supersedes.as_u8();
+    let explicit_rel_edges: Vec<_> = bpack
+        .all_relation_edges(tombstones)
+        .into_iter()
+        .filter(|e| e.rel_kind == supersedes_rel_code && e.direction == 0)
+        .collect();
+
+    let decoder = resolve_bpack_decoder(bpack);
+    let decoded_slots: Option<Vec<DecodedSupersessionSlot>> = decoder.as_ref().map(|dec| {
+        entries
+            .iter()
+            .map(|e| {
+                let stmt = dec.decode(&e.tokens);
+                analyze_decoded_statement(&stmt, e.recorded_at, dec)
+            })
+            .collect()
+    });
+
+    for (old_idx, old_entry) in entries.iter().enumerate() {
+        if !old_entry.meta.is_superseded() {
+            continue;
+        }
+        let old_fid = old_entry.meta.fact_id_hash;
+
+        // Tier 1: Explicit `TAG_RELATION_CSR` `Supersedes` edge targeting `old_fid`.
+        if !explicit_rel_edges.is_empty() {
+            let dec_hash = fnv1a(old_fid.to_string().as_bytes());
+            let hex_hash = fnv1a(format!("0x{old_fid:016x}").as_bytes());
+            let le_hash = fnv1a(&old_fid.to_le_bytes());
+            let mut best_edge_cutoff: Option<Day> = None;
+            for edge in &explicit_rel_edges {
+                if edge.fact_dense_id == old_entry.dense_id {
+                    continue;
+                }
+                if edge.dst_entity_hash == old_fid
+                    || edge.dst_entity_hash == dec_hash
+                    || edge.dst_entity_hash == hex_hash
+                    || edge.dst_entity_hash == le_hash
+                {
+                    if let Some(sup_meta) = bpack.fact_meta(edge.fact_dense_id) {
+                        let c = sup_meta.valid_from_day().unwrap_or(i64::MIN);
+                        best_edge_cutoff = Some(match best_edge_cutoff {
+                            Some(prev) => prev.min(c),
+                            None => c,
+                        });
+                    }
+                }
+            }
+            if best_edge_cutoff.is_some() {
+                out[old_idx] = best_edge_cutoff;
+                continue;
+            }
+        }
+
+        // Tier 2: Invertible tokenizer exact `(subject, predicate_signature, kind)` match + stemmed slot fallback.
+        if let Some(ref slots) = decoded_slots {
+            let old_slot = &slots[old_idx];
+
+            // Tier 2A: Exact `ingest::should_supersede_fact` rule.
+            let mut best_exact: Option<(Day, FactId)> = None;
+            for (cand_idx, cand_entry) in entries.iter().enumerate() {
+                if cand_idx == old_idx {
+                    continue;
+                }
+                if bpack_should_supersede_exact(
+                    cand_entry,
+                    &slots[cand_idx],
+                    old_entry,
+                    old_slot,
+                ) {
+                    if let Some(cvf) = cand_entry.meta.valid_from_day() {
+                        let key = (cvf, cand_entry.meta.fact_id_hash);
+                        if best_exact.is_none_or(|prev| key < prev) {
+                            best_exact = Some(key);
+                        }
+                    }
+                }
+            }
+            if let Some((cvf, _)) = best_exact {
+                out[old_idx] = Some(cvf);
+                continue;
+            }
+
+            // Tier 2B: Direct `Store::apply_supersession` same-subject + stemmed-predicate / timeless slot match.
+            if let Some(ref old_subj_lc) = old_slot.subject_lower {
+                let old_vf = old_entry.meta.valid_from_day();
+                let old_vt = old_entry.meta.valid_to_day();
+                let has_exact_vt_stamp = old_vt.is_some_and(|vt| {
+                    entries.iter().enumerate().any(|(ci, ce)| {
+                        ci != old_idx
+                            && ce.meta.kind() == old_entry.meta.kind()
+                            && slots[ci].subject_lower.as_ref() == Some(old_subj_lc)
+                            && ce.meta.valid_from_day() == Some(vt)
+                    })
+                });
+
+                let mut best_stemmed_dated: Option<(usize, Day, FactId)> = None;
+                let mut best_subj_only_dated: Option<(Day, FactId)> = None;
+                let mut has_stemmed_timeless = false;
+                let mut has_subj_only_timeless = false;
+
+                for (cand_idx, cand_entry) in entries.iter().enumerate() {
+                    if cand_idx == old_idx || cand_entry.meta.kind() != old_entry.meta.kind() {
+                        continue;
+                    }
+                    let cand_slot = &slots[cand_idx];
+                    if cand_slot.subject_lower.as_ref() != Some(old_subj_lc) {
+                        continue;
+                    }
+
+                    let shared_stems = if old_slot.stemmed_pred_words.is_empty()
+                        && cand_slot.stemmed_pred_words.is_empty()
+                    {
+                        1usize
+                    } else {
+                        old_slot
+                            .stemmed_pred_words
+                            .iter()
+                            .filter(|w| cand_slot.stemmed_pred_words.contains(w))
+                            .count()
+                    };
+
+                    match cand_entry.meta.valid_from_day() {
+                        Some(cvf) => {
+                            let order_ok = match old_vf {
+                                Some(ovf) => {
+                                    cvf > ovf
+                                        || (cvf == ovf
+                                            && (!cand_entry.meta.is_superseded()
+                                                || cand_entry.recorded_at > old_entry.recorded_at))
+                                }
+                                None => !cand_entry.meta.is_superseded(),
+                            };
+                            if !order_ok {
+                                continue;
+                            }
+                            if let (Some(ovf), Some(cvt)) = (old_vf, cand_entry.meta.valid_to_day())
+                            {
+                                if cvt < ovf {
+                                    continue;
+                                }
+                            }
+                            if bpack_validity_explicit(&old_entry.meta)
+                                && bpack_validity_explicit(&cand_entry.meta)
+                                && (bpack_intervals_disjoint(
+                                    cand_entry.meta.valid_from_day(),
+                                    cand_entry.meta.valid_to_day(),
+                                    old_vf,
+                                    old_vt,
+                                ) || bpack_interval_contains_exception(
+                                    old_vf,
+                                    old_vt,
+                                    cand_entry.meta.valid_from_day(),
+                                    cand_entry.meta.valid_to_day(),
+                                ))
+                            {
+                                continue;
+                            }
+
+                            if shared_stems > 0 {
+                                let take = match best_stemmed_dated {
+                                    None => true,
+                                    Some((prev_stems, prev_vf, prev_fid)) => {
+                                        (cvf, std::cmp::Reverse(shared_stems), cand_entry.meta.fact_id_hash)
+                                            < (prev_vf, std::cmp::Reverse(prev_stems), prev_fid)
+                                    }
+                                };
+                                if take {
+                                    best_stemmed_dated =
+                                        Some((shared_stems, cvf, cand_entry.meta.fact_id_hash));
+                                }
+                            } else if !has_exact_vt_stamp {
+                                let key = (cvf, cand_entry.meta.fact_id_hash);
+                                if best_subj_only_dated.is_none_or(|prev| key < prev) {
+                                    best_subj_only_dated = Some(key);
+                                }
+                            }
+                        }
+                        None => {
+                            if !cand_entry.meta.is_superseded()
+                                && cand_entry.meta.valid_to_day().is_none()
+                            {
+                                if shared_stems > 0 {
+                                    has_stemmed_timeless = true;
+                                } else if !has_exact_vt_stamp {
+                                    has_subj_only_timeless = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some((_, cvf, _)) = best_stemmed_dated {
+                    out[old_idx] = Some(cvf);
+                    continue;
+                }
+                if has_stemmed_timeless {
+                    out[old_idx] = Some(i64::MIN);
+                    continue;
+                }
+                if let Some((cvf, _)) = best_subj_only_dated {
+                    out[old_idx] = Some(cvf);
+                    continue;
+                }
+                if has_subj_only_timeless {
+                    out[old_idx] = Some(i64::MIN);
+                    continue;
+                }
+            }
+        }
+
+        // Tier 3: Token-space leading-prefix fallback (non-invertible `NaiveTokenizer` or raw synthetic token blocks).
+        let old_vf = old_entry.meta.valid_from_day();
+        let old_vt = old_entry.meta.valid_to_day();
+        let mut best_tok_dated: Option<(usize, Day, FactId)> = None;
+        let mut best_tok_timeless_lcp: usize = 0;
+
+        for (cand_idx, cand_entry) in entries.iter().enumerate() {
+            if cand_idx == old_idx || cand_entry.meta.kind() != old_entry.meta.kind() {
+                continue;
+            }
+            if old_entry.subj_hash32 != 0
+                && cand_entry.subj_hash32 != 0
+                && old_entry.subj_hash32 != cand_entry.subj_hash32
+            {
+                continue;
+            }
+            let lcp = shared_leading_tokens(&old_entry.tokens, &cand_entry.tokens);
+            if lcp == 0 {
+                continue;
+            }
+
+            match cand_entry.meta.valid_from_day() {
+                Some(cvf) => {
+                    let order_ok = match old_vf {
+                        Some(ovf) => {
+                            cvf > ovf
+                                || (cvf == ovf
+                                    && (!cand_entry.meta.is_superseded()
+                                        || cand_entry.recorded_at > old_entry.recorded_at
+                                        || (cand_entry.recorded_at == old_entry.recorded_at
+                                            && cand_entry.meta.fact_id_hash
+                                                > old_entry.meta.fact_id_hash)))
+                        }
+                        None => !cand_entry.meta.is_superseded(),
+                    };
+                    if !order_ok {
+                        continue;
+                    }
+                    if (bpack_validity_explicit(&old_entry.meta)
+                        || bpack_validity_explicit(&cand_entry.meta))
+                        && (bpack_intervals_disjoint(
+                            cand_entry.meta.valid_from_day(),
+                            cand_entry.meta.valid_to_day(),
+                            old_vf,
+                            old_vt,
+                        ) || bpack_interval_contains_exception(
+                            old_vf,
+                            old_vt,
+                            cand_entry.meta.valid_from_day(),
+                            cand_entry.meta.valid_to_day(),
+                        ))
+                    {
+                        continue;
+                    }
+                    let take = match best_tok_dated {
+                        None => true,
+                        Some((prev_lcp, prev_vf, prev_fid)) => {
+                            (std::cmp::Reverse(lcp), cvf, cand_entry.meta.fact_id_hash)
+                                < (std::cmp::Reverse(prev_lcp), prev_vf, prev_fid)
+                        }
+                    };
+                    if take {
+                        best_tok_dated = Some((lcp, cvf, cand_entry.meta.fact_id_hash));
+                    }
+                }
+                None => {
+                    if !cand_entry.meta.is_superseded()
+                        && cand_entry.meta.valid_to_day().is_none()
+                        && lcp > best_tok_timeless_lcp
+                    {
+                        best_tok_timeless_lcp = lcp;
+                    }
+                }
+            }
+        }
+
+        if let Some((_, cvf, _)) = best_tok_dated {
+            out[old_idx] = Some(cvf);
+        } else if best_tok_timeless_lcp > 0 {
+            out[old_idx] = Some(i64::MIN);
+        }
+    }
+
+    out
 }
 
 /// Convert `Store` / `Bpack` inclusive `[valid_from, valid_to]` validity bounds into half-open

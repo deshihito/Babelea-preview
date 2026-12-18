@@ -3,7 +3,7 @@
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions};
-use babelea::fact::{Day, TokenId};
+use babelea::fact::{fact_id_for_source, Day, Fact, FactKind, SourceRef, TokenId};
 use babelea::resolve::days_from_civil;
 use babelea::federated::epistemic_diff::TrustTier as EpistemicDiffTrustTier;
 use babelea::index::Index;
@@ -1296,4 +1296,351 @@ fn adversarial_u24_overflow_empty_roundtrip_and_32bit_wire_bounds() {
         GlobalSuffixIndex::from_wire_bytes(&huge_32bit),
         Err(SuffixWireError::LengthMismatch { .. } | SuffixWireError::ResourceLimitExceeded(_))
     ));
+}
+
+#[test]
+fn bpack_and_store_early_supersession_of_explicit_future_end_date_parity() {
+    let tok = O200kTokenizer::new();
+    let base = days_from_civil(2026, 12, 18);
+
+    // -------------------------------------------------------------------------
+    // 1. Real `ingest` pipeline (same shape as `src/ingest.rs:1534-1568`):
+    //    `old` has explicit `[2020, 2030]` (`valid_to = 2030-12-31` survives `apply_supersession`),
+    //    `new` supersedes `old` starting `2025-01-01`.
+    // -------------------------------------------------------------------------
+    let mut store_ing = Store::new();
+    let mut index_ing = Index::new();
+    let kyoto_ing_id = ingest(
+        &mut store_ing,
+        &mut index_ing,
+        &SentenceAtomizer,
+        &tok,
+        "Alice Smith works in Kyoto (from 2020 to 2030).",
+        "patch-a",
+        base,
+    )[0];
+    let osaka_ing_id = ingest(
+        &mut store_ing,
+        &mut index_ing,
+        &SentenceAtomizer,
+        &tok,
+        "Alice Smith works in Osaka (from 2025).",
+        "patch-b",
+        base,
+    )[0];
+
+    assert_eq!(store_ing.get(kyoto_ing_id).unwrap().superseded_by, Some(osaka_ing_id));
+    assert_eq!(
+        store_ing.get(kyoto_ing_id).unwrap().valid_to,
+        Some(days_from_civil(2030, 12, 31)),
+        "Store::apply_supersession preserves explicit valid_to = 2030-12-31"
+    );
+
+    let bpack_ing_bytes = compile_to_bytes(&store_ing, &index_ing, &tok, &BuildOptions::default());
+    let bpack_ing = Bpack::from_bytes(bpack_ing_bytes).expect("open ingested bpack");
+
+    let drafter_store_ing = InfiniteSuffixDrafter::from_store(&store_ing, TrustTier::L2Verified);
+    let drafter_bpack_ing =
+        InfiniteSuffixDrafter::from_bpack(&bpack_ing, None, TrustTier::L2Verified);
+
+    let shared_ing_prefix = tok.encode_text("Alice Smith works in");
+    let kyoto_ing_full = store_ing.get(kyoto_ing_id).unwrap().block.tokens.clone();
+    let osaka_ing_full = store_ing.get(osaka_ing_id).unwrap().block.tokens.clone();
+    let kyoto_ing_tail = &kyoto_ing_full[shared_ing_prefix.len()..];
+    let osaka_ing_tail = &osaka_ing_full[shared_ing_prefix.len()..];
+    assert!(!kyoto_ing_tail.is_empty() && !osaka_ing_tail.is_empty());
+
+    // At as_of = 2024: BOTH Store and Bpack draft Kyoto and exclude Osaka identically!
+    let as_of_2024_day = ActiveEpochFilter::new(days_from_civil(2024, 6, 15));
+    let tree_store_2024 = drafter_store_ing.propose(&shared_ing_prefix, &as_of_2024_day);
+    let tree_bpack_2024 = drafter_bpack_ing.propose(&shared_ing_prefix, &as_of_2024_day);
+    assert_eq!(tree_store_2024.nodes(), tree_bpack_2024.nodes());
+    assert_eq!(tree_bpack_2024.active_match_count(), 1);
+    assert_eq!(
+        tree_bpack_2024.verify_greedy_continuation(kyoto_ing_tail),
+        kyoto_ing_tail.len()
+    );
+    assert_eq!(tree_bpack_2024.verify_greedy_continuation(osaka_ing_tail), 0);
+
+    // At as_of = 2025 (handover start and mid-year): BOTH exclude Kyoto and draft Osaka identically!
+    for day_2025 in [days_from_civil(2025, 1, 1), days_from_civil(2025, 7, 1)] {
+        let f_2025 = ActiveEpochFilter::new(day_2025);
+        let tree_store_2025 = drafter_store_ing.propose(&shared_ing_prefix, &f_2025);
+        let tree_bpack_2025 = drafter_bpack_ing.propose(&shared_ing_prefix, &f_2025);
+        assert_eq!(
+            tree_store_2025.nodes(),
+            tree_bpack_2025.nodes(),
+            "Store and Bpack draft trees must match bit-for-bit at day {day_2025}"
+        );
+        assert_eq!(tree_bpack_2025.active_match_count(), 1);
+        assert_eq!(
+            tree_bpack_2025.verify_greedy_continuation(kyoto_ing_tail),
+            0,
+            "Kyoto (valid_to 2030, superseded 2025) MUST NOT leak into Bpack drafts in 2025"
+        );
+        assert_eq!(
+            tree_bpack_2025.verify_greedy_continuation(osaka_ing_tail),
+            osaka_ing_tail.len()
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Direct `Store` API (`"Alice worked in Kyoto from 2020 to 2030"` superseded
+    //    early by `"Alice works in Osaka since 2025"` with integer year epochs `2020..=2030` / `2025`):
+    // -------------------------------------------------------------------------
+    let mk_direct_fact = |stmt: &str, pack: &str, vf: Option<Day>, vt: Option<Day>| -> Fact {
+        let block = tok.encode_fact(stmt);
+        let id = fact_id_for_source(&block, pack, None);
+        Fact {
+            id,
+            surface_tokens: block.tokens.clone(),
+            folded_tokens: Vec::new(),
+            word_hashes: Vec::new(),
+            block,
+            entities: Vec::new(),
+            kind: FactKind::Assertion,
+            valid_from: vf,
+            valid_to: vt,
+            validity_explicit: vt.is_some(),
+            recorded_at: 2026,
+            supersedes: None,
+            superseded_by: None,
+            subject: Some("Alice".to_string()),
+            predicate: Some("work_location".to_string()),
+            predicate_token_seqs: Vec::new(),
+            predicate_ids: Vec::new(),
+            source: SourceRef {
+                pack: pack.to_string(),
+                span: (0, stmt.len()),
+                title: None,
+            },
+            relation: None,
+            extra_relations: Vec::new(),
+            typed_edges: Vec::new(),
+            derived_from: Vec::new(),
+            derivation_depth: 0,
+        }
+    };
+
+    let mut store_dir = Store::new();
+    let mut index_dir = Index::new();
+    let f_kyoto = mk_direct_fact(
+        "Alice worked in Kyoto from 2020 to 2030",
+        "hr-old",
+        Some(2020),
+        Some(2030),
+    );
+    let f_osaka = mk_direct_fact(
+        "Alice works in Osaka since 2025",
+        "hr-new",
+        Some(2025),
+        None,
+    );
+    let kyoto_dir_id = f_kyoto.id;
+    let osaka_dir_id = f_osaka.id;
+    let kyoto_dir_toks = f_kyoto.block.tokens.clone();
+    let osaka_dir_toks = f_osaka.block.tokens.clone();
+
+    index_dir.add(&f_kyoto);
+    store_dir.insert(f_kyoto);
+    index_dir.add(&f_osaka);
+    store_dir.insert(f_osaka);
+    store_dir.apply_supersession(osaka_dir_id, kyoto_dir_id);
+    assert_eq!(store_dir.get(kyoto_dir_id).unwrap().valid_to, Some(2030));
+
+    let bpack_dir = Bpack::from_bytes(compile_to_bytes(
+        &store_dir,
+        &index_dir,
+        &tok,
+        &BuildOptions::default(),
+    ))
+    .expect("open direct Store bpack");
+
+    let cfg_1tok = SuffixDrafterConfig::default().with_suffix_window(1, 64);
+    let drafter_store_dir = InfiniteSuffixDrafter::from_global(
+        GlobalSuffixIndex::build_from_store(&store_dir, TrustTier::L2Verified),
+    )
+    .with_config(cfg_1tok);
+    let drafter_bpack_dir = InfiniteSuffixDrafter::from_global(
+        GlobalSuffixIndex::build_from_bpack(&bpack_dir, None, TrustTier::L2Verified),
+    )
+    .with_config(cfg_1tok);
+
+    let alice_q = tok.encode_text("Alice");
+    let kyoto_worked_q = tok.encode_text("Alice worked");
+    let kyoto_dir_tail = &kyoto_dir_toks[alice_q.len()..];
+    let osaka_dir_tail = &osaka_dir_toks[alice_q.len()..];
+
+    // At as_of = 2024: BOTH draft Kyoto and exclude Osaka!
+    let t_store_dir_2024 = drafter_store_dir.propose(&alice_q, &ActiveEpochFilter::new(2024));
+    let t_bpack_dir_2024 = drafter_bpack_dir.propose(&alice_q, &ActiveEpochFilter::new(2024));
+    assert_eq!(t_store_dir_2024.nodes(), t_bpack_dir_2024.nodes());
+    assert_eq!(t_bpack_dir_2024.active_match_count(), 1);
+    assert!(t_bpack_dir_2024
+        .nodes()
+        .iter()
+        .all(|n| n.source_fact_id == kyoto_dir_id));
+    assert_eq!(
+        t_bpack_dir_2024.verify_greedy_continuation(kyoto_dir_tail),
+        kyoto_dir_tail.len()
+    );
+
+    // At as_of = 2025: BOTH exclude Kyoto completely (even on `"Alice worked in"`) and draft Osaka!
+    let t_store_dir_2025 = drafter_store_dir.propose(&alice_q, &ActiveEpochFilter::new(2025));
+    let t_bpack_dir_2025 = drafter_bpack_dir.propose(&alice_q, &ActiveEpochFilter::new(2025));
+    assert_eq!(t_store_dir_2025.nodes(), t_bpack_dir_2025.nodes());
+    assert_eq!(t_bpack_dir_2025.active_match_count(), 1);
+    assert!(t_bpack_dir_2025
+        .nodes()
+        .iter()
+        .all(|n| n.source_fact_id == osaka_dir_id));
+    assert_eq!(
+        t_bpack_dir_2025.verify_greedy_continuation(osaka_dir_tail),
+        osaka_dir_tail.len()
+    );
+    assert!(
+        drafter_store_dir
+            .propose(&kyoto_worked_q, &ActiveEpochFilter::new(2025))
+            .is_empty()
+    );
+    assert!(
+        drafter_bpack_dir
+            .propose(&kyoto_worked_q, &ActiveEpochFilter::new(2025))
+            .is_empty(),
+        "Bpack drafter must exclude superseded Kyoto fact at as_of = 2025 even on exact Kyoto prefix"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Timeless superseder (`valid_from == None`) replacing bounded `[2020, 2030]` fact:
+    //    `build_from_store` and `build_from_bpack` must produce identical intervals!
+    // -------------------------------------------------------------------------
+    let mut store_tl = Store::new();
+    let mut index_tl = Index::new();
+    let f_old_tl = mk_direct_fact(
+        "Alice worked in Kyoto from 2020 to 2030",
+        "tl-old",
+        Some(2020),
+        Some(2030),
+    );
+    let f_new_tl = mk_direct_fact("Alice works in Nagoya permanently", "tl-new", None, None);
+    let old_tl_id = f_old_tl.id;
+    let new_tl_id = f_new_tl.id;
+    let nagoya_tail = f_new_tl.block.tokens[alice_q.len()..].to_vec();
+    index_tl.add(&f_old_tl);
+    store_tl.insert(f_old_tl);
+    index_tl.add(&f_new_tl);
+    store_tl.insert(f_new_tl);
+    store_tl.apply_supersession(new_tl_id, old_tl_id);
+
+    let bpack_tl = Bpack::from_bytes(compile_to_bytes(
+        &store_tl,
+        &index_tl,
+        &tok,
+        &BuildOptions::default(),
+    ))
+    .expect("open timeless superseder bpack");
+
+    let d_store_tl = InfiniteSuffixDrafter::from_store(&store_tl, TrustTier::L2Verified)
+        .with_config(cfg_1tok);
+    let d_bpack_tl = InfiniteSuffixDrafter::from_bpack(&bpack_tl, None, TrustTier::L2Verified)
+        .with_config(cfg_1tok);
+    for epoch in [2020i64, 2024, 2025] {
+        let f = ActiveEpochFilter::new(epoch);
+        let ts = d_store_tl.propose(&alice_q, &f);
+        let tb = d_bpack_tl.propose(&alice_q, &f);
+        assert_eq!(ts.nodes(), tb.nodes(), "timeless superseder parity at epoch {epoch}");
+        assert_eq!(tb.verify_greedy_continuation(&nagoya_tail), nagoya_tail.len());
+        assert!(d_bpack_tl.propose(&kyoto_worked_q, &f).is_empty());
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Explicit caller cutoff override API (`from_bpack_with_cutoffs`):
+    // -------------------------------------------------------------------------
+    let d_override = InfiniteSuffixDrafter::from_bpack_with_cutoffs(
+        &bpack_dir,
+        None,
+        TrustTier::L2Verified,
+        &[(kyoto_dir_id, 2023)],
+    )
+    .with_config(cfg_1tok);
+    assert!(
+        !d_override
+            .propose(&kyoto_worked_q, &ActiveEpochFilter::new(2022))
+            .is_empty()
+    );
+    assert!(
+        d_override
+            .propose(&kyoto_worked_q, &ActiveEpochFilter::new(2023))
+            .is_empty(),
+        "explicit cutoff override must expire fact at custom epoch 2023"
+    );
+}
+
+#[test]
+fn session_ring_dead_end_and_colliding_short_spans_never_hide_resident_completions() {
+    let filter = ActiveEpochFilter::new(100);
+    let mut scratch = SuffixDraftScratch::new();
+    let mut tree = SuffixDraftTree::empty();
+
+    // (a) `[10, 20, 30]` followed by `1,025` 1-token spans `[99]`.
+    let mut drafter_a = InfiniteSuffixDrafter::default();
+    drafter_a.append_session_span(&[10, 20, 30], SpanValidityMeta::active_verified(1));
+    for i in 0..1_025u64 {
+        drafter_a.append_session_span(&[99], SpanValidityMeta::active_verified(10 + i));
+    }
+    let allocs_a = measure_thread_allocs(|| {
+        drafter_a.propose_into_scratch(&[10, 20], &filter, &mut scratch, &mut tree);
+    });
+    assert_eq!(allocs_a, 0);
+    assert_eq!(tree.nodes().first().map(|n| n.token), Some(30));
+
+    // (b) `[10, 20, 30]` followed by `1,025` dead-end 2-token spans `[10, 20]` (identical `head2` bucket!).
+    let mut drafter_b = InfiniteSuffixDrafter::default();
+    drafter_b.append_session_span(&[10, 20, 30], SpanValidityMeta::active_verified(1));
+    for i in 0..1_025u64 {
+        drafter_b.append_session_span(&[10, 20], SpanValidityMeta::active_verified(10 + i));
+    }
+    assert_eq!(drafter_b.session_ring().active_tokens_len(), 3 + 2 * 1_025);
+    let allocs_b = measure_thread_allocs(|| {
+        drafter_b.propose_into_scratch(&[10, 20], &filter, &mut scratch, &mut tree);
+    });
+    assert_eq!(allocs_b, 0);
+    assert_tree_topological_invariants(&tree);
+    assert_eq!(
+        tree.nodes().first().map(|n| n.token),
+        Some(30),
+        "1,025 dead-end [10, 20] spans within 16,384-token capacity must NEVER hide [10, 20] -> 30"
+    );
+
+    // (c) `[10, 20, 30]` followed by `1,025` expired/quarantined 3-token `[10, 20, 99]` spans
+    // (non-terminal `20` linked into the exact same `head2` chain, exceeding old 512-probe limit!).
+    let mut drafter_c = InfiniteSuffixDrafter::default();
+    drafter_c.append_session_span(&[10, 20, 30], SpanValidityMeta::active_verified(1));
+    for i in 0..1_025u64 {
+        let meta = if i % 2 == 0 {
+            SpanValidityMeta::new(100 + i, 0, 50, TrustTier::L2Verified) // expired at epoch 100
+        } else {
+            SpanValidityMeta::l0_staging(100 + i, 0, 500) // quarantined L0Staging
+        };
+        drafter_c.append_session_span(&[10, 20, 99], meta);
+    }
+    let allocs_c = measure_thread_allocs(|| {
+        drafter_c.propose_into_scratch(&[10, 20], &filter, &mut scratch, &mut tree);
+    });
+    assert_eq!(allocs_c, 0);
+    assert_eq!(
+        tree.nodes().first().map(|n| n.token),
+        Some(30),
+        "chain probing bounded by ring capacity must traverse >1,025 inactive same-bucket entries"
+    );
+
+    // (d) 1-token suffix mode (`min_suffix_len = 1`): `[20, 30]` followed by `1,025` dead-end `[20]` spans.
+    let mut drafter_d = InfiniteSuffixDrafter::default()
+        .with_config(SuffixDrafterConfig::default().with_suffix_window(1, 64));
+    drafter_d.append_session_span(&[20, 30], SpanValidityMeta::active_verified(1));
+    for i in 0..1_025u64 {
+        drafter_d.append_session_span(&[20], SpanValidityMeta::active_verified(10 + i));
+    }
+    let tree_d = drafter_d.propose(&[20], &filter);
+    assert_eq!(tree_d.nodes().first().map(|n| n.token), Some(30));
 }
