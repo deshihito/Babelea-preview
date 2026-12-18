@@ -153,6 +153,21 @@ struct ParsedEndpoint {
     base_path: String,
 }
 
+/// Link-local addresses (`169.254.0.0/16`, `fe80::/10`) include the cloud metadata service.
+fn is_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_link_local(),
+            None => v6.segments()[0] & 0xffc0 == 0xfe80,
+        },
+    }
+}
+
+fn link_local_error(ip: IpAddr) -> RustXngError {
+    RustXngError::InvalidBaseUrl(format!("link-local address {ip} is not permitted"))
+}
+
 impl ParsedEndpoint {
     fn host_header(&self) -> String {
         if self.is_ipv6_literal {
@@ -179,6 +194,9 @@ impl ParsedEndpoint {
                 "no socket addresses resolved for {}:{}",
                 self.host, self.port
             )));
+        }
+        if let Some(addr) = addrs.iter().find(|a| is_link_local(a.ip())) {
+            return Err(link_local_error(addr.ip()));
         }
         if !allow_non_loopback {
             for addr in &addrs {
@@ -283,7 +301,15 @@ fn parse_and_validate_endpoint(
     if !allow_non_loopback && !is_allowed_loopback_host(&host) {
         return Err(RustXngError::NonLoopbackForbidden { host });
     }
+    if let Some(ip) = host.parse().ok().filter(|ip| is_link_local(*ip)) {
+        return Err(link_local_error(ip));
+    }
 
+    if has_parent_segment(raw_path) {
+        return Err(RustXngError::InvalidBaseUrl(
+            "base URL path must not contain '..'".to_string(),
+        ));
+    }
     let base_path = raw_path.trim_end_matches('/').to_string();
 
     Ok(ParsedEndpoint {
@@ -292,6 +318,42 @@ fn parse_and_validate_endpoint(
         is_ipv6_literal,
         base_path,
     })
+}
+
+/// Whether `path` has a `..` segment, with the dots and separators plain or percent-encoded.
+fn has_parent_segment(path: &str) -> bool {
+    path.to_ascii_lowercase()
+        .replace("%2e", ".")
+        .replace("%2f", "/")
+        .replace("%5c", "/")
+        .split(['/', '\\'])
+        .any(|segment| segment == "..")
+}
+
+#[cfg(test)]
+mod base_path_tests {
+    use super::parse_and_validate_endpoint;
+
+    #[test]
+    fn parent_segments_are_rejected_in_every_spelling() {
+        for path in [
+            "/api/../admin",
+            "/..",
+            "/api/%2e%2E/admin",
+            "/api/.%2e",
+            "/api%2f..%2Fadmin",
+            "/api\\..\\admin",
+            "/api%5c%2e%2e%5cadmin",
+        ] {
+            let url = format!("http://127.0.0.1:8080{path}");
+            assert!(parse_and_validate_endpoint(&url, false).is_err(), "{url}");
+        }
+        for path in ["", "/api", "/v1..2/search", "/a%20b/"] {
+            let url = format!("http://127.0.0.1:8080{path}");
+            let endpoint = parse_and_validate_endpoint(&url, false).unwrap();
+            assert_eq!(endpoint.base_path, path.trim_end_matches('/'));
+        }
+    }
 }
 
 fn is_allowed_loopback_host(host: &str) -> bool {
@@ -1086,4 +1148,29 @@ fn parse_search_response(
         results,
         unresponsive_engines,
     })
+}
+
+#[cfg(test)]
+mod link_local_tests {
+    use super::{parse_and_validate_endpoint, ParsedEndpoint};
+
+    #[test]
+    fn link_local_targets_are_rejected_even_with_non_loopback_allowed() {
+        for host in ["169.254.169.254", "[fe80::1]", "[::ffff:169.254.169.254]"] {
+            let url = format!("http://{host}/latest/meta-data");
+            assert!(parse_and_validate_endpoint(&url, true).is_err(), "{url}");
+        }
+        for host in ["127.0.0.1", "192.168.1.10", "[2001:db8::1]"] {
+            let url = format!("http://{host}:8080");
+            assert!(parse_and_validate_endpoint(&url, true).is_ok(), "{url}");
+        }
+        // The address a name resolves to is checked as well.
+        let resolved = ParsedEndpoint {
+            host: "169.254.169.254".to_string(),
+            port: 80,
+            is_ipv6_literal: false,
+            base_path: String::new(),
+        };
+        assert!(resolved.resolve_addrs(true).is_err());
+    }
 }

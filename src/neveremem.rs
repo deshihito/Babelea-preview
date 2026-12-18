@@ -1217,8 +1217,9 @@ pub fn build_repository_index(repo_dir: &Path) -> Result<usize, String> {
 
     let mut index_md = String::from("# INDEX\n\n");
     let mut used = estimate_o200k_tokens(&index_md);
-    let mut by_subject: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Lines of each sub-index, keyed by its path under `index/`. Different subjects and parents can
+    // share a path once it is sanitized.
+    let mut sub_indexes: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     let mut json_rows = Vec::with_capacity(entries.len());
     for e in &entries {
@@ -1237,13 +1238,16 @@ pub fn build_repository_index(repo_dir: &Path) -> Result<usize, String> {
             index_md.push_str(&line);
             used += c;
         } else {
-            by_subject
-                .entry(e.subject.clone())
+            sub_indexes
+                .entry(format!("subject-{}", sanitize_rel_path(&e.subject)))
                 .or_default()
                 .push(line.clone());
         }
         if !e.parent.is_empty() {
-            by_parent.entry(e.parent.clone()).or_default().push(line);
+            let lines = sub_indexes.entry(sanitize_rel_path(&e.parent)).or_default();
+            if lines.last() != Some(&line) {
+                lines.push(line);
+            }
         }
         json_rows.push(format!(
             "  {{\"id\":\"{}\",\"type\":\"{}\",\"subject\":\"{}\",\"salience\":{},\"depth\":\"{}\",\"status\":\"{}\",\"pin\":{}}}",
@@ -1261,19 +1265,17 @@ pub fn build_repository_index(repo_dir: &Path) -> Result<usize, String> {
     let index_json = format!("[\n{}\n]\n", json_rows.join(",\n"));
     write_neveremem_atomic(&root_dir.join("index.json"), &index_json)?;
 
-    if !by_subject.is_empty() || !by_parent.is_empty() {
+    if !sub_indexes.is_empty() {
         let sub_root = root_dir.join("index");
         fs::create_dir_all(&sub_root).map_err(|e| e.to_string())?;
-        for (subj, lines) in by_subject {
-            let safe = sanitize_rel_path(&subj);
-            let p = sub_root.join(format!("subject-{safe}.md"));
-            if let Some(parent_dir) = p.parent() {
-                fs::create_dir_all(parent_dir).map_err(|e| e.to_string())?;
-            }
-            write_neveremem_atomic(&p, &lines.concat())?;
+        // Paths that differ only in case are one file on macOS and Windows, so each of them gets
+        // the lines of all.
+        let mut by_folded_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (rel, lines) in &sub_indexes {
+            by_folded_path.entry(rel.to_lowercase()).or_default().extend_from_slice(lines);
         }
-        for (par, lines) in by_parent {
-            let rel = sanitize_rel_path(&par);
+        for rel in sub_indexes.keys() {
+            let lines = &by_folded_path[&rel.to_lowercase()];
             let p = sub_root.join(format!("{rel}.md"));
             if let Some(parent_dir) = p.parent() {
                 fs::create_dir_all(parent_dir).map_err(|e| e.to_string())?;
@@ -2396,6 +2398,47 @@ related: []
         assert!(base.join("index").join("subject-仕事/設計.md").is_file());
         assert!(base.join("index").join("subject-趣味/料理.md").is_file());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sub_indexes_with_the_same_path_keep_every_entry() {
+        let base = std::env::temp_dir().join(format!("babelea_subindex_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let entries = base.join("entries");
+        fs::create_dir_all(&entries).unwrap();
+        let write = |id: &str, subject: &str, parent: &str, salience: u8| {
+            let md = format!(
+                "---\nid: {id}\ntype: fact\nsubject: {subject}\nparent: {parent}\nupdated: 2026-05-01\nsalience: {salience}\nstatus: active\n---\n\nEntry {id} records one durable project fact.\n"
+            );
+            fs::write(entries.join(format!("{id}.md")), md).unwrap();
+        };
+        // Fill INDEX.md so that the remaining entries go to the sub-indexes.
+        for i in 0..150 {
+            write(&format!("pad-{i:03}"), "bulk", "", 5);
+        }
+        write("db-colon", "ops:db", "", 3);
+        write("db-question", "ops?db", "", 3);
+        write("by-subject", "work", "", 3);
+        write("by-parent", "misc", "subject-work", 3);
+        write("by-both", "work", "subject-work", 3);
+        write("upper", "Infra", "", 3);
+        write("lower", "infra", "", 3);
+        assert_eq!(build_repository_index(&base).unwrap(), 157);
+
+        let read = |name: &str| fs::read_to_string(base.join("index").join(name)).unwrap();
+        let ids = |name: &str| -> Vec<String> {
+            let mut ids: Vec<String> = read(name)
+                .lines()
+                .map(|l| l.split('`').nth(1).unwrap().to_string())
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids("subject-ops-db.md"), ["db-colon", "db-question"]);
+        assert_eq!(ids("subject-work.md"), ["by-both", "by-parent", "by-subject"]);
+        assert_eq!(ids("subject-Infra.md"), ["lower", "upper"]);
+        assert_eq!(ids("subject-infra.md"), ["lower", "upper"]);
         let _ = fs::remove_dir_all(&base);
     }
 

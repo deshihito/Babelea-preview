@@ -359,7 +359,52 @@ pub fn verify_packed_bproof(
         full_source_audit: true,
         ..BproofVerifyContext::default()
     };
-    Ok(verify_bproof_offline(cert, bsrc.as_str().as_bytes(), &ctx))
+    let report = verify_bproof_offline(cert, bsrc.as_str().as_bytes(), &ctx);
+    if report.valid && !spans_match_certificate(&result.packed_spans, cert) {
+        return Err(WebCacheError::Metadata(
+            "packed spans do not match the certified spans and trust tiers".to_string(),
+        ));
+    }
+    if report.valid && !packed_text_matches_spans(&result.packed_text, &result.packed_spans) {
+        return Err(WebCacheError::Metadata(
+            "packed_text does not match the certified spans".to_string(),
+        ));
+    }
+    Ok(report)
+}
+
+fn spans_match_certificate(spans: &[PackedWebSpan], cert: &BproofCertificate) -> bool {
+    let packed = spans.iter().map(|sp| {
+        (
+            sp.fact_id,
+            sp.bsrc_byte_start as u32,
+            sp.bsrc_byte_len as u16,
+            trust_tier_to_bproof_u8(sp.trust_tier),
+        )
+    });
+    packed.eq(cert
+        .spans
+        .iter()
+        .map(|sp| (sp.fact_id, sp.byte_start, sp.byte_len, sp.trust_tier)))
+}
+
+/// `packed_text` is the packed line of every span in order. Only a single line that exceeds the
+/// whole budget is cut, so one span may carry a prefix of its line.
+fn packed_text_matches_spans(text: &str, spans: &[PackedWebSpan]) -> bool {
+    let lines: Vec<String> = spans
+        .iter()
+        .map(|sp| packed_line(sp.trust_tier, &sp.statement, &sp.url))
+        .collect();
+    let full = lines.join("\n");
+    text == full || (lines.len() == 1 && !text.is_empty() && full.starts_with(text))
+}
+
+fn packed_line(tier: TrustTier, statement: &str, url: &str) -> String {
+    let tier_label = match tier {
+        TrustTier::L1Corroborated => "L1",
+        _ => "L0",
+    };
+    format!("[{tier_label}] {statement} (source: {url})")
 }
 
 /// Persists quarantined web search results into `.bpack` + `.bsrc` with TTL caching,
@@ -1004,11 +1049,7 @@ fn pack_claims_within_budget<T: Tokenizer>(
 
     for idx in indices {
         let claim = &claims[idx];
-        let tier_label = match claim.tier {
-            TrustTier::L1Corroborated => "L1",
-            _ => "L0",
-        };
-        let line = format!("[{tier_label}] {} (source: {})", claim.statement, claim.url);
+        let line = packed_line(claim.tier, &claim.statement, &claim.url);
         let candidate = if packed_text.is_empty() {
             line.clone()
         } else {
@@ -1278,4 +1319,88 @@ fn load_cache_meta(path: &Path) -> Result<CacheMetaFile, WebCacheError> {
         unresponsive_engines,
         claims,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::NaiveTokenizer;
+
+    fn packed(name: &str, budget_tokens: usize) -> (PathBuf, WebSearchPackedResult) {
+        let dir = std::env::temp_dir().join(format!("babelea_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let packer = WebCachePacker::new(WebCacheConfig {
+            cache_dir: dir.clone(),
+            budget_tokens,
+            ..WebCacheConfig::default()
+        });
+        let req = RustXngSearchRequest::new("PostgreSQL vacuum");
+        let res = packer
+            .execute_with_fetcher(&req, &NaiveTokenizer, 1_700_000_000, || {
+                Ok(RustXngSearchResponse {
+                    query: req.query.clone(),
+                    number_of_results: 1,
+                    results: vec![RustXngResult {
+                        title: "PG17".to_string(),
+                        url: "https://pg.example.org/v17".to_string(),
+                        content: "PostgreSQL 17 improves vacuum memory efficiency. \
+                                  Logical replication supports failover slots."
+                            .to_string(),
+                        body: None,
+                        engine: None,
+                        engines: Vec::new(),
+                        score: None,
+                        published_date: None,
+                    }],
+                    unresponsive_engines: Vec::new(),
+                })
+            })
+            .unwrap();
+        (dir, res)
+    }
+
+    #[test]
+    fn packed_text_must_match_the_certified_spans() {
+        let (dir, res) = packed("packed_text", 200);
+        assert_eq!(res.packed_spans.len(), 2);
+        assert!(verify_packed_bproof(&res).unwrap().valid);
+        let text = &res.packed_text;
+        for forged in [
+            text.replacen("[L0]", "[L1]", 1),
+            text.replacen("vacuum", "index", 1),
+            text.replacen("pg.example.org", "bbc.co.uk", 1),
+            format!("{text}\n[L1] Extra claim. (source: https://evil.example/)"),
+            text.lines().next().unwrap().to_string(),
+            String::new(),
+        ] {
+            let mut bad = res.clone();
+            bad.packed_text = forged;
+            assert!(verify_packed_bproof(&bad).is_err(), "{}", bad.packed_text);
+        }
+
+        // Raising the span's tier together with its label contradicts the certificate.
+        let mut bad = res.clone();
+        bad.packed_text = text.replacen("[L0]", "[L1]", 1);
+        bad.packed_spans[0].trust_tier = TrustTier::L1Corroborated;
+        assert!(verify_packed_bproof(&bad).is_err());
+
+        // A span added to the result but not to the certificate is rejected too.
+        let mut bad = res.clone();
+        bad.packed_spans.push(res.packed_spans[0].clone());
+        bad.packed_text = format!("{text}\n{}", text.lines().next().unwrap());
+        assert!(verify_packed_bproof(&bad).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_line_cut_to_the_budget_still_verifies() {
+        let (dir, res) = packed("packed_text_cut", 4);
+        assert_eq!(res.packed_spans.len(), 1);
+        assert!(!res.packed_text.ends_with(')'), "{}", res.packed_text);
+        assert!(verify_packed_bproof(&res).unwrap().valid);
+        let mut bad = res.clone();
+        bad.packed_text = res.packed_text.replacen("[L0]", "[L1]", 1);
+        assert!(verify_packed_bproof(&bad).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
