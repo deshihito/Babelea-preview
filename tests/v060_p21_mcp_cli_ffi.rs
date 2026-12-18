@@ -678,7 +678,7 @@ fn mcp_expand_bsrc_bsrcz_bproof_tamper_and_path_confinement() {
         r#"{"bproof_path":"../../evil.bproof","fact_dense_id":0}"#.to_string(),
         format!(
             r#"{{"bsrc_path":"{}","byte_offset":0,"byte_len":5}}"#,
-            outside_bsrc.display()
+            outside_bsrc.to_string_lossy().replace('\\', "\\\\")
         ),
         r#"{"bsrc_path":"not_a_bsrc.txt","byte_offset":0,"byte_len":5}"#.to_string(),
     ];

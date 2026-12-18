@@ -2922,9 +2922,9 @@ struct RawBpackFact {
 }
 
 enum BpackTextDecoder {
-    O200k(O200kTokenizer),
-    Bvocab(BvocabTokenizer),
-    Pluggable(PluggableBpeTokenizer),
+    O200k(Box<O200kTokenizer>),
+    Bvocab(Box<BvocabTokenizer>),
+    Pluggable(Box<PluggableBpeTokenizer>),
 }
 
 impl BabeleaTokenizer for BpackTextDecoder {
@@ -2976,22 +2976,22 @@ fn resolve_bpack_decoder(bpack: &Bpack) -> Option<BpackTextDecoder> {
     }
     if let Some(o200k) = O200kTokenizer::try_new() {
         if bpack.verify_tokenizer(&o200k) {
-            return Some(BpackTextDecoder::O200k(o200k));
+            return Some(BpackTextDecoder::O200k(Box::new(o200k)));
         }
     }
     if let Ok(Some(env_tok)) = BvocabTokenizer::load_from_env() {
         if bpack.verify_tokenizer(&env_tok) {
-            return Some(BpackTextDecoder::Bvocab(env_tok));
+            return Some(BpackTextDecoder::Bvocab(Box::new(env_tok)));
         }
     }
     if let Some(cl_tok) = BvocabTokenizer::discover_cl100k() {
         if bpack.verify_tokenizer(&cl_tok) {
-            return Some(BpackTextDecoder::Bvocab(cl_tok));
+            return Some(BpackTextDecoder::Bvocab(Box::new(cl_tok)));
         }
     }
     if let Ok(cl_bpe) = PluggableBpeTokenizer::cl100k_base() {
         if bpack.verify_tokenizer(&cl_bpe) {
-            return Some(BpackTextDecoder::Pluggable(cl_bpe));
+            return Some(BpackTextDecoder::Pluggable(Box::new(cl_bpe)));
         }
     }
     None
