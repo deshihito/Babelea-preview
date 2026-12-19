@@ -18,7 +18,7 @@ Copy the hook and MCP entries from [`integrations/claude-code/settings.example.j
 
 - **`UserPromptSubmit` (`babelea hook prefetch`)**: Injects unlabeled pre-existing memory before each turn when matched, and outputs **0 bytes** on unmatched prompts so normal coding behavior is untouched.
 - **`Stop` & `PreCompact` (`babelea hook ingest`)**: Captures durable facts and episodic turns automatically with bi-temporal auto-supersession.
-- **`PreCompact` (`babelea uketori precompact-notify`)**: Invalidates `L4_CONTEXT_PRESENT` omission for the compacted project workspace automatically (set `BABELEA_UKETORI_WORKSPACE` or per-project `--uketori-workspace` / `--workspace` if launching `babelea serve` outside the project root).
+- **`PreCompact` (`babelea uketori precompact-notify`)**: Invalidates `L4_CONTEXT_PRESENT` omission per project dynamically via MCP `initialize` (`rootUri` / `workspaceFolders`) and `$CLAUDE_PROJECT_DIR` (if pinning an explicit path via `BABELEA_UKETORI_WORKSPACE` or `--uketori-workspace`, configure it in each project's `.claude/settings.json` rather than globally).
 
 ## 3. Codex CLI / Cursor / Cline / Windsurf / Goose (Standard stdio MCP)
 

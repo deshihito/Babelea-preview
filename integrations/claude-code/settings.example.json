@@ -50,7 +50,7 @@
         "--mem-repo",
         "~/.babelea/mem_repo",
         "--uketori-workspace",
-        "${BABELEA_UKETORI_WORKSPACE}"
+        "${BABELEA_UKETORI_WORKSPACE:-$CLAUDE_PROJECT_DIR}"
       ]
     }
   }

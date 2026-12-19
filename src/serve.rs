@@ -2551,9 +2551,21 @@ pub fn handle_rpc_line<T: Tokenizer>(
     let id_val = id?;
 
     let resp = match method {
-        "initialize" => ok_response(
-            id_val,
-            obj(vec![
+        "initialize" => {
+            let init_root = params
+                .get("workspaceFolders")
+                .and_then(JsonVal::as_arr)
+                .and_then(|arr| arr.first())
+                .and_then(|wf| wf.get("uri"))
+                .and_then(JsonVal::as_str)
+                .or_else(|| params.get("rootUri").and_then(JsonVal::as_str))
+                .or_else(|| params.get("rootPath").and_then(JsonVal::as_str));
+            if let Some(root) = init_root {
+                uketori_rpc::set_mcp_client_workspace_root(root);
+            }
+            ok_response(
+                id_val,
+                obj(vec![
                 ("protocolVersion", JsonVal::Str("2024-11-05".to_string())),
                 ("capabilities", obj(vec![("tools", obj(vec![]))])),
                 (
@@ -2564,7 +2576,8 @@ pub fn handle_rpc_line<T: Tokenizer>(
                     ]),
                 ),
             ]),
-        ),
+            )
+        }
         "ping" => ok_response(id_val, obj(vec![])),
         "tools/list" => ok_response(id_val, tools_list_result_with_params(&params)),
         "tools/call" => {

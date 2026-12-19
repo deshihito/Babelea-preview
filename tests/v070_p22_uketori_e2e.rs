@@ -1956,3 +1956,133 @@ fn devin_round6_nested_git_repo_isolation_and_env_var_prefix_path_expansion() {
         "compacting nested vendor/lib git repo must never invalidate parent monorepo L4 state"
     );
 }
+
+#[test]
+fn devin_round7_literal_dollar_in_existing_workspace_path_works_across_env_and_cli() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use babelea::serve::uketori_rpc::{
+        decode_file_uri_or_path, normalize_configured_workspace_path,
+        resolve_workspace_precompact_key_with_fallback,
+    };
+
+    let pid = std::process::id();
+    let dollar_ws = std::env::temp_dir().join(format!("babelea_Cost$Center_{pid}"));
+    let dollar_sub = dollar_ws.join("packages").join("billing");
+    let srv_outside = std::env::temp_dir().join(format!("babelea_srv_outside_{pid}"));
+    let _ = std::fs::create_dir_all(dollar_ws.join(".git"));
+    let _ = std::fs::create_dir_all(&dollar_sub);
+    let _ = std::fs::create_dir_all(&srv_outside);
+
+    // Ensure `Center_*` env var is unset!
+    std::env::remove_var(format!("Center_{pid}"));
+
+    // Both CLI/direct path normalization and env-based workspace resolution MUST accept the
+    // existing directory containing `$` rather than discarding it as an unset env var!
+    let norm = normalize_configured_workspace_path(&dollar_ws.to_string_lossy())
+        .expect("existing directory containing literal '$' must not be discarded");
+    assert_eq!(norm, dollar_ws);
+
+    std::env::set_var("BABELEA_UKETORI_WORKSPACE", &dollar_ws);
+    let resolved_from_env = resolve_workspace_precompact_key_with_fallback(None, Some(&srv_outside));
+    std::env::remove_var("BABELEA_UKETORI_WORKSPACE");
+    let canon_dollar = std::fs::canonicalize(&dollar_ws).unwrap();
+    assert_eq!(resolved_from_env, canon_dollar.to_string_lossy());
+
+    // Verify `file://` URI decoding with percent-encoded spaces/dollar
+    let uri = format!(
+        "file://{}",
+        canon_dollar.to_string_lossy().replace('$', "%24")
+    );
+    assert_eq!(decode_file_uri_or_path(&uri).unwrap(), canon_dollar);
+
+    // End-to-end: MCP session bound to `Cost$Center` + external hook running from `srv_outside`
+    // passing `BABELEA_UKETORI_WORKSPACE` AND `--workspace <Cost$Center>`:
+    let exact_tok = exact_test_bpe_tokenizer();
+    let key = b"0123456789abcdef0123456789abcdef";
+    let mut rpc = UketoriRpcSession::with_hmac_key_in_workspace(key.to_vec(), &dollar_ws).unwrap();
+
+    let prep = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_prepare",
+            &parse_json(
+                r#"{"request_id":"req-dollar-1","query":"q","budget":128,"facts":[{"fact_id":"f-dollar","entity":"dept","attribute":"budget","value":"500"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let rev = prep.get("rev_digests").and_then(JsonVal::as_arr).unwrap()[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let td = prep.get("token_digest").and_then(JsonVal::as_str).unwrap().to_string();
+    let tc = prep.get("total_tokens").and_then(JsonVal::as_usize).unwrap();
+    let bl = prep.get("final_prompt").and_then(JsonVal::as_str).unwrap().len();
+    let tid = prep.get("tokenizer_id").and_then(JsonVal::as_str).unwrap().to_string();
+    let mut att = ConsumerAttestation {
+        adapter_id: String::from("babelea-minidora"),
+        request_id: String::from("req-dollar-1"),
+        attempt: 1,
+        assurance: AssuranceLevel::L3Admitted,
+        tokenizer_id: tid.clone(),
+        accepted_token_digest: td.clone(),
+        accepted_token_count: tc,
+        accepted_byte_len: bl,
+        server_truncated: false,
+        permission_epoch: 1,
+        context_epoch: 1,
+        witness_digest: String::new(),
+    };
+    att.witness_digest = compute_l3_hmac_witness(key, &att);
+    rpc.dispatch(
+        &exact_tok,
+        "uketori_admit",
+        &parse_json(&format!(
+            r#"{{"request_id":"req-dollar-1","attempt":1,"adapter_id":"babelea-minidora","assurance":"L3_ADMITTED","tokenizer_id":"{tid}","accepted_token_digest":"{td}","accepted_token_count":{tc},"accepted_byte_len":{bl},"context_epoch":1,"permission_epoch":1,"witness_digest":"{}"}}"#,
+            att.witness_digest
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let stdin_json = format!(
+        r#"{{"session_id":"conv-dollar","cwd":"{}","hook_event_name":"PreCompact"}}"#,
+        dollar_sub.to_string_lossy().replace('\\', "\\\\")
+    );
+    let mut child = Command::new(bin)
+        .current_dir(&srv_outside)
+        .env("BABELEA_UKETORI_WORKSPACE", &dollar_ws)
+        .args(["uketori", "precompact-notify", "--workspace", &dollar_ws.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn precompact-notify for Cost$Center");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_json.as_bytes())
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+
+    let l4 = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"fact_id":"f-dollar","rev_digest":"{rev}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        l4.get("present").and_then(JsonVal::as_bool),
+        Some(false),
+        "PreCompact hook must invalidate L4 on workspace paths containing literal '$'"
+    );
+}
