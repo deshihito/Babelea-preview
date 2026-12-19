@@ -1651,3 +1651,100 @@ pub unsafe extern "C" fn babelea_dfa_handle_new_bounded(
     }))
     .unwrap_or(std::ptr::null_mut())
 }
+
+/// Compute and sign a Phase 22 Uketori L3 consumer delivery witness HMAC-SHA256
+/// hex digest (64 lowercase ASCII hex bytes + trailing NUL = 65 bytes).
+///
+/// # Safety
+/// - `hmac_key` must be valid for `hmac_key_len` bytes when non-null.
+/// - `adapter_id`, `request_id`, and `tokenizer_id` must be valid NUL-terminated C strings.
+/// - `accepted_tokens` may be null only when `accepted_tokens_len == 0`.
+/// - `out_hex_buf` must be writable for at least `out_hex_capacity` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn babelea_uketori_sign_l3_witness(
+    hmac_key: *const u8,
+    hmac_key_len: usize,
+    adapter_id: *const std::os::raw::c_char,
+    request_id: *const std::os::raw::c_char,
+    attempt: u64,
+    tokenizer_id: *const std::os::raw::c_char,
+    accepted_tokens: *const u32,
+    accepted_tokens_len: usize,
+    accepted_byte_len: usize,
+    server_truncated: u32,
+    permission_epoch: u64,
+    context_epoch: u64,
+    out_hex_buf: *mut u8,
+    out_hex_capacity: usize,
+) -> i32 {
+    if hmac_key.is_null()
+        || adapter_id.is_null()
+        || request_id.is_null()
+        || tokenizer_id.is_null()
+        || out_hex_buf.is_null()
+        || (accepted_tokens_len > 0 && accepted_tokens.is_null())
+    {
+        return BABELEA_ERR_NULL_PTR;
+    }
+    if hmac_key_len < 16
+        || attempt == 0
+        || exceeds_max_slice_len::<u8>(hmac_key_len)
+        || exceeds_max_slice_len::<u32>(accepted_tokens_len)
+        || exceeds_max_slice_len::<u8>(out_hex_capacity)
+    {
+        return BABELEA_ERR_INVALID_LEN;
+    }
+    if out_hex_capacity < 65 {
+        return BABELEA_ERR_BUFFER_TOO_SMALL;
+    }
+
+    catch_unwind(AssertUnwindSafe(|| {
+        let key_slice = unsafe { slice::from_raw_parts(hmac_key, hmac_key_len) };
+        let Ok(adapter_str) = (unsafe { std::ffi::CStr::from_ptr(adapter_id) }).to_str() else {
+            return BABELEA_ERR_INVALID_LEN;
+        };
+        let Ok(request_str) = (unsafe { std::ffi::CStr::from_ptr(request_id) }).to_str() else {
+            return BABELEA_ERR_INVALID_LEN;
+        };
+        let Ok(tokenizer_str) = (unsafe { std::ffi::CStr::from_ptr(tokenizer_id) }).to_str() else {
+            return BABELEA_ERR_INVALID_LEN;
+        };
+        let tokens_slice: &[u32] = if accepted_tokens_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(accepted_tokens, accepted_tokens_len) }
+        };
+
+        if adapter_str.is_empty() || request_str.is_empty() || tokenizer_str.is_empty() {
+            return BABELEA_ERR_INVALID_LEN;
+        }
+        let token_digest =
+            crate::uketori::crypto_digest::compute_token_digest(tokenizer_str, tokens_slice);
+        let att = crate::uketori::types::ConsumerAttestation {
+            adapter_id: adapter_str.to_string(),
+            request_id: request_str.to_string(),
+            attempt,
+            assurance: crate::uketori::types::AssuranceLevel::L3Admitted,
+            tokenizer_id: tokenizer_str.to_string(),
+            accepted_token_digest: token_digest,
+            accepted_token_count: accepted_tokens_len,
+            accepted_byte_len,
+            server_truncated: server_truncated != 0,
+            permission_epoch,
+            context_epoch,
+            witness_digest: String::new(),
+        };
+        let witness_hex =
+            crate::uketori::crypto_digest::compute_l3_hmac_witness(key_slice, &att);
+        let witness_bytes = witness_hex.as_bytes();
+        if witness_bytes.len() != 64 {
+            return BABELEA_ERR_INVALID_LEN;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(witness_bytes.as_ptr(), out_hex_buf, 64);
+            *out_hex_buf.add(64) = 0u8;
+        }
+        BABELEA_OK
+    }))
+    .unwrap_or(BABELEA_ERR_INTERNAL_PANIC)
+}

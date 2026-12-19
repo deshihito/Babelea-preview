@@ -26,6 +26,10 @@
           {
             "type": "command",
             "command": "babelea hook ingest ~/.babelea/memory.bpack --wal ~/.babelea/memory.bwal --tombstone ~/.babelea/memory.btomb --mem-repo ~/.babelea/mem_repo --auto-compact 2048"
+          },
+          {
+            "type": "command",
+            "command": "babelea uketori precompact-notify"
           }
         ]
       }

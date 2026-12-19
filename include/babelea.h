@@ -242,6 +242,38 @@ int32_t babelea_mtp_graft_propose(
     size_t *out_written
 );
 
+/* =========================================================================
+ * Phase 22 (v0.7.0, Issue #188 P22-W3a): Uketori L3 Witness HMAC-SHA256
+ * ========================================================================= */
+
+/**
+ * Compute and sign an L3 consumer delivery witness HMAC-SHA256 hex digest
+ * (64 lowercase ASCII hex bytes + trailing NUL terminator = 65 bytes).
+ *
+ * Fails closed with:
+ * - BABELEA_ERR_NULL_PTR on null required pointers (accepted_tokens may be NULL
+ *   only when accepted_tokens_len == 0).
+ * - BABELEA_ERR_INVALID_LEN if hmac_key_len < 16, attempt == 0, or any C-string
+ *   is invalid UTF-8.
+ * - BABELEA_ERR_BUFFER_TOO_SMALL if out_hex_capacity < 65.
+ */
+int32_t babelea_uketori_sign_l3_witness(
+    const uint8_t *hmac_key,
+    size_t hmac_key_len,
+    const char *adapter_id,
+    const char *request_id,
+    uint64_t attempt,
+    const char *tokenizer_id,
+    const uint32_t *accepted_tokens,
+    size_t accepted_tokens_len,
+    size_t accepted_byte_len,
+    uint32_t server_truncated,
+    uint64_t permission_epoch,
+    uint64_t context_epoch,
+    uint8_t *out_hex_buf,
+    size_t out_hex_capacity
+);
+
 #ifdef __cplusplus
 }
 #endif

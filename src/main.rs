@@ -5536,6 +5536,10 @@ fn main() {
         "draft-bench" => {
             run_draft_bench_cmd(&args[1..]);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        "uketori" => {
+            std::process::exit(babelea::cli_uketori::run_uketori_cli(&args[1..]));
+        }
         "run" => {
             if args.len() < 3 {
                 usage();
