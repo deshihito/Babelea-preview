@@ -144,14 +144,26 @@ fn eval_energy(order: &[usize], tokens: &[usize], cost: &CostModel) -> f64 {
 
 fn eval_quality(order: &[usize], candidates: &[EvidenceCandidate], cost: &CostModel) -> f64 {
     let n = order.len();
-    let mut q = cost.base_quality.clamp(0.0, 1.0);
+    let base = if cost.base_quality.is_finite() {
+        cost.base_quality
+    } else {
+        1.0
+    };
+    let mut q = base.clamp(0.0, 1.0);
     if n >= 3 {
-        let penalty = cost.middle_anchor_quality_penalty.max(0.0);
+        let penalty = if cost.middle_anchor_quality_penalty.is_finite() {
+            cost.middle_anchor_quality_penalty.max(0.0)
+        } else {
+            0.0
+        };
         for (pos, &idx) in order.iter().enumerate() {
             if pos > 0 && pos + 1 < n && candidates[idx].critical_edge_anchor {
                 q -= penalty;
             }
         }
+    }
+    if !q.is_finite() {
+        return 0.01;
     }
     q.clamp(0.01, 1.0)
 }
