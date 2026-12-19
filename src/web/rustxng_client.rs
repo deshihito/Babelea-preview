@@ -838,7 +838,7 @@ fn read_exact_bounded<R: Read>(
         buf.truncate(expected_len);
         return Ok(buf);
     }
-    buf.reserve(expected_len - buf.len());
+    buf.reserve((expected_len - buf.len()).min(64 * 1024));
     let mut tmp = [0u8; 4096];
     while buf.len() < expected_len {
         let remaining = expected_len - buf.len();

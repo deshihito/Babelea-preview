@@ -1820,6 +1820,9 @@ impl ConceptCsrIndex {
         let num_facts = read_u32_le(payload, 12) as usize;
         let num_lists = read_u32_le(payload, 16) as usize;
         let avgdl = f64::from_bits(read_u64_le(payload, 20));
+        if !avgdl.is_finite() || avgdl < 0.0 || (num_facts > 0 && avgdl <= 0.0) {
+            return Err(ConceptCsrError::CorruptAutomaton("invalid avgdl"));
+        }
         let mut pos = 28usize;
         let shard_bloom = payload[pos..pos + SHARD_BLOOM_64K_BYTES].to_vec();
         pos += SHARD_BLOOM_64K_BYTES;
@@ -1867,9 +1870,16 @@ impl ConceptCsrIndex {
                 .ok_or(ConceptCsrError::OutOfRangeConceptId(cid_raw))?;
             let idf = f32::from_bits(read_u32_le(payload, pos + 4));
             let max_score = f32::from_bits(read_u32_le(payload, pos + 8));
+            if !idf.is_finite() || idf < 0.0 || !max_score.is_finite() || max_score < 0.0 {
+                return Err(ConceptCsrError::CorruptAutomaton("non-finite list score"));
+            }
             let num_blocks = read_u32_le(payload, pos + 12) as usize;
             let num_postings = read_u32_le(payload, pos + 16) as usize;
             pos += 20;
+
+            if num_postings > 0 && num_blocks == 0 {
+                return Err(ConceptCsrError::CorruptAutomaton("postings without skip blocks"));
+            }
 
             let blk_bytes = num_blocks
                 .checked_mul(16)
@@ -1886,14 +1896,22 @@ impl ConceptCsrIndex {
             }
 
             let mut blocks = Vec::with_capacity(num_blocks);
+            let mut expected_start = 0usize;
             for _ in 0..num_blocks {
                 let max_doc_id = read_u32_le(payload, pos);
                 let blk_max_score = f32::from_bits(read_u32_le(payload, pos + 4));
                 let start_idx = read_u32_le(payload, pos + 8);
                 let end_idx = read_u32_le(payload, pos + 12);
-                if start_idx > end_idx || (end_idx as usize) > num_postings {
+                if !blk_max_score.is_finite() || blk_max_score < 0.0 {
+                    return Err(ConceptCsrError::CorruptAutomaton("invalid block score"));
+                }
+                if (start_idx as usize) != expected_start
+                    || start_idx >= end_idx
+                    || (end_idx as usize) > num_postings
+                {
                     return Err(ConceptCsrError::CorruptAutomaton("invalid block posting range"));
                 }
+                expected_start = end_idx as usize;
                 blocks.push(ConceptBlockSkip {
                     max_doc_id,
                     max_score: blk_max_score,
@@ -1901,6 +1919,9 @@ impl ConceptCsrIndex {
                     end_idx,
                 });
                 pos += 16;
+            }
+            if num_blocks > 0 && expected_start != num_postings {
+                return Err(ConceptCsrError::CorruptAutomaton("invalid block posting range"));
             }
 
             let mut postings = Vec::with_capacity(num_postings);
@@ -1912,6 +1933,13 @@ impl ConceptCsrIndex {
                 }
                 let tf_weighted = f32::from_bits(read_u32_le(payload, pos + 4));
                 let score = f32::from_bits(read_u32_le(payload, pos + 8));
+                if !tf_weighted.is_finite()
+                    || tf_weighted < 0.0
+                    || !score.is_finite()
+                    || score < 0.0
+                {
+                    return Err(ConceptCsrError::CorruptAutomaton("invalid posting score"));
+                }
                 postings.push(ConceptPosting {
                     doc_id,
                     tf_weighted,
