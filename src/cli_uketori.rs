@@ -229,13 +229,13 @@ fn extract_hook_stdin_session_id(payload: &str) -> Option<String> {
 }
 
 fn cmd_precompact_notify(args: &[String]) -> i32 {
-    let mut explicit_session: Option<String> = None;
+    let mut cli_session: Option<String> = None;
     let mut idx = 0usize;
     while idx < args.len() {
         let step = if args[idx] == "--session" && idx + 1 < args.len() {
             let s = args[idx + 1].trim();
             if !s.is_empty() {
-                explicit_session = Some(s.to_string());
+                cli_session = Some(s.to_string());
             }
             2usize
         } else {
@@ -244,24 +244,35 @@ fn cmd_precompact_notify(args: &[String]) -> i32 {
         idx = idx.saturating_add(step);
     }
 
-    if explicit_session.is_none() {
+    let mut stdin_session: Option<String> = None;
+    if cli_session.is_none() {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use std::io::{IsTerminal, Read};
             if !std::io::stdin().is_terminal() {
                 let mut buf = String::new();
                 let _ = std::io::stdin().take(65_536).read_to_string(&mut buf);
-                explicit_session = extract_hook_stdin_session_id(&buf);
+                stdin_session = extract_hook_stdin_session_id(&buf);
             }
         }
     }
 
-    let (reported_session, epoch_res) = match explicit_session {
-        Some(sid) => {
-            let res = record_precompact_notification(&sid);
-            (sid, res)
-        }
-        None => (String::from("*"), record_global_precompact_notification()),
+    let (reported_session, epoch_res) = if let Some(sid) = cli_session {
+        // Explicit `--session <id>` stays strictly isolated to `<id>`.
+        let res = record_precompact_notification(&sid);
+        (sid, res)
+    } else if let Some(sid) = stdin_session {
+        // Claude Code PreCompact stdin hook: invalidate both `<sid>` AND unbound `"default"`
+        // MCP calls that omitted the optional `session_id` argument.
+        let res = record_precompact_notification(&sid).and_then(|ep| {
+            if sid != "default" {
+                let _ = record_precompact_notification("default")?;
+            }
+            Ok(ep)
+        });
+        (sid, res)
+    } else {
+        (String::from("*"), record_global_precompact_notification())
     };
 
     let epoch = match epoch_res {

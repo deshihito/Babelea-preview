@@ -546,8 +546,11 @@ impl UketoriRpcSession {
     }
 
     fn handle_admit(&mut self, args: &JsonVal) -> Result<JsonVal, String> {
-        let session_id = extract_session_id(args);
-        self.sync_session_precompact(session_id);
+        let explicit_session_id = args
+            .get("session_id")
+            .and_then(JsonVal::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         let request_id = args
             .get("request_id")
@@ -558,20 +561,30 @@ impl UketoriRpcSession {
         if attempt == 0 {
             return Err("field 'attempt' must be >= 1".to_string());
         }
-        // Enforce 1-to-1 session binding so a valid L3 witness from session A cannot be
-        // replayed into session B to forge L4_CONTEXT_PRESENT membership.
+
+        // Enforce 1-to-1 session binding: if `session_id` was omitted on `uketori_admit`,
+        // inherit the session recorded at `uketori_prepare`; if explicitly provided, it must match.
         let prepared_key = (request_id.to_string(), attempt);
-        let Some(bound_entry) = self.prepared_renders.get(&prepared_key) else {
-            return Err(format!(
-                "receipt_store.admit_with_attestation failed: unknown prepared request ({request_id}, {attempt})"
-            ));
+        let bound_session_id = match self.prepared_renders.get(&prepared_key) {
+            Some(bound_entry) => {
+                if let Some(caller_sid) = explicit_session_id {
+                    if caller_sid != bound_entry.session_id {
+                        return Err(format!(
+                            "session_id mismatch for ({request_id}, {attempt}): prepared for '{}', cannot admit into '{caller_sid}'",
+                            bound_entry.session_id
+                        ));
+                    }
+                }
+                bound_entry.session_id.clone()
+            }
+            None => {
+                return Err(format!(
+                    "receipt_store.admit_with_attestation failed: unknown prepared request ({request_id}, {attempt})"
+                ));
+            }
         };
-        if bound_entry.session_id != session_id {
-            return Err(format!(
-                "session_id mismatch for ({request_id}, {attempt}): prepared for '{}', cannot admit into '{session_id}'",
-                bound_entry.session_id
-            ));
-        }
+        let session_id = bound_session_id.as_str();
+        self.sync_session_precompact(session_id);
         let adapter_id = args
             .get("adapter_id")
             .and_then(JsonVal::as_str)

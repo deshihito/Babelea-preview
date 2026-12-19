@@ -1252,3 +1252,207 @@ fn devin_round2_torn_multirecord_wal_scope_order_session_replay_and_precompact_h
         Some("history_summarization")
     );
 }
+
+#[test]
+fn devin_round3_omitted_session_admit_inheritance_and_unbound_default_hook_invalidation() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let exact_tok = exact_test_bpe_tokenizer();
+    let key = b"0123456789abcdef0123456789abcdef";
+    let mut rpc = UketoriRpcSession::with_hmac_key(key.to_vec()).unwrap();
+
+    // Case A: `uketori_prepare` with named `session_id: "named-sess"`, followed by `uketori_admit`
+    // OMITTING optional `session_id` -> must inherit `"named-sess"` and succeed (while explicit
+    // `"default"` or `"other-sess"` on `uketori_admit` must still fail).
+    let prep_named = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_prepare",
+            &parse_json(
+                r#"{"session_id":"named-sess","request_id":"req-named-1","query":"q","budget":128,"facts":[{"fact_id":"f-named","entity":"svc","attribute":"timeout","value":"30"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .expect("prepare named-sess");
+    let rev_named = prep_named.get("rev_digests").and_then(JsonVal::as_arr).unwrap()[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let td_named = prep_named.get("token_digest").and_then(JsonVal::as_str).unwrap().to_string();
+    let tc_named = prep_named.get("total_tokens").and_then(JsonVal::as_usize).unwrap();
+    let bl_named = prep_named.get("final_prompt").and_then(JsonVal::as_str).unwrap().len();
+    let tid_named = prep_named.get("tokenizer_id").and_then(JsonVal::as_str).unwrap().to_string();
+
+    let mut att_named = ConsumerAttestation {
+        adapter_id: String::from("babelea-minidora"),
+        request_id: String::from("req-named-1"),
+        attempt: 1,
+        assurance: AssuranceLevel::L3Admitted,
+        tokenizer_id: tid_named.clone(),
+        accepted_token_digest: td_named.clone(),
+        accepted_token_count: tc_named,
+        accepted_byte_len: bl_named,
+        server_truncated: false,
+        permission_epoch: 1,
+        context_epoch: 1,
+        witness_digest: String::new(),
+    };
+    att_named.witness_digest = compute_l3_hmac_witness(key, &att_named);
+
+    // Explicit wrong session_id ("default") must be rejected
+    assert!(rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_admit",
+            &parse_json(&format!(
+                r#"{{"session_id":"default","request_id":"req-named-1","attempt":1,"adapter_id":"babelea-minidora","assurance":"L3_ADMITTED","tokenizer_id":"{tid_named}","accepted_token_digest":"{td_named}","accepted_token_count":{tc_named},"accepted_byte_len":{bl_named},"context_epoch":1,"permission_epoch":1,"witness_digest":"{}"}}"#,
+                att_named.witness_digest
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .is_err());
+
+    // Omitting `session_id` must inherit "named-sess" and succeed!
+    rpc.dispatch(
+        &exact_tok,
+        "uketori_admit",
+        &parse_json(&format!(
+            r#"{{"request_id":"req-named-1","attempt":1,"adapter_id":"babelea-minidora","assurance":"L3_ADMITTED","tokenizer_id":"{tid_named}","accepted_token_digest":"{td_named}","accepted_token_count":{tc_named},"accepted_byte_len":{bl_named},"context_epoch":1,"permission_epoch":1,"witness_digest":"{}"}}"#,
+            att_named.witness_digest
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+    .expect("omitted session_id on admit must inherit prepared session");
+
+    let l4_named = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"session_id":"named-sess","fact_id":"f-named","rev_digest":"{rev_named}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(l4_named.get("present").and_then(JsonVal::as_bool), Some(true));
+
+    // Case B: MCP prepare + admit + verify_l4 ALL omit `session_id` (using unbound `"default"`),
+    // while Claude Code hook subprocess pipes `{"session_id":"conv-17","hook_event_name":"PreCompact"}`
+    // on stdin without `--session`. Subsequent unbound `uketori_verify_l4` MUST return `present: false`
+    // (`history_summarization`), while `"named-sess"` stays untouched (`present: true`).
+    let prep_def = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_prepare",
+            &parse_json(
+                r#"{"request_id":"req-def-1","query":"q","budget":128,"facts":[{"fact_id":"f-unbound","entity":"policy","attribute":"sla","value":"99.9"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .expect("prepare default unbound");
+    let rev_def = prep_def.get("rev_digests").and_then(JsonVal::as_arr).unwrap()[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let td_def = prep_def.get("token_digest").and_then(JsonVal::as_str).unwrap().to_string();
+    let tc_def = prep_def.get("total_tokens").and_then(JsonVal::as_usize).unwrap();
+    let bl_def = prep_def.get("final_prompt").and_then(JsonVal::as_str).unwrap().len();
+    let tid_def = prep_def.get("tokenizer_id").and_then(JsonVal::as_str).unwrap().to_string();
+
+    let mut att_def = ConsumerAttestation {
+        adapter_id: String::from("babelea-minidora"),
+        request_id: String::from("req-def-1"),
+        attempt: 1,
+        assurance: AssuranceLevel::L3Admitted,
+        tokenizer_id: tid_def.clone(),
+        accepted_token_digest: td_def.clone(),
+        accepted_token_count: tc_def,
+        accepted_byte_len: bl_def,
+        server_truncated: false,
+        permission_epoch: 1,
+        context_epoch: 1,
+        witness_digest: String::new(),
+    };
+    att_def.witness_digest = compute_l3_hmac_witness(key, &att_def);
+
+    rpc.dispatch(
+        &exact_tok,
+        "uketori_admit",
+        &parse_json(&format!(
+            r#"{{"request_id":"req-def-1","attempt":1,"adapter_id":"babelea-minidora","assurance":"L3_ADMITTED","tokenizer_id":"{tid_def}","accepted_token_digest":"{td_def}","accepted_token_count":{tc_def},"accepted_byte_len":{bl_def},"context_epoch":1,"permission_epoch":1,"witness_digest":"{}"}}"#,
+            att_def.witness_digest
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+    .expect("admit unbound default");
+
+    let l4_def_before = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"fact_id":"f-unbound","rev_digest":"{rev_def}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(l4_def_before.get("present").and_then(JsonVal::as_bool), Some(true));
+
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let mut child = Command::new(bin)
+        .args(["uketori", "precompact-notify"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn precompact-notify with conv-17 on stdin");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"session_id":"conv-17","hook_event_name":"PreCompact"}"#)
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+
+    let l4_def_after = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"fact_id":"f-unbound","rev_digest":"{rev_def}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        l4_def_after.get("present").and_then(JsonVal::as_bool),
+        Some(false),
+        "stdin hook with conv-17 must also invalidate unbound default MCP session"
+    );
+    assert_eq!(
+        l4_def_after.get("reason").and_then(JsonVal::as_str),
+        Some("history_summarization")
+    );
+
+    // Meanwhile explicitly isolated "named-sess" (distinct from conv-17 and default) remains intact!
+    let l4_named_still = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"session_id":"named-sess","fact_id":"f-named","rev_digest":"{rev_named}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(l4_named_still.get("present").and_then(JsonVal::as_bool), Some(true));
+}
