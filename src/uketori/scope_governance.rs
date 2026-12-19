@@ -156,12 +156,21 @@ impl SnapshotStatsCache {
     ) -> ScopedIntervalStats {
         let mut prev_boundary = i64::MIN;
         let mut next_boundary = i64::MAX;
+        let mut scope_fp = 0xcbf2_9ce4_8422_2325_u64;
 
         // Collect transition boundaries strictly from revisions belonging to `scope`.
         for rev in revs {
             if rev.event.scope != scope {
                 continue;
             }
+            // Fast word-level mix of in-scope revision identity & temporal metadata.
+            scope_fp = scope_fp.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ rev.seq;
+            scope_fp = scope_fp.rotate_left(13) ^ (rev.record_index as u64);
+            scope_fp = scope_fp.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (rev.event.valid_from as u64);
+            scope_fp = scope_fp.rotate_left(17) ^ (rev.event.valid_to as u64);
+            scope_fp = scope_fp.wrapping_mul(0x94d0_49bb_1331_11eb)
+                ^ rev.event.permission_epoch
+                ^ ((rev.event.op as u64) << 56);
             for &endpoint in &[rev.event.valid_from, rev.event.valid_to] {
                 if endpoint <= valid_at && endpoint > prev_boundary {
                     prev_boundary = endpoint;
@@ -171,7 +180,8 @@ impl SnapshotStatsCache {
             }
         }
 
-        let cache_key = (scope.to_string(), prev_boundary, next_boundary, live_scope_epoch);
+        let key_epoch = scope_fp ^ live_scope_epoch.rotate_left(17);
+        let cache_key = (scope.to_string(), prev_boundary, next_boundary, key_epoch);
         if let Some(cached) = self.entries.get(&cache_key) {
             return cached.clone();
         }
@@ -339,9 +349,9 @@ impl BinaryFuse8Filter {
                 let hash = mix64(key.wrapping_add(seed));
                 let (h0, h1, h2) =
                     hash_indices(hash, segment_length, segment_length_mask, segment_count_length);
-                t2count[h0] = t2count[h0].wrapping_add(1);
-                t2count[h1] = t2count[h1].wrapping_add(1);
-                t2count[h2] = t2count[h2].wrapping_add(1);
+                t2count[h0] = t2count[h0].saturating_add(1);
+                t2count[h1] = t2count[h1].saturating_add(1);
+                t2count[h2] = t2count[h2].saturating_add(1);
                 t2hash[h0] ^= hash;
                 t2hash[h1] ^= hash;
                 t2hash[h2] ^= hash;

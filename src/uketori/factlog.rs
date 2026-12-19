@@ -10,6 +10,7 @@ use super::crypto_digest::{
 use super::types::*;
 
 const WAL_MAGIC: &[u8; 8] = b"UKTWAL01";
+const WAL_MAGIC_V2: &[u8; 8] = b"UKTWAL02";
 const TAG_BEGIN: u8 = 0x01;
 const TAG_RECORD: u8 = 0x02;
 const TAG_END: u8 = 0x03;
@@ -411,7 +412,7 @@ impl AuthoritativeFactLog {
     /// where `crc32 = crc32_ieee_uketori(&[tag, ..body])`.
     pub fn encode_wal_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(WAL_MAGIC);
+        out.extend_from_slice(WAL_MAGIC_V2);
 
         for tx in &self.transactions {
             // BEGIN frame
@@ -468,9 +469,14 @@ impl AuthoritativeFactLog {
     /// - Any mid-log checksum failure, hash-chain violation, or digest mismatch fails closed with
     ///   `Err("ErrCorruptWAL: mid-log checksum or hash-chain violation")`.
     pub fn decode_wal_bytes(bytes: &[u8], allow_torn_tail: bool) -> Result<Self, &'static str> {
-        if bytes.len() < WAL_MAGIC.len() || &bytes[..WAL_MAGIC.len()] != WAL_MAGIC {
+        if bytes.len() < WAL_MAGIC.len() {
             return Err(ERR_CORRUPT_WAL);
         }
+        let is_legacy_v1 = match &bytes[..WAL_MAGIC.len()] {
+            m if m == WAL_MAGIC_V2 => false,
+            m if m == WAL_MAGIC => true,
+            _ => return Err(ERR_CORRUPT_WAL),
+        };
 
         let mut log = Self::new();
         let mut cursor = WAL_MAGIC.len();
@@ -599,13 +605,23 @@ impl AuthoritativeFactLog {
                         return Err(ERR_CORRUPT_WAL);
                     }
 
-                    let expected_tx_hash = compute_tx_hash(
-                        seq,
-                        &prev_tx_hash,
-                        &client_event_id,
-                        &payload_digest,
-                        &records_digest,
-                    );
+                    let expected_tx_hash = if is_legacy_v1 {
+                        compute_tx_hash_legacy_v1(
+                            seq,
+                            &prev_tx_hash,
+                            &client_event_id,
+                            &payload_digest,
+                            &records_digest,
+                        )
+                    } else {
+                        compute_tx_hash(
+                            seq,
+                            &prev_tx_hash,
+                            &client_event_id,
+                            &payload_digest,
+                            &records_digest,
+                        )
+                    };
                     if expected_tx_hash != tx_hash {
                         return Err(ERR_CORRUPT_WAL);
                     }
@@ -685,7 +701,7 @@ fn compute_records_digest(seq: u64, revisions: &[FactRevision]) -> String {
     sha256_hex(buf.as_bytes())
 }
 
-fn compute_tx_hash(
+fn compute_tx_hash_legacy_v1(
     seq: u64,
     prev_tx_hash: &str,
     client_event_id: &str,
@@ -694,6 +710,23 @@ fn compute_tx_hash(
 ) -> String {
     let s = format!(
         "tx|seq={seq}|prev={prev_tx_hash}|client={client_event_id}|payload={payload_digest}|records={records_digest}"
+    );
+    sha256_hex(s.as_bytes())
+}
+
+fn compute_tx_hash(
+    seq: u64,
+    prev_tx_hash: &str,
+    client_event_id: &str,
+    payload_digest: &str,
+    records_digest: &str,
+) -> String {
+    let s = format!(
+        "tx|seq={seq}|prev={}:{prev_tx_hash}|client={}:{client_event_id}|payload={}:{payload_digest}|records={}:{records_digest}",
+        prev_tx_hash.len(),
+        client_event_id.len(),
+        payload_digest.len(),
+        records_digest.len(),
     );
     sha256_hex(s.as_bytes())
 }
