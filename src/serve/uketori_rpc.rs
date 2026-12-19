@@ -123,16 +123,33 @@ pub fn record_precompact_notification(session_id: &str) -> Result<u64, String> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use std::io::Write;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
         let path = precompact_marker_path(norm);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create precompact state dir: {e}"))?;
         }
-        let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-        std::fs::write(&tmp_path, format!("{next_ep}\n"))
-            .map_err(|e| format!("failed to write precompact marker: {e}"))?;
-        std::fs::rename(&tmp_path, &path)
-            .map_err(|e| format!("failed to commit precompact marker: {e}"))?;
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create precompact temp marker: {e}"))?;
+        let write_result = file
+            .write_all(format!("{next_ep}\n").as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed to write precompact marker: {e}"));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed to commit precompact marker: {e}"));
+        }
     }
 
     Ok(next_ep)
@@ -147,114 +164,123 @@ fn process_workspace_override() -> &'static Mutex<Option<std::path::PathBuf>> {
 /// If the raw (or tilde-expanded) path already exists on disk (e.g. `/work/Cost$Center`), it is
 /// returned verbatim before variable expansion so literal `$` characters in real directory names work.
 pub fn normalize_configured_workspace_path(raw: &str) -> Option<std::path::PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    const MAX_EXPAND_DEPTH: usize = 16;
 
-    let mut working = String::new();
-    let rest = if trimmed == "~" {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .ok()?;
-        let ht = home.trim();
-        if ht.is_empty() {
+    fn expand_inner(raw: &str, depth: usize) -> Option<std::path::PathBuf> {
+        if depth > MAX_EXPAND_DEPTH {
             return None;
         }
-        working.push_str(ht);
-        ""
-    } else if let Some(after_tilde) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-    {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .ok()?;
-        let ht = home.trim();
-        if ht.is_empty() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
             return None;
         }
-        working.push_str(ht.trim_end_matches(['/', '\\']));
-        working.push(std::path::MAIN_SEPARATOR);
-        after_tilde
-    } else {
-        trimmed
-    };
 
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let literal_candidate = if working.is_empty() {
-            std::path::PathBuf::from(rest)
-        } else {
-            let mut full = working.clone();
-            full.push_str(rest);
-            std::path::PathBuf::from(full)
-        };
-        if literal_candidate.exists() {
-            return Some(literal_candidate);
-        }
-    }
-
-    let bytes = rest.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$' {
-            if i + 1 >= bytes.len() {
+        let mut working = String::new();
+        let rest = if trimmed == "~" {
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()?;
+            let ht = home.trim();
+            if ht.is_empty() {
                 return None;
             }
-            if bytes[i + 1] == b'{' {
-                let close_rel = rest[i + 2..].find('}')?;
-                let expr = rest[i + 2..i + 2 + close_rel].trim();
-                if expr.is_empty() {
-                    return None;
-                }
-                let (var_name, fallback_opt) = match expr.split_once(":-") {
-                    Some((lhs, rhs)) => (lhs.trim(), Some(rhs)),
-                    None => (expr, None),
-                };
-                if var_name.is_empty() {
-                    return None;
-                }
-                match std::env::var(var_name).ok().filter(|v| !v.trim().is_empty()) {
-                    Some(val) => working.push_str(val.trim()),
-                    None => {
-                        let fb = fallback_opt?;
-                        let expanded_fb = normalize_configured_workspace_path(fb)?;
-                        working.push_str(&expanded_fb.to_string_lossy());
-                    }
-                }
-                i += 2 + close_rel + 1;
-            } else {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
-                }
-                if end == start {
-                    return None;
-                }
-                let var_name = &rest[start..end];
-                let val = std::env::var(var_name)
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())?;
-                working.push_str(val.trim());
-                i = end;
+            working.push_str(ht);
+            ""
+        } else if let Some(after_tilde) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()?;
+            let ht = home.trim();
+            if ht.is_empty() {
+                return None;
             }
+            working.push_str(ht.trim_end_matches(['/', '\\']));
+            working.push(std::path::MAIN_SEPARATOR);
+            after_tilde
         } else {
-            let ch = rest[i..].chars().next()?;
-            working.push(ch);
-            i += ch.len_utf8();
+            trimmed
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let literal_candidate = if working.is_empty() {
+                std::path::PathBuf::from(rest)
+            } else {
+                let mut full = working.clone();
+                full.push_str(rest);
+                std::path::PathBuf::from(full)
+            };
+            if literal_candidate.exists() {
+                return Some(literal_candidate);
+            }
+        }
+
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'$' {
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                if bytes[i + 1] == b'{' {
+                    let close_rel = rest[i + 2..].find('}')?;
+                    let expr = rest[i + 2..i + 2 + close_rel].trim();
+                    if expr.is_empty() {
+                        return None;
+                    }
+                    let (var_name, fallback_opt) = match expr.split_once(":-") {
+                        Some((lhs, rhs)) => (lhs.trim(), Some(rhs)),
+                        None => (expr, None),
+                    };
+                    if var_name.is_empty() {
+                        return None;
+                    }
+                    match std::env::var(var_name).ok().filter(|v| !v.trim().is_empty()) {
+                        Some(val) => working.push_str(val.trim()),
+                        None => {
+                            let fb = fallback_opt?;
+                            let expanded_fb = expand_inner(fb, depth + 1)?;
+                            working.push_str(&expanded_fb.to_string_lossy());
+                        }
+                    }
+                    i += 2 + close_rel + 1;
+                } else {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    if end == start {
+                        return None;
+                    }
+                    let var_name = &rest[start..end];
+                    let val = std::env::var(var_name)
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())?;
+                    working.push_str(val.trim());
+                    i = end;
+                }
+            } else {
+                let ch = rest[i..].chars().next()?;
+                working.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+
+        let final_trimmed = working.trim();
+        if final_trimmed.is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(final_trimmed))
         }
     }
 
-    let final_trimmed = working.trim();
-    if final_trimmed.is_empty() {
-        None
-    } else {
-        Some(std::path::PathBuf::from(final_trimmed))
-    }
+    expand_inner(raw, 0)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
