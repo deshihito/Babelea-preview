@@ -4641,8 +4641,10 @@ impl OverlayEngine {
             && !has_non_default_trust
             && !has_redirected_base
         {
-            if mpath.exists() {
-                let _ = std::fs::remove_file(&mpath);
+            match std::fs::remove_file(&mpath) {
+                Ok(()) => crate::bpack::sync_parent_dir(&mpath)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
             self.manifest_path = Some(mpath);
             self.last_manifest_sig = None;
@@ -4739,6 +4741,7 @@ impl OverlayEngine {
             mem_entries,
         };
         manifest.save_atomic(&mpath)?;
+        crate::bpack::sync_parent_dir(&mpath)?;
         self.manifest_path = Some(mpath);
         Ok(())
     }
@@ -5958,8 +5961,11 @@ fn truncate_wal_to(path: &Path, consumed: u64) -> io::Result<()> {
 }
 
 fn append_wal_record(path: &Path, tag: u8, payload: &[u8]) -> io::Result<()> {
-    let needs_header = !path.exists() || std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
+    let payload_len = u32::try_from(payload.len()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "WAL payload exceeds u32::MAX")
+    })?;
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    let needs_header = f.metadata()?.len() == 0;
     if needs_header {
         f.write_all(&BWAL_MAGIC)?;
     }
@@ -5970,7 +5976,7 @@ fn append_wal_record(path: &Path, tag: u8, payload: &[u8]) -> io::Result<()> {
 
     let mut rec = Vec::with_capacity(5 + payload.len() + 8);
     rec.push(tag);
-    rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    rec.extend_from_slice(&payload_len.to_le_bytes());
     rec.extend_from_slice(payload);
     rec.extend_from_slice(&crc.to_le_bytes());
     f.write_all(&rec)?;
