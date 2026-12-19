@@ -516,8 +516,7 @@ impl AuthoritativeFactLog {
                     if prev_tx_hash != log.head_tx_hash {
                         return Err(ERR_CORRUPT_WAL);
                     }
-                    let max_possible_records = bytes.len().saturating_sub(cursor) / 16 + 1;
-                    if client_event_id.is_empty() || record_count == 0 || record_count > max_possible_records {
+                    if client_event_id.is_empty() || record_count == 0 {
                         return Err(ERR_CORRUPT_WAL);
                     }
 
@@ -528,7 +527,7 @@ impl AuthoritativeFactLog {
                         prev_tx_hash,
                         tx_hash,
                         record_count,
-                        Vec::with_capacity(record_count),
+                        Vec::with_capacity(record_count.min(64)),
                     ));
                 }
                 TAG_RECORD => {

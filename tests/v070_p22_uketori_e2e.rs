@@ -975,3 +975,280 @@ fn uketori_hotpath_and_kv_l4_guard_latency_regression_check() {
         assert!(kv_l4_ns < 500_000, "kv_advance_l4_guard exceeded 500us: {kv_l4_ns} ns");
     }
 }
+
+#[test]
+fn devin_round2_torn_multirecord_wal_scope_order_session_replay_and_precompact_hook() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // 1. Torn multi-record WAL recovery (`recover_torn_tail = true` must recover tx 1 even
+    //    when tx 2 (`record_count = 5`) crashes right after its `TAG_BEGIN` frame).
+    let mut log1 = AuthoritativeFactLog::new();
+    let mk_ev = |fid: &str, attr: &str| FactEvent {
+        fact_id: fid.to_string(),
+        op: OpKind::Assert,
+        entity: String::from("gw"),
+        attribute: attr.to_string(),
+        value: String::from("42"),
+        canonical_decimal: String::from("42"),
+        scope: String::from("default"),
+        permission_epoch: 1,
+        byte_span: [0, 8],
+        raw_source: String::from("gw = 42"),
+        valid_from: 0,
+        valid_to: 100,
+        ..FactEvent::default()
+    };
+    log1.append("tx-1", mk_ev("f-committed", "a0")).unwrap();
+    let clean_wal = log1.encode_wal_bytes();
+
+    let mut log2 = log1.clone();
+    log2.append_batch(
+        "tx-2-multi",
+        vec![
+            mk_ev("f-m1", "a1"),
+            mk_ev("f-m2", "a2"),
+            mk_ev("f-m3", "a3"),
+            mk_ev("f-m4", "a4"),
+            mk_ev("f-m5", "a5"),
+        ],
+    )
+    .unwrap();
+    let two_tx_wal = log2.encode_wal_bytes();
+
+    // Slice right after Transaction 2's TAG_BEGIN frame (`tag(1) + len(4) + body(len) + crc(4)`).
+    let tx2_off = clean_wal.len();
+    assert_eq!(two_tx_wal[tx2_off], 0x01, "expected TAG_BEGIN at tx2 start");
+    let begin_body_len = u32::from_le_bytes(
+        two_tx_wal[tx2_off + 1..tx2_off + 5].try_into().unwrap(),
+    ) as usize;
+    let torn_after_begin_end = tx2_off + 1 + 4 + begin_body_len + 4;
+    let torn_after_begin = &two_tx_wal[..torn_after_begin_end];
+
+    assert!(
+        AuthoritativeFactLog::decode_wal_bytes(torn_after_begin, false).is_err(),
+        "strict mode must reject incomplete multi-record transaction"
+    );
+    let recovered = AuthoritativeFactLog::decode_wal_bytes(torn_after_begin, true)
+        .expect("recover_torn_tail must recover tx 1 when multi-record tx 2 tears after TAG_BEGIN");
+    assert_eq!(recovered.head_seq(), 1);
+    assert_eq!(recovered.head_tx_hash(), log1.head_tx_hash());
+
+    // 2. Order-independent scope resolution when request-level `scope` is omitted.
+    let exact_tok = exact_test_bpe_tokenizer();
+    let key = b"0123456789abcdef0123456789abcdef";
+    let mut rpc = UketoriRpcSession::with_hmac_key(key.to_vec()).unwrap();
+
+    let order_ab = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_prepare",
+            &parse_json(
+                r#"{"session_id":"s-scope","request_id":"req-ab","query":"q","facts":[{"fact_id":"fa","value":"1"},{"fact_id":"fb","scope":"team-a","value":"2"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .expect("[unscoped_A, scoped_B('team-a')] must resolve uniformly to 'team-a'");
+    let order_ba = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_prepare",
+            &parse_json(
+                r#"{"session_id":"s-scope","request_id":"req-ba","query":"q","facts":[{"fact_id":"fb2","scope":"team-a","value":"2"},{"fact_id":"fa2","value":"1"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .expect("[scoped_B('team-a'), unscoped_A] must resolve uniformly to 'team-a'");
+    assert_eq!(
+        order_ab.get("assurance").and_then(JsonVal::as_str),
+        order_ba.get("assurance").and_then(JsonVal::as_str)
+    );
+
+    // Explicit conflicting scopes (`default` vs `team-a`) must still fail in BOTH orders.
+    assert!(rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_prepare",
+            &parse_json(
+                r#"{"session_id":"s-scope","request_id":"req-mix1","query":"q","facts":[{"fact_id":"fa","scope":"default","value":"1"},{"fact_id":"fb","scope":"team-a","value":"2"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .is_err());
+    assert!(rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_prepare",
+            &parse_json(
+                r#"{"session_id":"s-scope","request_id":"req-mix2","query":"q","facts":[{"fact_id":"fb","scope":"team-a","value":"2"},{"fact_id":"fa","scope":"default","value":"1"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .is_err());
+
+    // 3. Cross-session L3 receipt replay must be rejected and never grant L4 in another session.
+    let prep_a = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_prepare",
+            &parse_json(
+                r#"{"session_id":"sess-A","request_id":"req-sess-a","query":"policy","budget":128,"facts":[{"fact_id":"f-secret","entity":"vault","attribute":"pin","value":"9999"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .expect("prepare in sess-A");
+    let rev_a = prep_a
+        .get("rev_digests")
+        .and_then(JsonVal::as_arr)
+        .unwrap()[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tok_digest_a = prep_a
+        .get("token_digest")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .to_string();
+    let tok_count_a = prep_a
+        .get("total_tokens")
+        .and_then(JsonVal::as_usize)
+        .unwrap();
+    let byte_len_a = prep_a
+        .get("final_prompt")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .len();
+    let tok_id_a = prep_a
+        .get("tokenizer_id")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .to_string();
+
+    let mut att_a = ConsumerAttestation {
+        adapter_id: String::from("babelea-minidora"),
+        request_id: String::from("req-sess-a"),
+        attempt: 1,
+        assurance: AssuranceLevel::L3Admitted,
+        tokenizer_id: tok_id_a.clone(),
+        accepted_token_digest: tok_digest_a.clone(),
+        accepted_token_count: tok_count_a,
+        accepted_byte_len: byte_len_a,
+        server_truncated: false,
+        permission_epoch: 1,
+        context_epoch: 1,
+        witness_digest: String::new(),
+    };
+    att_a.witness_digest = compute_l3_hmac_witness(key, &att_a);
+
+    // Attempt to admit req-sess-a into sess-B -> MUST fail!
+    let replay_b = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_admit",
+            &parse_json(&format!(
+                r#"{{"session_id":"sess-B","request_id":"req-sess-a","attempt":1,"adapter_id":"babelea-minidora","assurance":"L3_ADMITTED","tokenizer_id":"{tok_id_a}","accepted_token_digest":"{tok_digest_a}","accepted_token_count":{tok_count_a},"accepted_byte_len":{byte_len_a},"context_epoch":1,"permission_epoch":1,"witness_digest":"{}"}}"#,
+                att_a.witness_digest
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(replay_b.is_err(), "cross-session L3 replay into sess-B must fail");
+
+    // Admit legitimately in sess-A -> succeeds, while sess-B still has L4 present == false.
+    rpc.dispatch(
+        &exact_tok,
+        "uketori_admit",
+        &parse_json(&format!(
+            r#"{{"session_id":"sess-A","request_id":"req-sess-a","attempt":1,"adapter_id":"babelea-minidora","assurance":"L3_ADMITTED","tokenizer_id":"{tok_id_a}","accepted_token_digest":"{tok_digest_a}","accepted_token_count":{tok_count_a},"accepted_byte_len":{byte_len_a},"context_epoch":1,"permission_epoch":1,"witness_digest":"{}"}}"#,
+            att_a.witness_digest
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+    .expect("legitimate admit in sess-A");
+
+    // Attempt replay into sess-B AFTER sess-A admitted -> MUST ALSO fail!
+    let post_replay_b = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_admit",
+            &parse_json(&format!(
+                r#"{{"session_id":"sess-B","request_id":"req-sess-a","attempt":1,"adapter_id":"babelea-minidora","assurance":"L3_ADMITTED","tokenizer_id":"{tok_id_a}","accepted_token_digest":"{tok_digest_a}","accepted_token_count":{tok_count_a},"accepted_byte_len":{byte_len_a},"context_epoch":1,"permission_epoch":1,"witness_digest":"{}"}}"#,
+                att_a.witness_digest
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(post_replay_b.is_err());
+
+    let l4_in_b = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"session_id":"sess-B","fact_id":"f-secret","rev_digest":"{rev_a}","proposed_turn_tokens":32,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(l4_in_b.get("present").and_then(JsonVal::as_bool), Some(false));
+
+    let l4_in_a = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"session_id":"sess-A","fact_id":"f-secret","rev_digest":"{rev_a}","proposed_turn_tokens":32,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(l4_in_a.get("present").and_then(JsonVal::as_bool), Some(true));
+
+    // 4. Spawn actual separate CLI subprocess `babelea uketori precompact-notify` with Claude Code
+    //    stdin JSON payload (`{"session_id":"sess-A","hook_event_name":"PreCompact"}`) and verify
+    //    that the separate MCP server state invalidates sess-A's L4 proof!
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let mut child = Command::new(bin)
+        .args(["uketori", "precompact-notify"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn babelea uketori precompact-notify");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"session_id":"sess-A","hook_event_name":"PreCompact"}"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+
+    let l4_after_hook = rpc
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"session_id":"sess-A","fact_id":"f-secret","rev_digest":"{rev_a}","proposed_turn_tokens":32,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        l4_after_hook.get("present").and_then(JsonVal::as_bool),
+        Some(false),
+        "external Claude Code PreCompact hook subprocess must invalidate L4 in active MCP session"
+    );
+    assert_eq!(
+        l4_after_hook.get("reason").and_then(JsonVal::as_str),
+        Some("history_summarization")
+    );
+}

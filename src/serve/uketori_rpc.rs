@@ -35,6 +35,7 @@ pub const UKETORI_STATE_DIR_ENV: &str = "BABELEA_UKETORI_STATE_DIR";
 const DEFAULT_UKETORI_BUDGET: usize = 256;
 const DEFAULT_UKETORI_SCOPE: &str = "default";
 const DEFAULT_UKETORI_SESSION: &str = "default";
+const GLOBAL_UKETORI_PRECOMPACT_KEY: &str = "__global_all_sessions__";
 const DEFAULT_UKETORI_MODEL_ID: &str = "babelea-local";
 const DEFAULT_UKETORI_BACKEND_REV: &str = "p22-w3a";
 const DEFAULT_UKETORI_TEMPLATE_DIGEST: &str = "tpl-babelea-uketori-v1";
@@ -134,8 +135,20 @@ pub fn record_precompact_notification(session_id: &str) -> Result<u64, String> {
     Ok(next_ep)
 }
 
+/// Reads the global cross-session `PreCompact` compaction counter (incremented when a hook
+/// runs without a session identifier so every active MCP session invalidates stale L4 state).
+pub fn current_global_precompact_epoch() -> u64 {
+    current_precompact_epoch(GLOBAL_UKETORI_PRECOMPACT_KEY)
+}
+
+/// Increments the global cross-session `PreCompact` compaction counter in memory and on disk.
+pub fn record_global_precompact_notification() -> Result<u64, String> {
+    record_precompact_notification(GLOBAL_UKETORI_PRECOMPACT_KEY)
+}
+
 #[derive(Clone)]
 struct PreparedRenderEntry {
+    session_id: String,
     input_fingerprint: String,
     snapshot_seq: u64,
     scope: String,
@@ -159,7 +172,8 @@ pub struct UketoriRpcSession {
     receipt_store: ReceiptStore,
     prepared_renders: BTreeMap<(String, u64), PreparedRenderEntry>,
     retained_turns_by_session: BTreeMap<String, Vec<RetainedTurn>>,
-    observed_precompact_epochs: BTreeMap<String, u64>,
+    observed_precompact_epochs: BTreeMap<String, (u64, u64)>,
+    init_global_precompact_epoch: u64,
     summarized_sessions: BTreeMap<String, bool>,
 }
 
@@ -195,26 +209,30 @@ impl UketoriRpcSession {
 
     fn from_store(receipt_store: ReceiptStore) -> Self {
         let base_ep = current_precompact_epoch(DEFAULT_UKETORI_SESSION);
+        let global_ep = current_global_precompact_epoch();
         let mut observed = BTreeMap::new();
-        observed.insert(String::from(DEFAULT_UKETORI_SESSION), base_ep);
+        observed.insert(String::from(DEFAULT_UKETORI_SESSION), (base_ep, global_ep));
         Self {
             fact_log: AuthoritativeFactLog::new(),
             receipt_store,
             prepared_renders: BTreeMap::new(),
             retained_turns_by_session: BTreeMap::new(),
             observed_precompact_epochs: observed,
+            init_global_precompact_epoch: global_ep,
             summarized_sessions: BTreeMap::new(),
         }
     }
 
     fn sync_session_precompact(&mut self, session_id: &str) {
-        let live_ep = current_precompact_epoch(session_id);
+        let live_sess_ep = current_precompact_epoch(session_id);
+        let live_global_ep = current_global_precompact_epoch();
+        let init_global = self.init_global_precompact_epoch;
         let seen = self
             .observed_precompact_epochs
             .entry(session_id.to_string())
-            .or_insert(live_ep);
-        if live_ep > *seen {
-            *seen = live_ep;
+            .or_insert((live_sess_ep, init_global));
+        if live_sess_ep > seen.0 || live_global_ep > seen.1 {
+            *seen = (live_sess_ep, live_global_ep);
             if let Some(turns) = self.retained_turns_by_session.get_mut(session_id) {
                 for rt in turns.iter_mut() {
                     rt.summarized = true;
@@ -247,12 +265,31 @@ impl UketoriRpcSession {
     }
 
     fn handle_precompact(&mut self, args: &JsonVal) -> Result<JsonVal, String> {
-        let session_id = extract_session_id(args);
-        let epoch = record_precompact_notification(session_id)?;
-        self.sync_session_precompact(session_id);
+        let explicit_sid = args
+            .get("session_id")
+            .and_then(JsonVal::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (reported_sid, epoch) = match explicit_sid {
+            Some(sid) => {
+                let ep = record_precompact_notification(sid)?;
+                self.sync_session_precompact(sid);
+                (sid.to_string(), ep)
+            }
+            None => {
+                let ep = record_global_precompact_notification()?;
+                let known_sessions: Vec<String> =
+                    self.retained_turns_by_session.keys().cloned().collect();
+                for sid in known_sessions {
+                    self.sync_session_precompact(&sid);
+                }
+                self.sync_session_precompact(DEFAULT_UKETORI_SESSION);
+                (String::from("*"), ep)
+            }
+        };
         Ok(obj(vec![
             ("event", JsonVal::Str(String::from("precompact_notify"))),
-            ("session_id", JsonVal::Str(session_id.to_string())),
+            ("session_id", JsonVal::Str(reported_sid)),
             ("precompact_epoch", JsonVal::UInt(epoch)),
             ("l4_omission_invalidated", JsonVal::Bool(true)),
         ]))
@@ -294,15 +331,35 @@ impl UketoriRpcSession {
         if attempt == 0 {
             return Err("field 'attempt' must be >= 1".to_string());
         }
+
         let explicit_top_scope = args
             .get("scope")
             .and_then(JsonVal::as_str)
             .filter(|s| !s.is_empty());
 
-        // Validate all facts and enforce single-scope invariant before mutating any state.
-        let mut parsed_facts = Vec::with_capacity(facts_arr.len());
-        let mut resolved_scope: Option<String> = explicit_top_scope.map(String::from);
+        // Pass 1: Determine single uniform scope order-independently across request + all facts.
+        let mut explicit_scope: Option<&str> = explicit_top_scope;
+        for item in facts_arr {
+            if let Some(actual) = item
+                .get("scope")
+                .and_then(JsonVal::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                match explicit_scope {
+                    Some(expected) if expected != actual => {
+                        return Err(format!(
+                            "mixed scopes in single uketori_prepare request are not allowed ('{expected}' vs '{actual}')"
+                        ));
+                    }
+                    None => explicit_scope = Some(actual),
+                    Some(_) => {}
+                }
+            }
+        }
+        let prepared_scope = explicit_scope.unwrap_or(DEFAULT_UKETORI_SCOPE).to_string();
 
+        // Pass 2: Validate all facts and apply the resolved uniform scope.
+        let mut parsed_facts = Vec::with_capacity(facts_arr.len());
         for (idx, item) in facts_arr.iter().enumerate() {
             let fact_id = item
                 .get("fact_id")
@@ -336,29 +393,6 @@ impl UketoriRpcSession {
                 .and_then(JsonVal::as_str)
                 .unwrap_or("")
                 .to_string();
-            let fact_scope = item
-                .get("scope")
-                .and_then(JsonVal::as_str)
-                .filter(|s| !s.is_empty());
-
-            let effective_scope = match (&resolved_scope, fact_scope) {
-                (Some(expected), Some(actual)) if expected != actual => {
-                    return Err(format!(
-                        "mixed scopes in single uketori_prepare request are not allowed ('{expected}' vs '{actual}')"
-                    ));
-                }
-                (Some(expected), _) => expected.clone(),
-                (None, Some(actual)) => {
-                    let s = actual.to_string();
-                    resolved_scope = Some(s.clone());
-                    s
-                }
-                (None, None) => {
-                    let s = String::from(DEFAULT_UKETORI_SCOPE);
-                    resolved_scope = Some(s.clone());
-                    s
-                }
-            };
 
             parsed_facts.push(ParsedRpcFact {
                 fact_id: fact_id.to_string(),
@@ -367,13 +401,12 @@ impl UketoriRpcSession {
                 value,
                 unit,
                 exception,
-                scope: effective_scope,
+                scope: prepared_scope.clone(),
             });
         }
 
-        let prepared_scope =
-            resolved_scope.unwrap_or_else(|| String::from(DEFAULT_UKETORI_SCOPE));
         let input_fingerprint = compute_prepare_fingerprint(
+            session_id,
             tokenizer.id(),
             tokenizer.is_exact_model_bpe(),
             query,
@@ -384,9 +417,11 @@ impl UketoriRpcSession {
 
         let key = (request_id.to_string(), attempt);
         if let Some(existing_entry) = self.prepared_renders.get(&key).cloned() {
-            if existing_entry.input_fingerprint != input_fingerprint {
+            if existing_entry.session_id != session_id
+                || existing_entry.input_fingerprint != input_fingerprint
+            {
                 return Err(
-                    "receipt_store.prepare failed: ErrConflictingPrepare: attempt already prepared with different parameters"
+                    "receipt_store.prepare failed: ErrConflictingPrepare: attempt already prepared with different session or parameters"
                         .to_string(),
                 );
             }
@@ -499,6 +534,7 @@ impl UketoriRpcSession {
         self.prepared_renders.insert(
             key,
             PreparedRenderEntry {
+                session_id: session_id.to_string(),
                 input_fingerprint,
                 snapshot_seq,
                 scope: prepared_scope,
@@ -519,6 +555,23 @@ impl UketoriRpcSession {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing non-empty string field 'request_id'".to_string())?;
         let attempt = args.get("attempt").and_then(JsonVal::as_u64).unwrap_or(1);
+        if attempt == 0 {
+            return Err("field 'attempt' must be >= 1".to_string());
+        }
+        // Enforce 1-to-1 session binding so a valid L3 witness from session A cannot be
+        // replayed into session B to forge L4_CONTEXT_PRESENT membership.
+        let prepared_key = (request_id.to_string(), attempt);
+        let Some(bound_entry) = self.prepared_renders.get(&prepared_key) else {
+            return Err(format!(
+                "receipt_store.admit_with_attestation failed: unknown prepared request ({request_id}, {attempt})"
+            ));
+        };
+        if bound_entry.session_id != session_id {
+            return Err(format!(
+                "session_id mismatch for ({request_id}, {attempt}): prepared for '{}', cannot admit into '{session_id}'",
+                bound_entry.session_id
+            ));
+        }
         let adapter_id = args
             .get("adapter_id")
             .and_then(JsonVal::as_str)
@@ -825,6 +878,7 @@ fn extract_session_id(args: &JsonVal) -> &str {
 }
 
 fn compute_prepare_fingerprint(
+    session_id: &str,
     tokenizer_id: &str,
     tokenizer_exact: bool,
     query: &str,
@@ -838,6 +892,7 @@ fn compute_prepare_fingerprint(
         b.extend_from_slice(s.as_bytes());
     };
     buf.extend_from_slice(b"uketori:rpc-prepare:v1\0");
+    push_str(&mut buf, session_id);
     push_str(&mut buf, tokenizer_id);
     buf.push(u8::from(tokenizer_exact));
     push_str(&mut buf, query);

@@ -6,7 +6,8 @@
 //! - `babelea uketori precompact-notify [--session ID]`
 //! - `babelea uketori demo [--budget N]`
 
-use crate::serve::uketori_rpc::record_precompact_notification;
+use crate::serve::parse_json;
+use crate::serve::uketori_rpc::{record_global_precompact_notification, record_precompact_notification};
 use crate::uketori::bench8::run_uketori_falsification_benchmarks;
 use crate::uketori::closure_render::{select_and_render_closed, BvocabExactTokenizer};
 use crate::uketori::consumer_adapter::InEngineBabeleaConsumer;
@@ -208,12 +209,34 @@ fn cmd_verify_vectors() -> i32 {
     }
 }
 
+fn extract_hook_stdin_session_id(payload: &str) -> Option<String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = parse_json(trimmed).ok()?;
+    for key in ["session_id", "sessionId", "conversation_id"] {
+        if let Some(sid) = parsed
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(sid.to_string());
+        }
+    }
+    None
+}
+
 fn cmd_precompact_notify(args: &[String]) -> i32 {
-    let mut session_id = "default";
+    let mut explicit_session: Option<String> = None;
     let mut idx = 0usize;
     while idx < args.len() {
         let step = if args[idx] == "--session" && idx + 1 < args.len() {
-            session_id = args[idx + 1].as_str();
+            let s = args[idx + 1].trim();
+            if !s.is_empty() {
+                explicit_session = Some(s.to_string());
+            }
             2usize
         } else {
             1usize
@@ -221,7 +244,27 @@ fn cmd_precompact_notify(args: &[String]) -> i32 {
         idx = idx.saturating_add(step);
     }
 
-    let epoch = match record_precompact_notification(session_id) {
+    if explicit_session.is_none() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::io::{IsTerminal, Read};
+            if !std::io::stdin().is_terminal() {
+                let mut buf = String::new();
+                let _ = std::io::stdin().take(65_536).read_to_string(&mut buf);
+                explicit_session = extract_hook_stdin_session_id(&buf);
+            }
+        }
+    }
+
+    let (reported_session, epoch_res) = match explicit_session {
+        Some(sid) => {
+            let res = record_precompact_notification(&sid);
+            (sid, res)
+        }
+        None => (String::from("*"), record_global_precompact_notification()),
+    };
+
+    let epoch = match epoch_res {
         Ok(ep) => ep,
         Err(e) => {
             eprintln!("error: failed to persist precompact notification: {e}");
@@ -231,7 +274,7 @@ fn cmd_precompact_notify(args: &[String]) -> i32 {
 
     println!(
         "{{\"event\":\"precompact_notify\",\"session_id\":{},\"precompact_epoch\":{},\"l4_omission_invalidated\":true,\"action\":\"must_resupply_full_after_compaction\"}}",
-        json_esc(session_id),
+        json_esc(&reported_session),
         epoch
     );
     0
