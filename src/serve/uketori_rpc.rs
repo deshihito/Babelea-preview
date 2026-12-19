@@ -143,89 +143,6 @@ fn process_workspace_override() -> &'static Mutex<Option<std::path::PathBuf>> {
     WS_OVERRIDE.get_or_init(|| Mutex::new(None))
 }
 
-fn mcp_client_workspace_root() -> &'static Mutex<Option<std::path::PathBuf>> {
-    static MCP_WS: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
-    MCP_WS.get_or_init(|| Mutex::new(None))
-}
-
-/// Decodes a `file://` URI (including `%XX` percent-encoding) or plain filesystem path.
-pub fn decode_file_uri_or_path(raw: &str) -> Option<std::path::PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let path_part = if let Some(rest) = trimmed.strip_prefix("file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        // Handle Windows `file:///C:/...` vs Unix `file:///work/...`
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0] == b'/'
-            && bytes[1].is_ascii_alphabetic()
-            && bytes[2] == b':'
-        {
-            &rest[1..]
-        } else {
-            rest
-        }
-    } else {
-        trimmed
-    };
-
-    let b = path_part.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0usize;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hi = (b[i + 1] as char).to_digit(16);
-            let lo = (b[i + 2] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(out).ok()?;
-    if decoded.trim().is_empty() {
-        None
-    } else {
-        Some(std::path::PathBuf::from(decoded))
-    }
-}
-
-/// Records the workspace root advertised by an MCP client during `initialize` (`rootUri` /
-/// `workspaceFolders` / `rootPath`). Explicit `--uketori-workspace` or `$BABELEA_UKETORI_WORKSPACE`
-/// overrides still take precedence when present.
-pub fn set_mcp_client_workspace_root(uri_or_path: &str) {
-    let Some(path) = decode_file_uri_or_path(uri_or_path) else {
-        return;
-    };
-    {
-        let mut guard = mcp_client_workspace_root()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = Some(path.clone());
-    }
-    // Rebind the global session if no higher-priority explicit CLI or env pin is active.
-    let has_cli_override = process_workspace_override()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
-    #[cfg(not(target_arch = "wasm32"))]
-    let has_env_override = env_workspace_root().is_some();
-    #[cfg(target_arch = "wasm32")]
-    let has_env_override = false;
-
-    if !has_cli_override && !has_env_override {
-        if let Some(gs) = GLOBAL_SESSION_CELL.get() {
-            let mut sess = gs.lock().unwrap_or_else(|e| e.into_inner());
-            sess.set_workspace_root(&path);
-        }
-    }
-}
-
 /// Expands leading `~/` and any embedded `$VAR` or `${VAR}` references in a configured workspace path.
 /// If the raw (or tilde-expanded) path already exists on disk (e.g. `/work/Cost$Center`), it is
 /// returned verbatim before variable expansion so literal `$` characters in real directory names work.
@@ -435,14 +352,6 @@ pub fn resolve_workspace_precompact_key_with_fallback(
         }
         if let Some(env_ws) = env_workspace_root() {
             let canon = std::fs::canonicalize(&env_ws).unwrap_or(env_ws);
-            return canon.to_string_lossy().into_owned();
-        }
-        if let Some(mcp_ws) = mcp_client_workspace_root()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            let canon = std::fs::canonicalize(&mcp_ws).unwrap_or(mcp_ws);
             return canon.to_string_lossy().into_owned();
         }
         let cwd_base = fallback_cwd

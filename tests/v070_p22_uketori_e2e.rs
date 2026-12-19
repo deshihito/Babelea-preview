@@ -1962,7 +1962,7 @@ fn devin_round7_literal_dollar_in_existing_workspace_path_works_across_env_and_c
     use std::io::Write;
     use std::process::{Command, Stdio};
     use babelea::serve::uketori_rpc::{
-        decode_file_uri_or_path, normalize_configured_workspace_path,
+        normalize_configured_workspace_path,
         resolve_workspace_precompact_key_with_fallback,
     };
 
@@ -1988,13 +1988,6 @@ fn devin_round7_literal_dollar_in_existing_workspace_path_works_across_env_and_c
     std::env::remove_var("BABELEA_UKETORI_WORKSPACE");
     let canon_dollar = std::fs::canonicalize(&dollar_ws).unwrap();
     assert_eq!(resolved_from_env, canon_dollar.to_string_lossy());
-
-    // Verify `file://` URI decoding with percent-encoded spaces/dollar
-    let uri = format!(
-        "file://{}",
-        canon_dollar.to_string_lossy().replace('$', "%24")
-    );
-    assert_eq!(decode_file_uri_or_path(&uri).unwrap(), canon_dollar);
 
     // End-to-end: MCP session bound to `Cost$Center` + external hook running from `srv_outside`
     // passing `BABELEA_UKETORI_WORKSPACE` AND `--workspace <Cost$Center>`:
