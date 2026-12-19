@@ -174,7 +174,8 @@ impl WebQuarantinePipeline {
 
         // Hidden-marker scanning is a property of the raw hit, not of individual statements, so
         // detect it once per hit instead of rescanning the whole payload for every claim.
-        let raw_has_hidden = has_hidden_injection_markers(&hit.content)
+        let raw_has_hidden = has_hidden_injection_markers(&hit.title)
+            || has_hidden_injection_markers(&hit.content)
             || hit
                 .body
                 .as_deref()
@@ -214,9 +215,15 @@ impl WebQuarantinePipeline {
 
             // Always record corroboration witness before duplicate suppression so a second
             // independent domain can promote an existing L0Staging claim to L1Corroborated.
+            let effective_domain_hash =
+                if quarantined_directive && self.config.block_directive_promotion {
+                    0u32
+                } else {
+                    domain_hash32
+                };
             let corr =
                 self.corroboration
-                    .observe_claim_prehashed(&stmt, domain_hash32, doc_simhash64);
+                    .observe_claim_prehashed(&stmt, effective_domain_hash, doc_simhash64);
 
             let effective_tier = compute_effective_web_tier(
                 corr.tier,
