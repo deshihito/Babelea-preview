@@ -16,7 +16,7 @@ use babelea::serve::uketori_rpc::{
     uketori_tool_schemas, UketoriRpcSession, MAX_UKETORI_PREPARE_FACTS,
 };
 use babelea::serve::{parse_json, JsonVal};
-use babelea::tokenizer::{NaiveTokenizer, PluggableBpeTokenizer, Tokenizer};
+use babelea::tokenizer::{BvocabTokenizer, NaiveTokenizer, Tokenizer};
 use babelea::uketori::bench8::run_uketori_falsification_benchmarks;
 use babelea::uketori::closure_render::BvocabExactTokenizer;
 use babelea::uketori::consumer_adapter::LlamaCppStandardAdapter;
@@ -41,9 +41,9 @@ const GO_VEC_L3_WITNESS: &str = "2a36c4cc22a838a5e313db038b20a8acdce793570650e26
 const GO_VEC_HMAC_KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
 const GO_VEC_TOKENS_IDS: [u32; 4] = [101, 205, 308, 442];
 
-fn exact_test_bpe_tokenizer() -> PluggableBpeTokenizer {
-    PluggableBpeTokenizer::from_tiktoken_str("test-exact-bpe:v1", "QQ== 0\n", "<|endoftext|>", "")
-        .expect("build exact test PluggableBpeTokenizer")
+fn exact_test_bpe_tokenizer() -> BvocabTokenizer {
+    BvocabTokenizer::from_tiktoken_str("test-exact-bpe:v1", "QQ== 0\n", "<|endoftext|>", "")
+        .expect("build exact test BvocabTokenizer")
 }
 
 #[test]
