@@ -742,6 +742,9 @@ impl BiTemporalEpochTable {
             .collect();
 
         let mut invalidated_old_ids = Vec::new();
+        let mut tentative_victims: Vec<(u32, u32)> = Vec::new();
+        let prev_invalidation_events_len = self.invalidation_events.len();
+        let mut incoming_rejected: Option<(u32, MinimalUnsatCore, String)> = None;
 
         if (!atoms.is_empty() || !diffs.is_empty()) && trust_tier >= TRUST_TIER_L1_CORROBORATED {
             loop {
@@ -771,23 +774,36 @@ impl BiTemporalEpochTable {
                     &active_diffs
                 ));
 
-                // Pick older (or lower-tier) active member in the MUC to transition non-destructively.
+                // Pick older (or lower-tier) active member in the MUC that the incoming tier is
+                // allowed to evict; never evict a strictly higher-trust fact.
                 let victim_opt = muc
                     .dense_ids
                     .iter()
                     .copied()
-                    .filter(|&id| id != dense_id)
+                    .filter(|&id| id != dense_id && self.entries[id as usize].trust_tier <= trust_tier)
                     .min_by_key(|&id| {
                         let ent = &self.entries[id as usize];
                         (ent.trust_tier, ent.recorded_epoch, ent.ingested_turn, id)
                     });
 
                 let Some(victim_id) = victim_opt else {
+                    // Incoming fact conflicts with higher-tier active fact(s) (or is self-UNSAT):
+                    // keep higher-tier facts intact and invalidate the incoming fact at this epoch
+                    // so the active epoch remains satisfiable.
+                    let blocker_id = muc
+                        .dense_ids
+                        .iter()
+                        .copied()
+                        .find(|&id| id != dense_id)
+                        .unwrap_or(dense_id);
+                    let trace = muc.format_trace();
+                    incoming_rejected = Some((blocker_id, muc, trace));
                     break;
                 };
 
                 let trace = muc.format_trace();
                 let victim = &mut self.entries[victim_id as usize];
+                tentative_victims.push((victim_id, victim.window.invalid_at));
                 victim.window.invalid_at = epoch;
                 victim.invalidated_at_turn = ingested_turn;
                 victim.invalidated_by_dense_id = Some(dense_id);
@@ -798,13 +814,42 @@ impl BiTemporalEpochTable {
             }
         }
 
+        let (entry_window, entry_inv_turn, entry_inv_by, entry_muc_trace) =
+            if let Some((blocker_id, muc, trace)) = incoming_rejected {
+                // Roll back any lower-tier victims tentatively invalidated before hitting
+                // the un-evictable higher-tier blocker so rejected ingestions leave existing
+                // active facts completely untouched.
+                for (vid, orig_invalid_at) in tentative_victims {
+                    let v = &mut self.entries[vid as usize];
+                    v.window.invalid_at = orig_invalid_at;
+                    v.invalidated_at_turn = EPOCH_ACTIVE_INFINITY;
+                    v.invalidated_by_dense_id = None;
+                    v.muc_trace = None;
+                }
+                invalidated_old_ids.clear();
+                self.invalidation_events
+                    .truncate(prev_invalidation_events_len);
+                let mut w = BiTemporalWindow::active_from(epoch);
+                w.invalid_at = epoch;
+                self.invalidation_events
+                    .push((dense_id, blocker_id, muc, trace.clone()));
+                (w, ingested_turn, Some(blocker_id), Some(trace))
+            } else {
+                (
+                    BiTemporalWindow::active_from(epoch),
+                    EPOCH_ACTIVE_INFINITY,
+                    None,
+                    None,
+                )
+            };
+
         self.entries.push(BiTemporalFactEntry {
             dense_id,
             fact_id,
             ingested_turn,
-            invalidated_at_turn: EPOCH_ACTIVE_INFINITY,
+            invalidated_at_turn: entry_inv_turn,
             recorded_epoch: epoch,
-            window: BiTemporalWindow::active_from(epoch),
+            window: entry_window,
             trust_tier,
             omega_q16,
             subsystem: subsystem.into(),
@@ -812,8 +857,8 @@ impl BiTemporalEpochTable {
             statement: statement.into(),
             atoms,
             diffs,
-            invalidated_by_dense_id: None,
-            muc_trace: None,
+            invalidated_by_dense_id: entry_inv_by,
+            muc_trace: entry_muc_trace,
         });
 
         (dense_id, invalidated_old_ids)
@@ -907,7 +952,7 @@ impl BiTemporalEpochTable {
         }
         let cur_epoch = u32::from_le_bytes(buf[12..16].try_into().unwrap());
         let count = u32::from_le_bytes(buf[16..20].try_into().unwrap()) as usize;
-        if 20usize.checked_add(count * 28) != Some(payload_end) {
+        if count.checked_mul(28).and_then(|n| 20usize.checked_add(n)) != Some(payload_end) {
             return Err("TAG_BITEMPORAL_EPOCH row length mismatch".to_string());
         }
         let mut out = Vec::with_capacity(count);

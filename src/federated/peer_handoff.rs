@@ -476,26 +476,34 @@ impl VerifiedPeerEnvelope {
             let has_claim = buf[pos + 1];
             pos += 2;
 
-            let claimed_paraphrase = if has_claim == 0 {
-                None
-            } else {
-                if pos + 2 > buf.len() {
+            let claimed_paraphrase = match has_claim {
+                0 => None,
+                1 => {
+                    if pos + 2 > buf.len() {
+                        return Err(HandoffRejectReason::MalformedWireEnvelope(
+                            "truncated claim length",
+                        ));
+                    }
+                    let clen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+                    pos += 2;
+                    if pos + clen > buf.len() {
+                        return Err(HandoffRejectReason::MalformedWireEnvelope(
+                            "truncated claim bytes",
+                        ));
+                    }
+                    let s = std::str::from_utf8(&buf[pos..pos + clen])
+                        .map_err(|_| {
+                            HandoffRejectReason::MalformedWireEnvelope("invalid UTF-8 claim")
+                        })?
+                        .to_string();
+                    pos += clen;
+                    Some(s)
+                }
+                _ => {
                     return Err(HandoffRejectReason::MalformedWireEnvelope(
-                        "truncated claim length",
+                        "invalid has_claim flag",
                     ));
                 }
-                let clen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
-                pos += 2;
-                if pos + clen > buf.len() {
-                    return Err(HandoffRejectReason::MalformedWireEnvelope(
-                        "truncated claim bytes",
-                    ));
-                }
-                let s = std::str::from_utf8(&buf[pos..pos + clen])
-                    .map_err(|_| HandoffRejectReason::MalformedWireEnvelope("invalid UTF-8 claim"))?
-                    .to_string();
-                pos += clen;
-                Some(s)
             };
 
             proofs.push(PeerSpanProof {
