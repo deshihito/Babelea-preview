@@ -607,6 +607,31 @@ impl BibaConflictTracker {
             return BibaResolution::Retain;
         }
         let norm_stmt = statement.trim().to_string();
+        if let Some(existing_same) = self.facts.get(&fact_id) {
+            if !existing_same.tombstoned {
+                if existing_same.statement == norm_stmt && existing_same.tier >= tier {
+                    return BibaResolution::Retain;
+                }
+                match evaluate_biba_write(tier, existing_same.tier) {
+                    BibaResolution::Retain => return BibaResolution::Retain,
+                    BibaResolution::DisputedFork => {
+                        let fork_slot = Self::slot_key_for_statement(&norm_stmt)
+                            .or_else(|| Self::slot_key_for_statement(&existing_same.statement))
+                            .unwrap_or_else(|| (String::new(), String::new()));
+                        let protected_tier = existing_same.tier;
+                        self.disputed_forks.push(DisputedByFork {
+                            protected_fact_id: fact_id,
+                            protected_tier,
+                            challenger_fact_id: fact_id,
+                            challenger_tier: tier,
+                            slot_key: fork_slot,
+                        });
+                        return BibaResolution::DisputedFork;
+                    }
+                    BibaResolution::Supersede => {}
+                }
+            }
+        }
         let Some(slot_key) = Self::slot_key_for_statement(&norm_stmt) else {
             if tier != TrustTier::ColdArchive {
                 self.facts.insert(
