@@ -1790,8 +1790,11 @@ fn devin_round5_workspace_root_with_subdirectory_hook_cwd_invalidates_only_targe
     assert_eq!(l4_b.get("present").and_then(JsonVal::as_bool), Some(true));
 }
 
+static TEST_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn devin_round6_nested_git_repo_isolation_and_env_var_prefix_path_expansion() {
+    let _env_guard = TEST_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::Write;
     use std::process::{Command, Stdio};
     use babelea::serve::uketori_rpc::normalize_configured_workspace_path;
@@ -1959,6 +1962,7 @@ fn devin_round6_nested_git_repo_isolation_and_env_var_prefix_path_expansion() {
 
 #[test]
 fn devin_round7_literal_dollar_in_existing_workspace_path_works_across_env_and_cli() {
+    let _env_guard = TEST_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::Write;
     use std::process::{Command, Stdio};
     use babelea::serve::uketori_rpc::{
