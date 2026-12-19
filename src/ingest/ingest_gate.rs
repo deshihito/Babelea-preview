@@ -874,11 +874,20 @@ pub fn evaluate_surprise_gate_detailed(
         base_novelty
     };
 
-    let rel = source_reliability.clamp(0.0, 1.0);
+    let rel = if source_reliability.is_finite() {
+        source_reliability.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let trans_val = if state_transition { 1.0 } else { 0.0 };
     let surprise_score = cfg.weight_novelty * combined_novelty
         + cfg.weight_transition * trans_val
         + cfg.weight_reliability * rel;
+    let surprise_score = if surprise_score.is_finite() {
+        surprise_score
+    } else {
+        0.0
+    };
 
     let admit_active = (state_transition && rel >= cfg.min_transition_reliability)
         || (rel >= cfg.min_active_reliability
