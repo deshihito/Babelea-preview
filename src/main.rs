@@ -21,6 +21,7 @@
 //! - `babelea compact-dag <file.bpack> [-o <out.dag.json|out.bpack>] [--tau-soft N] [--tau-hard N] [--bsrc FILE] [--tombstone FILE] [--json]`
 //! - `babelea expand-node <file.bpack> [<node_or_fact_id>] [--node ID] [--span OFFSET:LEN] [--bsrc FILE] [--tombstone FILE] [--tau-soft N] [--tau-hard N] [--bproof FILE] [--issue-proof] [--proof-out FILE] [--max-bytes N] [--json]`
 //! - `babelea draft-bench [<file.bpack>] [--pack FILE] [--synthetic N] [--prefix t1,t2,...] [--mtp t1,t2[:score]] [--iters N] [--max-depth D] [--max-branch B] [--max-nodes M] [--json]`
+//! - `babelea uketori <bench|demo|hook> [--json]`
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{decode_bsrc_payload_bytes, write_bpack, write_bpack_bytes_atomic, Bpack, BsrcStore, BuildOptions, Tombstone};
@@ -4302,6 +4303,7 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea compact-dag <file.bpack> [-o <out.dag.json|out.bpack>] [--tau-soft N] [--tau-hard N] [--bsrc FILE] [--tombstone FILE] [--json]\n  \
      babelea expand-node <file.bpack> [<node_or_fact_id>] [--node ID] [--span OFFSET:LEN] [--bsrc FILE] [--tombstone FILE] [--tau-soft N] [--tau-hard N] [--bproof FILE] [--issue-proof] [--proof-out FILE] [--max-bytes N] [--json]\n  \
      babelea draft-bench [<file.bpack>] [--pack FILE] [--synthetic N] [--prefix t1,t2,...] [--mtp t1,t2[:score]] [--iters N] [--max-depth D] [--max-branch B] [--max-nodes M] [--json]\n  \
+     babelea uketori <bench|demo|hook> [--json]\n  \
      note: pass a fixed --pack NAME to `babelea export` across revisions for diff/merge.";
 
 fn usage() -> ! {
@@ -4801,6 +4803,11 @@ fn main() {
                             .parse()
                             .unwrap_or_else(|_| usage());
                         babelea::reasoning::set_runtime_stigmergy_max_waves_cap(n);
+                        i += 2;
+                    }
+                    "--uketori-workspace" => {
+                        let ws = expand_tilde_path(require_flag_value(&args, i));
+                        babelea::serve::uketori_rpc::set_process_workspace_root(&ws);
                         i += 2;
                     }
                     _ => usage(),
@@ -5535,6 +5542,10 @@ fn main() {
         #[cfg(not(target_arch = "wasm32"))]
         "draft-bench" => {
             run_draft_bench_cmd(&args[1..]);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        "uketori" => {
+            std::process::exit(babelea::cli_uketori::run_uketori_cli(&args[1..]));
         }
         "run" => {
             if args.len() < 3 {

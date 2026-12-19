@@ -884,7 +884,14 @@ fn tools_list_result_with_params(params: &JsonVal) -> JsonVal {
             .unwrap_or(false)
         || matches!(profile, "infinite" | "v0.6.0" | "v060" | "all");
 
-    if !include_media && !include_infinite {
+    let include_uketori = include_all
+        || params
+            .get("include_uketori")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false)
+        || matches!(profile, "uketori" | "v0.7.0" | "v070" | "all");
+
+    if !include_media && !include_infinite && !include_uketori {
         return base;
     }
     let mut tools = base
@@ -897,6 +904,9 @@ fn tools_list_result_with_params(params: &JsonVal) -> JsonVal {
     }
     if include_infinite {
         tools.extend(infinite_rpc::infinite_tool_schemas());
+    }
+    if include_uketori {
+        tools.extend(uketori_rpc::uketori_tool_schemas());
     }
     obj(vec![("tools", JsonVal::Arr(tools))])
 }
@@ -2359,6 +2369,9 @@ fn dispatch_tool<T: Tokenizer>(
             {
                 return res.map_err(DispatchError::InvalidParams);
             }
+            if let Some(res) = uketori_rpc::try_dispatch_uketori_tool(tokenizer, other, args) {
+                return res.map_err(DispatchError::InvalidParams);
+            }
             match sigma_rpc::try_dispatch_sigma_tool(engine, tokenizer, other, args) {
                 Some(Ok(val)) => Ok(val),
                 Some(Err(msg)) => Err(DispatchError::InvalidParams(msg)),
@@ -2608,7 +2621,10 @@ pub fn handle_rpc_line<T: Tokenizer>(
                 ),
             }
         }
-        m if m.starts_with("babelea/") || sigma_rpc::is_sigma_rpc_method(m) || infinite_rpc::is_infinite_rpc_method(m) => {
+        m if m.starts_with("babelea/")
+            || sigma_rpc::is_sigma_rpc_method(m)
+            || infinite_rpc::is_infinite_rpc_method(m)
+            || uketori_rpc::is_uketori_rpc_method(m) => {
             match dispatch_tool(engine, tokenizer, m, &params) {
                 Ok(payload) => ok_response(id_val, payload),
                 Err(DispatchError::UnknownTool(msg)) => err_response(id_val, -32601, &msg),
@@ -3005,3 +3021,4 @@ pub mod sigma_rpc;
 pub mod sigma_bench;
 pub mod media_rpc;
 pub mod infinite_rpc;
+pub mod uketori_rpc;

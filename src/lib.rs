@@ -19,6 +19,8 @@ pub mod bpack_compress;
 pub mod bpack_infinite_wire;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cli_media;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cli_uketori;
 pub mod code;
 pub mod derive;
 pub mod entities;
@@ -46,6 +48,7 @@ pub mod store;
 pub mod text_norm;
 pub mod tokenizer;
 pub mod tune;
+pub mod uketori;
 pub mod web;
 
 // Core v0.4.0 high-level re-exports.

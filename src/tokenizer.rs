@@ -36,6 +36,13 @@ pub trait Tokenizer {
     /// format needs: the delimiter never occurs inside a fact block,
     /// and tokenization never merges across it.
     fn delimiter(&self) -> TokenId;
+
+    /// Returns `true` when this tokenizer produces exact target-model BPE token IDs
+    /// (as opposed to word-hash [`NaiveTokenizer`] or `.bvocab`-less pre-tokenization fallbacks).
+    fn is_exact_model_bpe(&self) -> bool {
+        let id = self.id();
+        !id.starts_with("naive-") && !id.ends_with(":bvocab-fallback")
+    }
 }
 
 /// o200k_base's `<|endoftext|>` special token, used as the pack

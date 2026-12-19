@@ -673,6 +673,45 @@ impl KvMonotonicSessionLedger {
         }
     }
 
+    /// Advances the multi-turn session by one turn guarded by verified `L4_CONTEXT_PRESENT`
+    /// fact survival proofs.
+    ///
+    /// On Turn 1 (`self.turn_count == 0`), delegates directly to
+    /// [`KvMonotonicSessionLedger::advance_turn_with_tokenizer`]. On Turn `>= 2`, removes any
+    /// previously pinned `fact_id` missing from `l4_present_fact_ids` from
+    /// `self.fact_version_serials` and `self.fact_emitted_tiers` (leaving
+    /// `self.pinned_prefix_bytes` and `self.pinned_prefix_digest` untouched so
+    /// `prefix_byte_identical == true`), allowing `emit_tail_delta_turn`
+    /// to re-emit evicted, `PreCompact`-dropped, or `L2`-unverified facts into the tail `Δ-Frame`.
+    pub fn advance_turn_with_l4_guard<T: Tokenizer + ?Sized>(
+        &mut self,
+        query: &str,
+        candidates: &[KvDeltaCandidate],
+        cfg: &KvDeltaConfig,
+        tokenizer: &T,
+        l4_present_fact_ids: &std::collections::HashSet<FactId>,
+    ) -> KvTurnFrame {
+        if self.turn_count == 0 {
+            return self.advance_turn_with_tokenizer(query, candidates, cfg, tokenizer);
+        }
+
+        let mut evicted_ids: Vec<FactId> = self
+            .fact_version_serials
+            .keys()
+            .chain(self.fact_emitted_tiers.keys())
+            .copied()
+            .filter(|fid| !l4_present_fact_ids.contains(fid))
+            .collect();
+        evicted_ids.sort_unstable();
+        evicted_ids.dedup();
+        for fid in evicted_ids {
+            self.fact_version_serials.remove(&fid);
+            self.fact_emitted_tiers.remove(&fid);
+        }
+
+        self.emit_tail_delta_turn(query, candidates, cfg, tokenizer)
+    }
+
     fn establish_turn1_prefix<T: Tokenizer + ?Sized>(
         &mut self,
         query: &str,
