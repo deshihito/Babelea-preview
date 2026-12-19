@@ -1013,6 +1013,16 @@ fn write_archive_entry_exclusive(
                     let _ = fs::remove_file(&dst);
                     return Err(format!("failed to write archive {}: {e}", dst.display()));
                 }
+                drop(f);
+                if let Err(e) = crate::bpack::sync_parent_dir(&dst) {
+                    if let Err(rm_err) = fs::remove_file(&dst) {
+                        return Err(format!(
+                            "failed to sync archive dir for {}: {e} (and failed to remove partial archive: {rm_err})",
+                            dst.display()
+                        ));
+                    }
+                    return Err(format!("failed to sync archive dir for {}: {e}", dst.display()));
+                }
                 return Ok(dst);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
