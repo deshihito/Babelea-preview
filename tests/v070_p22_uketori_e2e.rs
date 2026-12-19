@@ -1645,9 +1645,7 @@ fn devin_round5_workspace_root_with_subdirectory_hook_cwd_invalidates_only_targe
     let ws_b = std::env::temp_dir().join(format!("babelea_uketori_root_b_{pid}"));
     let _ = std::fs::create_dir_all(&ws_a_sub);
     let _ = std::fs::create_dir_all(&ws_b);
-    // Create .git marker at Workspace A root as well
-    let _ = std::fs::create_dir_all(ws_a.join(".git"));
-    let _ = std::fs::create_dir_all(ws_b.join(".git"));
+    // Intentionally do NOT create `.git` so ancestor discovery proves non-git workspaces work too!
 
     let mut rpc_a = UketoriRpcSession::with_hmac_key_in_workspace(key.to_vec(), &ws_a).unwrap();
     let mut rpc_b = UketoriRpcSession::with_hmac_key_in_workspace(key.to_vec(), &ws_b).unwrap();

@@ -9,7 +9,7 @@
 use crate::serve::parse_json;
 use crate::serve::uketori_rpc::{
     record_precompact_notification_in_workspace, record_workspace_global_precompact_notification,
-    resolve_workspace_precompact_key_with_fallback,
+    normalize_configured_workspace_path, resolve_workspace_precompact_key_with_fallback,
 };
 use crate::uketori::bench8::run_uketori_falsification_benchmarks;
 use crate::uketori::closure_render::{select_and_render_closed, BvocabExactTokenizer};
@@ -259,10 +259,7 @@ fn cmd_precompact_notify(args: &[String]) -> i32 {
             }
             2usize
         } else if (args[idx] == "--workspace" || args[idx] == "--cwd") && idx + 1 < args.len() {
-            let w = args[idx + 1].trim();
-            if !w.is_empty() && !w.starts_with("${") && w != "$CLAUDE_PROJECT_DIR" {
-                cli_workspace = Some(std::path::PathBuf::from(w));
-            }
+            cli_workspace = normalize_configured_workspace_path(&args[idx + 1]);
             2usize
         } else {
             1usize

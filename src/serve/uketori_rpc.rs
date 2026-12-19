@@ -143,14 +143,75 @@ fn process_workspace_override() -> &'static Mutex<Option<std::path::PathBuf>> {
     WS_OVERRIDE.get_or_init(|| Mutex::new(None))
 }
 
-/// Pins the process-wide workspace root used by `babelea serve --uketori-workspace <DIR>`
-/// (ignoring unexpanded `${...}` template placeholders).
-pub fn set_process_workspace_root(dir: &str) {
-    let trimmed = dir.trim();
-    if trimmed.is_empty() || trimmed.starts_with("${") || trimmed == "$CLAUDE_PROJECT_DIR" {
+/// Expands leading `~/` and `$VAR` / `${VAR}` references in a configured workspace path.
+pub fn normalize_configured_workspace_path(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(inner) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        let val = std::env::var(inner.trim()).ok()?;
+        let vt = val.trim();
+        if vt.is_empty() {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(vt));
+    }
+    if let Some(var_name) = trimmed.strip_prefix('$') {
+        if !var_name.contains('/') && !var_name.contains('\\') {
+            let val = std::env::var(var_name.trim()).ok()?;
+            let vt = val.trim();
+            if vt.is_empty() {
+                return None;
+            }
+            return Some(std::path::PathBuf::from(vt));
+        }
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            let ht = home.trim();
+            if !ht.is_empty() {
+                let hp = std::path::PathBuf::from(ht);
+                return Some(if trimmed == "~" {
+                    hp
+                } else {
+                    hp.join(&trimmed[2..])
+                });
+            }
+        }
+    }
+    Some(std::path::PathBuf::from(trimmed))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn workspace_root_registry_marker_path(workspace_key: &str) -> std::path::PathBuf {
+    let digest = sha256_hex(workspace_key.as_bytes());
+    let short = &digest[..16];
+    precompact_state_dir().join(format!("uketori_ws_root_{short}.marker"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn register_active_workspace_root(workspace_key: &str) {
+    if workspace_key.is_empty() || workspace_key == "/" || workspace_key == "unknown-workspace" {
         return;
     }
-    let path = std::path::PathBuf::from(trimmed);
+    let marker = workspace_root_registry_marker_path(workspace_key);
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if !marker.exists() {
+        let _ = std::fs::write(&marker, workspace_key.as_bytes());
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn register_active_workspace_root(_workspace_key: &str) {}
+
+/// Pins the process-wide workspace root used by `babelea serve --uketori-workspace <DIR>`.
+pub fn set_process_workspace_root(dir: &str) {
+    let Some(path) = normalize_configured_workspace_path(dir) else {
+        return;
+    };
     {
         let mut guard = process_workspace_override()
             .lock()
@@ -167,12 +228,8 @@ pub fn set_process_workspace_root(dir: &str) {
 fn env_workspace_root() -> Option<std::path::PathBuf> {
     for var in [UKETORI_WORKSPACE_ENV, "CLAUDE_PROJECT_DIR"] {
         if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty()
-                && !trimmed.starts_with("${")
-                && trimmed != "$CLAUDE_PROJECT_DIR"
-            {
-                return Some(std::path::PathBuf::from(trimmed));
+            if let Some(p) = normalize_configured_workspace_path(&val) {
+                return Some(p);
             }
         }
     }
@@ -182,6 +239,14 @@ fn env_workspace_root() -> Option<std::path::PathBuf> {
 #[cfg(not(target_arch = "wasm32"))]
 fn discover_project_root_from_cwd(dir: &std::path::Path) -> std::path::PathBuf {
     let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // 1. Prefer the deepest ancestor registered by an active `UketoriRpcSession` MCP server.
+    for anc in canon.ancestors() {
+        let key = anc.to_string_lossy();
+        if key != "/" && workspace_root_registry_marker_path(&key).exists() {
+            return anc.to_path_buf();
+        }
+    }
+    // 2. Fall back to `.git` or `.claude` project root markers.
     for anc in canon.ancestors() {
         if anc.join(".git").exists() || anc.join(".claude").exists() {
             return anc.to_path_buf();
@@ -377,6 +442,7 @@ impl UketoriRpcSession {
     /// Rebinds this session's workspace root key and refreshes baseline `PreCompact` epoch markers.
     pub fn set_workspace_root(&mut self, workspace_dir: &std::path::Path) {
         let ws_key = resolve_workspace_precompact_key_with_fallback(Some(workspace_dir), None);
+        register_active_workspace_root(&ws_key);
         let base_ep = current_precompact_epoch_in_workspace(&ws_key, DEFAULT_UKETORI_SESSION);
         let global_ep = current_workspace_global_precompact_epoch(&ws_key);
         self.workspace_key = ws_key;
@@ -386,6 +452,7 @@ impl UketoriRpcSession {
     }
 
     fn from_store_and_workspace(receipt_store: ReceiptStore, workspace_key: String) -> Self {
+        register_active_workspace_root(&workspace_key);
         let base_ep = current_precompact_epoch_in_workspace(&workspace_key, DEFAULT_UKETORI_SESSION);
         let global_ep = current_workspace_global_precompact_epoch(&workspace_key);
         let mut observed = BTreeMap::new();

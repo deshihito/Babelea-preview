@@ -29,7 +29,7 @@
           },
           {
             "type": "command",
-            "command": "babelea uketori precompact-notify --workspace \"$CLAUDE_PROJECT_DIR\""
+            "command": "babelea uketori precompact-notify --workspace /path/to/workspace"
           }
         ]
       }
@@ -50,10 +50,10 @@
         "--mem-repo",
         "~/.babelea/mem_repo",
         "--uketori-workspace",
-        "${CLAUDE_PROJECT_DIR}"
+        "/path/to/workspace"
       ],
       "env": {
-        "BABELEA_UKETORI_WORKSPACE": "${CLAUDE_PROJECT_DIR}"
+        "BABELEA_UKETORI_WORKSPACE": "/path/to/workspace"
       }
     }
   }
