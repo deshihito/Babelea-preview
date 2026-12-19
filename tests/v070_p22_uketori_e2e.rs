@@ -1630,3 +1630,164 @@ fn devin_round4_multi_workspace_default_isolation_and_empty_session_id_rejection
         "compacting Workspace A must not invalidate Workspace B's unbound default L4 state"
     );
 }
+
+#[test]
+fn devin_round5_workspace_root_with_subdirectory_hook_cwd_invalidates_only_target_workspace() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let exact_tok = exact_test_bpe_tokenizer();
+    let key = b"0123456789abcdef0123456789abcdef";
+    let pid = std::process::id();
+
+    let ws_a = std::env::temp_dir().join(format!("babelea_uketori_root_a_{pid}"));
+    let ws_a_sub = ws_a.join("packages").join("api");
+    let ws_b = std::env::temp_dir().join(format!("babelea_uketori_root_b_{pid}"));
+    let _ = std::fs::create_dir_all(&ws_a_sub);
+    let _ = std::fs::create_dir_all(&ws_b);
+    // Create .git marker at Workspace A root as well
+    let _ = std::fs::create_dir_all(ws_a.join(".git"));
+    let _ = std::fs::create_dir_all(ws_b.join(".git"));
+
+    let mut rpc_a = UketoriRpcSession::with_hmac_key_in_workspace(key.to_vec(), &ws_a).unwrap();
+    let mut rpc_b = UketoriRpcSession::with_hmac_key_in_workspace(key.to_vec(), &ws_b).unwrap();
+
+    let admit_unbound = |rpc: &mut UketoriRpcSession, req_id: &str, fid: &str| -> String {
+        let prep = rpc
+            .dispatch(
+                &exact_tok,
+                "uketori_prepare",
+                &parse_json(&format!(
+                    r#"{{"request_id":"{req_id}","query":"q","budget":128,"facts":[{{"fact_id":"{fid}","entity":"app","attribute":"tier","value":"gold"}}]}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        let rev = prep.get("rev_digests").and_then(JsonVal::as_arr).unwrap()[0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let td = prep.get("token_digest").and_then(JsonVal::as_str).unwrap().to_string();
+        let tc = prep.get("total_tokens").and_then(JsonVal::as_usize).unwrap();
+        let bl = prep.get("final_prompt").and_then(JsonVal::as_str).unwrap().len();
+        let tid = prep.get("tokenizer_id").and_then(JsonVal::as_str).unwrap().to_string();
+        let mut att = ConsumerAttestation {
+            adapter_id: String::from("babelea-minidora"),
+            request_id: req_id.to_string(),
+            attempt: 1,
+            assurance: AssuranceLevel::L3Admitted,
+            tokenizer_id: tid.clone(),
+            accepted_token_digest: td.clone(),
+            accepted_token_count: tc,
+            accepted_byte_len: bl,
+            server_truncated: false,
+            permission_epoch: 1,
+            context_epoch: 1,
+            witness_digest: String::new(),
+        };
+        att.witness_digest = compute_l3_hmac_witness(key, &att);
+        rpc.dispatch(
+            &exact_tok,
+            "uketori_admit",
+            &parse_json(&format!(
+                r#"{{"request_id":"{req_id}","attempt":1,"adapter_id":"babelea-minidora","assurance":"L3_ADMITTED","tokenizer_id":"{tid}","accepted_token_digest":"{td}","accepted_token_count":{tc},"accepted_byte_len":{bl},"context_epoch":1,"permission_epoch":1,"witness_digest":"{}"}}"#,
+                att.witness_digest
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        rev
+    };
+
+    let rev_a = admit_unbound(&mut rpc_a, "req-sub-a", "f-sub-a");
+    let rev_b = admit_unbound(&mut rpc_b, "req-sub-b", "f-sub-b");
+
+    // Run PreCompact hook from subdirectory `ws_a/packages/api` with stdin JSON `cwd` pointing
+    // to `ws_a/packages/api` while MCP server A was started at root `ws_a`!
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let stdin_json = format!(
+        r#"{{"session_id":"conv-subdir","cwd":"{}","hook_event_name":"PreCompact"}}"#,
+        ws_a_sub.to_string_lossy().replace('\\', "\\\\")
+    );
+    let mut child = Command::new(bin)
+        .current_dir(&ws_a_sub)
+        .env("CLAUDE_PROJECT_DIR", &ws_a)
+        .args(["uketori", "precompact-notify", "--workspace", &ws_a.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn precompact-notify in subdirectory");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_json.as_bytes())
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+
+    // Server A (started at `ws_a` root) MUST see the invalidation even though hook ran in `ws_a/packages/api`:
+    let l4_a = rpc_a
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"fact_id":"f-sub-a","rev_digest":"{rev_a}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(l4_a.get("present").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        l4_a.get("reason").and_then(JsonVal::as_str),
+        Some("history_summarization")
+    );
+
+    // Also verify `.git` root discovery WITHOUT `--workspace` or `$CLAUDE_PROJECT_DIR`:
+    let rev_a2 = admit_unbound(&mut rpc_a, "req-sub-a2", "f-sub-a2");
+    let mut child2 = Command::new(bin)
+        .current_dir(&ws_a_sub)
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("BABELEA_UKETORI_WORKSPACE")
+        .args(["uketori", "precompact-notify"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn precompact-notify relying on .git ancestor discovery");
+    child2
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_json.as_bytes())
+        .unwrap();
+    assert!(child2.wait_with_output().unwrap().status.success());
+
+    let l4_a2 = rpc_a
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"fact_id":"f-sub-a2","rev_digest":"{rev_a2}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(l4_a2.get("present").and_then(JsonVal::as_bool), Some(false));
+
+    // Meanwhile Workspace B's unbound L4 state MUST remain untouched!
+    let l4_b = rpc_b
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"fact_id":"f-sub-b","rev_digest":"{rev_b}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(l4_b.get("present").and_then(JsonVal::as_bool), Some(true));
+}

@@ -9,7 +9,7 @@
 use crate::serve::parse_json;
 use crate::serve::uketori_rpc::{
     record_precompact_notification_in_workspace, record_workspace_global_precompact_notification,
-    resolve_workspace_precompact_key,
+    resolve_workspace_precompact_key_with_fallback,
 };
 use crate::uketori::bench8::run_uketori_falsification_benchmarks;
 use crate::uketori::closure_render::{select_and_render_closed, BvocabExactTokenizer};
@@ -258,9 +258,9 @@ fn cmd_precompact_notify(args: &[String]) -> i32 {
                 cli_session = Some(s.to_string());
             }
             2usize
-        } else if args[idx] == "--cwd" && idx + 1 < args.len() {
+        } else if (args[idx] == "--workspace" || args[idx] == "--cwd") && idx + 1 < args.len() {
             let w = args[idx + 1].trim();
-            if !w.is_empty() {
+            if !w.is_empty() && !w.starts_with("${") && w != "$CLAUDE_PROJECT_DIR" {
                 cli_workspace = Some(std::path::PathBuf::from(w));
             }
             2usize
@@ -286,8 +286,10 @@ fn cmd_precompact_notify(args: &[String]) -> i32 {
         }
     }
 
-    let ws_path = cli_workspace.or(stdin_cwd);
-    let ws_key = resolve_workspace_precompact_key(ws_path.as_deref());
+    let ws_key = resolve_workspace_precompact_key_with_fallback(
+        cli_workspace.as_deref(),
+        stdin_cwd.as_deref(),
+    );
 
     let (reported_session, epoch_res) = if let Some(sid) = cli_session {
         // Explicit `--session <id>` stays strictly isolated to `<id>` (within `ws_key` if `"default"`).

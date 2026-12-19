@@ -32,6 +32,10 @@ pub const UKETORI_HMAC_KEY_ENV: &str = "BABELEA_UKETORI_HMAC_KEY";
 /// Environment variable overriding the directory used for cross-process `PreCompact` epoch markers.
 pub const UKETORI_STATE_DIR_ENV: &str = "BABELEA_UKETORI_STATE_DIR";
 
+/// Environment variable pinning a shared workspace root across MCP server and `PreCompact` hooks
+/// independently of process or hook subdirectory `cwd`.
+pub const UKETORI_WORKSPACE_ENV: &str = "BABELEA_UKETORI_WORKSPACE";
+
 const DEFAULT_UKETORI_BUDGET: usize = 256;
 const DEFAULT_UKETORI_SCOPE: &str = "default";
 const DEFAULT_UKETORI_SESSION: &str = "default";
@@ -134,25 +138,104 @@ pub fn record_precompact_notification(session_id: &str) -> Result<u64, String> {
     Ok(next_ep)
 }
 
-/// Normalizes a workspace directory path into a stable string key for scoping unbound `"default"`
-/// MCP sessions and workspace-wide `PreCompact` notifications across shared `~/.babelea` state dirs.
-pub fn resolve_workspace_precompact_key(explicit_dir: Option<&std::path::Path>) -> String {
+fn process_workspace_override() -> &'static Mutex<Option<std::path::PathBuf>> {
+    static WS_OVERRIDE: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+    WS_OVERRIDE.get_or_init(|| Mutex::new(None))
+}
+
+/// Pins the process-wide workspace root used by `babelea serve --uketori-workspace <DIR>`
+/// (ignoring unexpanded `${...}` template placeholders).
+pub fn set_process_workspace_root(dir: &str) {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() || trimmed.starts_with("${") || trimmed == "$CLAUDE_PROJECT_DIR" {
+        return;
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    {
+        let mut guard = process_workspace_override()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(path.clone());
+    }
+    if let Some(gs) = GLOBAL_SESSION_CELL.get() {
+        let mut sess = gs.lock().unwrap_or_else(|e| e.into_inner());
+        sess.set_workspace_root(&path);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn env_workspace_root() -> Option<std::path::PathBuf> {
+    for var in [UKETORI_WORKSPACE_ENV, "CLAUDE_PROJECT_DIR"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("${")
+                && trimmed != "$CLAUDE_PROJECT_DIR"
+            {
+                return Some(std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn discover_project_root_from_cwd(dir: &std::path::Path) -> std::path::PathBuf {
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for anc in canon.ancestors() {
+        if anc.join(".git").exists() || anc.join(".claude").exists() {
+            return anc.to_path_buf();
+        }
+    }
+    canon
+}
+
+/// Resolves a deterministic workspace root key independent of subdirectory `cwd` drift:
+/// 1. `explicit_workspace` (`--workspace` or `with_hmac_key_in_workspace`),
+/// 2. process-wide `--uketori-workspace` override,
+/// 3. `$BABELEA_UKETORI_WORKSPACE` or `$CLAUDE_PROJECT_DIR`,
+/// 4. nearest `.git` / `.claude` ancestor of `fallback_cwd` (or `std::env::current_dir()`).
+pub fn resolve_workspace_precompact_key_with_fallback(
+    explicit_workspace: Option<&std::path::Path>,
+    fallback_cwd: Option<&std::path::Path>,
+) -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let base = explicit_dir
+        if let Some(exp) = explicit_workspace {
+            let canon = std::fs::canonicalize(exp).unwrap_or_else(|_| exp.to_path_buf());
+            return canon.to_string_lossy().into_owned();
+        }
+        if let Some(proc_ws) = process_workspace_override()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            let canon = std::fs::canonicalize(&proc_ws).unwrap_or(proc_ws);
+            return canon.to_string_lossy().into_owned();
+        }
+        if let Some(env_ws) = env_workspace_root() {
+            let canon = std::fs::canonicalize(&env_ws).unwrap_or(env_ws);
+            return canon.to_string_lossy().into_owned();
+        }
+        let cwd_base = fallback_cwd
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::current_dir().ok());
-        if let Some(p) = base {
-            let canon = std::fs::canonicalize(&p).unwrap_or(p);
-            return canon.to_string_lossy().into_owned();
+        if let Some(p) = cwd_base {
+            return discover_project_root_from_cwd(&p).to_string_lossy().into_owned();
         }
         String::from("unknown-workspace")
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = explicit_dir;
+        let _ = (explicit_workspace, fallback_cwd);
         String::from("wasm32-workspace")
     }
+}
+
+/// Normalizes a workspace directory path into a stable string key for scoping unbound `"default"`
+/// MCP sessions and workspace-wide `PreCompact` notifications across shared `~/.babelea` state dirs.
+pub fn resolve_workspace_precompact_key(explicit_dir: Option<&std::path::Path>) -> String {
+    resolve_workspace_precompact_key_with_fallback(explicit_dir, None)
 }
 
 /// Marker key for unbound (`"default"`) MCP calls within `workspace_key`.
@@ -289,6 +372,17 @@ impl UketoriRpcSession {
 
     fn from_store(receipt_store: ReceiptStore) -> Self {
         Self::from_store_and_workspace(receipt_store, resolve_workspace_precompact_key(None))
+    }
+
+    /// Rebinds this session's workspace root key and refreshes baseline `PreCompact` epoch markers.
+    pub fn set_workspace_root(&mut self, workspace_dir: &std::path::Path) {
+        let ws_key = resolve_workspace_precompact_key_with_fallback(Some(workspace_dir), None);
+        let base_ep = current_precompact_epoch_in_workspace(&ws_key, DEFAULT_UKETORI_SESSION);
+        let global_ep = current_workspace_global_precompact_epoch(&ws_key);
+        self.workspace_key = ws_key;
+        self.init_global_precompact_epoch = global_ep;
+        self.observed_precompact_epochs
+            .insert(String::from(DEFAULT_UKETORI_SESSION), (base_ep, global_ep));
     }
 
     fn from_store_and_workspace(receipt_store: ReceiptStore, workspace_key: String) -> Self {
@@ -1065,9 +1159,10 @@ fn build_prepare_response(
     ])
 }
 
+static GLOBAL_SESSION_CELL: OnceLock<Mutex<UketoriRpcSession>> = OnceLock::new();
+
 fn global_session() -> &'static Mutex<UketoriRpcSession> {
-    static STATE: OnceLock<Mutex<UketoriRpcSession>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(UketoriRpcSession::new_from_env()))
+    GLOBAL_SESSION_CELL.get_or_init(|| Mutex::new(UketoriRpcSession::new_from_env()))
 }
 
 /// Return JSON-RPC / MCP tool schemas for the 4 Phase 22 Uketori delivery-assurance tools.

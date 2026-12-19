@@ -4805,6 +4805,11 @@ fn main() {
                         babelea::reasoning::set_runtime_stigmergy_max_waves_cap(n);
                         i += 2;
                     }
+                    "--uketori-workspace" => {
+                        let ws = expand_tilde_path(require_flag_value(&args, i));
+                        babelea::serve::uketori_rpc::set_process_workspace_root(&ws);
+                        i += 2;
+                    }
                     _ => usage(),
                 }
             }
