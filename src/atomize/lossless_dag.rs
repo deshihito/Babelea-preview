@@ -1114,13 +1114,20 @@ impl LosslessSummaryDag {
         turn_text: &str,
         tokenizer: &T,
     ) -> Result<u32, DagError> {
+        let orig_len = bsrc_sink.len();
         if !bsrc_sink.is_empty() && !bsrc_sink.ends_with(b"\n") {
             bsrc_sink.push(b'\n');
         }
         let start = bsrc_sink.len();
         bsrc_sink.extend_from_slice(turn_text.as_bytes());
         let end = bsrc_sink.len();
-        self.ingest_span(bsrc_sink, (start, end), tokenizer)
+        match self.ingest_span(bsrc_sink, (start, end), tokenizer) {
+            Ok(id) => Ok(id),
+            Err(e) => {
+                bsrc_sink.truncate(orig_len);
+                Err(e)
+            }
+        }
     }
 
     /// Ingest a single UTF-8 span `(start, end)` from `raw_bsrc_bytes` in amortized
@@ -1176,9 +1183,26 @@ impl LosslessSummaryDag {
 
         self.heading_cache.sync_up_to(raw_bsrc_bytes, e)?;
 
+        let prev_nodes_len = self.nodes.len();
+        let prev_active_roots = self.active_roots.clone();
+        let prev_spine_roots = self.spine_roots.clone();
+        let prev_total_tokens = self.total_ingested_tokens;
+        let prev_stats = self.stats;
+
         let leaf_id =
             self.push_leaf_from_span_str(raw_bsrc_bytes, span_str, (s, e), scope, tokenizer)?;
-        self.compact_to_convergence(raw_bsrc_bytes, tokenizer)?;
+        if let Err(err) = self.compact_to_convergence(raw_bsrc_bytes, tokenizer) {
+            self.nodes.truncate(prev_nodes_len);
+            self.active_roots = prev_active_roots;
+            self.spine_roots = prev_spine_roots;
+            self.total_ingested_tokens = prev_total_tokens;
+            self.stats = prev_stats;
+            self.rollup_cache
+                .retain(|_, &mut nid| (nid as usize) < prev_nodes_len);
+            self.gap_cache = GapHashCache::default();
+            self.heading_cache = HeadingScanCache::default();
+            return Err(err);
+        }
         Ok(leaf_id)
     }
 
@@ -3692,6 +3716,7 @@ pub fn expand_dag_node_isolated<'a>(
 
     let mut stack: Vec<u32> = vec![node_id];
     let mut visited_summaries: BTreeSet<u32> = BTreeSet::new();
+    let mut visited_leaves: BTreeSet<u32> = BTreeSet::new();
     let mut leaf_ids: Vec<u32> = Vec::new();
     let mut total_slice_bytes = 0usize;
 
@@ -3705,6 +3730,9 @@ pub fn expand_dag_node_isolated<'a>(
         )?;
 
         if cur.is_leaf() {
+            if !visited_leaves.insert(cur_id) {
+                continue;
+            }
             total_slice_bytes = total_slice_bytes
                 .checked_add(cur_slice.len())
                 .ok_or(DagError::OverflowGuard("expanded leaf byte total overflow"))?;

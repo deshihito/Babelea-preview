@@ -1351,6 +1351,9 @@ fn candidate_strides_for_tag(tag: u32) -> &'static [usize] {
 /// Lossless byte-plane transposition (AoS -> SoA) for fixed-stride records.
 /// Any trailing `src.len() % stride` bytes are appended verbatim.
 pub fn soa_transpose(src: &[u8], stride: usize) -> Vec<u8> {
+    if stride == 0 || src.is_empty() {
+        return src.to_vec();
+    }
     let rows = src.len() / stride;
     let full = rows * stride;
     let mut out = vec![0u8; src.len()];
@@ -1397,6 +1400,9 @@ pub fn soa_untranspose(src: &[u8], stride: usize) -> Result<Vec<u8>, BpackCompre
 
 /// Lossless byte-plane transposition followed by per-column wrapping byte delta.
 pub fn soa_transpose_delta(src: &[u8], stride: usize) -> Vec<u8> {
+    if stride == 0 || src.is_empty() {
+        return src.to_vec();
+    }
     let rows = src.len() / stride;
     let full = rows * stride;
     let mut out = vec![0u8; src.len()];

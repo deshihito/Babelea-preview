@@ -1200,13 +1200,14 @@ impl BfmiIndex {
     /// One $O(1)$ FM-index backward-search step on a half-open BWT interval `[sp, ep)`.
     #[inline]
     pub fn backward_step(&self, sp: usize, ep: usize, byte: u8) -> (usize, usize) {
-        let ep = ep.min(self.header.bwt_len as usize);
+        let bwt_len = self.header.bwt_len as usize;
+        let ep = ep.min(bwt_len);
         if sp >= ep {
             return (0, 0);
         }
         let base = self.c_table[byte as usize];
-        let next_sp = base + self.occ(byte, sp);
-        let next_ep = base + self.occ(byte, ep);
+        let next_sp = base.saturating_add(self.occ(byte, sp)).min(bwt_len);
+        let next_ep = base.saturating_add(self.occ(byte, ep)).min(bwt_len);
         if next_sp < next_ep {
             (next_sp, next_ep)
         } else {
