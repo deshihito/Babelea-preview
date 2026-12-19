@@ -322,9 +322,9 @@ impl DeltaVarintPostings {
     /// Decodes all `(doc_ids, tfs)` from a raw serialized posting buffer.
     pub fn decode_all_bytes(bytes: &[u8]) -> Result<(Vec<u32>, Vec<u16>), PostingCompressError> {
         let (num_entries, num_blocks) = parse_dvpl_header_and_skips(bytes)?;
-        let n = num_entries as usize;
-        let mut doc_ids = Vec::with_capacity(n);
-        let mut tfs = Vec::with_capacity(n);
+        let cap = (num_entries as usize).min(65_536);
+        let mut doc_ids = Vec::with_capacity(cap);
+        let mut tfs = Vec::with_capacity(cap);
         let mut doc_buf = [0u32; BLOCK_SIZE];
         let mut tf_buf = [0u16; BLOCK_SIZE];
 
@@ -1618,12 +1618,13 @@ impl FrontCodedDict {
         for _ in 0..offset_in_block {
             let lcp = decode_varint_u32(&self.data, &mut pos).ok()? as usize;
             let suffix_len = decode_varint_u32(&self.data, &mut pos).ok()? as usize;
-            if lcp > buf.len() || pos + suffix_len > self.data.len() {
+            let end = pos.checked_add(suffix_len)?;
+            if lcp > buf.len() || end > self.data.len() {
                 return None;
             }
             buf.truncate(lcp);
-            buf.extend_from_slice(&self.data[pos..pos + suffix_len]);
-            pos += suffix_len;
+            buf.extend_from_slice(&self.data[pos..end]);
+            pos = end;
         }
         Some(buf)
     }
