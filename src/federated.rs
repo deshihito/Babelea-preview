@@ -1106,7 +1106,7 @@ impl FederatedMount {
             .map(|s| crate::fact::fnv1a(s.to_lowercase().as_bytes()))
             .collect();
         let mut visited_hashes: HashSet<u64> = seed_hashes.iter().copied().collect();
-        let mut seen_fact_ids: HashSet<crate::fact::FactId> = HashSet::new();
+        let mut seen_fact_ids: HashSet<(usize, crate::fact::FactId)> = HashSet::new();
         let mut coalition: Vec<FederatedHit> = Vec::new();
         let mut activated_shards: Vec<ShardWaveActivation> = Vec::new();
         let blackboard_symbols: Vec<String> =
@@ -1121,13 +1121,13 @@ impl FederatedMount {
             let mut next_hashes: Vec<u64> = Vec::new();
             let wave_decay = 0.85_f64.powi(wave as i32);
 
-            for mp in &self.mounts {
+            for (mount_idx, mp) in self.mounts.iter().enumerate() {
                 let hits = mp
                     .engine
                     .collect_filtered_relation_hits(&seed_hashes, &single_hop_mask, top_k);
                 let mut best_score = 0.0f64;
                 for h in hits {
-                    if !seen_fact_ids.insert(h.fact_id) {
+                    if !seen_fact_ids.insert((mount_idx, h.fact_id)) {
                         continue;
                     }
                     let toks = mp.engine.hit_tokens(&h);
@@ -1173,8 +1173,8 @@ impl FederatedMount {
             b.routed_score
                 .total_cmp(&a.routed_score)
                 .then_with(|| a.hit.fact_id.cmp(&b.hit.fact_id))
+                .then_with(|| a.mount_name.cmp(&b.mount_name))
         });
-        coalition.truncate(top_k);
 
         let delim = tokenizer.delimiter();
         let mut selected = Vec::new();
@@ -1183,6 +1183,9 @@ impl FederatedMount {
         let mut premise_sents: Vec<String> = Vec::new();
 
         for fh in coalition {
+            if selected.len() >= top_k {
+                break;
+            }
             if fh.tokens.is_empty() || !seen_tokens.insert(fh.tokens.clone()) {
                 continue;
             }

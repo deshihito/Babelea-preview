@@ -1123,8 +1123,9 @@ fn merge_sidecars(items: &[FactEpistemicSidecar]) -> FactEpistemicSidecar {
     let mut bloom = 0u64;
     let mut max_tier = TrustTier::ColdArchive;
     let mut has_any = false;
-    let mut subject_hash = None;
-    let mut relation_hash = None;
+    let mut complete_pair: Option<(u64, u64)> = None;
+    let mut partial_subject: Option<u64> = None;
+    let mut partial_relation: Option<u64> = None;
     let mut single_valued = true;
 
     for sc in items {
@@ -1135,16 +1136,26 @@ fn merge_sidecars(items: &[FactEpistemicSidecar]) -> FactEpistemicSidecar {
             max_tier = sc.trust_tier;
         }
         bloom |= sc.origin_domain_bloom;
-        if subject_hash.is_none() {
-            subject_hash = sc.subject_hash;
-        }
-        if relation_hash.is_none() {
-            relation_hash = sc.relation_hash;
+        match (sc.subject_hash, sc.relation_hash) {
+            (Some(s), Some(r)) => {
+                complete_pair = Some(complete_pair.map_or((s, r), |cur| cur.min((s, r))));
+            }
+            (Some(s), None) => {
+                partial_subject = Some(partial_subject.map_or(s, |cur| cur.min(s)));
+            }
+            (None, Some(r)) => {
+                partial_relation = Some(partial_relation.map_or(r, |cur| cur.min(r)));
+            }
+            (None, None) => {}
         }
         if !sc.single_valued {
             single_valued = false;
         }
     }
+    let (subject_hash, relation_hash) = match complete_pair {
+        Some((s, r)) => (Some(s), Some(r)),
+        None => (partial_subject, partial_relation),
+    };
 
     let promoted_tier = max_tier.effective_with_domain_bloom(bloom);
     FactEpistemicSidecar {
