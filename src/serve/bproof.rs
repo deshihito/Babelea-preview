@@ -1849,10 +1849,11 @@ pub fn check_fact_bitemporal_window(
                         return false;
                     }
                 }
+                return true;
             }
         }
     }
-    true
+    false
 }
 
 #[inline]
@@ -1998,10 +1999,13 @@ fn recompute_engine_unsat_check(
     spans: &[BproofSpanDescriptor],
     as_of_day: i32,
 ) -> bool {
+    if spans.len() > 64 {
+        return false;
+    }
     let mut stack_refs: [Option<(FactId, EngineFactRef<'_>)>; 8] = [None; 8];
     let mut spill_refs: Vec<(FactId, EngineFactRef<'_>)> = Vec::new();
     let use_stack = spans.len() <= 8;
-    if !use_stack && spans.len() <= 64 {
+    if !use_stack {
         spill_refs.reserve(spans.len());
     }
 
@@ -2023,12 +2027,12 @@ fn recompute_engine_unsat_check(
         }
         if use_stack {
             stack_refs[i] = Some((sp.fact_id, fref));
-        } else if spans.len() <= 64 {
+        } else {
             spill_refs.push((sp.fact_id, fref));
         }
     }
 
-    if spans.len() >= 2 && spans.len() <= 64 {
+    if spans.len() >= 2 {
         let n = spans.len();
         let get_ref = |idx: usize| -> (FactId, EngineFactRef<'_>) {
             if use_stack {
