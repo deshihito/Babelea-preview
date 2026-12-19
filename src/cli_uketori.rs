@@ -7,7 +7,10 @@
 //! - `babelea uketori demo [--budget N]`
 
 use crate::serve::parse_json;
-use crate::serve::uketori_rpc::{record_global_precompact_notification, record_precompact_notification};
+use crate::serve::uketori_rpc::{
+    record_precompact_notification_in_workspace, record_workspace_global_precompact_notification,
+    resolve_workspace_precompact_key,
+};
 use crate::uketori::bench8::run_uketori_falsification_benchmarks;
 use crate::uketori::closure_render::{select_and_render_closed, BvocabExactTokenizer};
 use crate::uketori::consumer_adapter::InEngineBabeleaConsumer;
@@ -209,12 +212,15 @@ fn cmd_verify_vectors() -> i32 {
     }
 }
 
-fn extract_hook_stdin_session_id(payload: &str) -> Option<String> {
+fn extract_hook_stdin_context(payload: &str) -> (Option<String>, Option<std::path::PathBuf>) {
     let trimmed = payload.trim();
     if trimmed.is_empty() {
-        return None;
+        return (None, None);
     }
-    let parsed = parse_json(trimmed).ok()?;
+    let Some(parsed) = parse_json(trimmed).ok() else {
+        return (None, None);
+    };
+    let mut session_id = None;
     for key in ["session_id", "sessionId", "conversation_id"] {
         if let Some(sid) = parsed
             .get(key)
@@ -222,20 +228,40 @@ fn extract_hook_stdin_session_id(payload: &str) -> Option<String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return Some(sid.to_string());
+            session_id = Some(sid.to_string());
+            break;
         }
     }
-    None
+    let mut cwd = None;
+    for key in ["cwd", "workspace_dir", "project_dir"] {
+        if let Some(dir) = parsed
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cwd = Some(std::path::PathBuf::from(dir));
+            break;
+        }
+    }
+    (session_id, cwd)
 }
 
 fn cmd_precompact_notify(args: &[String]) -> i32 {
     let mut cli_session: Option<String> = None;
+    let mut cli_workspace: Option<std::path::PathBuf> = None;
     let mut idx = 0usize;
     while idx < args.len() {
         let step = if args[idx] == "--session" && idx + 1 < args.len() {
             let s = args[idx + 1].trim();
             if !s.is_empty() {
                 cli_session = Some(s.to_string());
+            }
+            2usize
+        } else if args[idx] == "--cwd" && idx + 1 < args.len() {
+            let w = args[idx + 1].trim();
+            if !w.is_empty() {
+                cli_workspace = Some(std::path::PathBuf::from(w));
             }
             2usize
         } else {
@@ -245,6 +271,7 @@ fn cmd_precompact_notify(args: &[String]) -> i32 {
     }
 
     let mut stdin_session: Option<String> = None;
+    let mut stdin_cwd: Option<std::path::PathBuf> = None;
     if cli_session.is_none() {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -252,27 +279,35 @@ fn cmd_precompact_notify(args: &[String]) -> i32 {
             if !std::io::stdin().is_terminal() {
                 let mut buf = String::new();
                 let _ = std::io::stdin().take(65_536).read_to_string(&mut buf);
-                stdin_session = extract_hook_stdin_session_id(&buf);
+                let (sid, cwd) = extract_hook_stdin_context(&buf);
+                stdin_session = sid;
+                stdin_cwd = cwd;
             }
         }
     }
 
+    let ws_path = cli_workspace.or(stdin_cwd);
+    let ws_key = resolve_workspace_precompact_key(ws_path.as_deref());
+
     let (reported_session, epoch_res) = if let Some(sid) = cli_session {
-        // Explicit `--session <id>` stays strictly isolated to `<id>`.
-        let res = record_precompact_notification(&sid);
+        // Explicit `--session <id>` stays strictly isolated to `<id>` (within `ws_key` if `"default"`).
+        let res = record_precompact_notification_in_workspace(&ws_key, &sid);
         (sid, res)
     } else if let Some(sid) = stdin_session {
-        // Claude Code PreCompact stdin hook: invalidate both `<sid>` AND unbound `"default"`
-        // MCP calls that omitted the optional `session_id` argument.
-        let res = record_precompact_notification(&sid).and_then(|ep| {
+        // Claude Code PreCompact stdin hook: invalidate `<sid>` AND unbound `"default"` MCP calls
+        // inside THIS workspace (`ws_key`), without touching any other workspace sharing `~/.babelea`.
+        let res = record_precompact_notification_in_workspace(&ws_key, &sid).and_then(|ep| {
             if sid != "default" {
-                let _ = record_precompact_notification("default")?;
+                let _ = record_precompact_notification_in_workspace(&ws_key, "default")?;
             }
             Ok(ep)
         });
         (sid, res)
     } else {
-        (String::from("*"), record_global_precompact_notification())
+        (
+            String::from("*"),
+            record_workspace_global_precompact_notification(&ws_key),
+        )
     };
 
     let epoch = match epoch_res {

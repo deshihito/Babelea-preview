@@ -1456,3 +1456,177 @@ fn devin_round3_omitted_session_admit_inheritance_and_unbound_default_hook_inval
         .unwrap();
     assert_eq!(l4_named_still.get("present").and_then(JsonVal::as_bool), Some(true));
 }
+
+#[test]
+fn devin_round4_multi_workspace_default_isolation_and_empty_session_id_rejection() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let exact_tok = exact_test_bpe_tokenizer();
+    let key = b"0123456789abcdef0123456789abcdef";
+
+    // Create two distinct workspace directories sharing the exact same precompact state directory.
+    let pid = std::process::id();
+    let ws_a = std::env::temp_dir().join(format!("babelea_uketori_ws_a_{pid}"));
+    let ws_b = std::env::temp_dir().join(format!("babelea_uketori_ws_b_{pid}"));
+    let _ = std::fs::create_dir_all(&ws_a);
+    let _ = std::fs::create_dir_all(&ws_b);
+
+    let mut rpc_a = UketoriRpcSession::with_hmac_key_in_workspace(key.to_vec(), &ws_a).unwrap();
+    let mut rpc_b = UketoriRpcSession::with_hmac_key_in_workspace(key.to_vec(), &ws_b).unwrap();
+
+    // 1. Empty-string `"session_id": ""` on `uketori_admit` for a named session MUST be rejected
+    //    (treated consistently as `"default"`, NOT silently inherited).
+    let prep_named = rpc_a
+        .dispatch(
+            &exact_tok,
+            "uketori_prepare",
+            &parse_json(
+                r#"{"session_id":"named-1","request_id":"req-empty-sid","query":"q","budget":128,"facts":[{"fact_id":"f-n1","entity":"svc","attribute":"port","value":"443"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let td_n = prep_named.get("token_digest").and_then(JsonVal::as_str).unwrap().to_string();
+    let tc_n = prep_named.get("total_tokens").and_then(JsonVal::as_usize).unwrap();
+    let bl_n = prep_named.get("final_prompt").and_then(JsonVal::as_str).unwrap().len();
+    let tid_n = prep_named.get("tokenizer_id").and_then(JsonVal::as_str).unwrap().to_string();
+    let mut att_n = ConsumerAttestation {
+        adapter_id: String::from("babelea-minidora"),
+        request_id: String::from("req-empty-sid"),
+        attempt: 1,
+        assurance: AssuranceLevel::L3Admitted,
+        tokenizer_id: tid_n.clone(),
+        accepted_token_digest: td_n.clone(),
+        accepted_token_count: tc_n,
+        accepted_byte_len: bl_n,
+        server_truncated: false,
+        permission_epoch: 1,
+        context_epoch: 1,
+        witness_digest: String::new(),
+    };
+    att_n.witness_digest = compute_l3_hmac_witness(key, &att_n);
+
+    let empty_sid_admit = rpc_a
+        .dispatch(
+            &exact_tok,
+            "uketori_admit",
+            &parse_json(&format!(
+                r#"{{"session_id":"","request_id":"req-empty-sid","attempt":1,"adapter_id":"babelea-minidora","assurance":"L3_ADMITTED","tokenizer_id":"{tid_n}","accepted_token_digest":"{td_n}","accepted_token_count":{tc_n},"accepted_byte_len":{bl_n},"context_epoch":1,"permission_epoch":1,"witness_digest":"{}"}}"#,
+                att_n.witness_digest
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        empty_sid_admit.is_err(),
+        "explicit empty session_id must normalize to 'default' and reject mismatch against 'named-1'"
+    );
+
+    // 2. Both Workspace A and Workspace B run MCP prepare + admit with `session_id` omitted.
+    let admit_unbound = |rpc: &mut UketoriRpcSession, req_id: &str, fid: &str| -> String {
+        let prep = rpc
+            .dispatch(
+                &exact_tok,
+                "uketori_prepare",
+                &parse_json(&format!(
+                    r#"{{"request_id":"{req_id}","query":"q","budget":128,"facts":[{{"fact_id":"{fid}","entity":"cfg","attribute":"k","value":"v"}}]}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        let rev = prep.get("rev_digests").and_then(JsonVal::as_arr).unwrap()[0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let td = prep.get("token_digest").and_then(JsonVal::as_str).unwrap().to_string();
+        let tc = prep.get("total_tokens").and_then(JsonVal::as_usize).unwrap();
+        let bl = prep.get("final_prompt").and_then(JsonVal::as_str).unwrap().len();
+        let tid = prep.get("tokenizer_id").and_then(JsonVal::as_str).unwrap().to_string();
+        let mut att = ConsumerAttestation {
+            adapter_id: String::from("babelea-minidora"),
+            request_id: req_id.to_string(),
+            attempt: 1,
+            assurance: AssuranceLevel::L3Admitted,
+            tokenizer_id: tid.clone(),
+            accepted_token_digest: td.clone(),
+            accepted_token_count: tc,
+            accepted_byte_len: bl,
+            server_truncated: false,
+            permission_epoch: 1,
+            context_epoch: 1,
+            witness_digest: String::new(),
+        };
+        att.witness_digest = compute_l3_hmac_witness(key, &att);
+        rpc.dispatch(
+            &exact_tok,
+            "uketori_admit",
+            &parse_json(&format!(
+                r#"{{"request_id":"{req_id}","attempt":1,"adapter_id":"babelea-minidora","assurance":"L3_ADMITTED","tokenizer_id":"{tid}","accepted_token_digest":"{td}","accepted_token_count":{tc},"accepted_byte_len":{bl},"context_epoch":1,"permission_epoch":1,"witness_digest":"{}"}}"#,
+                att.witness_digest
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        rev
+    };
+
+    let rev_ws_a = admit_unbound(&mut rpc_a, "req-ws-a", "f-ws-a");
+    let rev_ws_b = admit_unbound(&mut rpc_b, "req-ws-b", "f-ws-b");
+
+    // Compact Workspace A via subprocess running in `ws_a` with Claude Code stdin JSON.
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let mut child = Command::new(bin)
+        .current_dir(&ws_a)
+        .args(["uketori", "precompact-notify"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn precompact-notify in ws_a");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"session_id":"conv-ws-a","hook_event_name":"PreCompact"}"#)
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+
+    // Workspace A's unbound default session MUST be invalidated:
+    let l4_a = rpc_a
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"fact_id":"f-ws-a","rev_digest":"{rev_ws_a}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(l4_a.get("present").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        l4_a.get("reason").and_then(JsonVal::as_str),
+        Some("history_summarization")
+    );
+
+    // Workspace B's unbound default session sharing the same state directory MUST remain valid!
+    let l4_b = rpc_b
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"fact_id":"f-ws-b","rev_digest":"{rev_ws_b}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        l4_b.get("present").and_then(JsonVal::as_bool),
+        Some(true),
+        "compacting Workspace A must not invalidate Workspace B's unbound default L4 state"
+    );
+}

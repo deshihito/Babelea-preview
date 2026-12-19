@@ -35,7 +35,6 @@ pub const UKETORI_STATE_DIR_ENV: &str = "BABELEA_UKETORI_STATE_DIR";
 const DEFAULT_UKETORI_BUDGET: usize = 256;
 const DEFAULT_UKETORI_SCOPE: &str = "default";
 const DEFAULT_UKETORI_SESSION: &str = "default";
-const GLOBAL_UKETORI_PRECOMPACT_KEY: &str = "__global_all_sessions__";
 const DEFAULT_UKETORI_MODEL_ID: &str = "babelea-local";
 const DEFAULT_UKETORI_BACKEND_REV: &str = "p22-w3a";
 const DEFAULT_UKETORI_TEMPLATE_DIGEST: &str = "tpl-babelea-uketori-v1";
@@ -135,15 +134,77 @@ pub fn record_precompact_notification(session_id: &str) -> Result<u64, String> {
     Ok(next_ep)
 }
 
-/// Reads the global cross-session `PreCompact` compaction counter (incremented when a hook
-/// runs without a session identifier so every active MCP session invalidates stale L4 state).
-pub fn current_global_precompact_epoch() -> u64 {
-    current_precompact_epoch(GLOBAL_UKETORI_PRECOMPACT_KEY)
+/// Normalizes a workspace directory path into a stable string key for scoping unbound `"default"`
+/// MCP sessions and workspace-wide `PreCompact` notifications across shared `~/.babelea` state dirs.
+pub fn resolve_workspace_precompact_key(explicit_dir: Option<&std::path::Path>) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let base = explicit_dir
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        if let Some(p) = base {
+            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+            return canon.to_string_lossy().into_owned();
+        }
+        String::from("unknown-workspace")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = explicit_dir;
+        String::from("wasm32-workspace")
+    }
 }
 
-/// Increments the global cross-session `PreCompact` compaction counter in memory and on disk.
-pub fn record_global_precompact_notification() -> Result<u64, String> {
-    record_precompact_notification(GLOBAL_UKETORI_PRECOMPACT_KEY)
+/// Marker key for unbound (`"default"`) MCP calls within `workspace_key`.
+pub fn workspace_default_precompact_key(workspace_key: &str) -> String {
+    format!("__default_ws__:{workspace_key}")
+}
+
+/// Marker key for workspace-wide `PreCompact` notifications within `workspace_key`.
+pub fn workspace_all_precompact_key(workspace_key: &str) -> String {
+    format!("__all_ws__:{workspace_key}")
+}
+
+/// Reads the current `PreCompact` epoch for `session_id` within `workspace_key`.
+pub fn current_precompact_epoch_in_workspace(workspace_key: &str, session_id: &str) -> u64 {
+    let norm = if session_id.trim().is_empty() {
+        DEFAULT_UKETORI_SESSION
+    } else {
+        session_id.trim()
+    };
+    if norm == DEFAULT_UKETORI_SESSION {
+        current_precompact_epoch(&workspace_default_precompact_key(workspace_key))
+    } else {
+        current_precompact_epoch(norm)
+    }
+}
+
+/// Records a `PreCompact` notification for `session_id` scoped to `workspace_key` when
+/// `session_id` is `"default"`, or directly on `session_id` when named.
+pub fn record_precompact_notification_in_workspace(
+    workspace_key: &str,
+    session_id: &str,
+) -> Result<u64, String> {
+    let norm = if session_id.trim().is_empty() {
+        DEFAULT_UKETORI_SESSION
+    } else {
+        session_id.trim()
+    };
+    if norm == DEFAULT_UKETORI_SESSION {
+        record_precompact_notification(&workspace_default_precompact_key(workspace_key))
+    } else {
+        record_precompact_notification(norm)
+    }
+}
+
+/// Reads the workspace-wide `PreCompact` compaction counter for `workspace_key`.
+pub fn current_workspace_global_precompact_epoch(workspace_key: &str) -> u64 {
+    current_precompact_epoch(&workspace_all_precompact_key(workspace_key))
+}
+
+/// Increments the workspace-wide `PreCompact` compaction counter for `workspace_key`.
+pub fn record_workspace_global_precompact_notification(workspace_key: &str) -> Result<u64, String> {
+    record_precompact_notification(&workspace_all_precompact_key(workspace_key))
 }
 
 #[derive(Clone)]
@@ -168,6 +229,7 @@ struct ParsedRpcFact {
 /// Stateful Uketori JSON-RPC / MCP session engine supporting both isolated unit/E2E
 /// sessions and the process-wide MCP server singleton.
 pub struct UketoriRpcSession {
+    workspace_key: String,
     fact_log: AuthoritativeFactLog,
     receipt_store: ReceiptStore,
     prepared_renders: BTreeMap<(String, u64), PreparedRenderEntry>,
@@ -199,20 +261,43 @@ impl UketoriRpcSession {
     /// Initializes a keyed session capable of verifying `L3_ADMITTED` HMAC-SHA256 witnesses.
     pub fn with_hmac_key(hmac_key: Vec<u8>) -> Result<Self, &'static str> {
         let store = ReceiptStore::new(hmac_key)?;
-        Ok(Self::from_store(store))
+        Ok(Self::from_store_and_workspace(
+            store,
+            resolve_workspace_precompact_key(None),
+        ))
+    }
+
+    /// Initializes a keyed session bound to an explicit `workspace_dir` (for multi-workspace isolation).
+    pub fn with_hmac_key_in_workspace(
+        hmac_key: Vec<u8>,
+        workspace_dir: &std::path::Path,
+    ) -> Result<Self, &'static str> {
+        let store = ReceiptStore::new(hmac_key)?;
+        Ok(Self::from_store_and_workspace(
+            store,
+            resolve_workspace_precompact_key(Some(workspace_dir)),
+        ))
     }
 
     /// Initializes an unkeyed session restricted to `prepare` and `L2_TIMINGS_OBSERVED`.
     pub fn new_unkeyed_l2() -> Self {
-        Self::from_store(ReceiptStore::new_unkeyed_l2())
+        Self::from_store_and_workspace(
+            ReceiptStore::new_unkeyed_l2(),
+            resolve_workspace_precompact_key(None),
+        )
     }
 
     fn from_store(receipt_store: ReceiptStore) -> Self {
-        let base_ep = current_precompact_epoch(DEFAULT_UKETORI_SESSION);
-        let global_ep = current_global_precompact_epoch();
+        Self::from_store_and_workspace(receipt_store, resolve_workspace_precompact_key(None))
+    }
+
+    fn from_store_and_workspace(receipt_store: ReceiptStore, workspace_key: String) -> Self {
+        let base_ep = current_precompact_epoch_in_workspace(&workspace_key, DEFAULT_UKETORI_SESSION);
+        let global_ep = current_workspace_global_precompact_epoch(&workspace_key);
         let mut observed = BTreeMap::new();
         observed.insert(String::from(DEFAULT_UKETORI_SESSION), (base_ep, global_ep));
         Self {
+            workspace_key,
             fact_log: AuthoritativeFactLog::new(),
             receipt_store,
             prepared_renders: BTreeMap::new(),
@@ -224,8 +309,8 @@ impl UketoriRpcSession {
     }
 
     fn sync_session_precompact(&mut self, session_id: &str) {
-        let live_sess_ep = current_precompact_epoch(session_id);
-        let live_global_ep = current_global_precompact_epoch();
+        let live_sess_ep = current_precompact_epoch_in_workspace(&self.workspace_key, session_id);
+        let live_global_ep = current_workspace_global_precompact_epoch(&self.workspace_key);
         let init_global = self.init_global_precompact_epoch;
         let seen = self
             .observed_precompact_epochs
@@ -270,14 +355,15 @@ impl UketoriRpcSession {
             .and_then(JsonVal::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let ws_key = self.workspace_key.clone();
         let (reported_sid, epoch) = match explicit_sid {
             Some(sid) => {
-                let ep = record_precompact_notification(sid)?;
+                let ep = record_precompact_notification_in_workspace(&ws_key, sid)?;
                 self.sync_session_precompact(sid);
                 (sid.to_string(), ep)
             }
             None => {
-                let ep = record_global_precompact_notification()?;
+                let ep = record_workspace_global_precompact_notification(&ws_key)?;
                 let known_sessions: Vec<String> =
                     self.retained_turns_by_session.keys().cloned().collect();
                 for sid in known_sessions {
@@ -548,9 +634,8 @@ impl UketoriRpcSession {
     fn handle_admit(&mut self, args: &JsonVal) -> Result<JsonVal, String> {
         let explicit_session_id = args
             .get("session_id")
-            .and_then(JsonVal::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|v| !matches!(v, JsonVal::Null))
+            .map(|_| extract_session_id(args));
 
         let request_id = args
             .get("request_id")
