@@ -1841,9 +1841,10 @@ fn bpack_4000_superseded_entities_8000_facts_scales_linearly_under_500ms_with_ex
         "[v060_sw5_bpack_8k_supersession_scale] facts={} build_from_bpack_ms={build_ms:.2}",
         bpack.num_facts()
     );
+    let budget_ms = if cfg!(debug_assertions) { 1_500.0 } else { 500.0 };
     assert!(
-        build_ms < 500.0,
-        "O(N) hash-bucketed build_from_bpack on 8,000 facts (4,000 superseded) took {build_ms:.2} ms (expected < 500 ms)"
+        build_ms < budget_ms,
+        "O(N) hash-bucketed build_from_bpack on 8,000 facts (4,000 superseded) took {build_ms:.2} ms (expected < {budget_ms:.0} ms)"
     );
 
     let cfg = SuffixDrafterConfig::default().with_suffix_window(1, 64);
