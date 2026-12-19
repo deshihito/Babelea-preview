@@ -42,8 +42,14 @@ const GO_VEC_HMAC_KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
 const GO_VEC_TOKENS_IDS: [u32; 4] = [101, 205, 308, 442];
 
 fn exact_test_bpe_tokenizer() -> BvocabTokenizer {
-    BvocabTokenizer::from_tiktoken_str("test-exact-bpe:v1", "QQ== 0\n", "<|endoftext|>", "")
-        .expect("build exact test BvocabTokenizer")
+    let entries: Vec<(Vec<u8>, u32)> = (0u32..=255u32).map(|b| (vec![b as u8], b)).collect();
+    let codec = babelea::tokenizer::bvocab::BvocabCodec::from_rank_entries(
+        &entries,
+        babelea::tokenizer::O200K_DELIMITER,
+    )
+    .with_id("test-exact-bpe:v1")
+    .with_delimiter_text("<|endoftext|>");
+    BvocabTokenizer::from_codec(codec)
 }
 
 #[test]
