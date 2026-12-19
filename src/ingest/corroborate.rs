@@ -184,8 +184,11 @@ pub fn extract_registrable_domain(url: &str) -> Option<String> {
         if close <= 1 {
             return None;
         }
-        let ipv6 = host_port[..=close].to_ascii_lowercase();
-        return Some(ipv6);
+        let ip = host_port[1..close].parse::<std::net::Ipv6Addr>().ok()?;
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return Some(v4.to_string());
+        }
+        return Some(format!("[{ip}]"));
     }
 
     let host = match host_port.find(':') {
@@ -204,9 +207,37 @@ pub fn extract_registrable_domain(url: &str) -> Option<String> {
         return None;
     }
 
-    // Preserve valid dotted IPv4 literals verbatim (`192.168.1.10` -> `192.168.1.10`).
-    if labels.len() == 4 && labels.iter().all(|l| l.parse::<u8>().is_ok()) {
-        return Some(host);
+    // Preserve valid dotted IPv4 literals in canonical form (`192.168.1.10` -> `192.168.1.10`),
+    // including WHATWG URL octal/hex/leading-zero octets (e.g. `192.0.2.001` -> `192.0.2.1`).
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(v4.to_string());
+    }
+    if labels.len() == 4 {
+        let mut octets = [0u8; 4];
+        let mut all_valid = true;
+        for (idx, part) in labels.iter().enumerate() {
+            let parsed = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+                if hex.is_empty() {
+                    None
+                } else {
+                    u32::from_str_radix(hex, 16).ok()
+                }
+            } else if part.len() > 1 && part.starts_with('0') {
+                u32::from_str_radix(&part[1..], 8).ok()
+            } else {
+                part.parse::<u32>().ok()
+            };
+            match parsed {
+                Some(v) if v <= 255 => octets[idx] = v as u8,
+                _ => {
+                    all_valid = false;
+                    break;
+                }
+            }
+        }
+        if all_valid {
+            return Some(std::net::Ipv4Addr::from(octets).to_string());
+        }
     }
     if labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit())) {
         return None;
@@ -796,6 +827,7 @@ impl CorroborationTracker {
         domain_hash32: u32,
         doc_simhash64: u64,
     ) -> CorroborationStatus {
+        const MAX_DISTINCT_DOMAINS: usize = 256;
         let key = Self::canonical_claim_key(claim_text);
         let attrs = external_isolation_attrs(claim_text);
 
@@ -804,8 +836,10 @@ impl CorroborationTracker {
 
         if domain_hash32 != 0 {
             bucket.origin_domain_bloom |= domain_bloom64_mask(domain_hash32);
-            if let Err(ins_pos) = bucket.distinct_domains.binary_search(&domain_hash32) {
-                bucket.distinct_domains.insert(ins_pos, domain_hash32);
+            if bucket.distinct_domains.len() < MAX_DISTINCT_DOMAINS {
+                if let Err(ins_pos) = bucket.distinct_domains.binary_search(&domain_hash32) {
+                    bucket.distinct_domains.insert(ins_pos, domain_hash32);
+                }
             }
             let w = OriginWitness {
                 domain_hash32,
@@ -929,6 +963,7 @@ fn max_independent_witness_clique(
     min_hamming: u32,
     max_possible_domains: usize,
 ) -> usize {
+    const MAX_MCQ_STEPS: usize = 65_536;
     let n = witnesses.len().min(MAX_WITNESSES_PER_CLAIM);
     if n <= 1 {
         return n;
@@ -964,7 +999,12 @@ fn max_independent_witness_clique(
         current_size: usize,
         best: &mut usize,
         upper_cap: usize,
+        steps: &mut usize,
     ) {
+        *steps += 1;
+        if *steps > MAX_MCQ_STEPS {
+            return;
+        }
         if current_size > *best {
             *best = current_size;
         }
@@ -994,14 +1034,17 @@ fn max_independent_witness_clique(
 
         let mut active = candidates;
         for idx in (0..len).rev() {
-            if current_size + (bounds[idx] as usize) <= *best || *best >= upper_cap {
+            if current_size + (bounds[idx] as usize) <= *best
+                || *best >= upper_cap
+                || *steps > MAX_MCQ_STEPS
+            {
                 return;
             }
             let v = order[idx] as usize;
             active.clear_bit(v);
             let next_cands = active.bitand(&adj[v]);
             if !next_cands.is_empty() {
-                expand_mcq(adj, next_cands, current_size + 1, best, upper_cap);
+                expand_mcq(adj, next_cands, current_size + 1, best, upper_cap, steps);
             } else if current_size + 1 > *best {
                 *best = current_size + 1;
             }
@@ -1013,7 +1056,8 @@ fn max_independent_witness_clique(
         all.set_bit(i);
     }
     let mut best = 1usize;
-    expand_mcq(&adj, all, 0, &mut best, upper_cap);
+    let mut steps = 0usize;
+    expand_mcq(&adj, all, 0, &mut best, upper_cap, &mut steps);
     best
 }
 
