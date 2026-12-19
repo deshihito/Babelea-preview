@@ -14,6 +14,8 @@ const BVOCAB_VERSION: u32 = 1;
 const BVOCAB_HEADER_SIZE: usize = 64;
 const BVOCAB_FLAGS_RAW_BYTES: u32 = 2;
 const FIRST_BYTE_BOUNDS_LEN: usize = 257;
+/// Hard cap on candidate count per closure selection call to prevent quadratic memory DoS.
+pub const MAX_CLOSURE_CANDIDATES: usize = 2_048;
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
@@ -312,6 +314,14 @@ impl BvocabExactTokenizer {
         for (i, slot) in first_byte_bounds.iter_mut().enumerate() {
             *slot = read_u32_le(payload, cursor + i * 4)?;
         }
+        for i in 0..256 {
+            if first_byte_bounds[i] > first_byte_bounds[i + 1] {
+                return Err("non-monotonic bvocab first_byte_bounds");
+            }
+        }
+        if (first_byte_bounds[256] as usize) > num_pieces {
+            return Err("bvocab first_byte_bounds exceeds num_pieces");
+        }
         cursor += fbb_bytes;
 
         // sorted_offsets: [u32; num_pieces + 1]
@@ -439,6 +449,34 @@ impl ExactOrEstimatedTokenizer for BvocabExactTokenizer {
             complete_token_digest,
         })
     }
+
+    fn count_tokens_full(&self, text: &str) -> Result<usize, &'static str> {
+        let bytes = text.as_bytes();
+        let mut count = 0usize;
+        let mut pos = 0usize;
+        let max_len = self.max_piece_len.max(1);
+
+        while pos < bytes.len() {
+            let fb = bytes[pos] as usize;
+            let start_idx = self.first_byte_bounds[fb] as usize;
+            let end_idx = self.first_byte_bounds[fb + 1] as usize;
+            let rem = &bytes[pos..bytes.len().min(pos + max_len)];
+
+            let mut best_len = 0usize;
+            for (piece, _) in &self.sorted_pieces[start_idx..end_idx] {
+                let plen = piece.len();
+                if plen > best_len && plen <= rem.len() && rem.starts_with(piece) {
+                    best_len = plen;
+                }
+            }
+            if best_len == 0 {
+                return Err("unmapped byte in bvocab exact tokenizer");
+            }
+            count += 1;
+            pos += best_len;
+        }
+        Ok(count)
+    }
 }
 
 /// Exact adapter wrapping any `crate::tokenizer::Tokenizer`.
@@ -461,7 +499,7 @@ impl<'a, T: crate::tokenizer::Tokenizer + ?Sized> ExactOrEstimatedTokenizer
     }
 
     fn is_exact(&self) -> bool {
-        true
+        self.inner.is_exact_model_bpe()
     }
 
     fn tokenize_full(&self, text: &str) -> Result<Tokenization, &'static str> {
@@ -502,14 +540,19 @@ impl<'a, T: crate::tokenizer::Tokenizer + ?Sized> ExactOrEstimatedTokenizer
         }
 
         let complete_token_digest = compute_token_digest(self.inner.id(), &ids);
+        let exact = self.is_exact();
         Ok(Tokenization {
             tokenizer_id: self.inner.id().to_string(),
-            exact_model_tokens: true,
+            exact_model_tokens: exact,
             strict_upper_bound: false,
             ids,
             byte_spans,
             complete_token_digest,
         })
+    }
+
+    fn count_tokens_full(&self, text: &str) -> Result<usize, &'static str> {
+        Ok(self.inner.encode_text(text).len())
     }
 }
 
@@ -544,7 +587,7 @@ impl ExactOrEstimatedTokenizer for L0ByteEstimator {
                 non_ascii_bytes += 1;
             }
         }
-        let ascii_toks = (ascii_bytes + 2) / 3;
+        let ascii_toks = ascii_bytes.div_ceil(3);
         let non_ascii_toks = ((non_ascii_bytes as f64) * 1.15).ceil() as usize;
         let total = ascii_toks + non_ascii_toks;
 
@@ -569,6 +612,21 @@ impl ExactOrEstimatedTokenizer for L0ByteEstimator {
             byte_spans,
             complete_token_digest,
         })
+    }
+
+    fn count_tokens_full(&self, text: &str) -> Result<usize, &'static str> {
+        let mut ascii_bytes = 0usize;
+        let mut non_ascii_bytes = 0usize;
+        for &b in text.as_bytes() {
+            if b < 0x80 {
+                ascii_bytes += 1;
+            } else {
+                non_ascii_bytes += 1;
+            }
+        }
+        let ascii_toks = ascii_bytes.div_ceil(3);
+        let non_ascii_toks = ((non_ascii_bytes as f64) * 1.15).ceil() as usize;
+        Ok(ascii_toks + non_ascii_toks)
     }
 }
 
@@ -620,6 +678,10 @@ impl ExactOrEstimatedTokenizer for StrictByteUpperBoundTokenizer {
             byte_spans,
             complete_token_digest,
         })
+    }
+
+    fn count_tokens_full(&self, text: &str) -> Result<usize, &'static str> {
+        Ok(text.len() + 4)
     }
 }
 
@@ -750,6 +812,7 @@ fn build_base_prompt(req: &RenderRequest) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_and_tokenize<T: ExactOrEstimatedTokenizer>(
     tok: &T,
     req: &RenderRequest,
@@ -928,6 +991,9 @@ pub fn naive_topk_select<T: ExactOrEstimatedTokenizer>(
     req: &RenderRequest,
     candidates: &[EvidenceCandidate],
 ) -> Result<RenderResult, &'static str> {
+    if candidates.len() > MAX_CLOSURE_CANDIDATES {
+        return Err("candidate count exceeds MAX_CLOSURE_CANDIDATES");
+    }
     for c in candidates {
         c.group.validate()?;
     }
@@ -1052,14 +1118,15 @@ fn objective_score(
     indices: &[usize],
     added_evidence_tokens: usize,
     candidates: &[EvidenceCandidate],
-    sim_matrix: &[Vec<f64>],
+    sim_matrix: &[f64],
+    n: usize,
     policy: &SelectionPolicy,
 ) -> f64 {
     let coverage: f64 = indices.iter().map(|&i| candidates[i].utility).sum();
     let mut redundancy = 0.0f64;
     for a in 0..indices.len() {
         for b in (a + 1)..indices.len() {
-            let s = sim_matrix[indices[a]][indices[b]];
+            let s = sim_matrix[indices[a] * n + indices[b]];
             if s >= policy.jaccard_sim_floor {
                 redundancy += s;
             }
@@ -1077,12 +1144,130 @@ fn sorted_vec(set: &BTreeSet<usize>) -> Vec<usize> {
 /// maximizes `Coverage(S) - alpha_redundancy * Redundancy(S) - beta_energy * Energy(S)`,
 /// verifies budget via full-string retokenization, and adaptively selects the tightest
 /// format across `Prose`, `FactDsl`, and `Tsv`.
+struct PreformattedCandidateRows {
+    prose: String,
+    dsl: String,
+    tsv: String,
+}
+
+impl PreformattedCandidateRows {
+    fn from_group(req_format: FormatKind, g: &AtomicFactGroup) -> Self {
+        match req_format {
+            FormatKind::Prose => Self {
+                prose: format_group_row(FormatKind::Prose, g),
+                dsl: String::new(),
+                tsv: String::new(),
+            },
+            FormatKind::FactDsl => Self {
+                prose: String::new(),
+                dsl: format_group_row(FormatKind::FactDsl, g),
+                tsv: String::new(),
+            },
+            FormatKind::Tsv => Self {
+                prose: String::new(),
+                dsl: String::new(),
+                tsv: format_group_row(FormatKind::Tsv, g),
+            },
+            FormatKind::Adaptive => Self {
+                prose: format_group_row(FormatKind::Prose, g),
+                dsl: format_group_row(FormatKind::FactDsl, g),
+                tsv: format_group_row(FormatKind::Tsv, g),
+            },
+        }
+    }
+
+    #[inline]
+    fn row_for(&self, fmt: FormatKind) -> &str {
+        match fmt {
+            FormatKind::Prose | FormatKind::Adaptive => &self.prose,
+            FormatKind::FactDsl => &self.dsl,
+            FormatKind::Tsv => &self.tsv,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FormatProbe {
+    format: FormatKind,
+    include_notice: bool,
+    total_tokens: usize,
+    added_evidence_tokens: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_best_format<T: ExactOrEstimatedTokenizer>(
+    tok: &T,
+    req: &RenderRequest,
+    base_prompt: &str,
+    base_prompt_tokens: usize,
+    admitted_indices: &[usize],
+    rows: &[PreformattedCandidateRows],
+    scratch: &mut String,
+) -> Result<Option<FormatProbe>, &'static str> {
+    let try_notice_modes: &[bool] = if req.notice.is_empty() {
+        &[false]
+    } else if req.always_include_notice {
+        &[true]
+    } else {
+        &[true, false]
+    };
+
+    for &include_notice in try_notice_modes {
+        let mut best: Option<FormatProbe> = None;
+        for &fmt in candidate_formats(req.format) {
+            scratch.clear();
+            scratch.push_str(base_prompt);
+            if include_notice && !req.notice.is_empty() {
+                scratch.push_str(&req.notice);
+                scratch.push('\n');
+            }
+            if !admitted_indices.is_empty() {
+                scratch.push_str(format_header(fmt));
+                for &idx in admitted_indices {
+                    scratch.push_str(rows[idx].row_for(fmt));
+                    scratch.push('\n');
+                }
+            }
+            let total_tokens = tok.count_tokens_full(scratch)?;
+            let added_evidence_tokens = total_tokens.saturating_sub(base_prompt_tokens);
+            let ok_added = req.budget.unlimited || added_evidence_tokens <= req.budget.max_added_tokens;
+            let ok_total = req.budget.max_total_context == 0 || total_tokens <= req.budget.max_total_context;
+            if !(ok_added && ok_total) {
+                continue;
+            }
+            let replace = match &best {
+                None => true,
+                Some(prev) => {
+                    total_tokens < prev.total_tokens
+                        || (total_tokens == prev.total_tokens
+                            && added_evidence_tokens < prev.added_evidence_tokens)
+                }
+            };
+            if replace {
+                best = Some(FormatProbe {
+                    format: fmt,
+                    include_notice,
+                    total_tokens,
+                    added_evidence_tokens,
+                });
+            }
+        }
+        if best.is_some() {
+            return Ok(best);
+        }
+    }
+    Ok(None)
+}
+
 pub fn select_and_render_closed<T: ExactOrEstimatedTokenizer>(
     tok: &T,
     req: &RenderRequest,
     candidates: &[EvidenceCandidate],
     policy: &SelectionPolicy,
 ) -> Result<RenderResult, &'static str> {
+    if candidates.len() > MAX_CLOSURE_CANDIDATES {
+        return Err("candidate count exceeds MAX_CLOSURE_CANDIDATES");
+    }
     for c in candidates {
         c.group.validate()?;
     }
@@ -1092,9 +1277,15 @@ pub fn select_and_render_closed<T: ExactOrEstimatedTokenizer>(
     }
 
     let base_prompt = build_base_prompt(req);
-    let base_prompt_tokens = tok.tokenize_full(&base_prompt)?.count();
+    let base_prompt_tokens = tok.count_tokens_full(&base_prompt)?;
 
     let n = candidates.len();
+    let rows: Vec<PreformattedCandidateRows> = candidates
+        .iter()
+        .map(|c| PreformattedCandidateRows::from_group(req.format, &c.group))
+        .collect();
+    let mut scratch = String::with_capacity(base_prompt.len() + n * 96 + 128);
+
     let mut by_fact_id: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut by_rev_digest: BTreeMap<String, usize> = BTreeMap::new();
     for (i, c) in candidates.iter().enumerate() {
@@ -1115,19 +1306,26 @@ pub fn select_and_render_closed<T: ExactOrEstimatedTokenizer>(
         compute_transitive_closure(&mandatory_seed, candidates, &by_fact_id, &by_rev_digest);
     let mandatory_vec = sorted_vec(&mandatory_closed);
 
-    let mandatory_res =
-        render_best_format(tok, req, &base_prompt, base_prompt_tokens, &mandatory_vec, candidates)?
-            .ok_or("insufficient token budget for mandatory atomic closure")?;
+    let mandatory_probe = probe_best_format(
+        tok,
+        req,
+        &base_prompt,
+        base_prompt_tokens,
+        &mandatory_vec,
+        &rows,
+        &mut scratch,
+    )?
+    .ok_or("insufficient token budget for mandatory atomic closure")?;
 
-    // Pairwise Jaccard similarity matrix
+    // Flat pairwise Jaccard similarity matrix (bounded by MAX_CLOSURE_CANDIDATES)
     let term_sets: Vec<BTreeSet<String>> = candidates.iter().map(|c| extract_terms(&c.group)).collect();
-    let mut sim_matrix = vec![vec![0.0f64; n]; n];
+    let mut sim_matrix = vec![0.0f64; n * n];
     let mut has_high_sim = false;
     for i in 0..n {
         for j in (i + 1)..n {
             let s = jaccard_similarity(&term_sets[i], &term_sets[j]);
-            sim_matrix[i][j] = s;
-            sim_matrix[j][i] = s;
+            sim_matrix[i * n + j] = s;
+            sim_matrix[j * n + i] = s;
             if s >= policy.jaccard_sim_floor {
                 has_high_sim = true;
             }
@@ -1136,33 +1334,56 @@ pub fn select_and_render_closed<T: ExactOrEstimatedTokenizer>(
 
     let mut best_score = objective_score(
         &mandatory_vec,
-        mandatory_res.added_evidence_tokens,
+        mandatory_probe.added_evidence_tokens,
         candidates,
         &sim_matrix,
+        n,
         policy,
     );
-    let mut best_res = mandatory_res;
+    let mut best_vec = mandatory_vec.clone();
+    let mut best_probe = mandatory_probe;
+
+    let finalize = |chosen_vec: &[usize], chosen_probe: FormatProbe| -> Result<RenderResult, &'static str> {
+        let (res, _) = assemble_and_tokenize(
+            tok,
+            req,
+            &base_prompt,
+            base_prompt_tokens,
+            chosen_probe.format,
+            chosen_probe.include_notice,
+            chosen_vec,
+            candidates,
+        )?;
+        Ok(res)
+    };
 
     if n == 0 || mandatory_closed.len() == n {
-        return Ok(best_res);
+        return finalize(&best_vec, best_probe);
     }
 
     // Fast path: if all candidates fit and no redundant pairs exist with positive utilities
     let all_positive = candidates.iter().all(|c| c.utility >= 0.0);
     if !has_high_sim && all_positive && policy.beta_energy >= 0.0 {
         let all_vec: Vec<usize> = (0..n).collect();
-        if let Some(all_res) =
-            render_best_format(tok, req, &base_prompt, base_prompt_tokens, &all_vec, candidates)?
-        {
+        if let Some(all_probe) = probe_best_format(
+            tok,
+            req,
+            &base_prompt,
+            base_prompt_tokens,
+            &all_vec,
+            &rows,
+            &mut scratch,
+        )? {
             let all_score = objective_score(
                 &all_vec,
-                all_res.added_evidence_tokens,
+                all_probe.added_evidence_tokens,
                 candidates,
                 &sim_matrix,
+                n,
                 policy,
             );
             if all_score > best_score {
-                return Ok(all_res);
+                return finalize(&all_vec, all_probe);
             }
         }
     }
@@ -1189,7 +1410,7 @@ pub fn select_and_render_closed<T: ExactOrEstimatedTokenizer>(
     if n <= policy.max_exact_search_size && n <= 10 {
         let mut visited: BTreeSet<Vec<usize>> = BTreeSet::new();
         let mut stack: Vec<BTreeSet<usize>> = vec![mandatory_closed.clone()];
-        visited.insert(mandatory_vec.clone());
+        visited.insert(mandatory_vec);
 
         while let Some(cur) = stack.pop() {
             for unit in &unique_closures {
@@ -1201,93 +1422,99 @@ pub fn select_and_render_closed<T: ExactOrEstimatedTokenizer>(
                 if !visited.insert(next_vec.clone()) {
                     continue;
                 }
-                if let Some(res) = render_best_format(
+                if let Some(probe) = probe_best_format(
                     tok,
                     req,
                     &base_prompt,
                     base_prompt_tokens,
                     &next_vec,
-                    candidates,
+                    &rows,
+                    &mut scratch,
                 )? {
                     let score = objective_score(
                         &next_vec,
-                        res.added_evidence_tokens,
+                        probe.added_evidence_tokens,
                         candidates,
                         &sim_matrix,
+                        n,
                         policy,
                     );
                     let better = score > best_score + 1e-9
                         || ((score - best_score).abs() <= 1e-9
-                            && res.total_tokens < best_res.total_tokens);
+                            && probe.total_tokens < best_probe.total_tokens);
                     if better {
                         best_score = score;
-                        best_res = res;
+                        best_vec = next_vec;
+                        best_probe = probe;
                     }
                     stack.push(next);
                 }
             }
         }
-        return Ok(best_res);
+        return finalize(&best_vec, best_probe);
     }
 
-    // Larger instances: greedy closure-unit packing + 1-swap refinement
-    let mut current = mandatory_closed.clone();
+    // Larger instances: greedy closure-unit packing
+    let mut current = mandatory_closed;
     let mut current_score = best_score;
 
     loop {
-        let mut best_step: Option<(BTreeSet<usize>, f64, RenderResult)> = None;
+        let mut best_step: Option<(BTreeSet<usize>, Vec<usize>, f64, FormatProbe)> = None;
         for unit in &unique_closures {
             if unit.is_subset(&current) {
                 continue;
             }
             let next: BTreeSet<usize> = current.union(unit).copied().collect();
             let next_vec = sorted_vec(&next);
-            if let Some(res) = render_best_format(
+            if let Some(probe) = probe_best_format(
                 tok,
                 req,
                 &base_prompt,
                 base_prompt_tokens,
                 &next_vec,
-                candidates,
+                &rows,
+                &mut scratch,
             )? {
                 let score = objective_score(
                     &next_vec,
-                    res.added_evidence_tokens,
+                    probe.added_evidence_tokens,
                     candidates,
                     &sim_matrix,
+                    n,
                     policy,
                 );
                 if score > current_score + 1e-9 {
                     let replace = match &best_step {
                         None => true,
-                        Some((_, prev_score, prev_res)) => {
+                        Some((_, _, prev_score, prev_probe)) => {
                             score > *prev_score + 1e-9
                                 || ((score - *prev_score).abs() <= 1e-9
-                                    && res.total_tokens < prev_res.total_tokens)
+                                    && probe.total_tokens < prev_probe.total_tokens)
                         }
                     };
                     if replace {
-                        best_step = Some((next, score, res));
+                        best_step = Some((next, next_vec, score, probe));
                     }
                 }
             }
         }
-        if let Some((next, score, res)) = best_step {
+        if let Some((next, next_vec, score, probe)) = best_step {
             current = next;
             current_score = score;
             if score > best_score + 1e-9
                 || ((score - best_score).abs() <= 1e-9
-                    && res.total_tokens < best_res.total_tokens)
+                    && probe.total_tokens < best_probe.total_tokens)
             {
                 best_score = score;
-                best_res = res;
+                best_vec = next_vec;
+                best_probe = probe;
             }
         } else {
             break;
         }
     }
 
-    Ok(best_res)
+    finalize(&best_vec, best_probe)
 }
 
 // ============================================================================
@@ -1298,6 +1525,7 @@ pub fn select_and_render_closed<T: ExactOrEstimatedTokenizer>(
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn mk_candidate(
         fact_id: &str,
         entity: &str,

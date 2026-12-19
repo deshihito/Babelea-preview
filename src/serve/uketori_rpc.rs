@@ -1,62 +1,920 @@
 //! Phase 22 (`#188 P22-W3a`): Zero-dependency MCP / JSON-RPC 2.0 Uketori RPC tools.
 //!
-//! Exposes four JSON-RPC 2.0 / MCP handlers:
+//! Exposes JSON-RPC 2.0 / MCP handlers:
 //! - `uketori_prepare` / `babelea/uketori_prepare`
 //! - `uketori_admit` / `babelea/uketori_admit`
 //! - `uketori_verify_l4` / `babelea/uketori_verify_l4`
 //! - `uketori_bench` / `babelea/uketori_bench`
+//! - `uketori_precompact` / `babelea/uketori_precompact`
 
 use super::{obj, tool_schema, JsonVal};
 use crate::tokenizer::Tokenizer;
 use crate::uketori::bench8::run_uketori_falsification_benchmarks;
 use crate::uketori::closure_render::{select_and_render_closed, BabeleaTokenizerExactAdapter};
 use crate::uketori::context_l4::{verify_context_membership_for_turn, ConversationWindow};
-use crate::uketori::crypto_digest::{
-    compute_l2_timings_witness, compute_l3_hmac_witness, compute_token_digest,
-};
+use crate::uketori::crypto_digest::{compute_l2_timings_witness, sha256_hex};
 use crate::uketori::factlog::{group_from_revision, AuthoritativeFactLog};
-use crate::uketori::receipt_store::ReceiptStore;
+use crate::uketori::receipt_store::{ReceiptStore, MIN_ATTESTATION_KEY_BYTES};
 use crate::uketori::types::{
-    AssuranceLevel, BudgetSpec, ConsumerAttestation, EvidenceCandidate, FactEvent, FormatKind,
-    OpKind, Polarity, ReceiptState, RenderRequest, RetainedTurn, SelectionPolicy,
+    AssuranceLevel, BudgetSpec, ConsumerAttestation, ContextInvalidationReason, EvidenceCandidate,
+    FactEvent, FormatKind, OpKind, Polarity, ReceiptState, RenderRequest, RenderResult,
+    RetainedTurn, SelectionPolicy,
 };
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
+/// Maximum number of facts accepted in a single `uketori_prepare` RPC call.
+pub const MAX_UKETORI_PREPARE_FACTS: usize = 512;
+
+/// Environment variable providing the >=16-byte shared HMAC secret for `L3_ADMITTED` verification.
+pub const UKETORI_HMAC_KEY_ENV: &str = "BABELEA_UKETORI_HMAC_KEY";
+
+/// Environment variable overriding the directory used for cross-process `PreCompact` epoch markers.
+pub const UKETORI_STATE_DIR_ENV: &str = "BABELEA_UKETORI_STATE_DIR";
+
 const DEFAULT_UKETORI_BUDGET: usize = 256;
 const DEFAULT_UKETORI_SCOPE: &str = "default";
+const DEFAULT_UKETORI_SESSION: &str = "default";
 const DEFAULT_UKETORI_MODEL_ID: &str = "babelea-local";
 const DEFAULT_UKETORI_BACKEND_REV: &str = "p22-w3a";
 const DEFAULT_UKETORI_TEMPLATE_DIGEST: &str = "tpl-babelea-uketori-v1";
-const DEFAULT_UKETORI_HMAC_KEY: &[u8] = b"babelea-uketori-dev-session-key!";
 
-struct PreparedRenderEntry {
-    final_prompt: String,
-    token_ids: Vec<u32>,
+fn in_process_precompact_epochs() -> &'static Mutex<BTreeMap<String, u64>> {
+    static EPOCHS: OnceLock<Mutex<BTreeMap<String, u64>>> = OnceLock::new();
+    EPOCHS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-struct SessionUketoriState {
-    fact_log: AuthoritativeFactLog,
-    receipt_store: ReceiptStore,
-    prepared_renders: BTreeMap<(String, u64), PreparedRenderEntry>,
-    retained_turns: Vec<RetainedTurn>,
-}
-
-impl SessionUketoriState {
-    fn new() -> Self {
-        Self {
-            fact_log: AuthoritativeFactLog::new(),
-            receipt_store: ReceiptStore::new(DEFAULT_UKETORI_HMAC_KEY.to_vec())
-                .expect("32-byte session HMAC key satisfies MIN_ATTESTATION_KEY_BYTES"),
-            prepared_renders: BTreeMap::new(),
-            retained_turns: Vec::new(),
+#[cfg(not(target_arch = "wasm32"))]
+fn precompact_state_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var(UKETORI_STATE_DIR_ENV) {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
         }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed).join(".babelea");
+        }
+    }
+    std::env::temp_dir().join("babelea_uketori")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn precompact_marker_path(session_id: &str) -> std::path::PathBuf {
+    let digest = sha256_hex(session_id.as_bytes());
+    let short = &digest[..16];
+    precompact_state_dir().join(format!("uketori_precompact_{short}.epoch"))
+}
+
+/// Reads the current monotonic `PreCompact` compaction counter for `session_id`,
+/// combining in-process state and cross-process disk notifications.
+pub fn current_precompact_epoch(session_id: &str) -> u64 {
+    let norm = if session_id.trim().is_empty() {
+        DEFAULT_UKETORI_SESSION
+    } else {
+        session_id.trim()
+    };
+    let mem_ep = in_process_precompact_epochs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(norm)
+        .copied()
+        .unwrap_or(0);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = precompact_marker_path(norm);
+        let disk_ep = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        mem_ep.max(disk_ep)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        mem_ep
     }
 }
 
-fn session_state() -> &'static Mutex<SessionUketoriState> {
-    static STATE: OnceLock<Mutex<SessionUketoriState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(SessionUketoriState::new()))
+/// Atomically increments the monotonic `PreCompact` compaction counter for `session_id`
+/// in memory and on disk so active MCP servers invalidate `L4_CONTEXT_PRESENT` omission.
+pub fn record_precompact_notification(session_id: &str) -> Result<u64, String> {
+    let norm = if session_id.trim().is_empty() {
+        DEFAULT_UKETORI_SESSION
+    } else {
+        session_id.trim()
+    };
+
+    let next_ep = {
+        let current = current_precompact_epoch(norm);
+        let next = current.saturating_add(1);
+        let mut guard = in_process_precompact_epochs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(norm.to_string(), next);
+        next
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = precompact_marker_path(norm);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create precompact state dir: {e}"))?;
+        }
+        let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&tmp_path, format!("{next_ep}\n"))
+            .map_err(|e| format!("failed to write precompact marker: {e}"))?;
+        std::fs::rename(&tmp_path, &path)
+            .map_err(|e| format!("failed to commit precompact marker: {e}"))?;
+    }
+
+    Ok(next_ep)
+}
+
+#[derive(Clone)]
+struct PreparedRenderEntry {
+    input_fingerprint: String,
+    snapshot_seq: u64,
+    scope: String,
+    rendered: RenderResult,
+}
+
+struct ParsedRpcFact {
+    fact_id: String,
+    entity: String,
+    attribute: String,
+    value: String,
+    unit: String,
+    exception: String,
+    scope: String,
+}
+
+/// Stateful Uketori JSON-RPC / MCP session engine supporting both isolated unit/E2E
+/// sessions and the process-wide MCP server singleton.
+pub struct UketoriRpcSession {
+    fact_log: AuthoritativeFactLog,
+    receipt_store: ReceiptStore,
+    prepared_renders: BTreeMap<(String, u64), PreparedRenderEntry>,
+    retained_turns_by_session: BTreeMap<String, Vec<RetainedTurn>>,
+    observed_precompact_epochs: BTreeMap<String, u64>,
+    summarized_sessions: BTreeMap<String, bool>,
+}
+
+impl Default for UketoriRpcSession {
+    fn default() -> Self {
+        Self::new_from_env()
+    }
+}
+
+impl UketoriRpcSession {
+    /// Initializes a session using `$BABELEA_UKETORI_HMAC_KEY` when set to `>= 16` bytes,
+    /// or an unkeyed `L2`-only `ReceiptStore` otherwise (never embedding a hardcoded L3 secret).
+    pub fn new_from_env() -> Self {
+        let store = match std::env::var(UKETORI_HMAC_KEY_ENV) {
+            Ok(val) if val.len() >= MIN_ATTESTATION_KEY_BYTES => {
+                ReceiptStore::new(val.into_bytes()).unwrap_or_else(|_| ReceiptStore::new_unkeyed_l2())
+            }
+            _ => ReceiptStore::new_unkeyed_l2(),
+        };
+        Self::from_store(store)
+    }
+
+    /// Initializes a keyed session capable of verifying `L3_ADMITTED` HMAC-SHA256 witnesses.
+    pub fn with_hmac_key(hmac_key: Vec<u8>) -> Result<Self, &'static str> {
+        let store = ReceiptStore::new(hmac_key)?;
+        Ok(Self::from_store(store))
+    }
+
+    /// Initializes an unkeyed session restricted to `prepare` and `L2_TIMINGS_OBSERVED`.
+    pub fn new_unkeyed_l2() -> Self {
+        Self::from_store(ReceiptStore::new_unkeyed_l2())
+    }
+
+    fn from_store(receipt_store: ReceiptStore) -> Self {
+        let base_ep = current_precompact_epoch(DEFAULT_UKETORI_SESSION);
+        let mut observed = BTreeMap::new();
+        observed.insert(String::from(DEFAULT_UKETORI_SESSION), base_ep);
+        Self {
+            fact_log: AuthoritativeFactLog::new(),
+            receipt_store,
+            prepared_renders: BTreeMap::new(),
+            retained_turns_by_session: BTreeMap::new(),
+            observed_precompact_epochs: observed,
+            summarized_sessions: BTreeMap::new(),
+        }
+    }
+
+    fn sync_session_precompact(&mut self, session_id: &str) {
+        let live_ep = current_precompact_epoch(session_id);
+        let seen = self
+            .observed_precompact_epochs
+            .entry(session_id.to_string())
+            .or_insert(live_ep);
+        if live_ep > *seen {
+            *seen = live_ep;
+            if let Some(turns) = self.retained_turns_by_session.get_mut(session_id) {
+                for rt in turns.iter_mut() {
+                    rt.summarized = true;
+                }
+            }
+            self.summarized_sessions.insert(session_id.to_string(), true);
+        }
+    }
+
+    /// Dispatches a Phase 22 Uketori tool call against this session, returning `None`
+    /// when `name` is not a Uketori method.
+    pub fn dispatch<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        name: &str,
+        args: &JsonVal,
+    ) -> Option<Result<JsonVal, String>> {
+        match name {
+            "uketori_prepare" | "babelea/uketori_prepare" => {
+                Some(self.handle_prepare(tokenizer, args))
+            }
+            "uketori_admit" | "babelea/uketori_admit" => Some(self.handle_admit(args)),
+            "uketori_verify_l4" | "babelea/uketori_verify_l4" => Some(self.handle_verify_l4(args)),
+            "uketori_precompact" | "babelea/uketori_precompact" => {
+                Some(self.handle_precompact(args))
+            }
+            "uketori_bench" | "babelea/uketori_bench" => Some(handle_uketori_bench()),
+            _ => None,
+        }
+    }
+
+    fn handle_precompact(&mut self, args: &JsonVal) -> Result<JsonVal, String> {
+        let session_id = extract_session_id(args);
+        let epoch = record_precompact_notification(session_id)?;
+        self.sync_session_precompact(session_id);
+        Ok(obj(vec![
+            ("event", JsonVal::Str(String::from("precompact_notify"))),
+            ("session_id", JsonVal::Str(session_id.to_string())),
+            ("precompact_epoch", JsonVal::UInt(epoch)),
+            ("l4_omission_invalidated", JsonVal::Bool(true)),
+        ]))
+    }
+
+    fn handle_prepare<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        args: &JsonVal,
+    ) -> Result<JsonVal, String> {
+        let session_id = extract_session_id(args);
+        self.sync_session_precompact(session_id);
+
+        let request_id = args
+            .get("request_id")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing non-empty string field 'request_id'".to_string())?;
+        let query = args
+            .get("query")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| "missing string field 'query'".to_string())?;
+        let facts_arr = args
+            .get("facts")
+            .and_then(JsonVal::as_arr)
+            .ok_or_else(|| "missing array field 'facts'".to_string())?;
+        if facts_arr.len() > MAX_UKETORI_PREPARE_FACTS {
+            return Err(format!(
+                "facts count {} exceeds maximum {}",
+                facts_arr.len(),
+                MAX_UKETORI_PREPARE_FACTS
+            ));
+        }
+        let budget_tokens = args
+            .get("budget")
+            .and_then(JsonVal::as_usize)
+            .unwrap_or(DEFAULT_UKETORI_BUDGET);
+        let attempt = args.get("attempt").and_then(JsonVal::as_u64).unwrap_or(1);
+        if attempt == 0 {
+            return Err("field 'attempt' must be >= 1".to_string());
+        }
+        let explicit_top_scope = args
+            .get("scope")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty());
+
+        // Validate all facts and enforce single-scope invariant before mutating any state.
+        let mut parsed_facts = Vec::with_capacity(facts_arr.len());
+        let mut resolved_scope: Option<String> = explicit_top_scope.map(String::from);
+
+        for (idx, item) in facts_arr.iter().enumerate() {
+            let fact_id = item
+                .get("fact_id")
+                .and_then(JsonVal::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("facts[{idx}] missing non-empty 'fact_id'"))?;
+            let entity = item
+                .get("entity")
+                .and_then(JsonVal::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("entity")
+                .to_string();
+            let attribute = item
+                .get("attribute")
+                .and_then(JsonVal::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("value")
+                .to_string();
+            let value = item
+                .get("value")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string();
+            let unit = item
+                .get("unit")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string();
+            let exception = item
+                .get("exception")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string();
+            let fact_scope = item
+                .get("scope")
+                .and_then(JsonVal::as_str)
+                .filter(|s| !s.is_empty());
+
+            let effective_scope = match (&resolved_scope, fact_scope) {
+                (Some(expected), Some(actual)) if expected != actual => {
+                    return Err(format!(
+                        "mixed scopes in single uketori_prepare request are not allowed ('{expected}' vs '{actual}')"
+                    ));
+                }
+                (Some(expected), _) => expected.clone(),
+                (None, Some(actual)) => {
+                    let s = actual.to_string();
+                    resolved_scope = Some(s.clone());
+                    s
+                }
+                (None, None) => {
+                    let s = String::from(DEFAULT_UKETORI_SCOPE);
+                    resolved_scope = Some(s.clone());
+                    s
+                }
+            };
+
+            parsed_facts.push(ParsedRpcFact {
+                fact_id: fact_id.to_string(),
+                entity,
+                attribute,
+                value,
+                unit,
+                exception,
+                scope: effective_scope,
+            });
+        }
+
+        let prepared_scope =
+            resolved_scope.unwrap_or_else(|| String::from(DEFAULT_UKETORI_SCOPE));
+        let input_fingerprint = compute_prepare_fingerprint(
+            tokenizer.id(),
+            tokenizer.is_exact_model_bpe(),
+            query,
+            budget_tokens,
+            &prepared_scope,
+            &parsed_facts,
+        );
+
+        let key = (request_id.to_string(), attempt);
+        if let Some(existing_entry) = self.prepared_renders.get(&key).cloned() {
+            if existing_entry.input_fingerprint != input_fingerprint {
+                return Err(
+                    "receipt_store.prepare failed: ErrConflictingPrepare: attempt already prepared with different parameters"
+                        .to_string(),
+                );
+            }
+            let ctx_epoch = self.receipt_store.context_epoch();
+            let receipt = self
+                .receipt_store
+                .prepare(
+                    &self.fact_log,
+                    request_id,
+                    attempt,
+                    existing_entry.snapshot_seq,
+                    0,
+                    &existing_entry.scope,
+                    ctx_epoch,
+                    DEFAULT_UKETORI_MODEL_ID,
+                    DEFAULT_UKETORI_BACKEND_REV,
+                    &existing_entry.rendered,
+                )
+                .map_err(|e| format!("receipt_store.prepare failed: {e}"))?;
+            return Ok(build_prepare_response(
+                request_id,
+                attempt,
+                &receipt,
+                &existing_entry.rendered,
+            ));
+        }
+
+        // Stage all mutations on isolated clones so any validation, budget, or prepare failure
+        // leaves `self.fact_log` and `self.receipt_store` completely unchanged.
+        let mut staged_log = self.fact_log.clone();
+        let mut staged_store = self.receipt_store.clone();
+
+        let mut candidates = Vec::with_capacity(parsed_facts.len());
+        if !parsed_facts.is_empty() {
+            let perm_epoch = staged_log.scope_epoch(&prepared_scope);
+            let mut batch_events = Vec::with_capacity(parsed_facts.len());
+            for pf in parsed_facts {
+                let raw_source = format!("{} {} = {} {}", pf.entity, pf.attribute, pf.value, pf.unit);
+                let byte_len = raw_source.len() as i64;
+                batch_events.push(FactEvent {
+                    fact_id: pf.fact_id,
+                    op: OpKind::Assert,
+                    entity: pf.entity,
+                    attribute: pf.attribute,
+                    value: pf.value.clone(),
+                    canonical_decimal: pf.value,
+                    unit: pf.unit,
+                    polarity: Polarity::Affirmative,
+                    exception: pf.exception,
+                    byte_span: [0, byte_len],
+                    raw_source,
+                    scope: pf.scope,
+                    permission_epoch: perm_epoch,
+                    valid_from: 0,
+                    valid_to: 100,
+                    ..FactEvent::default()
+                });
+            }
+            let batch_client_id = format!("{request_id}:{attempt}");
+            let revs = staged_log
+                .append_batch(&batch_client_id, batch_events)
+                .map_err(|e| format!("fact_log append_batch failed: {e}"))?;
+            for rev in &revs {
+                candidates.push(EvidenceCandidate {
+                    group: group_from_revision(rev, false),
+                    utility: 1.0,
+                    valid_from: 0,
+                    critical_edge_anchor: false,
+                });
+            }
+        }
+
+        let adapter = BabeleaTokenizerExactAdapter::new(tokenizer);
+        let render_req = RenderRequest {
+            system_prompt: String::from("You are a grounded assistant."),
+            user_query: query.to_string(),
+            format: FormatKind::Adaptive,
+            budget: BudgetSpec::tokens(budget_tokens),
+            notice: String::new(),
+            always_include_notice: false,
+        };
+        let rendered = select_and_render_closed(
+            &adapter,
+            &render_req,
+            &candidates,
+            &SelectionPolicy::default(),
+        )
+        .map_err(|e| format!("select_and_render_closed failed: {e}"))?;
+
+        let snapshot_seq = staged_log.head_seq();
+        let ctx_epoch = staged_store.context_epoch();
+        let receipt = staged_store
+            .prepare(
+                &staged_log,
+                request_id,
+                attempt,
+                snapshot_seq,
+                0,
+                &prepared_scope,
+                ctx_epoch,
+                DEFAULT_UKETORI_MODEL_ID,
+                DEFAULT_UKETORI_BACKEND_REV,
+                &rendered,
+            )
+            .map_err(|e| format!("receipt_store.prepare failed: {e}"))?;
+
+        // Commit atomic transaction.
+        self.fact_log = staged_log;
+        self.receipt_store = staged_store;
+        self.prepared_renders.insert(
+            key,
+            PreparedRenderEntry {
+                input_fingerprint,
+                snapshot_seq,
+                scope: prepared_scope,
+                rendered: rendered.clone(),
+            },
+        );
+
+        Ok(build_prepare_response(request_id, attempt, &receipt, &rendered))
+    }
+
+    fn handle_admit(&mut self, args: &JsonVal) -> Result<JsonVal, String> {
+        let session_id = extract_session_id(args);
+        self.sync_session_precompact(session_id);
+
+        let request_id = args
+            .get("request_id")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing non-empty string field 'request_id'".to_string())?;
+        let attempt = args.get("attempt").and_then(JsonVal::as_u64).unwrap_or(1);
+        let adapter_id = args
+            .get("adapter_id")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mcp-consumer");
+        let assurance_str = args
+            .get("assurance")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("L3_ADMITTED");
+        let assurance = match assurance_str {
+            "L2_TIMINGS_OBSERVED" | "L2" => AssuranceLevel::L2TimingsObserved,
+            "L3_ADMITTED" | "L3" => AssuranceLevel::L3Admitted,
+            other => {
+                return Err(format!(
+                    "unsupported assurance '{other}': expected L3_ADMITTED or L2_TIMINGS_OBSERVED"
+                ));
+            }
+        };
+
+        let existing_manifest = self
+            .receipt_store
+            .get(request_id, attempt)
+            .map(|r| r.manifest.clone());
+
+        let tokenizer_id = args
+            .get("tokenizer_id")
+            .and_then(JsonVal::as_str)
+            .map(String::from)
+            .or_else(|| existing_manifest.as_ref().map(|m| m.tokenizer_id.clone()))
+            .unwrap_or_else(|| String::from("babelea-exact"));
+        let server_truncated = args
+            .get("server_truncated")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false);
+        let permission_epoch = args
+            .get("permission_epoch")
+            .and_then(JsonVal::as_u64)
+            .or_else(|| existing_manifest.as_ref().map(|m| m.permission_epoch))
+            .unwrap_or(1);
+        let context_epoch = args
+            .get("context_epoch")
+            .and_then(JsonVal::as_u64)
+            .or_else(|| existing_manifest.as_ref().map(|m| m.context_epoch))
+            .unwrap_or(1);
+
+        let attestation = match assurance {
+            AssuranceLevel::L3Admitted => {
+                // Never self-sign or backfill consumer-attested payload fields for L3_ADMITTED.
+                let witness_digest = args
+                    .get("witness_digest")
+                    .and_then(JsonVal::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "missing required non-empty 'witness_digest' for L3_ADMITTED".to_string()
+                    })?;
+                let accepted_token_digest = args
+                    .get("accepted_token_digest")
+                    .and_then(JsonVal::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "missing required non-empty 'accepted_token_digest' for L3_ADMITTED"
+                            .to_string()
+                    })?;
+                let accepted_token_count = args
+                    .get("accepted_token_count")
+                    .and_then(JsonVal::as_usize)
+                    .ok_or_else(|| {
+                        "missing required integer 'accepted_token_count' for L3_ADMITTED"
+                            .to_string()
+                    })?;
+                let accepted_byte_len = args
+                    .get("accepted_byte_len")
+                    .and_then(JsonVal::as_usize)
+                    .ok_or_else(|| {
+                        "missing required integer 'accepted_byte_len' for L3_ADMITTED".to_string()
+                    })?;
+
+                ConsumerAttestation {
+                    adapter_id: adapter_id.to_string(),
+                    request_id: request_id.to_string(),
+                    attempt,
+                    assurance,
+                    tokenizer_id,
+                    accepted_token_digest: accepted_token_digest.to_string(),
+                    accepted_token_count,
+                    accepted_byte_len,
+                    server_truncated,
+                    permission_epoch,
+                    context_epoch,
+                    witness_digest: witness_digest.to_string(),
+                }
+            }
+            AssuranceLevel::L2TimingsObserved => {
+                // Preserve exact L2 fields (`LlamaCppStandardAdapter` signs empty token digest and byte_len 0).
+                let accepted_token_count = args
+                    .get("accepted_token_count")
+                    .and_then(JsonVal::as_usize)
+                    .ok_or_else(|| {
+                        "missing required integer 'accepted_token_count' for L2_TIMINGS_OBSERVED"
+                            .to_string()
+                    })?;
+                let accepted_token_digest = args
+                    .get("accepted_token_digest")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let accepted_byte_len = args
+                    .get("accepted_byte_len")
+                    .and_then(JsonVal::as_usize)
+                    .unwrap_or(0);
+                let explicit_witness = args
+                    .get("witness_digest")
+                    .and_then(JsonVal::as_str)
+                    .filter(|s| !s.is_empty());
+
+                let mut att = ConsumerAttestation {
+                    adapter_id: adapter_id.to_string(),
+                    request_id: request_id.to_string(),
+                    attempt,
+                    assurance,
+                    tokenizer_id,
+                    accepted_token_digest,
+                    accepted_token_count,
+                    accepted_byte_len,
+                    server_truncated,
+                    permission_epoch,
+                    context_epoch,
+                    witness_digest: explicit_witness.unwrap_or("").to_string(),
+                };
+                if explicit_witness.is_none() {
+                    att.witness_digest = compute_l2_timings_witness(&att);
+                }
+                att
+            }
+            _ => unreachable!(),
+        };
+
+        let require_l3 = assurance == AssuranceLevel::L3Admitted;
+        let receipt = self
+            .receipt_store
+            .admit_with_attestation(&self.fact_log, &attestation, require_l3)
+            .map_err(|e| format!("receipt_store.admit_with_attestation failed: {e}"))?;
+
+        // Track both L3 `Admitted` and L2 `UnverifiedSent` turns in the conversation window so L2
+        // turns consume sliding-window tokens and evict older L3 facts (while `context_l4` refuses
+        // `UnverifiedSent` receipts as L4 proof sources).
+        if receipt.state == ReceiptState::Admitted || receipt.state == ReceiptState::UnverifiedSent
+        {
+            let turns = self
+                .retained_turns_by_session
+                .entry(session_id.to_string())
+                .or_default();
+            let existing_pos = turns
+                .iter()
+                .position(|rt| rt.request_id == request_id && rt.attempt == attempt);
+
+            let (payload, token_ids) = if receipt.state == ReceiptState::Admitted {
+                if let Some(entry) = self.prepared_renders.get(&(request_id.to_string(), attempt)) {
+                    (
+                        entry.rendered.final_prompt.clone(),
+                        entry.rendered.tokenization.ids.clone(),
+                    )
+                } else {
+                    (String::new(), vec![0u32; attestation.accepted_token_count])
+                }
+            } else {
+                (String::new(), vec![0u32; attestation.accepted_token_count])
+            };
+
+            match existing_pos {
+                Some(pos) => {
+                    if receipt.state == ReceiptState::Admitted {
+                        turns[pos].payload = payload;
+                        turns[pos].token_ids = token_ids;
+                    }
+                }
+                None => {
+                    let next_turn = turns.len() + 1;
+                    turns.push(RetainedTurn {
+                        turn_number: next_turn,
+                        request_id: request_id.to_string(),
+                        attempt,
+                        payload,
+                        token_ids,
+                        template_digest: String::from(DEFAULT_UKETORI_TEMPLATE_DIGEST),
+                        summarized: false,
+                    });
+                }
+            }
+        }
+
+        Ok(obj(vec![
+            ("request_id", JsonVal::Str(receipt.manifest.request_id)),
+            ("attempt", JsonVal::UInt(receipt.manifest.attempt)),
+            ("state", JsonVal::Str(receipt.state.as_str().to_string())),
+            (
+                "assurance",
+                JsonVal::Str(receipt.assurance.as_str().to_string()),
+            ),
+            (
+                "admitted_count",
+                JsonVal::UInt(receipt.admitted_facts.len() as u64),
+            ),
+            (
+                "duplicate_ack_count",
+                JsonVal::UInt(receipt.duplicate_ack_count as u64),
+            ),
+            (
+                "invalidation_reason",
+                JsonVal::Str(receipt.invalidation_reason),
+            ),
+        ]))
+    }
+
+    fn handle_verify_l4(&mut self, args: &JsonVal) -> Result<JsonVal, String> {
+        let session_id = extract_session_id(args);
+        self.sync_session_precompact(session_id);
+
+        let fact_id = args
+            .get("fact_id")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing non-empty string field 'fact_id'".to_string())?;
+        let rev_digest = args
+            .get("rev_digest")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing non-empty string field 'rev_digest'".to_string())?;
+        let proposed_turn_tokens = args
+            .get("proposed_turn_tokens")
+            .and_then(JsonVal::as_usize)
+            .ok_or_else(|| "missing integer field 'proposed_turn_tokens'".to_string())?;
+        let window_limit_tokens = args
+            .get("window_limit_tokens")
+            .and_then(JsonVal::as_usize)
+            .ok_or_else(|| "missing integer field 'window_limit_tokens'".to_string())?;
+        let scope = args
+            .get("scope")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_UKETORI_SCOPE);
+
+        let perm_epoch = self.fact_log.scope_epoch(scope);
+        let mut window = ConversationWindow::new(
+            scope,
+            DEFAULT_UKETORI_MODEL_ID,
+            DEFAULT_UKETORI_BACKEND_REV,
+            DEFAULT_UKETORI_TEMPLATE_DIGEST,
+            perm_epoch,
+            window_limit_tokens,
+        );
+        window.context_epoch = self.receipt_store.context_epoch();
+        if self
+            .summarized_sessions
+            .get(session_id)
+            .copied()
+            .unwrap_or(false)
+        {
+            window.last_transition_reason = ContextInvalidationReason::HistorySummarization;
+        }
+        if let Some(turns) = self.retained_turns_by_session.get(session_id) {
+            for rt in turns {
+                window.append_admitted_turn(rt.clone());
+            }
+        }
+
+        let proof = verify_context_membership_for_turn(
+            &self.receipt_store,
+            &self.fact_log,
+            0,
+            &window,
+            fact_id,
+            rev_digest,
+            proposed_turn_tokens,
+        );
+
+        Ok(obj(vec![
+            ("fact_id", JsonVal::Str(proof.fact_id)),
+            ("rev_digest", JsonVal::Str(proof.rev_digest)),
+            ("present", JsonVal::Bool(proof.present)),
+            (
+                "assurance",
+                JsonVal::Str(proof.assurance.as_str().to_string()),
+            ),
+            (
+                "reason",
+                JsonVal::Str(proof.reason.as_str().to_string()),
+            ),
+            (
+                "source_request_id",
+                JsonVal::Str(proof.source_request_id),
+            ),
+            ("must_resupply_full", JsonVal::Bool(proof.must_resupply_full)),
+        ]))
+    }
+}
+
+fn extract_session_id(args: &JsonVal) -> &str {
+    args.get("session_id")
+        .and_then(JsonVal::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_UKETORI_SESSION)
+}
+
+fn compute_prepare_fingerprint(
+    tokenizer_id: &str,
+    tokenizer_exact: bool,
+    query: &str,
+    budget: usize,
+    scope: &str,
+    facts: &[ParsedRpcFact],
+) -> String {
+    let mut buf = Vec::with_capacity(128 + facts.len() * 96);
+    let push_str = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    buf.extend_from_slice(b"uketori:rpc-prepare:v1\0");
+    push_str(&mut buf, tokenizer_id);
+    buf.push(u8::from(tokenizer_exact));
+    push_str(&mut buf, query);
+    buf.extend_from_slice(&(budget as u64).to_le_bytes());
+    push_str(&mut buf, scope);
+    buf.extend_from_slice(&(facts.len() as u32).to_le_bytes());
+    for f in facts {
+        push_str(&mut buf, &f.fact_id);
+        push_str(&mut buf, &f.entity);
+        push_str(&mut buf, &f.attribute);
+        push_str(&mut buf, &f.value);
+        push_str(&mut buf, &f.unit);
+        push_str(&mut buf, &f.exception);
+        push_str(&mut buf, &f.scope);
+    }
+    sha256_hex(&buf)
+}
+
+fn build_prepare_response(
+    request_id: &str,
+    attempt: u64,
+    receipt: &crate::uketori::types::DeliveryReceipt,
+    rendered: &RenderResult,
+) -> JsonVal {
+    let admitted_ids: Vec<JsonVal> = rendered
+        .admitted_groups
+        .iter()
+        .map(|g| JsonVal::Str(g.fact_id.clone()))
+        .collect();
+    let rev_digests: Vec<JsonVal> = rendered
+        .admitted_groups
+        .iter()
+        .map(|g| JsonVal::Str(g.rev_digest.clone()))
+        .collect();
+
+    obj(vec![
+        ("request_id", JsonVal::Str(request_id.to_string())),
+        ("attempt", JsonVal::UInt(attempt)),
+        ("scope", JsonVal::Str(receipt.manifest.scope.clone())),
+        (
+            "manifest_digest",
+            JsonVal::Str(receipt.manifest.manifest_digest.clone()),
+        ),
+        (
+            "token_digest",
+            JsonVal::Str(rendered.tokenization.complete_token_digest.clone()),
+        ),
+        ("total_tokens", JsonVal::UInt(rendered.total_tokens as u64)),
+        (
+            "payload_byte_len",
+            JsonVal::UInt(receipt.manifest.payload_byte_len as u64),
+        ),
+        (
+            "tokenizer_id",
+            JsonVal::Str(receipt.manifest.tokenizer_id.clone()),
+        ),
+        (
+            "permission_epoch",
+            JsonVal::UInt(receipt.manifest.permission_epoch),
+        ),
+        (
+            "context_epoch",
+            JsonVal::UInt(receipt.manifest.context_epoch),
+        ),
+        (
+            "assurance",
+            JsonVal::Str(receipt.assurance.as_str().to_string()),
+        ),
+        ("final_prompt", JsonVal::Str(rendered.final_prompt.clone())),
+        ("admitted_fact_ids", JsonVal::Arr(admitted_ids)),
+        ("rev_digests", JsonVal::Arr(rev_digests)),
+    ])
+}
+
+fn global_session() -> &'static Mutex<UketoriRpcSession> {
+    static STATE: OnceLock<Mutex<UketoriRpcSession>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(UketoriRpcSession::new_from_env()))
 }
 
 /// Return JSON-RPC / MCP tool schemas for the 4 Phase 22 Uketori delivery-assurance tools.
@@ -64,26 +922,36 @@ pub fn uketori_tool_schemas() -> Vec<JsonVal> {
     vec![
         tool_schema(
             "uketori_prepare",
-            "Append authoritative facts, render a closure-preserving exact-tokenized prompt, and prepare an immutable L1_TOKENIZED Uketori delivery receipt.",
+            "Transactionally append single-scope authoritative facts, render a closure-preserving prompt, and prepare an immutable Uketori delivery receipt.",
             vec![
                 ("request_id", "string", "Unique delivery request identifier."),
                 ("query", "string", "User query string."),
                 (
                     "facts",
                     "array",
-                    "Array of fact objects: {fact_id, entity, attribute, value, unit, exception, scope}.",
+                    "Array of fact objects (max 512, single scope): {fact_id, entity, attribute, value, unit, exception, scope}.",
                 ),
                 (
                     "budget",
                     "integer",
                     "Optional added evidence token budget (default 256).",
                 ),
+                (
+                    "scope",
+                    "string",
+                    "Optional uniform scope name (default 'default').",
+                ),
+                (
+                    "session_id",
+                    "string",
+                    "Optional session identifier for PreCompact L4 tracking.",
+                ),
             ],
             &["request_id", "query", "facts"],
         ),
         tool_schema(
             "uketori_admit",
-            "Verify an L3 HMAC-SHA256 consumer delivery witness (or observe L2 timings) against a previously prepared Uketori receipt.",
+            "Verify a consumer-signed L3 HMAC-SHA256 delivery witness (or record L2 timings) against a prepared Uketori receipt.",
             vec![
                 ("request_id", "string", "Prepared request identifier."),
                 ("attempt", "integer", "Attempt number (default 1)."),
@@ -91,23 +959,23 @@ pub fn uketori_tool_schemas() -> Vec<JsonVal> {
                 (
                     "assurance",
                     "string",
-                    "Claimed assurance tier: L3_ADMITTED (default) or L2_TIMINGS_OBSERVED.",
+                    "Claimed assurance tier: L3_ADMITTED (requires HMAC witness) or L2_TIMINGS_OBSERVED.",
                 ),
                 ("tokenizer_id", "string", "Consumer tokenizer identifier."),
                 (
                     "accepted_token_digest",
                     "string",
-                    "64-char hex digest of accepted post-template tokens.",
+                    "64-char hex digest of accepted post-template tokens (required for L3_ADMITTED; empty for L2).",
                 ),
                 (
                     "accepted_token_count",
                     "integer",
-                    "Number of accepted tokens.",
+                    "Number of accepted tokens (required).",
                 ),
                 (
                     "accepted_byte_len",
                     "integer",
-                    "Accepted UTF-8 payload byte length.",
+                    "Accepted UTF-8 payload byte length (required for L3_ADMITTED; 0 for L2).",
                 ),
                 (
                     "server_truncated",
@@ -127,10 +995,15 @@ pub fn uketori_tool_schemas() -> Vec<JsonVal> {
                 (
                     "witness_digest",
                     "string",
-                    "64-char hex HMAC-SHA256 L3 witness digest (required for L3_ADMITTED).",
+                    "64-char hex consumer witness digest (mandatory HMAC-SHA256 for L3_ADMITTED).",
+                ),
+                (
+                    "session_id",
+                    "string",
+                    "Optional session identifier for multi-turn L4 window tracking.",
                 ),
             ],
-            &["request_id"],
+            &["request_id", "accepted_token_count"],
         ),
         tool_schema(
             "uketori_verify_l4",
@@ -147,6 +1020,16 @@ pub fn uketori_tool_schemas() -> Vec<JsonVal> {
                     "window_limit_tokens",
                     "integer",
                     "Context window hard token limit.",
+                ),
+                (
+                    "scope",
+                    "string",
+                    "Target scope (default 'default').",
+                ),
+                (
+                    "session_id",
+                    "string",
+                    "Optional session identifier.",
                 ),
             ],
             &["fact_id", "rev_digest", "proposed_turn_tokens", "window_limit_tokens"],
@@ -170,441 +1053,25 @@ pub fn is_uketori_rpc_method(method: &str) -> bool {
             | "babelea/uketori_admit"
             | "uketori_verify_l4"
             | "babelea/uketori_verify_l4"
+            | "uketori_precompact"
+            | "babelea/uketori_precompact"
             | "uketori_bench"
             | "babelea/uketori_bench"
     )
 }
 
-/// Dispatch helper returning `None` when `name` is not a Phase 22 Uketori tool.
+/// Dispatch helper against the global MCP server session, returning `None` when `name`
+/// is not a Phase 22 Uketori tool.
 pub fn try_dispatch_uketori_tool<T: Tokenizer>(
     tokenizer: &T,
     name: &str,
     args: &JsonVal,
 ) -> Option<Result<JsonVal, String>> {
-    match name {
-        "uketori_prepare" | "babelea/uketori_prepare" => {
-            Some(handle_uketori_prepare(tokenizer, args))
-        }
-        "uketori_admit" | "babelea/uketori_admit" => Some(handle_uketori_admit(args)),
-        "uketori_verify_l4" | "babelea/uketori_verify_l4" => Some(handle_uketori_verify_l4(args)),
-        "uketori_bench" | "babelea/uketori_bench" => Some(handle_uketori_bench()),
-        _ => None,
+    if !is_uketori_rpc_method(name) {
+        return None;
     }
-}
-
-fn handle_uketori_prepare<T: Tokenizer>(
-    tokenizer: &T,
-    args: &JsonVal,
-) -> Result<JsonVal, String> {
-    let request_id = args
-        .get("request_id")
-        .and_then(JsonVal::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing non-empty string field 'request_id'".to_string())?;
-    let query = args
-        .get("query")
-        .and_then(JsonVal::as_str)
-        .ok_or_else(|| "missing string field 'query'".to_string())?;
-    let facts_arr = args
-        .get("facts")
-        .and_then(JsonVal::as_arr)
-        .ok_or_else(|| "missing array field 'facts'".to_string())?;
-    let budget_tokens = args
-        .get("budget")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(DEFAULT_UKETORI_BUDGET);
-    let attempt = args.get("attempt").and_then(JsonVal::as_u64).unwrap_or(1);
-
-    let mut guard = session_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
-    let mut candidates = Vec::with_capacity(facts_arr.len());
-    let mut prepared_scope = String::from(DEFAULT_UKETORI_SCOPE);
-    for (idx, item) in facts_arr.iter().enumerate() {
-        let fact_id = item
-            .get("fact_id")
-            .and_then(JsonVal::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("facts[{idx}] missing non-empty 'fact_id'"))?;
-        let entity = item
-            .get("entity")
-            .and_then(JsonVal::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("entity")
-            .to_string();
-        let attribute = item
-            .get("attribute")
-            .and_then(JsonVal::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("value")
-            .to_string();
-        let value = item
-            .get("value")
-            .and_then(JsonVal::as_str)
-            .unwrap_or("")
-            .to_string();
-        let unit = item
-            .get("unit")
-            .and_then(JsonVal::as_str)
-            .unwrap_or("")
-            .to_string();
-        let exception = item
-            .get("exception")
-            .and_then(JsonVal::as_str)
-            .unwrap_or("")
-            .to_string();
-        let scope = item
-            .get("scope")
-            .and_then(JsonVal::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_UKETORI_SCOPE)
-            .to_string();
-        if idx == 0 {
-            prepared_scope = scope.clone();
-        }
-
-        let raw_source = format!("{entity} {attribute} = {value} {unit}");
-        let byte_len = raw_source.len() as i64;
-        let event = FactEvent {
-            fact_id: fact_id.to_string(),
-            op: OpKind::Assert,
-            entity,
-            attribute,
-            value: value.clone(),
-            canonical_decimal: value,
-            unit,
-            polarity: Polarity::Affirmative,
-            exception,
-            byte_span: [0, byte_len],
-            raw_source,
-            scope: scope.clone(),
-            permission_epoch: guard.fact_log.scope_epoch(&scope),
-            valid_from: 0,
-            valid_to: 100,
-            ..FactEvent::default()
-        };
-        let client_ev_id = format!("{request_id}:{attempt}:{idx}");
-        let rev = guard
-            .fact_log
-            .append(&client_ev_id, event)
-            .map_err(|e| format!("fact_log append failed for facts[{idx}]: {e}"))?;
-        let group = group_from_revision(&rev, false);
-        candidates.push(EvidenceCandidate {
-            group,
-            utility: 1.0,
-            valid_from: 0,
-            critical_edge_anchor: false,
-        });
-    }
-
-    let adapter = BabeleaTokenizerExactAdapter::new(tokenizer);
-    let render_req = RenderRequest {
-        system_prompt: String::from("You are a grounded assistant."),
-        user_query: query.to_string(),
-        format: FormatKind::Adaptive,
-        budget: BudgetSpec::tokens(budget_tokens),
-        notice: String::new(),
-        always_include_notice: false,
-    };
-    let rendered = select_and_render_closed(
-        &adapter,
-        &render_req,
-        &candidates,
-        &SelectionPolicy::default(),
-    )
-    .map_err(|e| format!("select_and_render_closed failed: {e}"))?;
-
-    let snapshot_seq = guard.fact_log.head_seq();
-    let ctx_epoch = guard.receipt_store.context_epoch();
-    let SessionUketoriState {
-        ref fact_log,
-        ref mut receipt_store,
-        ref mut prepared_renders,
-        ..
-    } = *guard;
-    let receipt = receipt_store
-        .prepare(
-            fact_log,
-            request_id,
-            attempt,
-            snapshot_seq,
-            0,
-            &prepared_scope,
-            ctx_epoch,
-            DEFAULT_UKETORI_MODEL_ID,
-            DEFAULT_UKETORI_BACKEND_REV,
-            &rendered,
-        )
-        .map_err(|e| format!("receipt_store.prepare failed: {e}"))?;
-
-    prepared_renders.insert(
-        (request_id.to_string(), attempt),
-        PreparedRenderEntry {
-            final_prompt: rendered.final_prompt.clone(),
-            token_ids: rendered.tokenization.ids.clone(),
-        },
-    );
-
-    let admitted_ids: Vec<JsonVal> = rendered
-        .admitted_groups
-        .iter()
-        .map(|g| JsonVal::Str(g.fact_id.clone()))
-        .collect();
-    let rev_digests: Vec<JsonVal> = rendered
-        .admitted_groups
-        .iter()
-        .map(|g| JsonVal::Str(g.rev_digest.clone()))
-        .collect();
-
-    Ok(obj(vec![
-        ("request_id", JsonVal::Str(request_id.to_string())),
-        ("attempt", JsonVal::UInt(attempt)),
-        (
-            "manifest_digest",
-            JsonVal::Str(receipt.manifest.manifest_digest.clone()),
-        ),
-        (
-            "token_digest",
-            JsonVal::Str(rendered.tokenization.complete_token_digest.clone()),
-        ),
-        ("total_tokens", JsonVal::UInt(rendered.total_tokens as u64)),
-        (
-            "payload_byte_len",
-            JsonVal::UInt(receipt.manifest.payload_byte_len as u64),
-        ),
-        (
-            "tokenizer_id",
-            JsonVal::Str(receipt.manifest.tokenizer_id.clone()),
-        ),
-        (
-            "assurance",
-            JsonVal::Str(AssuranceLevel::L1Tokenized.as_str().to_string()),
-        ),
-        ("final_prompt", JsonVal::Str(rendered.final_prompt)),
-        ("admitted_fact_ids", JsonVal::Arr(admitted_ids)),
-        ("rev_digests", JsonVal::Arr(rev_digests)),
-    ]))
-}
-
-fn handle_uketori_admit(args: &JsonVal) -> Result<JsonVal, String> {
-    let request_id = args
-        .get("request_id")
-        .and_then(JsonVal::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing non-empty string field 'request_id'".to_string())?;
-    let attempt = args.get("attempt").and_then(JsonVal::as_u64).unwrap_or(1);
-    let adapter_id = args
-        .get("adapter_id")
-        .and_then(JsonVal::as_str)
-        .unwrap_or("mcp-consumer");
-    let assurance_str = args
-        .get("assurance")
-        .and_then(JsonVal::as_str)
-        .unwrap_or("L3_ADMITTED");
-    let assurance = match assurance_str {
-        "L2_TIMINGS_OBSERVED" | "L2" => AssuranceLevel::L2TimingsObserved,
-        "L3_ADMITTED" | "L3" => AssuranceLevel::L3Admitted,
-        other => {
-            return Err(format!(
-                "unsupported assurance '{other}': expected L3_ADMITTED or L2_TIMINGS_OBSERVED"
-            ));
-        }
-    };
-
-    let mut guard = session_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
-    let existing_manifest = guard
-        .receipt_store
-        .get(request_id, attempt)
-        .map(|r| r.manifest.clone());
-
-    let tokenizer_id = args
-        .get("tokenizer_id")
-        .and_then(JsonVal::as_str)
-        .map(String::from)
-        .or_else(|| existing_manifest.as_ref().map(|m| m.tokenizer_id.clone()))
-        .unwrap_or_else(|| String::from("babelea-exact"));
-    let accepted_token_digest = match args.get("accepted_token_digest").and_then(JsonVal::as_str) {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => existing_manifest
-            .as_ref()
-            .map(|m| m.complete_token_digest.clone())
-            .unwrap_or_else(|| compute_token_digest(&tokenizer_id, &[])),
-    };
-    let accepted_token_count = args
-        .get("accepted_token_count")
-        .and_then(JsonVal::as_usize)
-        .or_else(|| existing_manifest.as_ref().map(|m| m.total_tokens))
-        .unwrap_or(0);
-    let accepted_byte_len = args
-        .get("accepted_byte_len")
-        .and_then(JsonVal::as_usize)
-        .or_else(|| existing_manifest.as_ref().map(|m| m.payload_byte_len))
-        .unwrap_or(0);
-    let server_truncated = args
-        .get("server_truncated")
-        .and_then(JsonVal::as_bool)
-        .unwrap_or(false);
-    let permission_epoch = args
-        .get("permission_epoch")
-        .and_then(JsonVal::as_u64)
-        .or_else(|| existing_manifest.as_ref().map(|m| m.permission_epoch))
-        .unwrap_or(1);
-    let context_epoch = args
-        .get("context_epoch")
-        .and_then(JsonVal::as_u64)
-        .or_else(|| existing_manifest.as_ref().map(|m| m.context_epoch))
-        .unwrap_or(1);
-    let explicit_witness = args.get("witness_digest").and_then(JsonVal::as_str);
-
-    let mut attestation = ConsumerAttestation {
-        adapter_id: adapter_id.to_string(),
-        request_id: request_id.to_string(),
-        attempt,
-        assurance,
-        tokenizer_id,
-        accepted_token_digest,
-        accepted_token_count,
-        accepted_byte_len,
-        server_truncated,
-        permission_epoch,
-        context_epoch,
-        witness_digest: explicit_witness.unwrap_or("").to_string(),
-    };
-
-    if explicit_witness.is_none() {
-        attestation.witness_digest = match assurance {
-            AssuranceLevel::L3Admitted => {
-                compute_l3_hmac_witness(DEFAULT_UKETORI_HMAC_KEY, &attestation)
-            }
-            AssuranceLevel::L2TimingsObserved => compute_l2_timings_witness(&attestation),
-            _ => String::new(),
-        };
-    }
-
-    let SessionUketoriState {
-        ref fact_log,
-        ref mut receipt_store,
-        ref prepared_renders,
-        ref mut retained_turns,
-    } = *guard;
-    let require_l3 = assurance == AssuranceLevel::L3Admitted;
-    let receipt = receipt_store
-        .admit_with_attestation(fact_log, &attestation, require_l3)
-        .map_err(|e| format!("receipt_store.admit_with_attestation failed: {e}"))?;
-
-    if receipt.state == ReceiptState::Admitted {
-        let already_retained = retained_turns
-            .iter()
-            .any(|rt| rt.request_id == request_id && rt.attempt == attempt);
-        if !already_retained {
-            if let Some(entry) = prepared_renders.get(&(request_id.to_string(), attempt)) {
-                let next_turn = retained_turns.len() + 1;
-                retained_turns.push(RetainedTurn {
-                    turn_number: next_turn,
-                    request_id: request_id.to_string(),
-                    attempt,
-                    payload: entry.final_prompt.clone(),
-                    token_ids: entry.token_ids.clone(),
-                    template_digest: String::from(DEFAULT_UKETORI_TEMPLATE_DIGEST),
-                    summarized: false,
-                });
-            }
-        }
-    }
-
-    Ok(obj(vec![
-        ("request_id", JsonVal::Str(receipt.manifest.request_id)),
-        ("attempt", JsonVal::UInt(receipt.manifest.attempt)),
-        ("state", JsonVal::Str(receipt.state.as_str().to_string())),
-        (
-            "assurance",
-            JsonVal::Str(receipt.assurance.as_str().to_string()),
-        ),
-        (
-            "admitted_count",
-            JsonVal::UInt(receipt.admitted_facts.len() as u64),
-        ),
-        (
-            "invalidation_reason",
-            JsonVal::Str(receipt.invalidation_reason),
-        ),
-    ]))
-}
-
-fn handle_uketori_verify_l4(args: &JsonVal) -> Result<JsonVal, String> {
-    let fact_id = args
-        .get("fact_id")
-        .and_then(JsonVal::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing non-empty string field 'fact_id'".to_string())?;
-    let rev_digest = args
-        .get("rev_digest")
-        .and_then(JsonVal::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing non-empty string field 'rev_digest'".to_string())?;
-    let proposed_turn_tokens = args
-        .get("proposed_turn_tokens")
-        .and_then(JsonVal::as_usize)
-        .ok_or_else(|| "missing integer field 'proposed_turn_tokens'".to_string())?;
-    let window_limit_tokens = args
-        .get("window_limit_tokens")
-        .and_then(JsonVal::as_usize)
-        .ok_or_else(|| "missing integer field 'window_limit_tokens'".to_string())?;
-    let scope = args
-        .get("scope")
-        .and_then(JsonVal::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_UKETORI_SCOPE);
-
-    let guard = session_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let perm_epoch = guard.fact_log.scope_epoch(scope);
-    let mut window = ConversationWindow::new(
-        scope,
-        DEFAULT_UKETORI_MODEL_ID,
-        DEFAULT_UKETORI_BACKEND_REV,
-        DEFAULT_UKETORI_TEMPLATE_DIGEST,
-        perm_epoch,
-        window_limit_tokens,
-    );
-    window.context_epoch = guard.receipt_store.context_epoch();
-    for rt in &guard.retained_turns {
-        window.append_admitted_turn(rt.clone());
-    }
-
-    let proof = verify_context_membership_for_turn(
-        &guard.receipt_store,
-        &guard.fact_log,
-        0,
-        &window,
-        fact_id,
-        rev_digest,
-        proposed_turn_tokens,
-    );
-
-    Ok(obj(vec![
-        ("fact_id", JsonVal::Str(proof.fact_id)),
-        ("rev_digest", JsonVal::Str(proof.rev_digest)),
-        ("present", JsonVal::Bool(proof.present)),
-        (
-            "assurance",
-            JsonVal::Str(proof.assurance.as_str().to_string()),
-        ),
-        (
-            "reason",
-            JsonVal::Str(proof.reason.as_str().to_string()),
-        ),
-        (
-            "source_request_id",
-            JsonVal::Str(proof.source_request_id),
-        ),
-        ("must_resupply_full", JsonVal::Bool(proof.must_resupply_full)),
-    ]))
+    let mut guard = global_session().lock().unwrap_or_else(|e| e.into_inner());
+    guard.dispatch(tokenizer, name, args)
 }
 
 fn handle_uketori_bench() -> Result<JsonVal, String> {

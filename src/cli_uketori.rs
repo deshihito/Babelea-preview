@@ -6,9 +6,9 @@
 //! - `babelea uketori precompact-notify [--session ID]`
 //! - `babelea uketori demo [--budget N]`
 
-use crate::tokenizer::NaiveTokenizer;
+use crate::serve::uketori_rpc::record_precompact_notification;
 use crate::uketori::bench8::run_uketori_falsification_benchmarks;
-use crate::uketori::closure_render::{select_and_render_closed, BabeleaTokenizerExactAdapter};
+use crate::uketori::closure_render::{select_and_render_closed, BvocabExactTokenizer};
 use crate::uketori::consumer_adapter::InEngineBabeleaConsumer;
 use crate::uketori::context_l4::{verify_context_membership_for_turn, ConversationWindow};
 use crate::uketori::crypto_digest::{
@@ -221,9 +221,18 @@ fn cmd_precompact_notify(args: &[String]) -> i32 {
         idx = idx.saturating_add(step);
     }
 
+    let epoch = match record_precompact_notification(session_id) {
+        Ok(ep) => ep,
+        Err(e) => {
+            eprintln!("error: failed to persist precompact notification: {e}");
+            return 1;
+        }
+    };
+
     println!(
-        "{{\"event\":\"precompact_notify\",\"session_id\":{},\"l4_omission_invalidated\":true,\"action\":\"must_resupply_full_after_compaction\"}}",
-        json_esc(session_id)
+        "{{\"event\":\"precompact_notify\",\"session_id\":{},\"precompact_epoch\":{},\"l4_omission_invalidated\":true,\"action\":\"must_resupply_full_after_compaction\"}}",
+        json_esc(session_id),
+        epoch
     );
     0
 }
@@ -287,8 +296,20 @@ fn cmd_demo(args: &[String]) -> i32 {
         valid_from: 0,
         critical_edge_anchor: false,
     };
-    let tok = NaiveTokenizer;
-    let adapter = BabeleaTokenizerExactAdapter::new(&tok);
+    let exact_bvocab = BvocabExactTokenizer::from_subwords(
+        "bvocab:babelea-demo-v1",
+        &[
+            b"Answer ",
+            b"strictly ",
+            b"evidence",
+            b"policy",
+            b"refund_window",
+            b"days",
+            b"excludes ",
+            b"clearance ",
+            b"items",
+        ],
+    );
     let req = RenderRequest {
         system_prompt: String::from("Answer strictly from evidence."),
         user_query: String::from("What is the refund window?"),
@@ -297,14 +318,18 @@ fn cmd_demo(args: &[String]) -> i32 {
         notice: String::new(),
         always_include_notice: false,
     };
-    let rendered =
-        match select_and_render_closed(&adapter, &req, &[candidate], &SelectionPolicy::default()) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("error: select_and_render_closed failed: {e}");
-                return 1;
-            }
-        };
+    let rendered = match select_and_render_closed(
+        &exact_bvocab,
+        &req,
+        &[candidate],
+        &SelectionPolicy::default(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: select_and_render_closed failed: {e}");
+            return 1;
+        }
+    };
 
     let hmac_key = b"babelea-uketori-demo-hmac-key-01";
     let mut store = match ReceiptStore::new(hmac_key.to_vec()) {
@@ -337,7 +362,7 @@ fn cmd_demo(args: &[String]) -> i32 {
     let consumer = InEngineBabeleaConsumer::new(
         "in-engine-demo",
         hmac_key.to_vec(),
-        BabeleaTokenizerExactAdapter::new(&tok),
+        exact_bvocab,
         0,
     );
     let attestation = match consumer.accept_and_attest(&prepared.manifest, &rendered.final_prompt) {

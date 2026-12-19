@@ -21,6 +21,7 @@
 //! - `babelea compact-dag <file.bpack> [-o <out.dag.json|out.bpack>] [--tau-soft N] [--tau-hard N] [--bsrc FILE] [--tombstone FILE] [--json]`
 //! - `babelea expand-node <file.bpack> [<node_or_fact_id>] [--node ID] [--span OFFSET:LEN] [--bsrc FILE] [--tombstone FILE] [--tau-soft N] [--tau-hard N] [--bproof FILE] [--issue-proof] [--proof-out FILE] [--max-bytes N] [--json]`
 //! - `babelea draft-bench [<file.bpack>] [--pack FILE] [--synthetic N] [--prefix t1,t2,...] [--mtp t1,t2[:score]] [--iters N] [--max-depth D] [--max-branch B] [--max-nodes M] [--json]`
+//! - `babelea uketori <bench|demo|hook> [--json]`
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{decode_bsrc_payload_bytes, write_bpack, write_bpack_bytes_atomic, Bpack, BsrcStore, BuildOptions, Tombstone};
@@ -4302,6 +4303,7 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea compact-dag <file.bpack> [-o <out.dag.json|out.bpack>] [--tau-soft N] [--tau-hard N] [--bsrc FILE] [--tombstone FILE] [--json]\n  \
      babelea expand-node <file.bpack> [<node_or_fact_id>] [--node ID] [--span OFFSET:LEN] [--bsrc FILE] [--tombstone FILE] [--tau-soft N] [--tau-hard N] [--bproof FILE] [--issue-proof] [--proof-out FILE] [--max-bytes N] [--json]\n  \
      babelea draft-bench [<file.bpack>] [--pack FILE] [--synthetic N] [--prefix t1,t2,...] [--mtp t1,t2[:score]] [--iters N] [--max-depth D] [--max-branch B] [--max-nodes M] [--json]\n  \
+     babelea uketori <bench|demo|hook> [--json]\n  \
      note: pass a fixed --pack NAME to `babelea export` across revisions for diff/merge.";
 
 fn usage() -> ! {

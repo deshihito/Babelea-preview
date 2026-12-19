@@ -389,6 +389,7 @@ mod tests {
         b"0123456789abcdef0123456789abcdef".to_vec()
     }
 
+    #[allow(clippy::ptr_arg)]
     fn flip_first_token(ids: &mut Vec<u32>) {
         if let Some(first) = ids.first_mut() {
             *first = first.wrapping_add(1);

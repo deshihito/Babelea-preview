@@ -309,10 +309,10 @@ impl BinaryFuse8Filter {
         } else {
             (size_factor * n as f64).round() as usize
         };
-        let init_segment_count = ((capacity + segment_length - 1) / segment_length).max(arity);
+        let init_segment_count = capacity.div_ceil(segment_length).max(arity);
         let mut array_length = init_segment_count * segment_length;
-        let mut segment_count = (array_length + segment_length - 1) / segment_length;
-        if segment_count <= arity - 1 {
+        let mut segment_count = array_length.div_ceil(segment_length);
+        if segment_count < arity {
             segment_count = arity;
         }
         array_length = segment_count * segment_length;
@@ -362,8 +362,8 @@ impl BinaryFuse8Filter {
                 continue;
             }
 
-            for i in 0..array_length {
-                if t2count[i] == 1 {
+            for (i, &cnt) in t2count.iter().enumerate().take(array_length) {
+                if cnt == 1 {
                     alone.push(i);
                 }
             }
@@ -537,6 +537,7 @@ fn calculate_size_factor(arity: usize, size: usize) -> f64 {
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn make_rev(
         seq: u64,
         record_index: usize,
@@ -547,16 +548,18 @@ mod tests {
         valid_from: i64,
         valid_to: i64,
     ) -> FactRevision {
-        let mut event = FactEvent::default();
-        event.fact_id = fact_id.to_string();
-        event.op = op;
-        event.entity = format!("ent_{fact_id}");
-        event.attribute = "attr".to_string();
-        event.value = format!("val_{fact_id}");
-        event.scope = scope.to_string();
-        event.permission_epoch = permission_epoch;
-        event.valid_from = valid_from;
-        event.valid_to = valid_to;
+        let event = FactEvent {
+            fact_id: fact_id.to_string(),
+            op,
+            entity: format!("ent_{fact_id}"),
+            attribute: "attr".to_string(),
+            value: format!("val_{fact_id}"),
+            scope: scope.to_string(),
+            permission_epoch,
+            valid_from,
+            valid_to,
+            ..FactEvent::default()
+        };
 
         FactRevision {
             seq,

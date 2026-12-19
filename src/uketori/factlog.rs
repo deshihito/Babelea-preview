@@ -474,8 +474,8 @@ impl AuthoritativeFactLog {
 
         let mut log = Self::new();
         let mut cursor = WAL_MAGIC.len();
-        let mut pending_tx: Option<(u64, String, String, String, String, usize, Vec<FactRevision>)> =
-            None;
+        type PendingWalTx = (u64, String, String, String, String, usize, Vec<FactRevision>);
+        let mut pending_tx: Option<PendingWalTx> = None;
 
         while cursor < bytes.len() {
             let frame_start = cursor;
@@ -516,7 +516,8 @@ impl AuthoritativeFactLog {
                     if prev_tx_hash != log.head_tx_hash {
                         return Err(ERR_CORRUPT_WAL);
                     }
-                    if client_event_id.is_empty() || record_count == 0 {
+                    let max_possible_records = bytes.len().saturating_sub(cursor) / 16 + 1;
+                    if client_event_id.is_empty() || record_count == 0 || record_count > max_possible_records {
                         return Err(ERR_CORRUPT_WAL);
                     }
 
@@ -925,6 +926,9 @@ fn decode_fact_event(r: &mut Reader<'_>) -> Option<FactEvent> {
     let scope = r.get_str()?;
     let permission_epoch = r.get_u64()?;
     let dep_count = r.get_u32()? as usize;
+    if dep_count > r.bytes.len().saturating_sub(r.pos) / 4 {
+        return None;
+    }
     let mut depends_on_revs = Vec::with_capacity(dep_count);
     for _ in 0..dep_count {
         depends_on_revs.push(r.get_str()?);

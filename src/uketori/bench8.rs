@@ -321,7 +321,7 @@ fn suite_2_delivery_receipt_mutation_matrix() -> SuiteBenchOutcome {
     let mut bad_att = consumer
         .accept_and_attest(&rec1.manifest, &rendered.final_prompt)
         .expect("attest 1");
-    bad_att.witness_digest = String::from("0".repeat(64));
+    bad_att.witness_digest = "0".repeat(64);
     let uk_admitted_bad = store
         .admit_with_attestation(&log, &bad_att, true)
         .map(|r| r.state == ReceiptState::Admitted && !r.admitted_facts.is_empty())

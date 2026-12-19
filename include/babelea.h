@@ -253,8 +253,9 @@ int32_t babelea_mtp_graft_propose(
  * Fails closed with:
  * - BABELEA_ERR_NULL_PTR on null required pointers (accepted_tokens may be NULL
  *   only when accepted_tokens_len == 0).
- * - BABELEA_ERR_INVALID_LEN if hmac_key_len < 16, attempt == 0, or any C-string
- *   is invalid UTF-8.
+ * - BABELEA_ERR_INVALID_LEN if hmac_key_len < 16, attempt == 0, or any required
+ *   identifier string is empty.
+ * - BABELEA_ERR_INVALID_UTF8 if any C-string contains invalid UTF-8 bytes.
  * - BABELEA_ERR_BUFFER_TOO_SMALL if out_hex_capacity < 65.
  */
 int32_t babelea_uketori_sign_l3_witness(

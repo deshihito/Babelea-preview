@@ -1660,6 +1660,7 @@ pub unsafe extern "C" fn babelea_dfa_handle_new_bounded(
 /// - `adapter_id`, `request_id`, and `tokenizer_id` must be valid NUL-terminated C strings.
 /// - `accepted_tokens` may be null only when `accepted_tokens_len == 0`.
 /// - `out_hex_buf` must be writable for at least `out_hex_capacity` bytes.
+#[allow(clippy::too_many_arguments)]
 #[no_mangle]
 pub unsafe extern "C" fn babelea_uketori_sign_l3_witness(
     hmac_key: *const u8,
@@ -1701,13 +1702,13 @@ pub unsafe extern "C" fn babelea_uketori_sign_l3_witness(
     catch_unwind(AssertUnwindSafe(|| {
         let key_slice = unsafe { slice::from_raw_parts(hmac_key, hmac_key_len) };
         let Ok(adapter_str) = (unsafe { std::ffi::CStr::from_ptr(adapter_id) }).to_str() else {
-            return BABELEA_ERR_INVALID_LEN;
+            return BABELEA_ERR_INVALID_UTF8;
         };
         let Ok(request_str) = (unsafe { std::ffi::CStr::from_ptr(request_id) }).to_str() else {
-            return BABELEA_ERR_INVALID_LEN;
+            return BABELEA_ERR_INVALID_UTF8;
         };
         let Ok(tokenizer_str) = (unsafe { std::ffi::CStr::from_ptr(tokenizer_id) }).to_str() else {
-            return BABELEA_ERR_INVALID_LEN;
+            return BABELEA_ERR_INVALID_UTF8;
         };
         let tokens_slice: &[u32] = if accepted_tokens_len == 0 {
             &[]

@@ -269,6 +269,9 @@ pub trait ExactOrEstimatedTokenizer {
         false
     }
     fn tokenize_full(&self, text: &str) -> Result<Tokenization, &'static str>;
+    fn count_tokens_full(&self, text: &str) -> Result<usize, &'static str> {
+        Ok(self.tokenize_full(text)?.count())
+    }
 }
 
 /// Adaptive evidence serialization format.

@@ -29,6 +29,7 @@ pub struct ReceiptStore {
     scope_epochs: BTreeMap<String, u64>,
     purged_facts: BTreeSet<(String, String)>,
     receipts: BTreeMap<(String, u64), DeliveryReceipt>,
+    accepted_attestations: BTreeMap<(String, u64), ConsumerAttestation>,
     latest_attempt: BTreeMap<String, u64>,
 }
 
@@ -45,6 +46,7 @@ impl ReceiptStore {
             scope_epochs: BTreeMap::new(),
             purged_facts: BTreeSet::new(),
             receipts: BTreeMap::new(),
+            accepted_attestations: BTreeMap::new(),
             latest_attempt: BTreeMap::new(),
         })
     }
@@ -58,6 +60,7 @@ impl ReceiptStore {
             scope_epochs: BTreeMap::new(),
             purged_facts: BTreeSet::new(),
             receipts: BTreeMap::new(),
+            accepted_attestations: BTreeMap::new(),
             latest_attempt: BTreeMap::new(),
         }
     }
@@ -274,22 +277,47 @@ impl ReceiptStore {
             return Err("ErrReceiptInvalidated: cannot admit an invalidated receipt");
         }
 
-        // Handle idempotent duplicate ACKs vs conflicting duplicate ACKs.
-        if current_state == ReceiptState::Admitted || current_state == ReceiptState::UnverifiedSent
+        // Allow an HMAC-authenticated L3 attestation to upgrade an L2 `UnverifiedSent` receipt,
+        // while handling idempotent duplicate ACKs vs conflicting duplicate ACKs.
+        let upgrading_l2_to_l3 =
+            current_state == ReceiptState::UnverifiedSent && att.assurance == AssuranceLevel::L3Admitted;
+        if (current_state == ReceiptState::Admitted || current_state == ReceiptState::UnverifiedSent)
+            && !upgrading_l2_to_l3
         {
+            let prev_att_opt = self.accepted_attestations.get(&key).cloned();
             let receipt = self.receipts.get_mut(&key).unwrap();
-            let same_meta = att.assurance == receipt.assurance
-                && att.adapter_id == receipt.adapter_id
-                && att.tokenizer_id == receipt.manifest.tokenizer_id
-                && att.accepted_token_count == receipt.manifest.total_tokens
-                && att.accepted_byte_len == receipt.manifest.payload_byte_len
-                && att.permission_epoch == receipt.manifest.permission_epoch
-                && att.context_epoch == receipt.manifest.context_epoch
-                && !att.server_truncated
-                && ct_eq_bytes(
-                    att.accepted_token_digest.as_bytes(),
-                    receipt.manifest.complete_token_digest.as_bytes(),
-                );
+            let same_meta = if let Some(prev_att) = prev_att_opt {
+                att.assurance == prev_att.assurance
+                    && att.adapter_id == prev_att.adapter_id
+                    && att.tokenizer_id == prev_att.tokenizer_id
+                    && att.accepted_token_count == prev_att.accepted_token_count
+                    && att.accepted_byte_len == prev_att.accepted_byte_len
+                    && att.permission_epoch == prev_att.permission_epoch
+                    && att.context_epoch == prev_att.context_epoch
+                    && att.server_truncated == prev_att.server_truncated
+                    && ct_eq_bytes(
+                        att.accepted_token_digest.as_bytes(),
+                        prev_att.accepted_token_digest.as_bytes(),
+                    )
+                    && ct_eq_bytes(
+                        att.witness_digest.as_bytes(),
+                        prev_att.witness_digest.as_bytes(),
+                    )
+            } else {
+                att.assurance == receipt.assurance
+                    && att.adapter_id == receipt.adapter_id
+                    && att.tokenizer_id == receipt.manifest.tokenizer_id
+                    && att.accepted_token_count == receipt.manifest.total_tokens
+                    && (att.assurance == AssuranceLevel::L2TimingsObserved
+                        || (att.accepted_byte_len == receipt.manifest.payload_byte_len
+                            && ct_eq_bytes(
+                                att.accepted_token_digest.as_bytes(),
+                                receipt.manifest.complete_token_digest.as_bytes(),
+                            )))
+                    && att.permission_epoch == receipt.manifest.permission_epoch
+                    && att.context_epoch == receipt.manifest.context_epoch
+                    && !att.server_truncated
+            };
 
             let witness_ok = match att.assurance {
                 AssuranceLevel::L3Admitted => {
@@ -387,21 +415,32 @@ impl ReceiptStore {
                 receipt.adapter_id = att.adapter_id.clone();
                 receipt.admitted_facts = admitted_facts;
                 receipt.invalidation_reason.clear();
-                Ok(receipt.clone())
+                let cloned = receipt.clone();
+                self.accepted_attestations.insert(key, att.clone());
+                Ok(cloned)
             }
             AssuranceLevel::L2TimingsObserved => {
                 let expected_witness = compute_l2_timings_witness(att);
                 if !ct_eq_bytes(expected_witness.as_bytes(), att.witness_digest.as_bytes()) {
                     return Err("ErrInvalidWitness: L2 timings witness verification failed");
                 }
+                if require_l3 {
+                    return Err(
+                        "ErrInsufficientAssurance: L2 timings receipt cannot satisfy require_l3",
+                    );
+                }
                 if att.server_truncated || att.accepted_token_count != receipt.manifest.total_tokens
                 {
-                    let reason = if att.server_truncated {
-                        "server_truncated"
-                    } else {
-                        "token_count_mismatch"
-                    };
-                    invalidate_receipt(receipt, reason);
+                    // On an L3-keyed store, an unauthenticated L2 mismatch must NEVER permanently
+                    // invalidate a `Prepared` receipt (preventing spoofed L2 DoS against L3 admission).
+                    if self.hmac_key.is_empty() {
+                        let reason = if att.server_truncated {
+                            "server_truncated"
+                        } else {
+                            "token_count_mismatch"
+                        };
+                        invalidate_receipt(receipt, reason);
+                    }
                     return Err(
                         "ErrTruncatedOrCountMismatch: L2 timings indicate truncation or count mismatch",
                     );
@@ -412,13 +451,9 @@ impl ReceiptStore {
                 receipt.adapter_id = att.adapter_id.clone();
                 receipt.admitted_facts.clear();
                 receipt.invalidation_reason.clear();
-
-                if require_l3 {
-                    return Err(
-                        "ErrInsufficientAssurance: L2 timings receipt cannot satisfy require_l3",
-                    );
-                }
-                Ok(receipt.clone())
+                let cloned = receipt.clone();
+                self.accepted_attestations.insert(key, att.clone());
+                Ok(cloned)
             }
             AssuranceLevel::L0Estimated
             | AssuranceLevel::L1Tokenized
@@ -550,6 +585,27 @@ impl ReceiptStore {
                     af.token_end,
                 );
                 push_framed_line(&mut out, &ap);
+            }
+            if let Some(att) = self
+                .accepted_attestations
+                .get(&(m.request_id.clone(), m.attempt))
+            {
+                let atp = format!(
+                    "ATT|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                    escape_field(&att.request_id),
+                    att.attempt,
+                    escape_field(&att.adapter_id),
+                    att.assurance.as_u64(),
+                    escape_field(&att.tokenizer_id),
+                    escape_field(&att.accepted_token_digest),
+                    att.accepted_token_count,
+                    att.accepted_byte_len,
+                    if att.server_truncated { 1 } else { 0 },
+                    att.permission_epoch,
+                    att.context_epoch,
+                    escape_field(&att.witness_digest),
+                );
+                push_framed_line(&mut out, &atp);
             }
         }
         out.into_bytes()
@@ -744,6 +800,34 @@ impl ReceiptStore {
                     .get_mut(&(request_id, attempt))
                     .ok_or("ErrJournalMalformed: ADM references unknown receipt")?;
                 receipt.admitted_facts.push(af);
+                Ok(())
+            }
+            "ATT" => {
+                if parts.len() != 13 {
+                    return Err("ErrJournalMalformed: ATT record arity mismatch");
+                }
+                let request_id = unescape_field(parts[1])?;
+                let attempt = parse_u64(parts[2])?;
+                if !self.receipts.contains_key(&(request_id.clone(), attempt)) {
+                    return Err("ErrJournalMalformed: ATT references unknown receipt");
+                }
+                let assurance = AssuranceLevel::from_u64(parse_u64(parts[4])?)
+                    .ok_or("ErrJournalMalformed: invalid ATT assurance")?;
+                let att = ConsumerAttestation {
+                    adapter_id: unescape_field(parts[3])?,
+                    request_id: request_id.clone(),
+                    attempt,
+                    assurance,
+                    tokenizer_id: unescape_field(parts[5])?,
+                    accepted_token_digest: unescape_field(parts[6])?,
+                    accepted_token_count: parse_usize(parts[7])?,
+                    accepted_byte_len: parse_usize(parts[8])?,
+                    server_truncated: parse_bool01(parts[9])?,
+                    permission_epoch: parse_u64(parts[10])?,
+                    context_epoch: parse_u64(parts[11])?,
+                    witness_digest: unescape_field(parts[12])?,
+                };
+                self.accepted_attestations.insert((request_id, attempt), att);
                 Ok(())
             }
             _ => Err("ErrJournalMalformed: unknown journal record tag"),

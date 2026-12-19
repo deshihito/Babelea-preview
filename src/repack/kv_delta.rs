@@ -681,7 +681,7 @@ impl KvMonotonicSessionLedger {
     /// previously pinned `fact_id` missing from `l4_present_fact_ids` from
     /// `self.fact_version_serials` and `self.fact_emitted_tiers` (leaving
     /// `self.pinned_prefix_bytes` and `self.pinned_prefix_digest` untouched so
-    /// `prefix_byte_identical == true`), allowing [`KvMonotonicSessionLedger::emit_tail_delta_turn`]
+    /// `prefix_byte_identical == true`), allowing `emit_tail_delta_turn`
     /// to re-emit evicted, `PreCompact`-dropped, or `L2`-unverified facts into the tail `Δ-Frame`.
     pub fn advance_turn_with_l4_guard<T: Tokenizer + ?Sized>(
         &mut self,
@@ -695,12 +695,15 @@ impl KvMonotonicSessionLedger {
             return self.advance_turn_with_tokenizer(query, candidates, cfg, tokenizer);
         }
 
-        let evicted_ids: Vec<FactId> = self
-            .pinned_fact_ids
-            .iter()
+        let mut evicted_ids: Vec<FactId> = self
+            .fact_version_serials
+            .keys()
+            .chain(self.fact_emitted_tiers.keys())
             .copied()
             .filter(|fid| !l4_present_fact_ids.contains(fid))
             .collect();
+        evicted_ids.sort_unstable();
+        evicted_ids.dedup();
         for fid in evicted_ids {
             self.fact_version_serials.remove(&fid);
             self.fact_emitted_tiers.remove(&fid);

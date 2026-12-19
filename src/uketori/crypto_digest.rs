@@ -7,8 +7,6 @@
 use super::types::*;
 use core::hint::black_box;
 
-const BSRC_MERKLE_PAGE_SIZE: usize = 4096;
-
 const SHA256_H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -28,9 +26,9 @@ const SHA256_K: [u32; 64] = [
 #[inline]
 fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for i in 0..16 {
+    for (i, slot) in w.iter_mut().enumerate().take(16) {
         let j = i * 4;
-        w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -436,44 +434,12 @@ pub fn compute_l2_timings_witness(att: &ConsumerAttestation) -> String {
 // `.bsrc` 4,096-byte Page Merkle `Bproof` bridge
 // ---------------------------------------------------------------------------
 
-/// Computes the 4,096-byte page Merkle root (`0x00 || page` leaves, `0x01 || left || right`
-/// internal nodes, odd-node promotion) as lowercase hex.
+/// Computes the canonical 4,096-byte `.bsrc` page Merkle root matching [`crate::serve::bproof::compute_bsrc_merkle_root`]
+/// (`bytes || len_le16 || page_idx_le32 || 0x00` leaves, `left || right || 0x01` internal nodes) as lowercase hex.
 pub fn compute_bsrc_merkle_root_4k(bsrc_bytes: &[u8]) -> String {
-    let mut level: Vec<[u8; 32]> = if bsrc_bytes.is_empty() {
-        vec![sha256_bytes(&[0x00])]
-    } else {
-        bsrc_bytes
-            .chunks(BSRC_MERKLE_PAGE_SIZE)
-            .map(|page| {
-                let mut leaf = Vec::with_capacity(1 + page.len());
-                leaf.push(0x00);
-                leaf.extend_from_slice(page);
-                sha256_bytes(&leaf)
-            })
-            .collect()
-    };
-
-    let mut internal = [0u8; 65];
-    internal[0] = 0x01;
-    while level.len() > 1 {
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
-        let mut i = 0;
-        while i + 1 < level.len() {
-            internal[1..33].copy_from_slice(&level[i]);
-            internal[33..65].copy_from_slice(&level[i + 1]);
-            next.push(sha256_bytes(&internal));
-            i += 2;
-        }
-        if i < level.len() {
-            next.push(level[i]);
-        }
-        level = next;
-    }
-
-    bytes_to_lower_hex(&level[0])
+    bytes_to_lower_hex(&crate::serve::bproof::compute_bsrc_merkle_root(bsrc_bytes))
 }
 
-/// Formats a canonical `.bsrc` Merkle-anchored provenance URI.
 pub fn format_bsrc_provenance_uri(source_id: u32, merkle_root_hex: &str) -> String {
     format!("bsrc://{source_id}#merkle={merkle_root_hex}")
 }
@@ -498,15 +464,15 @@ mod tests {
         );
         // Multi-block padding boundary check (55, 56, 64 bytes)
         assert_eq!(
-            sha256_hex(&vec![b'a'; 55]),
+            sha256_hex(&[b'a'; 55]),
             "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
         );
         assert_eq!(
-            sha256_hex(&vec![b'a'; 56]),
+            sha256_hex(&[b'a'; 56]),
             "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
         );
         assert_eq!(
-            sha256_hex(&vec![b'a'; 64]),
+            sha256_hex(&[b'a'; 64]),
             "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
         );
     }
@@ -665,43 +631,22 @@ mod tests {
 
     #[test]
     fn test_bsrc_merkle_4k_and_tamper_detection() {
-        // Empty input -> single empty leaf 0x00
-        assert_eq!(compute_bsrc_merkle_root_4k(&[]), sha256_hex(&[0x00]));
+        let bproof_hex = |b: &[u8]| bytes_to_lower_hex(&crate::serve::bproof::compute_bsrc_merkle_root(b));
 
-        // Single page
+        // Empty payload matches serve::bproof
+        assert_eq!(compute_bsrc_merkle_root_4k(&[]), bproof_hex(&[]));
+
+        // Single page matches serve::bproof
         let single = vec![0x42u8; 128];
-        let mut expected_single = vec![0x00];
-        expected_single.extend_from_slice(&single);
-        assert_eq!(
-            compute_bsrc_merkle_root_4k(&single),
-            sha256_hex(&expected_single)
-        );
+        assert_eq!(compute_bsrc_merkle_root_4k(&single), bproof_hex(&single));
 
-        // 3 pages -> tests internal hashing and odd-node promotion
+        // 3 pages -> matches serve::bproof streaming internal hashing and odd-node promotion
         let mut data = vec![0x11u8; 4096];
         data.extend(vec![0x22u8; 4096]);
         data.extend(vec![0x33u8; 100]);
 
         let root = compute_bsrc_merkle_root_4k(&data);
-        let mut p0 = vec![0x00];
-        p0.extend_from_slice(&data[0..4096]);
-        let mut p1 = vec![0x00];
-        p1.extend_from_slice(&data[4096..8192]);
-        let mut p2 = vec![0x00];
-        p2.extend_from_slice(&data[8192..]);
-        let l0 = sha256_bytes(&p0);
-        let l1 = sha256_bytes(&p1);
-        let l2 = sha256_bytes(&p2);
-        let mut n01 = [0u8; 65];
-        n01[0] = 0x01;
-        n01[1..33].copy_from_slice(&l0);
-        n01[33..65].copy_from_slice(&l1);
-        let h01 = sha256_bytes(&n01);
-        let mut r = [0u8; 65];
-        r[0] = 0x01;
-        r[1..33].copy_from_slice(&h01);
-        r[33..65].copy_from_slice(&l2);
-        assert_eq!(root, sha256_hex(&r));
+        assert_eq!(root, bproof_hex(&data));
 
         // 1-byte tamper in page 2 changes root
         let mut tampered = data.clone();
