@@ -1789,3 +1789,170 @@ fn devin_round5_workspace_root_with_subdirectory_hook_cwd_invalidates_only_targe
         .unwrap();
     assert_eq!(l4_b.get("present").and_then(JsonVal::as_bool), Some(true));
 }
+
+#[test]
+fn devin_round6_nested_git_repo_isolation_and_env_var_prefix_path_expansion() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use babelea::serve::uketori_rpc::normalize_configured_workspace_path;
+
+    // 1. `${VAR}/sub` and `$VAR/sub` expand cleanly, while unset `${UNSET}/sub` returns None
+    let pid = std::process::id();
+    let base_tmp = std::env::temp_dir().join(format!("babelea_env_exp_{pid}"));
+    let _ = std::fs::create_dir_all(base_tmp.join("work space"));
+    std::env::set_var("BABELEA_TEST_WS_BASE", &base_tmp);
+    std::env::remove_var("BABELEA_DEFINITELY_UNSET_999");
+
+    let exp1 = normalize_configured_workspace_path("${BABELEA_TEST_WS_BASE}/work space")
+        .expect("expand ${VAR}/work space");
+    assert_eq!(exp1, base_tmp.join("work space"));
+    let exp2 = normalize_configured_workspace_path("$BABELEA_TEST_WS_BASE/work space")
+        .expect("expand $VAR/work space");
+    assert_eq!(exp2, base_tmp.join("work space"));
+    assert!(
+        normalize_configured_workspace_path("${BABELEA_DEFINITELY_UNSET_999}/work").is_none(),
+        "unset variable must return None rather than literal unexpanded string"
+    );
+    assert!(normalize_configured_workspace_path("${BABELEA_DEFINITELY_UNSET_999}").is_none());
+    std::env::remove_var("BABELEA_TEST_WS_BASE");
+
+    // 2. Nested Git repo isolation: parent `/monorepo` registers its MCP workspace marker AND `.git`,
+    //    while nested `/monorepo/vendor/lib` has its own `.git` and starts without explicit `--workspace`.
+    //    Compacting `vendor/lib` (or `vendor/lib/src`) MUST NOT invalidate parent `monorepo`!
+    let monorepo = std::env::temp_dir().join(format!("babelea_monorepo_{pid}"));
+    let vendor_lib = monorepo.join("vendor").join("lib");
+    let vendor_src = vendor_lib.join("src");
+    let _ = std::fs::create_dir_all(monorepo.join(".git"));
+    let _ = std::fs::create_dir_all(vendor_lib.join(".git"));
+    let _ = std::fs::create_dir_all(&vendor_src);
+
+    let exact_tok = exact_test_bpe_tokenizer();
+    let key = b"0123456789abcdef0123456789abcdef";
+
+    // Parent server registered first!
+    let mut rpc_parent =
+        UketoriRpcSession::with_hmac_key_in_workspace(key.to_vec(), &monorepo).unwrap();
+    // Child server initialized from `vendor_lib` via discovery (simulated by resolving `vendor_lib` without explicit override)
+    let discovered_child_key =
+        babelea::serve::uketori_rpc::resolve_workspace_precompact_key_with_fallback(
+            None,
+            Some(&vendor_lib),
+        );
+    let canon_parent = std::fs::canonicalize(&monorepo).unwrap();
+    let canon_child = std::fs::canonicalize(&vendor_lib).unwrap();
+    assert_eq!(
+        discovered_child_key,
+        canon_child.to_string_lossy(),
+        "nested .git repository must not attach to parent monorepo marker"
+    );
+    let mut rpc_child =
+        UketoriRpcSession::with_hmac_key_in_workspace(key.to_vec(), &vendor_lib).unwrap();
+    assert_ne!(canon_parent, canon_child);
+
+    let admit_unbound = |rpc: &mut UketoriRpcSession, req_id: &str, fid: &str| -> String {
+        let prep = rpc
+            .dispatch(
+                &exact_tok,
+                "uketori_prepare",
+                &parse_json(&format!(
+                    r#"{{"request_id":"{req_id}","query":"q","budget":128,"facts":[{{"fact_id":"{fid}","entity":"pkg","attribute":"ver","value":"1.0"}}]}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        let rev = prep.get("rev_digests").and_then(JsonVal::as_arr).unwrap()[0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let td = prep.get("token_digest").and_then(JsonVal::as_str).unwrap().to_string();
+        let tc = prep.get("total_tokens").and_then(JsonVal::as_usize).unwrap();
+        let bl = prep.get("final_prompt").and_then(JsonVal::as_str).unwrap().len();
+        let tid = prep.get("tokenizer_id").and_then(JsonVal::as_str).unwrap().to_string();
+        let mut att = ConsumerAttestation {
+            adapter_id: String::from("babelea-minidora"),
+            request_id: req_id.to_string(),
+            attempt: 1,
+            assurance: AssuranceLevel::L3Admitted,
+            tokenizer_id: tid.clone(),
+            accepted_token_digest: td.clone(),
+            accepted_token_count: tc,
+            accepted_byte_len: bl,
+            server_truncated: false,
+            permission_epoch: 1,
+            context_epoch: 1,
+            witness_digest: String::new(),
+        };
+        att.witness_digest = compute_l3_hmac_witness(key, &att);
+        rpc.dispatch(
+            &exact_tok,
+            "uketori_admit",
+            &parse_json(&format!(
+                r#"{{"request_id":"{req_id}","attempt":1,"adapter_id":"babelea-minidora","assurance":"L3_ADMITTED","tokenizer_id":"{tid}","accepted_token_digest":"{td}","accepted_token_count":{tc},"accepted_byte_len":{bl},"context_epoch":1,"permission_epoch":1,"witness_digest":"{}"}}"#,
+                att.witness_digest
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        rev
+    };
+
+    let rev_parent = admit_unbound(&mut rpc_parent, "req-mono-parent", "f-mono-parent");
+    let rev_child = admit_unbound(&mut rpc_child, "req-mono-child", "f-mono-child");
+
+    // Fire PreCompact hook inside nested `vendor/lib/src` without `--workspace` or env vars:
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let stdin_json = format!(
+        r#"{{"session_id":"conv-vendor","cwd":"{}","hook_event_name":"PreCompact"}}"#,
+        vendor_src.to_string_lossy().replace('\\', "\\\\")
+    );
+    let mut child_proc = Command::new(bin)
+        .current_dir(&vendor_src)
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("BABELEA_UKETORI_WORKSPACE")
+        .args(["uketori", "precompact-notify"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn precompact-notify in nested vendor_src");
+    child_proc
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_json.as_bytes())
+        .unwrap();
+    assert!(child_proc.wait_with_output().unwrap().status.success());
+
+    // Child nested repo MUST be invalidated:
+    let l4_child = rpc_child
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"fact_id":"f-mono-child","rev_digest":"{rev_child}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(l4_child.get("present").and_then(JsonVal::as_bool), Some(false));
+
+    // Parent monorepo MUST remain valid (`present: true`)!
+    let l4_parent = rpc_parent
+        .dispatch(
+            &exact_tok,
+            "uketori_verify_l4",
+            &parse_json(&format!(
+                r#"{{"fact_id":"f-mono-parent","rev_digest":"{rev_parent}","proposed_turn_tokens":16,"window_limit_tokens":2048}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        l4_parent.get("present").and_then(JsonVal::as_bool),
+        Some(true),
+        "compacting nested vendor/lib git repo must never invalidate parent monorepo L4 state"
+    );
+}

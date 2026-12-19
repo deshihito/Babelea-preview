@@ -143,44 +143,103 @@ fn process_workspace_override() -> &'static Mutex<Option<std::path::PathBuf>> {
     WS_OVERRIDE.get_or_init(|| Mutex::new(None))
 }
 
-/// Expands leading `~/` and `$VAR` / `${VAR}` references in a configured workspace path.
+/// Expands leading `~/` and any embedded `$VAR` or `${VAR}` references in a configured workspace path.
+/// Returns `None` if the path is empty or references an unset/empty/malformed environment variable.
 pub fn normalize_configured_workspace_path(raw: &str) -> Option<std::path::PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(inner) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-        let val = std::env::var(inner.trim()).ok()?;
-        let vt = val.trim();
-        if vt.is_empty() {
+
+    let mut working = String::new();
+    let rest = if trimmed == "~" {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()?;
+        let ht = home.trim();
+        if ht.is_empty() {
             return None;
         }
-        return Some(std::path::PathBuf::from(vt));
-    }
-    if let Some(var_name) = trimmed.strip_prefix('$') {
-        if !var_name.contains('/') && !var_name.contains('\\') {
-            let val = std::env::var(var_name.trim()).ok()?;
-            let vt = val.trim();
-            if vt.is_empty() {
+        working.push_str(ht);
+        ""
+    } else if let Some(after_tilde) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()?;
+        let ht = home.trim();
+        if ht.is_empty() {
+            return None;
+        }
+        working.push_str(ht.trim_end_matches(['/', '\\']));
+        working.push(std::path::MAIN_SEPARATOR);
+        after_tilde
+    } else {
+        trimmed
+    };
+
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 >= bytes.len() {
                 return None;
             }
-            return Some(std::path::PathBuf::from(vt));
-        }
-    }
-    if trimmed == "~" || trimmed.starts_with("~/") {
-        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-            let ht = home.trim();
-            if !ht.is_empty() {
-                let hp = std::path::PathBuf::from(ht);
-                return Some(if trimmed == "~" {
-                    hp
-                } else {
-                    hp.join(&trimmed[2..])
-                });
+            if bytes[i + 1] == b'{' {
+                let close_rel = rest[i + 2..].find('}')?;
+                let expr = rest[i + 2..i + 2 + close_rel].trim();
+                if expr.is_empty() {
+                    return None;
+                }
+                let (var_name, fallback_opt) = match expr.split_once(":-") {
+                    Some((lhs, rhs)) => (lhs.trim(), Some(rhs)),
+                    None => (expr, None),
+                };
+                if var_name.is_empty() {
+                    return None;
+                }
+                match std::env::var(var_name).ok().filter(|v| !v.trim().is_empty()) {
+                    Some(val) => working.push_str(val.trim()),
+                    None => {
+                        let fb = fallback_opt?;
+                        let expanded_fb = normalize_configured_workspace_path(fb)?;
+                        working.push_str(&expanded_fb.to_string_lossy());
+                    }
+                }
+                i += 2 + close_rel + 1;
+            } else {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end == start {
+                    return None;
+                }
+                let var_name = &rest[start..end];
+                let val = std::env::var(var_name)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())?;
+                working.push_str(val.trim());
+                i = end;
             }
+        } else {
+            let ch = rest[i..].chars().next()?;
+            working.push(ch);
+            i += ch.len_utf8();
         }
     }
-    Some(std::path::PathBuf::from(trimmed))
+
+    let final_trimmed = working.trim();
+    if final_trimmed.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(final_trimmed))
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -239,16 +298,14 @@ fn env_workspace_root() -> Option<std::path::PathBuf> {
 #[cfg(not(target_arch = "wasm32"))]
 fn discover_project_root_from_cwd(dir: &std::path::Path) -> std::path::PathBuf {
     let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    // 1. Prefer the deepest ancestor registered by an active `UketoriRpcSession` MCP server.
-    for anc in canon.ancestors() {
-        let key = anc.to_string_lossy();
-        if key != "/" && workspace_root_registry_marker_path(&key).exists() {
-            return anc.to_path_buf();
-        }
-    }
-    // 2. Fall back to `.git` or `.claude` project root markers.
+    // Walk inner-to-outer in a single pass so a nested `.git` / `.claude` boundary stops
+    // immediately and never climbs to a parent monorepo's registered workspace marker.
     for anc in canon.ancestors() {
         if anc.join(".git").exists() || anc.join(".claude").exists() {
+            return anc.to_path_buf();
+        }
+        let key = anc.to_string_lossy();
+        if key != "/" && workspace_root_registry_marker_path(&key).exists() {
             return anc.to_path_buf();
         }
     }
