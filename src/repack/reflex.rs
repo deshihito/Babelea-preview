@@ -1278,12 +1278,14 @@ fn has_coordinate_or_ambiguous_phrase(target_subject: &str, target_attribute: &s
 /// `true` when `s` is ASCII and its only whitespace is single spaces.
 #[inline]
 fn has_single_ascii_spaces(s: &str) -> bool {
-    let mut prev_space = false;
-    s.bytes().all(|b| {
-        let ok = if b == b' ' { !prev_space } else { b > b' ' && b < 0x7f };
-        prev_space = b == b' ';
-        ok
-    })
+    let mut prev = 0;
+    for &b in s.as_bytes() {
+        if b < b' ' || b >= 0x7f || (b == b' ' && prev == b' ') {
+            return false;
+        }
+        prev = b;
+    }
+    true
 }
 
 #[inline]
@@ -1316,11 +1318,13 @@ fn collapse_ascii_spaces(s: &str) -> String {
 #[inline]
 fn strip_en_article(s: &str) -> &str {
     let t = s.trim();
-    ["the ", "a ", "an "]
-        .into_iter()
-        .find_map(|article| strip_prefix_ignore_ascii_case(t, article))
-        .unwrap_or(t)
-        .trim()
+    let rest = match t.as_bytes() {
+        [b't' | b'T', b'h' | b'H', b'e' | b'E', b' ', ..] => &t[4..],
+        [b'a' | b'A', b'n' | b'N', b' ', ..] => &t[3..],
+        [b'a' | b'A', b' ', ..] => &t[2..],
+        _ => return t,
+    };
+    rest.trim_start()
 }
 
 #[inline]

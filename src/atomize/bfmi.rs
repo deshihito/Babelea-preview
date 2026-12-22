@@ -22,7 +22,6 @@ use crate::bpack::BsrcStore;
 use crate::fact::fnv1a;
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -534,7 +533,7 @@ fn mmap_bfmi_readonly(path: &Path) -> io::Result<BfmiBacking> {
     const PROT_READ: c_int = 1;
     const MAP_PRIVATE: c_int = 2;
 
-    let file = File::open(path)?;
+    let file = std::fs::File::open(path)?;
     let raw_len = file.metadata()?.len();
     let len = usize::try_from(raw_len).map_err(|_| {
         io::Error::new(

@@ -817,6 +817,7 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
 }
 
 /// Whether `name` is one that this cache gives to its files.
+#[cfg(unix)]
 fn is_cache_file_name(name: &str) -> bool {
     name.starts_with(".tmp.")
         || name.split_once('.').is_some_and(|(key, _)| {

@@ -4,7 +4,8 @@
 //! 1. **Linear-time HTML & control-character sanitization** ([`extract_clean_body_from_html`] +
 //!    bidirectional/zero-width control stripping).
 //! 2. **External data-only & prompt-injection isolation** ([`external_isolation_attrs`],
-//!    [`DATA_ONLY_ATTR`], [`DIRECTIVE_FLAGGED_ATTR`]).
+//!    [`DATA_ONLY_ATTR`](crate::ingest::corroborate::DATA_ONLY_ATTR),
+//!    [`DIRECTIVE_FLAGGED_ATTR`]).
 //! 3. **Write-time State-Transition Surprise Gate** ([`evaluate_surprise_gate_detailed`]).
 //! 4. **Mozilla PSL eTLD+1 + SimHash64 independent-domain corroboration**
 //!    ([`CorroborationTracker`]), promoting `L0Staging -> L1Corroborated` *only* when
