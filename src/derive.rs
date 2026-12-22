@@ -58,7 +58,8 @@
 
 use crate::entities::extract_entities_with_spans;
 use crate::fact::{
-    fact_id_for, Day, Fact, FactId, FactKind, RelationEdge, RelationKind, SourceRef,
+    fact_id_for, CodeEdgeKind, Day, Fact, FactId, FactKind, RelationEdge, RelationKind, SourceRef,
+    TypedEdgeKind,
 };
 use crate::index::Index;
 use crate::store::Store;
@@ -297,23 +298,73 @@ fn has_provenance_ancestor(store: &Store, start: FactId, target: FactId) -> bool
         return true;
     }
     let mut stack = vec![start];
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::from([start]);
     while let Some(cur) = stack.pop() {
-        if !visited.insert(cur) {
-            continue;
-        }
         if let Some(f) = store.get(cur) {
             for path in &f.derived_from {
                 for &p in path {
                     if p == target {
                         return true;
                     }
-                    stack.push(p);
+                    if visited.insert(p) {
+                        stack.push(p);
+                    }
                 }
             }
         }
     }
     false
+}
+
+/// Active facts that state `edge` in the words of `statement`,
+/// with or without its final period.
+fn facts_stating<'a, T: Tokenizer>(
+    store: &'a Store,
+    tokenizer: &'a T,
+    edge: &'a RelationEdge,
+    statement: &'a str,
+) -> impl Iterator<Item = &'a Fact> {
+    store
+        .relation_facts_by_subject(&edge.subject)
+        .into_iter()
+        .filter_map(|id| store.get(id))
+        .filter(move |f| f.relation.as_ref() == Some(edge))
+        .filter(move |f| {
+            tokenizer.decode(&f.block.tokens).trim_end_matches('.')
+                == statement.trim_end_matches('.')
+        })
+}
+
+/// Retract the conclusion that the direct fact `id` now states
+/// itself, so that the order in which they arrive does not matter.
+/// `may_replace(id, conclusion)` can keep a conclusion.
+pub(crate) fn retract_conclusion_stated_by<T: Tokenizer>(
+    store: &mut Store,
+    index: &mut Index,
+    tokenizer: &T,
+    id: FactId,
+    may_replace: &dyn Fn(FactId, FactId) -> bool,
+) {
+    let Some(fact) = store.get(id) else {
+        return;
+    };
+    let Some(edge) = &fact.relation else {
+        return;
+    };
+    let statement = tokenizer.decode(&fact.block.tokens);
+    let stated: HashSet<FactId> = facts_stating(store, tokenizer, edge, &statement)
+        .filter(|f| !f.derived_from.is_empty() && may_replace(id, f.id))
+        .map(|f| f.id)
+        .collect();
+    if stated.is_empty() {
+        return;
+    }
+    for &conclusion in &stated {
+        if let Some(gone) = store.remove(conclusion) {
+            index.remove(&gone);
+        }
+    }
+    retract_derived(store, index, &stated);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -335,17 +386,23 @@ fn materialize<T: Tokenizer>(
     recorded_at: Day,
 ) -> Option<FactId> {
     let block = tokenizer.encode_fact(statement);
-    if store.has_active_direct_block(&block) {
+    if store.has_active_direct_block(&block)
+        || relation.as_ref().is_some_and(|edge| {
+            facts_stating(store, tokenizer, edge, statement).any(|f| f.derived_from.is_empty())
+        })
+    {
         return None;
     }
     let id = fact_id_for(&block);
     if let Some(existing) = store.get(id) {
         if !existing.derived_from.is_empty() && existing.superseded_by.is_none() {
+            let path = premises.to_vec();
             // Never attach a cyclic provenance path (where `id` already supports one of `premises`).
-            if premises.iter().any(|&p| has_provenance_ancestor(store, p, id)) {
+            if !existing.derived_from.contains(&path)
+                && premises.iter().any(|&p| has_provenance_ancestor(store, p, id))
+            {
                 return None;
             }
-            let path = premises.to_vec();
             // A shorter derivation path lowers the stored depth
             // (cycle 18): depth is max-premise+1, so a balanced
             // path reaches farther than the linear path that
@@ -652,6 +709,13 @@ fn edge_label(edge: &RelationEdge) -> String {
     }
 }
 
+/// Whether `fact` states a call between two code symbols.
+pub(crate) fn is_code_call(fact: &Fact) -> bool {
+    fact.typed_edges
+        .iter()
+        .any(|e| e.kind == TypedEdgeKind::Code(CodeEdgeKind::Calls))
+}
+
 /// Try to materialize the conclusion of one emergence-algebra
 /// pair (cycle 18, §12.18). The rule set is a relation algebra,
 /// not a pattern list per question shape:
@@ -675,7 +739,9 @@ fn edge_label(edge: &RelationEdge) -> String {
 /// cap, and a branching DAG is bounded by paths of length
 /// ≤ depth+1. Both premises must be active with validity
 /// covering the ingest day (current conclusions only, §9.5);
-/// surfaces match exactly at the intermediate entity. Set
+/// surfaces match exactly at the intermediate entity. Two code
+/// calls do not compose: a call graph has too many paths to
+/// materialize, and queries walk its edges themselves. Set
 /// operations and arithmetic aggregation are deliberately not
 /// materialized: their conclusions are not pairwise relation
 /// compositions, and subset-sum style minting is combinatorial.
@@ -687,8 +753,11 @@ fn algebra_pair<T: Tokenizer>(
     second_id: FactId,
     recorded_at: Day,
 ) -> Option<FactId> {
-    let first = store.get(first_id)?.clone();
-    let second = store.get(second_id)?.clone();
+    let (first, second) = (store.get(first_id)?, store.get(second_id)?);
+    if is_code_call(first) && is_code_call(second) {
+        return None;
+    }
+    let (first, second) = (first.clone(), second.clone());
     if first.superseded_by.is_some() || second.superseded_by.is_some() {
         return None;
     }
@@ -1286,6 +1355,33 @@ mod tests {
             0,
             "the conclusion is already stated directly"
         );
+    }
+
+    #[test]
+    fn a_statement_replaces_its_own_conclusion_in_either_order() {
+        let stated = "Alpha Module depends on Gamma Module";
+        let [ab, bc, cd] = [
+            "Alpha Module depends on Beta Module.",
+            "Beta Module depends on Gamma Module.",
+            "Gamma Module depends on Delta Module.",
+        ];
+        for lines in [[stated, ab, bc, cd], [ab, bc, cd, stated], [cd, ab, bc, stated]] {
+            let (store, _index, tok) = build(&lines);
+            let mut derived: Vec<String> = store
+                .active_facts()
+                .filter(|f| !f.derived_from.is_empty())
+                .map(|f| tok.decode(&f.block.tokens))
+                .collect();
+            derived.sort();
+            assert_eq!(
+                derived,
+                [
+                    "Alpha Module depends on Delta Module.",
+                    "Beta Module depends on Delta Module."
+                ],
+                "{lines:?}"
+            );
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@ use babelea::bpack::{compile_to_bytes, write_bpack, Bpack, BsrcStore, BuildOptio
 use babelea::cli_media::{
     run_ingest_media, run_query_media, IngestMediaArgs, MediaModality, QueryMediaArgs, QueryMediaMode,
 };
+use babelea::code::{call_edges_to_raw_facts, CallEdge};
 use babelea::fact::fnv1a;
 use babelea::federated::epistemic_merge::{three_way_merge_epistemic, EpistemicBranchInput};
 use babelea::ffi::{
@@ -755,15 +756,25 @@ fn a_pack_with_overlapping_sections_is_refused() {
     let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
     let field = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
     let sections = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
-    let entries: Vec<usize> = (0..sections)
-        .map(|i| 64 + i * 24)
-        .filter(|&e| field(&bytes, e + 16) > 0)
-        .collect();
-    let mut bad = bytes.clone();
-    let first = field(&bytes, entries[0] + 8);
-    bad[entries[1] + 8..entries[1] + 16].copy_from_slice(&first.to_le_bytes());
+    let dir_end = 64 + sections * 24;
+    let mut entries: Vec<usize> =
+        (64..dir_end).step_by(24).filter(|&e| field(&bytes, e + 16) > 0).collect();
+    entries.sort_by_key(|&e| field(&bytes, e + 8));
+    let reseal = |b: &mut Vec<u8>| {
+        let sum = fnv1a(&[&b[..48], &(b.len() as u64).to_le_bytes(), &b[64..dir_end]].concat());
+        b[48..56].copy_from_slice(&sum.to_le_bytes());
+    };
+    let mut same = bytes.clone();
+    reseal(&mut same);
+    assert!(same == bytes);
+    for pair in entries.windows(2) {
+        let mut bad = bytes.clone();
+        let longer = field(&bytes, pair[1] + 8) - field(&bytes, pair[0] + 8) + 8;
+        bad[pair[0] + 16..pair[0] + 24].copy_from_slice(&longer.to_le_bytes());
+        reseal(&mut bad);
+        assert!(Bpack::from_bytes(bad).is_err());
+    }
     assert!(Bpack::from_bytes(bytes).is_ok());
-    assert!(Bpack::from_bytes(bad).is_err());
 }
 
 #[test]
@@ -837,4 +848,169 @@ fn ffi_accepts_unaligned_token_pointers() {
         babelea_draft_handle_free(handle);
     }
     assert_eq!(nodes[..written].iter().map(|n| n.token).collect::<Vec<_>>(), [14, 15, 16]);
+}
+
+fn call_graph(files: std::ops::Range<usize>) -> Vec<CallEdge> {
+    files
+        .flat_map(|i| (1..8).map(move |d| (i, (i + d * d) % 60)))
+        .map(|(a, b)| CallEdge {
+            caller: format!("step_{a}"),
+            callee: format!("step_{b}"),
+            file: format!("src/step_{}.rs", a / 6),
+        })
+        .collect()
+}
+
+fn derived_texts(tok: &O200kTokenizer, bp: &Bpack) -> Vec<String> {
+    (0..bp.num_facts())
+        .filter(|&d| bp.is_fact_derived(d))
+        .map(|d| tok.decode(&bp.fact_tokens(d)))
+        .collect()
+}
+
+#[test]
+fn a_call_graph_is_stored_without_its_transitive_closure() {
+    let tok = O200kTokenizer::new();
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let mut raws = call_edges_to_raw_facts(&call_graph(0..60));
+    raws.push(RawFact {
+        statement: "step_4 is unavailable.".to_string(),
+        ..Default::default()
+    });
+    ingest_raw_facts(&mut store, &mut index, &tok, &raws, "code", 20_000);
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let derived = derived_texts(&tok, &Bpack::from_bytes(bytes).unwrap());
+    assert_eq!(derived.len(), 7, "{derived:?}");
+    assert!(derived
+        .iter()
+        .all(|d| d.contains("cannot be satisfied because step_4 is unavailable")));
+}
+
+#[test]
+fn refreshing_a_source_file_does_not_derive_the_closure_of_its_calls() {
+    let tok = O200kTokenizer::new();
+    for (note, expected) in [(None, 0), (Some("step_4 is unavailable."), 7)] {
+        let dir = TempDir::new("call_refresh");
+        let path = dir.join("code.bpack");
+        let mut store = Store::new();
+        let mut index = Index::new();
+        let mut raws = call_edges_to_raw_facts(&call_graph(6..60));
+        raws.extend(note.map(|n| RawFact { statement: n.to_string(), ..Default::default() }));
+        ingest_raw_facts(&mut store, &mut index, &tok, &raws, "code", 20_000);
+        write_bpack(&path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+        let mut eng = OverlayEngine::open_with_wal(&path, None, None, &tok).unwrap();
+        for edges in [0..5, 0..6] {
+            eng.refresh_source_files(&tok, &["src/step_0.rs"], |_| {
+                Ok(call_edges_to_raw_facts(&call_graph(edges.clone())))
+            })
+            .unwrap();
+            eng.compact_to_path(&tok, &path).unwrap();
+        }
+        let bp = Bpack::open(&path).unwrap();
+        let derived = derived_texts(&tok, &bp);
+        assert_eq!(derived.len(), expected, "{derived:?}");
+        assert_eq!(bp.num_facts() as usize, 60 * 7 + usize::from(note.is_some()) + expected);
+    }
+}
+
+#[test]
+fn a_refreshed_store_concludes_what_a_fresh_one_does() {
+    let tok = O200kTokenizer::new();
+    for seed in 0..12usize {
+        let node = |i: usize| (i * 37 + seed * 11 + i * i % 7) % 40;
+        let calls: Vec<CallEdge> = (0..70)
+            .map(|i| (node(i), node(i * 5 + 3)))
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| CallEdge {
+                caller: format!("step_{a}"),
+                callee: format!("step_{b}"),
+                file: format!("src/step_{}.rs", a % 4),
+            })
+            .collect();
+        let (a, b, c, d) = (node(1), node(2), node(4), node(6));
+        let notes: Vec<RawFact> = [
+            format!("step_{a} depends on step_{b}."),
+            format!("step_{c} is unavailable."),
+            format!("step_{d} is a subclass of step_{a}."),
+        ]
+        .into_iter()
+        .map(|statement| RawFact { statement, ..Default::default() })
+        .collect();
+        let build = |calls: &[CallEdge]| {
+            let mut store = Store::new();
+            let mut index = Index::new();
+            let mut raws = notes.clone();
+            raws.extend(call_edges_to_raw_facts(calls));
+            ingest_raw_facts(&mut store, &mut index, &tok, &raws, "code", 20_000);
+            compile_to_bytes(&store, &index, &tok, &BuildOptions::default())
+        };
+        let (changed, kept): (Vec<_>, Vec<_>) =
+            calls.iter().cloned().partition(|c| c.file == "src/step_0.rs");
+        let mut expected = derived_texts(&tok, &Bpack::from_bytes(build(&calls)).unwrap());
+        assert!(!expected.is_empty());
+
+        let dir = TempDir::new("call_equal");
+        let path = dir.join("code.bpack");
+        std::fs::write(&path, build(&kept)).unwrap();
+        let mut eng = OverlayEngine::open_with_wal(&path, None, None, &tok).unwrap();
+        for edges in [&changed[..changed.len() / 2], &changed[..]] {
+            eng.refresh_source_files(&tok, &["src/step_0.rs"], |_| {
+                Ok(call_edges_to_raw_facts(edges))
+            })
+            .unwrap();
+            eng.compact_to_path(&tok, &path).unwrap();
+        }
+        let mut got = derived_texts(&tok, &Bpack::open(&path).unwrap());
+        expected.sort();
+        got.sort();
+        assert_eq!(got, expected, "seed {seed}");
+    }
+}
+
+#[test]
+fn a_refresh_does_not_conclude_a_call_that_is_already_stated() {
+    let tok = O200kTokenizer::new();
+    let dir = TempDir::new("call_stated");
+    let path = dir.join("code.bpack");
+    let edge = |caller: &str, callee: &str| CallEdge {
+        caller: caller.to_string(),
+        callee: callee.to_string(),
+        file: format!("src/{caller}.rs"),
+    };
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let mut raws = call_edges_to_raw_facts(&[edge("step_1", "step_3")]);
+    raws.push(RawFact {
+        statement: "step_1 depends on step_2.".to_string(),
+        ..Default::default()
+    });
+    ingest_raw_facts(&mut store, &mut index, &tok, &raws, "code", 20_000);
+    write_bpack(&path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    let mut eng = OverlayEngine::open_with_wal(&path, None, None, &tok).unwrap();
+    eng.refresh_source_files(&tok, &["src/step_2.rs"], |_| {
+        Ok(call_edges_to_raw_facts(&[edge("step_2", "step_3"), edge("step_2", "step_4")]))
+    })
+    .unwrap();
+    eng.compact_to_path(&tok, &path).unwrap();
+    let derived = derived_texts(&tok, &Bpack::open(&path).unwrap());
+    assert_eq!(derived, ["step_1 depends on step_4."]);
+}
+
+#[test]
+fn an_untrusted_statement_does_not_replace_a_trusted_conclusion() {
+    let tok = O200kTokenizer::new();
+    let (pack, _) = pack_of(&tok, &["The staging port is 5432."]);
+    let mut eng = OverlayEngine::from_bpack(pack);
+    for (text, tier) in [
+        ("Alpha Module depends on Beta Module.", TrustTier::L2Verified),
+        ("Beta Module depends on Gamma Module.", TrustTier::L2Verified),
+        ("Alpha Module depends on Gamma Module", TrustTier::L0Staging),
+    ] {
+        eng.upsert_fact_with_biba_policy(&tok, text, "ops", None, Vec::new(), tier).unwrap();
+    }
+    let mask = 1 << TrustTier::L2Verified as u8;
+    let (hits, _) =
+        eng.search_with_trust_mask(&tok, "What does Alpha Module depend on?", &[], None, mask, 32);
+    assert!(hits.iter().any(|h| eng.hit_text(&tok, h) == "Alpha Module depends on Gamma Module."));
 }

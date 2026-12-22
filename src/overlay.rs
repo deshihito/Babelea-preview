@@ -11,7 +11,7 @@ use crate::bpack::{
     Bpack, BuildOptions, SearchStats, Tombstone,
 };
 use crate::entities::extract_entities;
-use crate::fact::{fnv1a, Day, Fact, FactId, TokenId};
+use crate::fact::{fnv1a, CodeEdgeKind, Day, Fact, FactId, TokenId, TypedRelationEdge};
 use crate::index::Index;
 use crate::ingest::biba_manifest::{
     evaluate_biba_write, search_trusted_shards_block_max_wand, shard_matches_trust_mask,
@@ -4707,6 +4707,111 @@ impl OverlayEngine {
         Self::collect_derivation_premises(shard_snaps, &subjects, &objects)
     }
 
+    /// `per_shard_rel` and the relations stated in `delta_store`, without the code calls that no
+    /// conclusion rests on. Calls do not compose with one another, so a call counts only within
+    /// derivation reach of another relation, or when it already states what would be concluded.
+    /// Each shard premise comes with whether it is a call.
+    fn without_idle_calls(
+        &self,
+        shard_snaps: &[(std::sync::Arc<Bpack>, Tombstone)],
+        per_shard_rel: &[Vec<u32>],
+    ) -> (Vec<Vec<(u32, bool)>>, Vec<&Fact>) {
+        struct Call {
+            subject: u64,
+            object: u64,
+            premise: usize,
+        }
+        let mut calls: Vec<Call> = Vec::new();
+        let mut subjects: HashSet<u64> = HashSet::new();
+        let mut objects: HashSet<u64> = HashSet::new();
+        let mut add = |is_call: bool, subject: u64, object: u64, premise: usize| {
+            if is_call {
+                calls.push(Call { subject, object, premise });
+            } else {
+                subjects.insert(subject);
+                objects.insert(object);
+            }
+        };
+
+        let mut premises: Vec<Vec<(u32, bool)>> = Vec::with_capacity(per_shard_rel.len());
+        let mut num_premises = 0usize;
+        for ((bp, _), dense_ids) in shard_snaps.iter().zip(per_shard_rel) {
+            if dense_ids.is_empty() {
+                premises.push(Vec::new());
+                continue;
+            }
+            let call_ids = bp.code_call_dense_ids();
+            for edge in bp.all_relation_edges(None) {
+                if !edge.is_forward() || edge.prose_kind().is_none() {
+                    continue;
+                }
+                let d = edge.fact_dense_id;
+                if let Ok(i) = dense_ids.binary_search(&d) {
+                    let is_call = call_ids.contains(&d);
+                    add(is_call, edge.src_entity_hash, edge.dst_entity_hash, num_premises + i);
+                }
+            }
+            num_premises += dense_ids.len();
+            premises.push(dense_ids.iter().map(|&d| (d, call_ids.contains(&d))).collect());
+        }
+        let mut delta_premises: Vec<&Fact> = Vec::new();
+        for fact in self.delta_store.active_facts().filter(|f| f.derived_from.is_empty()) {
+            let Some(rel) = &fact.relation else {
+                continue;
+            };
+            add(
+                crate::derive::is_code_call(fact),
+                fnv1a(rel.subject.to_lowercase().as_bytes()),
+                fnv1a(rel.object.to_lowercase().as_bytes()),
+                num_premises + delta_premises.len(),
+            );
+            delta_premises.push(fact);
+        }
+
+        let mut by_subject: HashMap<u64, Vec<&Call>> = HashMap::new();
+        let mut by_object: HashMap<u64, Vec<&Call>> = HashMap::new();
+        for call in &calls {
+            by_subject.entry(call.subject).or_default().push(call);
+            by_object.entry(call.object).or_default().push(call);
+        }
+        let mut concluded: HashSet<u64> = subjects.clone();
+        for (mut seen, callers) in [(subjects, true), (objects, false)] {
+            let mut frontier: Vec<u64> = seen.iter().copied().collect();
+            for _ in 0..crate::derive::MAX_DERIVATION_DEPTH {
+                let mut next = Vec::new();
+                for entity in frontier {
+                    let reached = if callers { &by_object } else { &by_subject };
+                    for call in reached.get(&entity).into_iter().flatten() {
+                        concluded.insert(call.subject);
+                        let end = if callers { call.subject } else { call.object };
+                        if seen.insert(end) {
+                            next.push(end);
+                        }
+                    }
+                }
+                frontier = next;
+            }
+        }
+        let counts: HashSet<usize> = concluded
+            .iter()
+            .filter_map(|subject| by_subject.get(subject))
+            .flatten()
+            .map(|call| call.premise)
+            .collect();
+        let mut premise = 0usize;
+        for list in &mut premises {
+            list.retain(|&(_, is_call)| {
+                premise += 1;
+                !is_call || counts.contains(&(premise - 1))
+            });
+        }
+        delta_premises.retain(|fact| {
+            premise += 1;
+            !crate::derive::is_code_call(fact) || counts.contains(&(premise - 1))
+        });
+        (premises, delta_premises)
+    }
+
     /// Conclusions that follow from the shard premises in `per_shard_rel` together with the live
     /// relations in `delta_store`, each with the highest tier whose facts alone support it.
     fn derive_across_shards<T: Tokenizer>(
@@ -4718,13 +4823,16 @@ impl OverlayEngine {
         if per_shard_rel.iter().all(Vec::is_empty) {
             return Vec::new();
         }
+        let (shard_premises, delta_premises) =
+            self.without_idle_calls(shard_snaps, per_shard_rel);
         let fallback_day = today_day();
         // Oldest first, as the premises were recorded: a conclusion holds as of its last premise.
         let mut by_day_pack: BTreeMap<(Day, String), Vec<(TrustTier, RawFact)>> = BTreeMap::new();
-        for (s_idx, dense_list) in per_shard_rel.iter().enumerate() {
+        let call_marker = TypedRelationEdge::code(CodeEdgeKind::Calls, "", "", 0);
+        for (s_idx, dense_list) in shard_premises.iter().enumerate() {
             let bp = &shard_snaps[s_idx].0;
             let bit_to_pack: HashMap<u8, String> = bp.facet_names().iter().cloned().collect();
-            for &d in dense_list {
+            for &(d, is_call) in dense_list {
                 let Some(meta) = bp.fact_meta_v2(d) else {
                     continue;
                 };
@@ -4742,6 +4850,7 @@ impl OverlayEngine {
                     statement: text,
                     aliases: Vec::new(),
                     title,
+                    typed_edges: if is_call { vec![call_marker.clone()] } else { Vec::new() },
                     ..Default::default()
                 };
                 by_day_pack
@@ -4750,10 +4859,7 @@ impl OverlayEngine {
                     .push((self.shards[s_idx].trust_tier, raw));
             }
         }
-        for f in self.delta_store.active_facts() {
-            if !f.derived_from.is_empty() || f.relation.is_none() {
-                continue;
-            }
+        for f in delta_premises {
             let text = tokenizer.decode(&f.block.tokens);
             let raw = RawFact {
                 source_span: f.source.span,
@@ -4761,6 +4867,7 @@ impl OverlayEngine {
                 aliases: registered_aliases(f, tokenizer),
                 title: f.source.title.clone(),
                 relation: f.relation.clone(),
+                typed_edges: f.typed_edges.clone(),
                 ..Default::default()
             };
             by_day_pack

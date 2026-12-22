@@ -100,8 +100,9 @@ pub struct CodeFactOptions {
     /// Mint `mentions` facts (top-16 distinctive body identifier
     /// parts per symbol, §12.25).
     pub mentions: bool,
-    /// Render call edges as `depends on` (typed, transitive
-    /// derivation fires) instead of `calls` / `is called by`.
+    /// Render call edges as `depends on` instead of `calls` / `is
+    /// called by`. Calls compose with prose facts about the same
+    /// symbols, not with one another (see `derive`).
     pub calls_as_depends: bool,
 }
 

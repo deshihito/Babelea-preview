@@ -1092,6 +1092,13 @@ pub(crate) fn ingest_raw_facts_guarded<T: Tokenizer>(
                 let dead: std::collections::HashSet<FactId> = old_ids.iter().copied().collect();
                 crate::derive::retract_derived(store, index, &dead);
             }
+            crate::derive::retract_conclusion_stated_by(
+                store,
+                index,
+                tokenizer,
+                id,
+                may_supersede,
+            );
             crate::derive::derive_from(store, index, tokenizer, id, recorded_at);
         }
         ids.push(id);

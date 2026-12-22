@@ -3969,6 +3969,16 @@ impl Bpack {
         dense_ids
     }
 
+    /// `dense_id`s of the facts that state a call between two code symbols.
+    pub(crate) fn code_call_dense_ids(&self) -> std::collections::HashSet<u32> {
+        let calls = CodeEdgeKind::Calls.as_u8();
+        self.section_slice(TAG_RELATION_CSR)
+            .chunks_exact(24)
+            .filter(|edge| edge[20] == calls)
+            .map(|edge| read_u32_le(edge, 16))
+            .collect()
+    }
+
     /// Collects all surviving non-superseded, non-derived relation premise `dense_id`s referenced in `TAG_RELATION_CSR`.
     pub fn all_live_relation_premise_dense_ids(&self, tombstone: Option<&Tombstone>) -> Vec<u32> {
         let sec = self.section_slice(TAG_RELATION_CSR);
