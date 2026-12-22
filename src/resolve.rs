@@ -105,10 +105,19 @@ pub fn month_abbr(m: u32) -> &'static str {
 }
 
 pub(crate) fn month_from_name(s: &str) -> Option<u32> {
+    // Any letter case (`DEC`, `dec`), and `Sept` besides `Sep`.
+    if s.eq_ignore_ascii_case("Sept") {
+        return Some(9);
+    }
     MONTHS
         .iter()
-        .position(|(abbr, full)| *abbr == s || *full == s)
+        .position(|(abbr, full)| abbr.eq_ignore_ascii_case(s) || full.eq_ignore_ascii_case(s))
         .map(|i| i as u32 + 1)
+}
+
+/// 1 when the month word `rest[..end]` is an abbreviation followed by its dot (`Dec.`, `Sept.`).
+fn abbreviation_dot(rest: &str, end: usize) -> usize {
+    usize::from(end <= 4 && rest[end..].starts_with('.'))
 }
 
 /// A date expression found in text: byte span and resolved day.
@@ -130,6 +139,24 @@ fn parse_uint(text: &str, pos: usize) -> Option<(i64, usize)> {
         return None;
     }
     text[pos..end].parse::<i64>().ok().map(|v| (v, end))
+}
+
+/// Parse a day of the month at byte `pos`: ASCII digits with an optional English ordinal suffix
+/// that agrees with them (`1st`, `2nd`, `3rd`, `9th`, `11th`, `21st`). Returns (day, end).
+fn parse_day(text: &str, pos: usize) -> Option<(i64, usize)> {
+    let (day, end) = parse_uint(text, pos)?;
+    let suffix = match (day % 100, day % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    };
+    let rest = &text.as_bytes()[end..];
+    let has_suffix = rest.len() >= 2
+        && rest[..2].eq_ignore_ascii_case(suffix.as_bytes())
+        && !rest.get(2).is_some_and(u8::is_ascii_alphanumeric);
+    Some((day, if has_suffix { end + 2 } else { end }))
 }
 
 fn starts_with_at(text: &str, pos: usize, pat: &str) -> bool {
@@ -198,7 +225,7 @@ fn match_absolute_at(text: &str, pos: usize) -> Option<(Day, usize)> {
                     if let Some(sp) = rest.find(' ') {
                         if let Some(month) = month_from_name(&rest[..sp]) {
                             let day_pos = p1 + 2 + sp + 1;
-                            if let Some((day, p2)) = parse_uint(text, day_pos) {
+                            if let Some((day, p2)) = parse_day(text, day_pos) {
                                 if let Some(d) = valid_ymd_i64(year, month as i64, day) {
                                     return Some((d, p2));
                                 }
@@ -220,10 +247,10 @@ fn match_absolute_at(text: &str, pos: usize) -> Option<(Day, usize)> {
         if word_end > 0 {
             if let Some(month) = month_from_name(&rest[..word_end]) {
                 // "Mon D[,] YYYY"
-                let mut p = pos + word_end;
+                let mut p = pos + word_end + abbreviation_dot(rest, word_end);
                 if bytes.get(p) == Some(&b' ') {
                     p += 1;
-                    if let Some((day, p2)) = parse_uint(text, p) {
+                    if let Some((day, p2)) = parse_day(text, p) {
                         let mut p3 = p2;
                         if starts_with_at(text, p3, ",") {
                             p3 += 1;
@@ -243,7 +270,7 @@ fn match_absolute_at(text: &str, pos: usize) -> Option<(Day, usize)> {
             }
         }
         // "D Mon YYYY"
-        if let Some((day, p1)) = parse_uint(text, pos) {
+        if let Some((day, p1)) = parse_day(text, pos) {
             if day <= 31 && bytes.get(p1) == Some(&b' ') {
                 let rest2 = &text[p1 + 1..];
                 let wend = rest2
@@ -251,7 +278,7 @@ fn match_absolute_at(text: &str, pos: usize) -> Option<(Day, usize)> {
                     .unwrap_or(rest2.len());
                 if wend > 0 {
                     if let Some(month) = month_from_name(&rest2[..wend]) {
-                        let mut p2 = p1 + 1 + wend;
+                        let mut p2 = p1 + 1 + wend + abbreviation_dot(rest2, wend);
                         if starts_with_at(text, p2, ",") {
                             p2 += 1;
                         }
@@ -277,8 +304,12 @@ fn match_absolute_at(text: &str, pos: usize) -> Option<(Day, usize)> {
 /// Try to match a relative date expression at byte `pos` against `base`.
 /// Returns (day, end) on success.
 fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> {
-    // Japanese fixed expressions, longest first so 一昨日 wins over 昨日.
-    const FIXED: [(&str, i64); 5] = [
+    // Japanese fixed expressions, longest first so 一昨日 wins over 昨日 and 明明後日 over 明後日.
+    const FIXED: [(&str, i64); 9] = [
+        ("明明後日", 3),
+        ("明々後日", 3),
+        ("一昨昨日", -3),
+        ("一昨々日", -3),
         ("一昨日", -2),
         ("明後日", 2),
         ("今日", 0),
@@ -290,14 +321,30 @@ fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> 
             return Some((base + delta, pos + pat.len()));
         }
     }
+    // 先々週, 先々月 and 再来年 contain 先週, 先月 and 来年 but are one period further away.
+    for pat in ["先々週", "先先週"] {
+        if starts_with_at(text, pos, pat) {
+            return Some((base - 14, pos + pat.len()));
+        }
+    }
     if starts_with_at(text, pos, "先週") {
         return Some((base - 7, pos + "先週".len()));
+    }
+    for pat in ["先々月", "先先月"] {
+        if starts_with_at(text, pos, pat) {
+            return Some((shift_months(base, -2), pos + pat.len()));
+        }
     }
     if starts_with_at(text, pos, "先月") {
         return Some((shift_months(base, -1), pos + "先月".len()));
     }
     if starts_with_at(text, pos, "去年") {
         return Some((shift_years(base, -1), pos + "去年".len()));
+    }
+    for (pat, years) in [("再々来年", 3), ("再再来年", 3), ("再来年", 2)] {
+        if starts_with_at(text, pos, pat) {
+            return Some((shift_years(base, years), pos + pat.len()));
+        }
     }
     if starts_with_at(text, pos, "来年") {
         return Some((shift_years(base, 1), pos + "来年".len()));
@@ -315,9 +362,11 @@ fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> 
             }
         }
     }
-    // English fixed expressions, case-insensitive, word-bounded on BOTH sides.
+    // English fixed expressions, case-insensitive, word-bounded on BOTH sides. A digit or `_` next
+    // to the word makes it part of an identifier (`backup_today_2`, `2026today`).
     let bytes = text.as_bytes();
-    let leading_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphabetic();
+    let joins_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let leading_ok = pos == 0 || !joins_word(&bytes[pos - 1]);
     if leading_ok {
         let rem = &bytes[pos..];
         for (pat, delta) in [
@@ -327,10 +376,7 @@ fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> 
         ] {
             if rem.len() >= pat.len() && rem[..pat.len()].eq_ignore_ascii_case(pat) {
                 let after = pos + pat.len();
-                let boundary_ok = bytes
-                    .get(after)
-                    .map(|b| !b.is_ascii_alphabetic())
-                    .unwrap_or(true);
+                let boundary_ok = bytes.get(after).map(|b| !joins_word(b)).unwrap_or(true);
                 if boundary_ok {
                     return Some((base + delta, after));
                 }
@@ -341,14 +387,18 @@ fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> 
 }
 
 /// True when the absolute date at `start..end` is part of a longer number: a serial
-/// (`03-2026-12-09`), a path (`2026/12/09/15`) or a version (`Release 2.9 Dec 2026`).
-/// Two joined dates are a range, and `N.` at the start of a line is a list marker.
+/// (`03-2026-12-09`), a path (`2026/12/09/15`) or a version (`Release 2.9 Dec 2026`,
+/// `version 1.2026年12月9日`). Two joined dates are a range, and `N.` at the start of a line is
+/// a list marker.
 fn is_number_fragment(text: &str, start: usize, end: usize, prev_end: Option<usize>) -> bool {
     let bytes = text.as_bytes();
+    if follows_decimal_point(text, start) {
+        return true;
+    }
     let matched = &bytes[start..end];
     let sep = matched.get(4).copied().filter(|b| matches!(b, b'-' | b'/'));
     let month_name_first_or_second = matched[0].is_ascii_alphabetic()
-        || matched.iter().position(|b| *b == b' ').is_some_and(|i| i <= 2);
+        || matched.iter().position(|b| *b == b' ').is_some_and(|i| i <= 4);
     if sep.is_none() && !month_name_first_or_second {
         return false;
     }
@@ -364,11 +414,18 @@ fn is_number_fragment(text: &str, start: usize, end: usize, prev_end: Option<usi
     if start < 2 || !digit_at(start - 2) {
         return false;
     }
-    if bytes[start - 1] == b'.' {
-        let line = &text[text[..start].rfind('\n').map_or(0, |i| i + 1)..start - 1];
-        return !line.trim_start().bytes().all(|b| b.is_ascii_digit());
-    }
     Some(bytes[start - 1]) == sep && prev_end != Some(start - 1)
+}
+
+/// Whether `text[..start]` ends with `N.` that is not a list marker at the start of a line, so
+/// that a date at `start` would begin with the fraction of a decimal number.
+fn follows_decimal_point(text: &str, start: usize) -> bool {
+    let bytes = text.as_bytes();
+    if start < 2 || bytes[start - 1] != b'.' || !bytes[start - 2].is_ascii_digit() {
+        return false;
+    }
+    let line = &text[text[..start].rfind('\n').map_or(0, |i| i + 1)..start - 1];
+    !line.trim_start().bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Find all date expressions in `text`, resolved against `base`.
@@ -447,6 +504,30 @@ mod tests {
     }
 
     #[test]
+    fn english_ordinal_days() {
+        for (text, want) in [
+            ("Jan 1st, 2026", days_from_civil(2026, 1, 1)),
+            ("2nd May 2026", days_from_civil(2026, 5, 2)),
+            ("Mar 3rd, 2026", days_from_civil(2026, 3, 3)),
+            ("Dec 9TH, 2026", days_from_civil(2026, 12, 9)),
+            ("Nov 11th 2026", days_from_civil(2026, 11, 11)),
+            ("22nd Nov 2026", days_from_civil(2026, 11, 22)),
+            ("2026, Dec 21st", days_from_civil(2026, 12, 21)),
+        ] {
+            assert_eq!(resolve_date(text, 0), Some(want), "{text}");
+        }
+        let base = days_from_civil(2026, 12, 9);
+        for text in ["Jan 1th, 2026", "May 2st, 2026", "Dec 9thing, 2026", "9th Dec 2026.5"] {
+            assert!(find_dates(text, base).is_empty(), "{text}");
+        }
+        let days: Vec<Day> = find_dates("Shipped on Dec 9th, 2026. Next 1st Jan 2027.", base)
+            .iter()
+            .map(|m| m.day)
+            .collect();
+        assert_eq!(days, [base, days_from_civil(2027, 1, 1)]);
+    }
+
+    #[test]
     fn civil_roundtrip() {
         for z in [-719_468, -1, 0, 1, 20_796, 100_000, 2_000_000] {
             let (y, m, d) = civil_from_days(z);
@@ -471,11 +552,44 @@ mod tests {
     }
 
     #[test]
+    fn month_names_in_any_case_with_an_abbreviation_dot_or_sept() {
+        let dec9 = days_from_civil(2026, 12, 9);
+        for text in [
+            "DEC 9, 2026",
+            "dec 9, 2026",
+            "DECEMBER 9, 2026",
+            "Dec. 9, 2026",
+            "9 dec. 2026",
+            "9 DEC 2026",
+        ] {
+            assert_eq!(resolve_date(text, 0), Some(dec9), "{text}");
+        }
+        let sep9 = days_from_civil(2026, 9, 9);
+        for text in ["Sept 9, 2026", "Sept. 9, 2026", "9 SEPT 2026", "9 sept. 2026"] {
+            assert_eq!(resolve_date(text, 0), Some(sep9), "{text}");
+        }
+        assert_eq!(resolve_date("December. 9, 2026", 0), None);
+    }
+
+    #[test]
     fn invalid_dates_rejected() {
         assert_eq!(resolve_date("2026-13-01", 0), None);
         assert_eq!(resolve_date("2026-02-30", 0), None);
         assert_eq!(resolve_date("2023-02-29", 0), None);
         assert_eq!(resolve_date("2024-02-29", 0), Some(days_from_civil(2024, 2, 29)));
+    }
+
+    #[test]
+    fn english_relative_words_inside_identifiers_are_not_dates() {
+        let base = days_from_civil(2026, 12, 9);
+        for text in ["backup_today_2", "2026today", "today2", "run_yesterday"] {
+            assert!(find_dates(text, base).is_empty(), "{text}");
+        }
+        let days: Vec<Day> = find_dates("Deploy today, roll back tomorrow.", base)
+            .iter()
+            .map(|m| m.day)
+            .collect();
+        assert_eq!(days, [base, base + 1]);
     }
 
     #[test]
@@ -496,6 +610,28 @@ mod tests {
         let yesterday = base - 1;
         assert_eq!(resolve_date("明日", yesterday), Some(base));
         assert_eq!(resolve_date("一昨日", base + 2), Some(base));
+    }
+
+    #[test]
+    fn longer_japanese_relative_words_are_read_whole() {
+        let base = days_from_civil(2026, 12, 9);
+        for (text, want) in [
+            ("明明後日", base + 3),
+            ("明々後日", base + 3),
+            ("一昨昨日", base - 3),
+            ("一昨々日", base - 3),
+            ("先々週", base - 14),
+            ("先先週", base - 14),
+            ("先々月", days_from_civil(2026, 10, 9)),
+            ("先先月", days_from_civil(2026, 10, 9)),
+            ("再来年", days_from_civil(2028, 12, 9)),
+            ("再々来年", days_from_civil(2029, 12, 9)),
+            ("再再来年", days_from_civil(2029, 12, 9)),
+        ] {
+            assert_eq!(resolve_date(text, base), Some(want), "{text}");
+            let found = find_dates(&format!("予定は{text}です"), base);
+            assert_eq!(found.iter().map(|m| m.day).collect::<Vec<_>>(), [want], "{text}");
+        }
     }
 
     #[test]
@@ -539,6 +675,22 @@ mod tests {
         assert_eq!(resolve_date("2026, Jan 4294967305", 0), None);
         assert_eq!(resolve_date("Jan 4294967305, 2026", 0), None);
         assert!(find_dates("bad 2026-4294967297-4294967305 date", 0).is_empty());
+    }
+
+    #[test]
+    fn a_year_after_a_decimal_point_is_not_a_date_in_any_form() {
+        let base = days_from_civil(2026, 12, 9);
+        for text in [
+            "version 1.2026年12月9日",
+            "version 1.2026, Dec 9",
+            "version 1.2026/12/09",
+            "Release 2.9 Dec 2026",
+        ] {
+            assert!(find_dates(text, base).is_empty(), "{text}");
+        }
+        // `N.` at the start of a line is a list marker.
+        let listed = find_dates("1.2026年12月9日に公開", base);
+        assert_eq!(listed.iter().map(|m| m.day).collect::<Vec<_>>(), [base]);
     }
 
     #[test]

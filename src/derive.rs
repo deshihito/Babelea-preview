@@ -96,6 +96,41 @@ pub fn emergence_enabled() -> bool {
     *ENABLED.get_or_init(|| !std::env::var("BABELEA_EMERGE").is_ok_and(|v| v == "0"))
 }
 
+/// A validity interval: start, end (inclusive, `None` when unbounded) and whether it is explicit.
+type Validity = (Option<Day>, Option<Day>, bool);
+
+/// The interval on which a conclusion holds through one derivation path: the intersection of its
+/// premises' intervals, explicit when any premise's interval is. `None` when the premises share no
+/// day.
+fn path_validity<'a>(premises: impl IntoIterator<Item = &'a Fact>) -> Option<Validity> {
+    let (mut from, mut to, mut explicit): Validity = (None, None, false);
+    for p in premises {
+        from = match (from, p.valid_from) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        to = match (to, p.valid_to) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        explicit |= p.validity_explicit;
+    }
+    match (from, to) {
+        (Some(f), Some(t)) if f > t => None,
+        _ => Some((from, to, explicit)),
+    }
+}
+
+/// The interval on which a conclusion holds through either of two paths: the span from the earlier
+/// start to the later end, unbounded on a side where either is, explicit only when both are.
+fn validity_span(a: Validity, b: Validity) -> Validity {
+    (
+        a.0.zip(b.0).map(|(x, y)| x.min(y)),
+        a.1.zip(b.1).map(|(x, y)| x.max(y)),
+        a.2 && b.2,
+    )
+}
+
 /// Whether a validity interval covers `day` (missing bounds are
 /// unbounded).
 fn covers(valid_from: Option<Day>, valid_to: Option<Day>, day: Day) -> bool {
@@ -319,16 +354,33 @@ fn materialize<T: Tokenizer>(
             // first. Returning the id requeues it so conclusions
             // beyond it can mint at the lowered depth.
             let lowered = depth < existing.derivation_depth;
+            let added = path_validity([first, second]);
+            let mut widened = false;
             if let Some(f) = store.fact_mut(id) {
                 if !f.derived_from.contains(&path) {
                     f.derived_from.push(path);
+                    // The conclusion holds wherever one of its paths does, whichever path was
+                    // derived first.
+                    if let Some(v) = added {
+                        let old = (f.valid_from, f.valid_to, f.validity_explicit);
+                        let new = validity_span(old, v);
+                        if new != old {
+                            (f.valid_from, f.valid_to, f.validity_explicit) = new;
+                            widened = true;
+                        }
+                    }
                 }
                 f.source.pack = first.source.pack.clone();
                 if lowered {
                     f.derivation_depth = depth;
                 }
             }
-            if lowered {
+            if widened {
+                // Conclusions built on this one hold on the added days too.
+                recompute_derived_validity(store, index);
+            }
+            // Requeued like a lowered depth, so conclusions that need the added days can mint.
+            if lowered || widened {
                 return Some(id);
             }
         }
@@ -1028,7 +1080,93 @@ pub fn retract_derived(store: &mut Store, index: &mut Index, dead: &HashSet<Fact
             }
         }
     }
-    retracted
+    retracted + recompute_derived_validity(store, index)
+}
+
+/// Recompute the interval of every derived fact from its paths, premises before conclusions: the
+/// span of the paths whose premises still share a day. A path whose premises share no day is
+/// dropped and the fact's depth is taken again from the paths left; a derived fact left with no
+/// path, or only with paths over the depth cap, is removed. Returns the number of facts removed.
+fn recompute_derived_validity(store: &mut Store, index: &mut Index) -> usize {
+    let mut roots: Vec<FactId> = store
+        .active_facts()
+        .filter(|f| !f.derived_from.is_empty())
+        .map(|f| f.id)
+        .collect();
+    roots.sort_unstable();
+    // Derived premises before their conclusions; provenance is acyclic.
+    let mut order: Vec<FactId> = Vec::with_capacity(roots.len());
+    let mut seen: HashSet<FactId> = HashSet::new();
+    for root in roots {
+        let mut stack = vec![(root, false)];
+        while let Some((id, expanded)) = stack.pop() {
+            if expanded {
+                order.push(id);
+                continue;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            stack.push((id, true));
+            if let Some(f) = store.get(id) {
+                for &p in f.derived_from.iter().flatten() {
+                    if !seen.contains(&p)
+                        && store.get(p).is_some_and(|q| !q.derived_from.is_empty())
+                    {
+                        stack.push((p, false));
+                    }
+                }
+            }
+        }
+    }
+    let mut removed = 0usize;
+    for id in order {
+        let Some(fact) = store.get(id) else {
+            continue;
+        };
+        let mut standing = Vec::new();
+        let mut validity: Option<Validity> = None;
+        let mut depth: Option<u8> = None;
+        for path in &fact.derived_from {
+            let Some(premises) = path.iter().map(|p| store.get(*p)).collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let Some(v) = path_validity(premises.iter().copied()) else {
+                continue;
+            };
+            let d = premises
+                .iter()
+                .map(|p| p.derivation_depth)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            standing.push(path.clone());
+            validity = Some(validity.map_or(v, |w| validity_span(w, v)));
+            depth = Some(depth.map_or(d, |e| e.min(d)));
+        }
+        let dropped = standing.len() != fact.derived_from.len();
+        match (validity, depth) {
+            (Some((from, to, explicit)), Some(d)) if !dropped || d <= MAX_DERIVATION_DEPTH => {
+                if let Some(f) = store.fact_mut(id) {
+                    if dropped {
+                        f.derived_from = standing;
+                        f.derivation_depth = d;
+                    }
+                    f.valid_from = from;
+                    f.valid_to = to;
+                    f.validity_explicit = explicit;
+                }
+            }
+            _ => {
+                if let Some(gone) = store.remove(id) {
+                    index.remove(&gone);
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -1292,6 +1430,103 @@ mod tests {
             "{t:?}"
         );
         assert_eq!(index.doc_count as usize, store.active_facts().count());
+    }
+
+    #[test]
+    fn a_conclusion_holds_wherever_one_of_its_paths_does() {
+        let tok = O200kTokenizer::new();
+        let (may1, oct1) = (days_from_civil(2026, 5, 1), days_from_civil(2026, 10, 1));
+        let mut store = Store::new();
+        let mut index = Index::new();
+        for (text, pack, day) in [
+            ("NodeA is located in ZoneM1. ZoneM1 is located in RegionB (from 2026-01 to 2026-06).", "patch-a", may1),
+            ("NodeA is located in ZoneM2. ZoneM2 is located in RegionB.", "patch-b", may1),
+            ("RegionB is located in CountryC (from 2026-09).", "patch-c", oct1),
+        ] {
+            ingest(&mut store, &mut index, &SentenceAtomizer, &tok, text, pack, day);
+        }
+        let find = |store: &Store, text: &str| {
+            store
+                .active_facts()
+                .find(|f| tok.decode(&f.block.tokens) == text)
+                .map(|f| (f.valid_from, f.valid_to))
+        };
+        // The open path through ZoneM2 arrived second, and it still widens the conclusion.
+        assert_eq!(find(&store, "NodeA is located in RegionB."), Some((None, None)));
+        assert!(find(&store, "NodeA is located in CountryC.").is_some());
+
+        // Without ZoneM2, the conclusion holds only from January to June, which shares no day
+        // with RegionB being in CountryC (from September).
+        remove_patch(&mut store, &mut index, "patch-b", &tok, oct1);
+        assert_eq!(
+            find(&store, "NodeA is located in RegionB."),
+            Some((Some(days_from_civil(2026, 1, 1)), Some(days_from_civil(2026, 6, 30))))
+        );
+        assert_eq!(find(&store, "NodeA is located in CountryC."), None);
+    }
+
+    #[test]
+    fn conclusion_validity_does_not_depend_on_ingest_order() {
+        let tok = O200kTokenizer::new();
+        let may1 = days_from_civil(2026, 5, 1);
+        let patches = [
+            ("NodeA is located in ZoneM1. ZoneM1 is located in RegionB (from 2026-01 to 2026-06).", "bounded"),
+            ("NodeA is located in ZoneM2. ZoneM2 is located in RegionB.", "open"),
+            (
+                "RegionB is located in AreaR1. AreaR1 is located in AreaR2. AreaR2 is located in AreaR3. AreaR3 is located in CountryC.",
+                "country",
+            ),
+        ];
+        let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for order in orders {
+            let mut store = Store::new();
+            let mut index = Index::new();
+            for i in order {
+                let (text, pack) = patches[i];
+                ingest(&mut store, &mut index, &SentenceAtomizer, &tok, text, pack, may1);
+            }
+            let validity = |text: &str| {
+                store
+                    .active_facts()
+                    .find(|f| tok.decode(&f.block.tokens) == text)
+                    .map(|f| (f.valid_from, f.valid_to, f.validity_explicit))
+            };
+            // The open path makes both conclusions open. Every path of the second goes through
+            // conclusions of the first kind: a path through ZoneM2 alone is over the depth cap.
+            assert_eq!(validity("NodeA is located in RegionB."), Some((None, None, false)), "{order:?}");
+            assert_eq!(validity("NodeA is located in CountryC."), Some((None, None, false)), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_conclusion_left_with_deeper_paths_takes_their_depth() {
+        let tok = O200kTokenizer::new();
+        let (may1, oct1) = (days_from_civil(2026, 5, 1), days_from_civil(2026, 10, 1));
+        let mut store = Store::new();
+        let mut index = Index::new();
+        for (text, pack, day) in [
+            ("NodeA is located in ZoneM1. ZoneM1 is located in RegionB (from 2026-01 to 2026-06).", "patch-a", may1),
+            ("NodeA is located in ZoneM2. ZoneM2 is located in RegionB.", "patch-b", may1),
+            ("RegionB is located in CountryC (from 2026-09).", "patch-c", oct1),
+            (
+                "NodeA is located in RackA. RackA is located in RowB. RowB is located in HallC. HallC is located in SiteD. SiteD is located in CountryC.",
+                "patch-d",
+                oct1,
+            ),
+        ] {
+            ingest(&mut store, &mut index, &SentenceAtomizer, &tok, text, pack, day);
+        }
+        let depth = |store: &Store| {
+            store
+                .active_facts()
+                .find(|f| tok.decode(&f.block.tokens) == "NodeA is located in CountryC.")
+                .map(|f| f.derivation_depth)
+        };
+        // Through RegionB the conclusion is two steps deep; through the five-edge chain, three.
+        assert_eq!(depth(&store), Some(2));
+        // Without ZoneM2 the RegionB path holds from January to June and no longer meets CountryC.
+        remove_patch(&mut store, &mut index, "patch-b", &tok, oct1);
+        assert_eq!(depth(&store), Some(MAX_DERIVATION_DEPTH));
     }
 
     #[test]

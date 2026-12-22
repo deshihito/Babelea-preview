@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
+This release merges the Babelea-preview work (Phases 15–22) with the fixes made on Babelea `main` since 0.4.0.
+
+### Added
+- **Multimodal knowledge (Phases 15–17)**: a typed relation multigraph in the `.bpack` relation CSR, `u24` modality planes, and zero-dependency PNG, PPM/BMP, WAV, block-motion video, and VQ NDJSON ingestion with an optional FFmpeg pipe. Available through `babelea ingest-media`, `babelea query-media`, and the `babelea_ingest_media`, `babelea_query_media`, and `babelea_get_media_meta` MCP tools.
+- **Compressed storage (Phase 18)**: `BPACKZ` shard transport and `BSRCZ` random-access source blocks, built on delta-varint and Elias-Fano postings, bit-packed metadata, and a zero-dependency Deflate encoder. Uncompressed shards still open unchanged.
+- **Infinite context and MTP dual drafting (Phases 19–21)**: a lossless summary DAG, bi-temporal epochs with non-destructive contradiction handling, a PolarQuant + QJL vector index, a prefix-stable epoch packer, a suffix drafter, and MTP tree grafting (`.bpack` section tags 21–24, `babelea_mtp_graft_propose` in the C ABI, and the `babelea_expand`, `babelea_epoch_compact`, and `babelea_draft_graft` MCP tools).
+- **Uketori delivery receipts (Phase 22)**: an authoritative fact log, dependency-closed rendering, and HMAC-attested receipts, exposed through `babelea uketori` and `babelea serve --uketori-workspace`.
+- `tools/list` still returns the 21 base tools. Pass `profile` (`media`, `infinite`, `uketori`, `all`) or `include_all` to list the new ones.
+- **SpanMDL span retrieval (`src/spanmdl.rs`)**: `spanmdl::SpanIndex` retrieves verbatim spans from raw text without chunking, word segmentation, or embeddings. It ranks character-level copies by description-length gain, packs spans under an exact `Tokenizer` budget, follows dialogue turns and calendar dates, and returns an empty pack when the corpus does not explain the query. Library API only.
+- **ChronoResonance (`babelea::chronoresonance`)**: zero-dependency causal-state compiler and temporal resonance engine for multi-session dialogue. It tracks cross-session EN/JA state updates with calendar dates, ranks evidence by shared terms, EN/JA concept links, causal chains, and recency, and packs context within an exact `Tokenizer` budget.
+
 ### Changed
 - Web ingestion reuses page fingerprints, and MCP session turns share search results across the regular and KV delta responses.
 - `babelea sync` reuses source bytes and batches file updates. Pack compilation releases intermediate buffers earlier to reduce peak memory.
@@ -15,13 +28,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Default Biba quarantine on MCP `babelea_upsert` (`src/serve.rs`)**: Route `babelea_upsert` calls without an explicit `trust_tier` (when `supersede_fact_id` is omitted) through `L0Staging` (`IngestGate` + Biba non-overwrite policy) instead of bypassing quarantine.
 
 ### Fixed
+- Epistemic merge gives the same sidecar regardless of branch order, keeps a fact multi-valued when any branch marks it so, and clamps each peer to its trust cap.
+- A second write of an identical fact at a lower trust tier keeps the existing fact without recording a dispute. A different statement under the same `fact_id` records a disputed fork.
+- Preserve the higher trust tier when an identical fact is written again. Default searches exclude staged facts before and after asynchronous compaction.
+- Stop `babelea sync` on file read errors so unreadable files cannot be mistaken for deletions.
+- Return web search `spans[].fact_id` as decimal strings to preserve all 64 bits in JavaScript.
+- Enforce the Turn 1 token budget before recording delivered facts. MCP session turns send only the current KV frame, and Hermes shares pending prefetch results for the same session and query.
 - **Core storage & tokenizer edge cases (`src/bpack.rs`, `src/memory.rs`, `src/tokenizer/bvocab.rs`)**:
   - Make `BsrcStore::excerpt` $O(\text{span})$ instead of re-validating UTF-8 over the entire `.bsrc` payload on every call.
   - Deduplicate per-fact phonetic postings in `compile_to_bytes_with_version`, matching `merge_bpacks_core` and `MemoryIndex`.
   - Reject duplicate section tags, directory-overlapping section offsets, and mismatched `TAG_FACT_META` lengths in `Bpack::from_backing` / `PagedBpack::open`.
   - Enforce `BMEM_AUX_MAX_*` bounds, safe `usize::try_from` varint conversion, and `u32::MAX` turn sentinel guards in `merge_bmem_shards`.
   - Use checked alignment arithmetic in `BvocabView::from_bytes` to prevent 32-bit/`wasm32` overflow.
-- **Documentation & version alignment (`README.md`, `README.ja.md`, `docs/SPEC.md`, `CHANGELOG.md`, `integrations/hermes/*`, `src/serve.rs`)**: Align version references to `0.4.0`, clarify zero-dep fallback tokenizer and evidence-recall benchmark semantics, document all 21 MCP tools and v0.4.0 Σ subsystems (explicitly noting `.bproof` certificates are SHA-256 Merkle integrity commitments without asymmetric signatures), and update Hermes plugin metadata/docstrings.
+- **Documentation & version alignment (`README.md`, `README.ja.md`, `docs/SPEC.md`, `CHANGELOG.md`, `integrations/hermes/*`, `src/serve.rs`)**: Clarify zero-dep fallback tokenizer and evidence-recall benchmark semantics, document all 21 MCP tools and v0.4.0 Σ subsystems (explicitly noting `.bproof` certificates are SHA-256 Merkle integrity commitments without asymmetric signatures), and update Hermes plugin metadata/docstrings.
 
 ## [0.4.0] - 2026-12-17
 

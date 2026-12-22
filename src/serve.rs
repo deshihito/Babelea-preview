@@ -2047,6 +2047,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("kv_delta_mode", JsonVal::Bool(kv_delta)),
             ];
             if let Some(kv) = kv {
+                fields.push(("pack_text", JsonVal::Str(kv.delivered_text)));
                 fields.push(("kv_turn", JsonVal::UInt(kv.turn as u64)));
                 fields.push((
                     "prefix_byte_identical",
@@ -2900,6 +2901,31 @@ mod tests {
                         assert!(slots.iter().any(|s| s.as_str().unwrap().contains("ORION")));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn session_turn_delivers_only_the_current_kv_frame() {
+        let (tok, mut engine) = build_two_facet_engine();
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"babelea_session_turn","arguments":{"session_id":"kv","query":"Alpha secret launch code"}
+        }}"#;
+        for turn in 1..=2 {
+            let response = handle_rpc_line(&mut engine, &tok, request).unwrap();
+            let parsed = parse_json(&response).unwrap();
+            let result = parsed.get("result").unwrap();
+            let payload = result.get("structuredContent").unwrap();
+            let content = result.get("content").unwrap().as_arr().unwrap();
+            let text = content[0].get("text").unwrap().as_str().unwrap();
+            assert_eq!(payload.get("pack_text").unwrap().as_str(), Some(text));
+            let prefix = payload.get("kv_prefix_text").unwrap().as_str().unwrap();
+            assert!(!prefix.is_empty());
+            if turn == 1 {
+                assert_eq!(text, prefix);
+            } else {
+                assert_eq!(text, payload.get("tail_delta_text").unwrap().as_str().unwrap());
+                assert!(!text.contains(prefix));
             }
         }
     }

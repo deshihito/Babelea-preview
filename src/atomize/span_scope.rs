@@ -423,7 +423,7 @@ fn find_all_ascii_phrases_ci(
     let last_start = haystack_lower.len() - phrase.len();
     let mut i = 0usize;
     while i <= last_start {
-        if &haystack_lower[i..i + phrase.len()] == phrase {
+        if haystack_lower[i] == phrase[0] && &haystack_lower[i..i + phrase.len()] == phrase {
             let left_ok = i == 0 || !is_ascii_word_byte(haystack_lower[i - 1]);
             let end = i + phrase.len();
             let right_ok =
@@ -512,12 +512,15 @@ pub(crate) fn scan_guard_triggers(stmt: &str) -> (u16, Vec<(usize, usize, u16)>)
         }
     }
 
-    // 2. Multilingual CJK / European UTF-8 marker scan.
-    for &(pat, bit) in CJK_EU_SUBSTR_MARKERS {
-        for (pos, _) in stmt.match_indices(pat) {
-            let end = pos + pat.len();
-            flags |= bit;
-            hits.push((pos, end, bit));
+    // 2. Multilingual CJK / European UTF-8 marker scan. Every marker has a non-ASCII
+    // character, so ASCII text cannot contain one.
+    if !stmt.is_ascii() {
+        for &(pat, bit) in CJK_EU_SUBSTR_MARKERS {
+            for (pos, _) in stmt.match_indices(pat) {
+                let end = pos + pat.len();
+                flags |= bit;
+                hits.push((pos, end, bit));
+            }
         }
     }
 
@@ -802,7 +805,12 @@ fn infer_subject_hash32(stmt: &str, subject_hint: Option<&str>) -> u32 {
             return fnv1a_hash32(trimmed.to_lowercase().as_bytes());
         }
     }
-    // Japanese topic/subject marker (`は` / `が`) extraction.
+    // Japanese topic/subject marker (`は` / `が`) extraction. A leading conjunction that contains
+    // one of them (`または、`, `しかしながら、`) comes before the subject.
+    let stmt = ["または、", "あるいは、", "しかしながら、", "ところが、", "だが、", "では、", "それでは、"]
+        .iter()
+        .find_map(|conj| stmt.trim_start().strip_prefix(conj))
+        .unwrap_or(stmt);
     for marker in ["は", "が"] {
         if let Some(pos) = stmt.find(marker) {
             let prefix = stmt[..pos].trim_matches(|c: char| {
@@ -876,8 +884,7 @@ fn parse_heading_line(
         || trimmed.starts_with("SECTION ")
         || (trimmed.starts_with('第') && (trimmed.contains('条') || trimmed.contains('章'))))
         && trimmed.len() <= 96
-        && !trimmed.ends_with('.')
-        && !trimmed.ends_with('。');
+        && !trimmed.ends_with(['.', '。', '．', '!', '！', '?', '？']);
 
     if is_bracket_hdr || is_legal_article {
         return Some((abs_start, abs_end));
@@ -1055,6 +1062,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_multilingual_marker_has_a_non_ascii_character() {
+        for &(pat, _) in CJK_EU_SUBSTR_MARKERS {
+            assert!(!pat.is_ascii(), "{pat}");
+        }
+    }
+
+    #[test]
     fn span_scope_record_is_16_bytes_and_roundtrips_le() {
         assert_eq!(std::mem::size_of::<SpanScopeRecord>(), 16);
         let rec = SpanScopeRecord {
@@ -1074,6 +1088,15 @@ mod tests {
     }
 
     #[test]
+    fn a_numbered_line_ending_like_a_sentence_is_not_a_heading() {
+        let doc = "第1条 適用範囲\n第1条は旧版に適用しない．\n第2章を参照するか？\n第3条に違反してはならない！\n暗号化鍵を保護する。";
+        let start = doc.find("暗号化鍵").unwrap();
+        let rec = extract_span_scope(doc, (start, doc.len()), None);
+        let (hs, he) = rec.heading_span(start).unwrap();
+        assert_eq!(&doc[hs..he], "第1条 適用範囲");
+    }
+
+    #[test]
     fn ascii_word_boundaries_do_not_false_trigger_on_note_or_knot() {
         let doc = "## Release Notes\nPlease note that the silk knot holds 45 kg.";
         let stmt_start = doc.find("Please").unwrap();
@@ -1081,6 +1104,18 @@ mod tests {
         assert_eq!(rec.scope_flags & SCOPE_NEGATED, 0);
         let h_span = rec.heading_span(stmt_start).unwrap();
         assert_eq!(&doc[h_span.0..h_span.1], "Release Notes");
+    }
+
+    #[test]
+    fn the_subject_follows_a_leading_conjunction() {
+        for (stmt, subject) in [
+            ("または、キャッシュが無効化される。", "キャッシュ"),
+            ("しかしながら、暗号化鍵が失効する。", "暗号化鍵"),
+            ("キャッシュは手動でパージ可能である。", "キャッシュ"),
+        ] {
+            let rec = extract_span_scope(stmt, (0, stmt.len()), None);
+            assert_eq!(rec.subj_entity_hash32, fnv1a_hash32(subject.as_bytes()), "{stmt}");
+        }
     }
 
     #[test]

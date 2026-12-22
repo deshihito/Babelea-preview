@@ -842,7 +842,7 @@ impl MemoryIndex {
             let strong_hits = base_sc.iter().filter(|&&v| v >= 2.5).count();
             if strong_hits < 5 {
                 let scale = if strong_hits < 2 { 0.70 } else { 0.30 };
-                for ti in 0..n_turns {
+                for (ti, sc) in profile_sc.iter_mut().enumerate() {
                     let is_target = self.turns[ti]
                         .speaker_stem
                         .as_ref()
@@ -867,7 +867,7 @@ impl MemoryIndex {
                         idfs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
                         let k = idfs.len().min(3);
                         let sal = idfs.iter().take(k).sum::<f64>() / (k as f64);
-                        profile_sc[ti] = scale * (sal / 5.0).min(1.2);
+                        *sc = scale * (sal / 5.0).min(1.2);
                     }
                 }
             }
@@ -1192,6 +1192,28 @@ fn parse_relative_date_window(query: &str, qday: Day) -> Option<(i64, i64, bool)
         }
     }
 
+    // Words that contain `yesterday`, `昨日`, `先週`, `先月` or `昨年` but name an earlier day, week,
+    // month or year, with the windows of `<N> days ago`, `<N> weeks ago`, `<N> months ago` and
+    // `<N> years ago`.
+    let ago = |days: i64, slack: i64, exact: bool| {
+        let target = qd.saturating_sub(days);
+        Some((target.saturating_sub(slack), target.saturating_add(slack), exact))
+    };
+    if query.contains("一昨昨日") || query.contains("一昨々日") {
+        return ago(3, 2, true);
+    }
+    if low.contains("day before yesterday") || query.contains("一昨日") {
+        return ago(2, 2, true);
+    }
+    if ["先々週", "先先週"].iter().any(|w| query.contains(w)) {
+        return ago(14, 4, true);
+    }
+    if ["先々月", "先先月"].iter().any(|w| query.contains(w)) {
+        return ago(60, 10, false);
+    }
+    if query.contains("一昨年") {
+        return ago(730, 30, false);
+    }
     if low.contains("yesterday") || query.contains("昨日") {
         return Some((qd.saturating_sub(2), qd, true));
     }
@@ -1343,8 +1365,16 @@ fn split_speaker(text: &str) -> (Option<String>, &str) {
     if let Some(rest) = text.strip_prefix('[') {
         if let Some(end) = rest.find(']') {
             let prefix = rest[..end].trim();
+            // `[CURRENT]`, `[PAST]` and their dated forms are Babelea's own bi-temporal tags: they
+            // are not part of the statement and name no speaker.
+            if matches!(prefix.split(' ').next(), Some("CURRENT" | "PAST")) {
+                return (None, rest[end + 1..].trim());
+            }
             if is_valid_speaker_prefix(prefix) {
-                return (Some(prefix.to_lowercase()), rest[end + 1..].trim());
+                // `[Alice]: text` and `[アリス]：text` carry a label colon after the bracket.
+                let body = rest[end + 1..].trim_start();
+                let body = body.strip_prefix([':', '：']).unwrap_or(body);
+                return (Some(prefix.to_lowercase()), body.trim());
             }
         }
     }
@@ -1354,10 +1384,15 @@ fn split_speaker(text: &str) -> (Option<String>, &str) {
                 let prefix = text[..byte_idx].trim();
                 let after = &text[byte_idx + ch.len_utf8()..];
                 let is_url = ch == ':' && after.starts_with("//");
+                // An ASCII colon followed by `:`, `/` or `\`, or by a digit after ASCII text, is
+                // inside a token: `std::io`, `fe80::1`, `C:\Users`, `D:/data`, `localhost:8080`.
+                let in_token = ch == ':'
+                    && (after.starts_with([':', '/', '\\'])
+                        || (prefix.is_ascii() && after.starts_with(|c: char| c.is_ascii_digit())));
                 let is_time_or_ratio = ch == ':'
                     && prefix.chars().last().is_some_and(|c| c.is_ascii_digit())
                     && after.chars().next().is_some_and(|c| c.is_ascii_digit());
-                if !is_url && !is_time_or_ratio && is_valid_speaker_prefix(prefix) {
+                if !is_url && !is_time_or_ratio && !in_token && is_valid_speaker_prefix(prefix) {
                     return (Some(prefix.to_lowercase()), after.trim());
                 }
             }
@@ -1496,15 +1531,38 @@ fn is_temporal_query(q: &str) -> bool {
 
 fn has_temporal_cue(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
-    low.contains("202")
-        || low.contains("201")
+    let bytes = low.as_bytes();
+    // A year `2010`..`2029` counts as a number of its own, `2024`, or as the start of a compact
+    // date, `20241201`, not inside another number (`HTTP 201`, port `20200`, `20240 bytes`); `ago`
+    // counts as a word of its own, not inside one (`Chicago`).
+    let alone = |at: usize, len: usize, joins: fn(&u8) -> bool| {
+        (at == 0 || !joins(&bytes[at - 1])) && !bytes.get(at + len).is_some_and(joins)
+    };
+    let two_digits = |at: usize| {
+        bytes.get(at..at + 2).map_or(0, |d| (d[0] - b'0') * 10 + (d[1] - b'0'))
+    };
+    let year = |prefix: &str| {
+        low.match_indices(prefix).any(|(i, _)| {
+            let run = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+            (i == 0 || !bytes[i - 1].is_ascii_digit())
+                && (run == 4
+                    || run == 8
+                        && (1..=12).contains(&two_digits(i + 4))
+                        && (1..=31).contains(&two_digits(i + 6)))
+        })
+    };
+    let ago = low
+        .match_indices("ago")
+        .any(|(i, _)| alone(i, 3, u8::is_ascii_alphabetic));
+    year("202")
+        || year("201")
         || low.contains("yesterday")
         || low.contains("last week")
         || low.contains("next week")
         || low.contains("last month")
         || low.contains("last year")
         || low.contains("weekend")
-        || low.contains("ago")
+        || ago
         || low.contains("recently")
         || low.contains("january")
         || low.contains("february")
@@ -2243,12 +2301,15 @@ pub struct MappedMemoryPack {
     num_sessions: usize,
     total_stem_len: f64,
     sections: [(usize, usize); BMEM_V3_NUM_SECTIONS],
+    /// Turn index by a hash of `(session_id, turn_id)`, built on first use by `has_turn`.
+    turn_keys: std::sync::OnceLock<HashMap<u64, u32>>,
     speaker_stems_cache: Vec<String>,
     lexicon_cache: Vec<(String, Vec<String>)>,
     // Legacy v2 fields (empty on v3, so v3 open does zero O(N) turn scanning!)
     v2_stem_dir_offset: usize,
     v2_turn_offsets: Vec<usize>,
     v2_turn_stem_lens: Vec<f64>,
+    v2_turn_speaker_hashes: Vec<u32>,
 }
 
 impl MappedMemoryPack {
@@ -2436,17 +2497,20 @@ impl MappedMemoryPack {
             num_sessions,
             total_stem_len,
             sections,
+            turn_keys: std::sync::OnceLock::new(),
             speaker_stems_cache,
             lexicon_cache,
             v2_stem_dir_offset: 0,
             v2_turn_offsets: Vec::new(),
             v2_turn_stem_lens: Vec::new(),
+            v2_turn_speaker_hashes: Vec::new(),
         })
     }
 
     fn from_backing_v2(backing: crate::bpack::Backing) -> std::io::Result<Self> {
         let mut v2_turn_offsets = Vec::new();
         let mut v2_turn_stem_lens = Vec::new();
+        let mut v2_turn_speaker_hashes = Vec::new();
         let (
             num_turns,
             num_stems,
@@ -2521,6 +2585,7 @@ impl MappedMemoryPack {
                 if let Some(ref sp) = speaker {
                     speaker_stems_set.insert(light_stem(sp));
                 }
+                v2_turn_speaker_hashes.push(speaker_hash32(speaker.as_deref().map(light_stem).as_deref()));
                 let dl = (content_stems(body).len() + 2).max(1) as f64;
                 v2_turn_stem_lens.push(dl);
                 total_dl += dl;
@@ -2616,11 +2681,13 @@ impl MappedMemoryPack {
             num_sessions: num_turns,
             total_stem_len,
             sections: [(0, 0); BMEM_V3_NUM_SECTIONS],
+            turn_keys: std::sync::OnceLock::new(),
             speaker_stems_cache,
             lexicon_cache,
             v2_stem_dir_offset: stem_dir_offset,
             v2_turn_offsets,
             v2_turn_stem_lens,
+            v2_turn_speaker_hashes,
         })
     }
 
@@ -2735,6 +2802,30 @@ impl MappedMemoryPack {
     }
 
     /// Read `(day, session_id, turn_id, norm_text)` for turn `idx` in $O(1)$ with zero heap allocation.
+    /// Whether this shard holds a turn with `session_id` and `turn_id`.
+    fn has_turn(&self, session_id: &str, turn_id: &str) -> bool {
+        use std::hash::{Hash, Hasher};
+        let key = |s: &str, t: &str| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (s, t).hash(&mut h);
+            h.finish()
+        };
+        let is_it = |i: usize| self.turn_view(i).is_some_and(|(_, s, t, _)| s == session_id && t == turn_id);
+        let keys = self.turn_keys.get_or_init(|| {
+            let mut keys = HashMap::with_capacity(self.num_turns);
+            for i in 0..self.num_turns {
+                if let Some((_, s, t, _)) = self.turn_view(i) {
+                    keys.entry(key(s, t)).or_insert(i as u32);
+                }
+            }
+            keys
+        });
+        match keys.get(&key(session_id, turn_id)) {
+            None => false,
+            Some(&i) => is_it(i as usize) || (0..self.num_turns).any(is_it),
+        }
+    }
+
     pub fn turn_view(&self, idx: usize) -> Option<(Day, &str, &str, &str)> {
         if self.version == 3 {
             let meta = self.turn_meta_v3(idx)?;
@@ -3862,9 +3953,13 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                 .and_then(|t| t.speaker_stem.as_ref())
                 .is_some_and(|ss| target_speakers.contains(ss))
         } else {
-            shards[tref.shard_ord as usize]
-                .turn_meta_v3(tref.turn_idx as usize)
-                .is_some_and(|m| m.speaker_hash32 != 0 && target_speaker_hashes.contains(&m.speaker_hash32))
+            // A v2 shard has no turn metadata; its speaker hashes are read when it is opened.
+            let sh = shards[tref.shard_ord as usize];
+            let ti = tref.turn_idx as usize;
+            sh.turn_meta_v3(ti)
+                .map(|m| m.speaker_hash32)
+                .or_else(|| sh.v2_turn_speaker_hashes.get(ti).copied())
+                .is_some_and(|h| h != 0 && target_speaker_hashes.contains(&h))
         }
     };
 
@@ -4086,6 +4181,24 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
         }
     };
 
+    // A shard turn whose `(session_id, turn_id)` a newer shard or the live index also holds was
+    // overwritten there: it takes no part in the search, as a match, a neighbor or a session hit.
+    let shadowed = |tref: MultiTurnRef| -> bool {
+        if tref.shard_ord == live_ord {
+            return false;
+        }
+        let s_idx = tref.shard_ord as usize;
+        let Some((_, sid, tid, _)) = shards[s_idx].turn_view(tref.turn_idx as usize) else {
+            return false;
+        };
+        !tid.is_empty()
+            && (live
+                .session_turns
+                .get(sid)
+                .is_some_and(|ix| ix.iter().any(|&i| live.turns[i].turn_id == tid))
+                || shards[s_idx + 1..].iter().any(|sh| sh.has_turn(sid, tid)))
+    };
+    base_sc.retain(|&tref, _| !shadowed(tref));
     let base_keys: Vec<(MultiTurnRef, f64)> =
         base_sc.iter().map(|(&k, &v)| (k, v)).collect();
     let mut candidate_set: HashSet<MultiTurnRef> = base_keys.iter().map(|(k, _)| *k).collect();
@@ -4119,7 +4232,7 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                     shard_ord: tref.shard_ord,
                     turn_idx: n_ti as u32,
                 };
-                if turn_session_id(nref).as_deref() == Some(sid.as_str()) {
+                if turn_session_id(nref).as_deref() == Some(sid.as_str()) && !shadowed(nref) {
                     candidate_set.insert(nref);
                 }
             }
@@ -4532,6 +4645,28 @@ mod tests {
     }
 
     #[test]
+    fn temporal_cues_are_whole_years_and_words() {
+        for text in [
+            "HTTP 201 Created response returned.",
+            "Gateway listens on port 20200.",
+            "Payload size is 20240 bytes for ID 92015.",
+            "Order 20249999 shipped.",
+            "The Chicago office owns the router.",
+        ] {
+            assert!(!has_temporal_cue(text), "{text}");
+        }
+        for text in [
+            "Migrated cluster in 2024.",
+            "Release 2026-12-01 shipped.",
+            "FY2025 budget approved.",
+            "Snapshot 20241201 restored.",
+            "Rotated keys two days ago.",
+        ] {
+            assert!(has_temporal_cue(text), "{text}");
+        }
+    }
+
+    #[test]
     fn memory_index_supports_japanese_cjk_bigrams() {
         let tok = O200kTokenizer::new();
         let mut idx = MemoryIndex::new();
@@ -4544,6 +4679,22 @@ mod tests {
         assert!(!pack.hits.is_empty());
         assert_eq!(pack.hits[0].turn_id, "t1");
         assert!(pack.total_tokens <= cfg.budget_tokens);
+    }
+
+    #[test]
+    fn longer_relative_words_are_not_read_as_the_shorter_ones() {
+        let qd = 20_000i64;
+        let window = |q: &str| parse_relative_date_window(q, qd);
+        assert_eq!(window("一昨日の障害報告を見せて"), Some((qd - 4, qd, true)));
+        assert_eq!(window("What did we deploy the day before yesterday?"), Some((qd - 4, qd, true)));
+        assert_eq!(window("一昨々日のログ"), Some((qd - 5, qd - 1, true)));
+        assert_eq!(window("先々週の定例"), Some((qd - 18, qd - 10, true)));
+        assert_eq!(window("先先月の請求"), Some((qd - 70, qd - 50, false)));
+        assert_eq!(window("昨日の障害報告を見せて"), Some((qd - 2, qd, true)));
+        assert_eq!(window("先週の定例"), Some((qd - 10, qd, false)));
+        assert_eq!(window("先月の請求"), Some((qd - 35, qd, false)));
+        assert_eq!(window("一昨年の契約"), Some((qd - 760, qd - 700, false)));
+        assert_eq!(window("昨年の契約"), Some((qd - 730, qd - 1, false)));
     }
 
     #[test]
@@ -4800,6 +4951,31 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_overwritten_later_is_not_found_in_the_older_shard() {
+        let tok = O200kTokenizer::new();
+        let mut old_idx = MemoryIndex::new();
+        old_idx.add_turn(&tok, "s1", "t_over", 19_900, "Alice: Primary vault gateway runs in Osaka datacenter.");
+        old_idx.add_turn(&tok, "s1", "t_next", 19_900, "Alice: Follow standard failover runbook.");
+        let old = MappedMemoryPack::from_bytes(old_idx.to_bytes_with_tokenizer(&tok)).unwrap();
+        let mut new_idx = MemoryIndex::new();
+        new_idx.add_turn(&tok, "s1", "t_over", 19_905, "Alice: Primary vault gateway runs in Tokyo datacenter.");
+        let new = MappedMemoryPack::from_bytes(new_idx.to_bytes_with_tokenizer(&tok)).unwrap();
+        let cfg = MemoryConfig::default();
+        let search = |shards: &[&MappedMemoryPack], live: &MemoryIndex, query: &str| {
+            let (pack, _) = retrieve_and_pack_multi_shard(shards, live, &tok, query, None, &cfg);
+            pack.hits.iter().map(|h| (h.turn_id.clone(), tok.decode(&h.excerpt_tokens))).collect::<Vec<_>>()
+        };
+        let empty = MemoryIndex::new();
+        assert_eq!(search(&[&old, &new], &empty, "Osaka"), []);
+        assert_eq!(search(&[&old], &new_idx, "Osaka"), []);
+        let tokyo = search(&[&old, &new], &empty, "vault Tokyo");
+        assert_eq!(tokyo.len(), 1, "{tokyo:?}");
+        assert!(tokyo[0].1.contains("Tokyo"), "{tokyo:?}");
+        let runbook = search(&[&old, &new], &empty, "failover runbook");
+        assert!(runbook.iter().any(|(t, _)| t == "t_next"), "{runbook:?}");
+    }
+
+    #[test]
     fn bmem_v2_from_backing_restores_speaker_stems_and_lexicon() {
         let v2_bytes = build_legacy_bmem_v2(
             &[
@@ -4823,6 +4999,33 @@ mod tests {
                 ("coffee".to_string(), vec!["espresso".to_string()]),
             ]
         );
+    }
+
+    #[test]
+    fn legacy_v2_shard_turns_get_the_speaker_boost() {
+        let tok = O200kTokenizer::new();
+        let turns = [
+            (19_800, "s1", "t_alice", "Alice: deployed aurora scheduler cluster"),
+            (19_800, "s2", "t_bob", "Bob: deployed aurora scheduler cluster"),
+        ];
+        let v2 = MappedMemoryPack::from_bytes(build_legacy_bmem_v2(&turns, &[])).unwrap();
+        assert_eq!(v2.version(), 2);
+        let mut live = MemoryIndex::new();
+        for (day, sid, tid, text) in turns {
+            live.add_turn(&tok, sid, tid, day, text);
+        }
+        let v3 = MappedMemoryPack::from_bytes(live.to_bytes_with_tokenizer(&tok)).unwrap();
+        let query = "What did Alice deploy for the aurora scheduler cluster?";
+        let cfg = MemoryConfig::default();
+        let score = |shard: &MappedMemoryPack, tid: &str| {
+            let (pack, _) =
+                retrieve_and_pack_multi_shard(&[shard], &MemoryIndex::new(), &tok, query, None, &cfg);
+            pack.hits.iter().find(|h| h.turn_id == tid).map(|h| h.score).unwrap()
+        };
+        let (v2_alice, v2_bob) = (score(&v2, "t_alice"), score(&v2, "t_bob"));
+        let (v3_alice, v3_bob) = (score(&v3, "t_alice"), score(&v3, "t_bob"));
+        assert!(v3_alice > v3_bob, "{v3_alice} {v3_bob}");
+        assert!(v2_alice > v2_bob, "{v2_alice} {v2_bob}");
     }
 
     #[test]
@@ -4938,6 +5141,22 @@ mod tests {
 
 
     #[test]
+    fn a_bracketed_speaker_label_drops_its_colon() {
+        assert_eq!(
+            split_speaker("[Alice]: Primary vault runs in Tokyo."),
+            (Some("alice".to_string()), "Primary vault runs in Tokyo.")
+        );
+        assert_eq!(
+            split_speaker("[アリス]：本番環境を確認しました。"),
+            (Some("アリス".to_string()), "本番環境を確認しました。")
+        );
+        assert_eq!(
+            split_speaker("[Alice] Primary vault runs in Tokyo."),
+            (Some("alice".to_string()), "Primary vault runs in Tokyo.")
+        );
+    }
+
+    #[test]
     fn japanese_and_multiword_english_speakers_match_queries() {
         // Issue #67: 3+ char Japanese speakers and 2-word English speakers must be
         // indexed in content_stems units and matched as target speakers.
@@ -5014,6 +5233,36 @@ mod tests {
     }
 
     #[test]
+    fn a_colon_inside_a_token_is_not_a_speaker_label() {
+        for text in [
+            "std::io::Error: connection reset",
+            "fe80::1 unreachable",
+            "C:\\Users\\alice\\config.toml",
+            "D:/data/bmem/shard.bmem",
+            "localhost:8080 connection timed out",
+            "redis:6379 promoted to primary",
+        ] {
+            assert_eq!(split_speaker(text), (None, text));
+        }
+        assert_eq!(
+            split_speaker("Alice: restarted redis:6379 at 10:30"),
+            (Some("alice".to_string()), "restarted redis:6379 at 10:30")
+        );
+        assert_eq!(
+            split_speaker("田中：10時に集合"),
+            (Some("田中".to_string()), "10時に集合")
+        );
+        assert_eq!(
+            split_speaker("田中:10時に集合"),
+            (Some("田中".to_string()), "10時に集合")
+        );
+        assert_eq!(
+            split_speaker("Alice: 3 PRs merged"),
+            (Some("alice".to_string()), "3 PRs merged")
+        );
+    }
+
+    #[test]
     fn sec_mem_aux_meta_caps_and_reader_skip_preserve_stream_sync() {
         // Issue #67: writer caps match reader bounds, and reader skips excess entries
         // without desynchronizing subsequent alias entries.
@@ -5075,6 +5324,45 @@ mod tests {
         assert_eq!(legacy_lex[0].1.len(), BMEM_AUX_MAX_ALIAS_EXPANSIONS);
         assert_eq!(legacy_lex[1].0, "tail_alias");
         assert_eq!(legacy_lex[1].1, vec!["synced_ok".to_string()]);
+    }
+
+    #[test]
+    fn bi_temporal_tags_are_not_speakers() {
+        for (text, body) in [
+            ("[CURRENT] API cost is 8 dollars per month.", "API cost is 8 dollars per month."),
+            ("[PAST] API cost was 4 dollars per month.", "API cost was 4 dollars per month."),
+            ("[CURRENT 2026-12-14] 本番環境は東京リージョンで稼働している。", "本番環境は東京リージョンで稼働している。"),
+            ("[PAST 2026-10-01] 本番環境は大阪リージョンで稼働している。", "本番環境は大阪リージョンで稼働している。"),
+        ] {
+            assert_eq!(split_speaker(text), (None, body));
+        }
+        assert_eq!(
+            split_speaker("[Alice] deployed the patch."),
+            (Some("alice".to_string()), "deployed the patch.")
+        );
+        let tok = O200kTokenizer::new();
+        let mut idx = MemoryIndex::new();
+        idx.add_turn(&tok, "s1", "t_alice", 20_000, "Alice: The API cost review is done.");
+        idx.add_turn(&tok, "s1", "t_bob", 20_000, "Bob: The API budget was approved.");
+        idx.add_turn(&tok, "s2", "t_cur", 20_000, "[CURRENT] API cost is 8 dollars per month.");
+        idx.add_turn(&tok, "s2", "t_old", 20_000, "API cost is 4 dollars per month on the legacy plan.");
+        idx.add_turn(&tok, "s3", "t_past", 20_000, "[PAST] API cost was 2 dollars per month.");
+        let mut speakers: Vec<&String> = idx.speaker_stems.iter().collect();
+        speakers.sort();
+        assert_eq!(speakers, [&light_stem("alice"), &light_stem("bob")]);
+        let cfg = MemoryConfig::default();
+        let scores = |q: &str| {
+            let pack = idx.retrieve_and_pack_at(&tok, q, Some(20_000), &cfg);
+            pack.hits.iter().map(|h| (h.turn_id.clone(), h.score)).collect::<Vec<_>>()
+        };
+        let plain = scores("What is the API cost?");
+        for q in ["What is the current API cost?", "What was the past API cost?"] {
+            let tagged = scores(q);
+            assert_eq!(tagged.len(), plain.len(), "{q}");
+            for ((t1, s1), (t2, s2)) in tagged.iter().zip(&plain) {
+                assert!(t1 == t2 && (s1 - s2).abs() < 1e-9, "{q}: {tagged:?} {plain:?}");
+            }
+        }
     }
 
     #[test]

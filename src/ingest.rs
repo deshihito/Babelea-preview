@@ -547,21 +547,6 @@ fn interval_contains_exception(
     from_ok && to_ok && !(outer_from == inner_from && outer_to == Some(inner_to))
 }
 
-/// Remove one whole patch (batch) from the store and index: every
-/// fact whose source pack equals `pack` is deleted, and supersession
-/// links from surviving facts into the removed set are cleared (a
-/// fact whose superseder was removed becomes active again). This is
-/// the production library's update operation (SPEC §11): applying a
-/// new patch replaces the previous one — patches never accumulate.
-/// Derived facts are reconciled in the same operation (SPEC
-/// §9.3): conclusions whose premises were removed are retracted,
-/// and conclusions a removed direct fact was blocking are
-/// materialized, so the patched store matches a fresh store of
-/// the surviving patches. `recorded_at` is the day derivation's
-/// current-conclusion gate is evaluated against. Returns the
-/// number of facts removed.
-/// Canonical supersession predicate shared by forward ingest, reverse-order
-/// ingest, and reactivated-fact reconciliation in [`remove_patch`].
 /// Whether two statements are the same kind of multi-valued relation with different objects
 /// (`Ulm is located in Bavaria.`, `Ulm is located in Swabia.`), so that both hold at once. Objects
 /// that differ only in their numbers (`requires Rust 1.85`, `requires Rust 1.90`) are one value.
@@ -582,6 +567,8 @@ pub(crate) fn relations_coexist(a: &str, b: &str) -> bool {
     }
 }
 
+/// Canonical supersession predicate shared by forward ingest, reverse-order
+/// ingest, and reactivated-fact reconciliation in [`remove_patch`].
 fn should_supersede_fact(newer: &Fact, older: &Fact, allow_same_day: bool) -> bool {
     if newer.id == older.id
         || newer.subject.is_none()
@@ -630,6 +617,19 @@ fn should_supersede_fact(newer: &Fact, older: &Fact, allow_same_day: bool) -> bo
     true
 }
 
+/// Remove one whole patch (batch) from the store and index: every
+/// fact whose source pack equals `pack` is deleted, and supersession
+/// links from surviving facts into the removed set are cleared (a
+/// fact whose superseder was removed becomes active again). This is
+/// the production library's update operation (SPEC §11): applying a
+/// new patch replaces the previous one — patches never accumulate.
+/// Derived facts are reconciled in the same operation (SPEC
+/// §9.3): conclusions whose premises were removed are retracted,
+/// and conclusions a removed direct fact was blocking are
+/// materialized, so the patched store matches a fresh store of
+/// the surviving patches. `recorded_at` is the day derivation's
+/// current-conclusion gate is evaluated against. Returns the
+/// number of facts removed.
 pub fn remove_patch<T: Tokenizer>(
     store: &mut Store,
     index: &mut Index,

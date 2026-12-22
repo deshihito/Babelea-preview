@@ -282,7 +282,7 @@ pub fn web_search_result_to_json(res: &WebSearchPackedResult, provider: &str) ->
         .iter()
         .map(|sp| {
             let mut m = BTreeMap::new();
-            m.insert("fact_id".to_string(), JsonVal::UInt(sp.fact_id));
+            m.insert("fact_id".to_string(), JsonVal::Str(sp.fact_id.to_string()));
             m.insert("url".to_string(), JsonVal::Str(sp.url.clone()));
             m.insert("title".to_string(), JsonVal::Str(sp.title.clone()));
             m.insert("statement".to_string(), JsonVal::Str(sp.statement.clone()));

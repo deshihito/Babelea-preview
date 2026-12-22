@@ -188,7 +188,7 @@ fn issue_33_streaming_diff_classifies_all_five_epistemic_categories_with_minimal
         promoted_id,
         FactEpistemicSidecar {
             trust_tier: TrustTier::L0,
-            origin_domain_bloom: 0b0011, // popcnt == 2 -> auto-promotes L0 -> L1
+            origin_domain_bloom: 0b0111, // popcnt >= 3 -> auto-promotes L0 -> L1
             ..Default::default()
         },
     );
@@ -712,7 +712,7 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         corr_id,
         FactEpistemicSidecar {
             trust_tier: TrustTier::L0,
-            origin_domain_bloom: 0b0001, // 1 domain in base -> L0
+            origin_domain_bloom: 0b0011, // 1 domain (k=2 bits) in base -> stays L0
             ..Default::default()
         },
     );
@@ -722,7 +722,7 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         corr_id,
         FactEpistemicSidecar {
             trust_tier: TrustTier::L0,
-            origin_domain_bloom: 0b0001,
+            origin_domain_bloom: 0b0011,
             ..Default::default()
         },
     );
@@ -730,7 +730,7 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         conv_id,
         FactEpistemicSidecar {
             trust_tier: TrustTier::L0,
-            origin_domain_bloom: 0b0010, // Node-East domain
+            origin_domain_bloom: 0b0011_0000, // Node-East domain (k=2 bits)
             ..Default::default()
         },
     );
@@ -740,7 +740,7 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         corr_id,
         FactEpistemicSidecar {
             trust_tier: TrustTier::L0,
-            origin_domain_bloom: 0b0100, // Node-West independent corroboration!
+            origin_domain_bloom: 0b1100, // Node-West independent corroboration (k=2 bits)!
             ..Default::default()
         },
     );
@@ -748,7 +748,7 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         conv_id,
         FactEpistemicSidecar {
             trust_tier: TrustTier::L0,
-            origin_domain_bloom: 0b1000, // Node-West independent observation!
+            origin_domain_bloom: 0b1100_0000, // Node-West independent observation (k=2 bits)!
             ..Default::default()
         },
     );
@@ -815,16 +815,16 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         "BOTH divergent single-valued branch facts (12.0 MPa and 16.5 MPa) must be losslessly preserved!"
     );
 
-    // 3. Verify `origin_domain_bloom` union (`popcnt >= 2`) auto-promoted `L0 -> L1` for both `corr_id` and `conv_id`.
+    // 3. Verify `origin_domain_bloom` union (`popcnt >= 3`) auto-promoted `L0 -> L1` for both `corr_id` and `conv_id`.
     assert_eq!(merged.trust_promotions.len(), 2);
     let corr_merged_sc = merged.merged_sidecars.get(&corr_id).unwrap();
-    assert_eq!(corr_merged_sc.origin_domain_bloom, 0b0101);
-    assert_eq!(corr_merged_sc.origin_domain_bloom.count_ones(), 2);
+    assert_eq!(corr_merged_sc.origin_domain_bloom, 0b1111);
+    assert_eq!(corr_merged_sc.origin_domain_bloom.count_ones(), 4);
     assert_eq!(corr_merged_sc.trust_tier, TrustTier::L1);
 
     let conv_merged_sc = merged.merged_sidecars.get(&conv_id).unwrap();
-    assert_eq!(conv_merged_sc.origin_domain_bloom, 0b1010);
-    assert_eq!(conv_merged_sc.origin_domain_bloom.count_ones(), 2);
+    assert_eq!(conv_merged_sc.origin_domain_bloom, 0b1111_0000);
+    assert_eq!(conv_merged_sc.origin_domain_bloom.count_ones(), 4);
     assert_eq!(conv_merged_sc.trust_tier, TrustTier::L1);
 
     // 4. Verify explicit `MergeConflictFork { base_fact, ours_fact, theirs_fact }`.

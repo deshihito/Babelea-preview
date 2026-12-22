@@ -57,10 +57,12 @@ impl TrustTier {
         self as u8
     }
 
-    /// Auto-promote `L0 -> L1` when independent domain observations reach `popcnt >= 2`.
+    /// Auto-promote `L0 -> L1` when independent domain observations reach `popcnt >= 3`.
+    /// With `domain_bloom64_mask` setting `k = 2` bits per domain, a single domain
+    /// sets at most 2 bits and must never self-promote `L0 -> L1`.
     #[inline]
     pub fn effective_with_domain_bloom(self, origin_domain_bloom: u64) -> Self {
-        if self == TrustTier::L0 && origin_domain_bloom.count_ones() >= 2 {
+        if self == TrustTier::L0 && origin_domain_bloom.count_ones() >= 3 {
             TrustTier::L1
         } else {
             self
@@ -1236,11 +1238,11 @@ struct SpannedNumericMention {
 /// (handles arbitrary orders of magnitude from `1e-18` to `1e+24` without absolute-epsilon blindness).
 #[inline]
 pub fn numeric_values_approx_eq(a: f64, b: f64) -> bool {
-    if a == b {
-        return true;
-    }
     if !a.is_finite() || !b.is_finite() {
         return false;
+    }
+    if a == b {
+        return true;
     }
     let scale = a.abs().max(b.abs());
     if scale == 0.0 {

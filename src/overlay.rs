@@ -1366,6 +1366,22 @@ fn has_nonassertive_ja_ending(text: &str) -> bool {
 /// Whether the statement with these content stems, in text order, is about `subject`: the subject
 /// comes before the first predicate word shared with the incoming fact. `Lyon is located in Rhone`
 /// mentions `rhone` only as the object.
+/// The first word of `text`, when `content_stems` gives it as its parts and the whole name: the
+/// stem of the whole name and all the word's stems. `ShardNode8` gives `shardnode8` and `shard`,
+/// `node8`, `shardnode8`; `node-8` gives `node8` and `node8`, `node`, `8`. A word split by `.` or
+/// `_`, such as `api.example.com`, has no whole-name stem and gives nothing.
+fn split_name(text: &str) -> Option<(String, Vec<String>)> {
+    let word = text.split_whitespace().find(|w| !content_stems(w).is_empty())?;
+    let stems = content_stems(word);
+    let joined: String = word
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let whole = crate::text_norm::light_stem(&joined);
+    (word.is_ascii() && stems.len() > 1 && stems.contains(&whole)).then_some((whole, stems))
+}
+
 fn is_about_subject(stems: &[String], subject: &str, shared_predicate: &HashSet<String>) -> bool {
     let names_subject =
         |stem: &String| stem == subject || (!subject.is_ascii() && stem.contains(subject));
@@ -2390,7 +2406,10 @@ impl OverlayEngine {
         let facet_bit = self.facet_mask_for_pack(pack).unwrap_or(u64::MAX);
         for &id in &ids {
             self.delta_facets.insert(id, facet_bit);
-            self.delta_tiers.insert(id, trust_tier);
+            self.delta_tiers
+                .entry(id)
+                .and_modify(|tier| *tier = (*tier).max(trust_tier))
+                .or_insert(trust_tier);
         }
         if ids.iter().any(|&id| self.is_live_premise(id)) {
             self.refresh_derived_tiers();
@@ -2472,8 +2491,9 @@ impl OverlayEngine {
         let day = today_day();
         let ordered_stems = content_stems(text);
         let new_stems: HashSet<String> = ordered_stems.iter().cloned().collect();
+        let name = split_name(text);
         let mut subject_anchors: Vec<String> = Vec::new();
-        if let Some(first_stem) = ordered_stems.first() {
+        if let Some(first_stem) = name.as_ref().map(|(whole, _)| whole).or(ordered_stems.first()) {
             subject_anchors.push(first_stem.clone());
         }
         for e in extract_entities(text, tokenizer) {
@@ -2485,7 +2505,8 @@ impl OverlayEngine {
 
         let mut superseded = Vec::new();
         if let Some(primary_ent) = subject_anchors.first() {
-            let ent_stems: HashSet<String> = content_stems(primary_ent).into_iter().collect();
+            let mut ent_stems: HashSet<String> = content_stems(primary_ent).into_iter().collect();
+            ent_stems.extend(name.iter().flat_map(|(_, stems)| stems.iter().cloned()));
             let pred_stems: HashSet<String> = new_stems.difference(&ent_stems).cloned().collect();
             let q_toks = tokenizer.encode_text(text);
             let mut cand_locs: Vec<(usize, u32, FactId)> = {
@@ -2670,8 +2691,9 @@ impl OverlayEngine {
         let incoming_slot = BibaConflictTracker::slot_key_for_statement(&effective_text);
         let ordered_stems = content_stems(&effective_text);
         let new_stems: HashSet<String> = ordered_stems.iter().cloned().collect();
+        let name = split_name(&effective_text);
         let mut subject_anchors: Vec<String> = Vec::new();
-        if let Some(first_stem) = ordered_stems.first() {
+        if let Some(first_stem) = name.as_ref().map(|(whole, _)| whole).or(ordered_stems.first()) {
             subject_anchors.push(first_stem.clone());
         }
         for e in extract_entities(&effective_text, tokenizer) {
@@ -2699,7 +2721,8 @@ impl OverlayEngine {
                 }
             }
             if let Some(primary_ent) = subject_anchors.first() {
-                let ent_stems: HashSet<String> = content_stems(primary_ent).into_iter().collect();
+                let mut ent_stems: HashSet<String> = content_stems(primary_ent).into_iter().collect();
+                ent_stems.extend(name.iter().flat_map(|(_, stems)| stems.iter().cloned()));
                 let pred_stems: HashSet<String> = new_stems.difference(&ent_stems).cloned().collect();
                 let ex_stems = content_stems(existing_text);
                 if is_about_subject(&ex_stems, primary_ent, &pred_stems) {
@@ -3792,11 +3815,7 @@ impl OverlayEngine {
                         (total_docs / (fids.len().max(1) as f64)).log2().max(0.5)
                     };
                     for &fid in fids {
-                        let fact_tier = self
-                            .delta_tiers
-                            .get(&fid)
-                            .copied()
-                            .unwrap_or(TrustTier::L2Verified);
+                        let fact_tier = self.delta_tier(fid);
                         if !shard_matches_trust_mask(fact_tier, allowed_trust_mask) {
                             continue;
                         }
@@ -3822,11 +3841,7 @@ impl OverlayEngine {
                 (top_k * 2).max(32),
             );
             for (fid, s) in delta_scored {
-                let fact_tier = self
-                    .delta_tiers
-                    .get(&fid)
-                    .copied()
-                    .unwrap_or(TrustTier::L2Verified);
+                let fact_tier = self.delta_tier(fid);
                 if !shard_matches_trust_mask(fact_tier, allowed_trust_mask) {
                     continue;
                 }
@@ -3969,11 +3984,7 @@ impl OverlayEngine {
                 let base_idf = (total_docs / 1.5).log2().max(1.5);
                 let phon_mult = crate::reasoning::phonetic_weight_multiplier();
                 for fact in self.delta_store.active_facts() {
-                    let fact_tier = self
-                        .delta_tiers
-                        .get(&fact.id)
-                        .copied()
-                        .unwrap_or(TrustTier::L2Verified);
+                    let fact_tier = self.delta_tier(fact.id);
                     if !shard_matches_trust_mask(fact_tier, allowed_trust_mask) {
                         continue;
                     }
@@ -8560,6 +8571,10 @@ mod tests {
         assert_eq!(texts(TRUST_MASK_VERIFIED_DEFAULT, false), verified);
         assert_eq!(texts(TRUST_MASK_VERIFIED_DEFAULT, true), verified);
         assert_eq!(texts(u8::MAX, false).len(), 2);
+        assert_eq!(
+            texts(TrustTier::L0Staging.bit_mask(), false),
+            ["Staging rumor claims MD5 checksums."]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9266,6 +9281,55 @@ mod tests {
     }
 
     #[test]
+    fn auto_supersede_takes_a_compound_name_as_one_subject() {
+        let root = std::env::temp_dir().join(format!("babelea_compound_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tok = O200kTokenizer::new();
+        let mut case = 0;
+        // (kept, replaced or None, incoming)
+        for (kept, replaced, new) in [
+            ("ShardNode3 operates on port 9003.", Some("ShardNode4 operates on port 9004."), "ShardNode4 operates on port 9104."),
+            ("node-3 operates on port 9003.", Some("node-4 operates on port 9004."), "node-4 operates on port 9104."),
+            ("www.example.com points to 10.0.0.2.", None, "api.example.com points to 10.0.0.1."),
+            ("api_port listens on 8080.", None, "db_port listens on 5432."),
+        ] {
+            let olds: Vec<&str> = std::iter::once(kept).chain(replaced).collect();
+            for in_delta in [false, true] {
+                for biba in [false, true] {
+                    case += 1;
+                    let dir = root.join(case.to_string());
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let first: &[&str] = if in_delta { &["Unrelated filler statement."] } else { &olds };
+                    let base = make_temp_bpack(&dir, first);
+                    let mut eng = OverlayEngine::open(&base, None).unwrap();
+                    if in_delta {
+                        for old in &olds {
+                            eng.upsert_fact(&tok, old, "p", None, vec![], None).unwrap();
+                        }
+                    }
+                    let superseded = if biba {
+                        let tier = TrustTier::L2Verified;
+                        eng.upsert_fact_with_biba_policy(&tok, new, "p", None, vec![], tier)
+                            .unwrap()
+                            .superseded_ids
+                    } else {
+                        eng.upsert_fact_auto_supersede(&tok, new, "p", None, vec![]).unwrap().1
+                    };
+                    let label = format!("{new} (delta {in_delta}, biba {biba})");
+                    assert_eq!(superseded.len(), usize::from(replaced.is_some()), "{label}");
+                    let live = |text: &str| {
+                        let (hits, _) = eng.search(&tok, text, &[], None, 5);
+                        hits.iter().any(|h| eng.hit_text(&tok, h).contains(text.trim_end_matches('.')))
+                    };
+                    assert!(live(kept), "{label}");
+                    assert!(replaced.is_none_or(|r| !live(r)), "{label}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn tombstone_fact_reloads_shards_after_sibling_compaction_without_corrupting_btomb() {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
@@ -9820,6 +9884,19 @@ mod tests {
             assert!(texts("staging rumor", verified).is_empty());
             assert_eq!(texts("staging rumor", u8::MAX), l0_texts);
         };
+        let text = "Gateway timeout is 8991.";
+        for tier in [TrustTier::L2Verified, TrustTier::L0Staging] {
+            eng.upsert_fact_with_biba_policy_options(&tok, text, "web", None, vec![], tier, false)
+                .unwrap();
+        }
+        let check_duplicate = |eng: &OverlayEngine| {
+            let hits = eng.search(&tok, "Gateway 8991", &[], None, 5).0;
+            assert!(hits.iter().any(|hit| eng.hit_text(&tok, hit) == text));
+            let mask = TrustTier::L0Staging.bit_mask();
+            let staging = eng.search_with_trust_mask(&tok, "Gateway 8991", &[], None, mask, 5).0;
+            assert!(staging.iter().all(|hit| eng.hit_text(&tok, hit) != text));
+        };
+        check_duplicate(&eng);
         // The first round compacts an L0 delta over the L2 base, the second an L0 shard as well.
         let rumors = ["Staging rumor claims MD5 checksums.", "Staging rumor mentions a Berlin outage."];
         for round in 0..2 {
@@ -9837,7 +9914,10 @@ mod tests {
             eng.start_async_compaction(tokenizer, base.clone()).unwrap();
             eng.wait_compaction().unwrap().unwrap();
             check(&eng, &rumors[..=round]);
-            check(&OverlayEngine::open(&base, None).unwrap(), &rumors[..=round]);
+            let reopened = OverlayEngine::open(&base, None).unwrap();
+            check(&reopened, &rumors[..=round]);
+            check_duplicate(&eng);
+            check_duplicate(&reopened);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

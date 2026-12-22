@@ -2,29 +2,43 @@
   <img src="assets/babelea-icon.svg" alt="Babelea" width="128" height="128" />
 </p>
 
-<h1 align="center">Babelea Preview</h1>
+<h1 align="center">Babelea</h1>
 
 <p align="center">
-  <strong>LLMエージェントのための次世代RAG（Preview）</strong>
+  <strong>LLMエージェントのための次世代RAG</strong>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-  <a href="https://github.com/deshihito/Babelea-preview/actions/workflows/ci.yml"><img src="https://github.com/deshihito/Babelea-preview/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://crates.io/crates/babelea"><img src="https://img.shields.io/crates/v/babelea.svg" alt="crates.io" /></a>
+  <a href="https://docs.rs/babelea"><img src="https://docs.rs/babelea/badge.svg" alt="docs.rs" /></a>
+  <a href="https://github.com/Babelea/Babelea/actions/workflows/ci.yml"><img src="https://github.com/Babelea/Babelea/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> | <strong>日本語</strong></p>
 
 ---
 
-Babelea Previewは、[Babelea](https://github.com/Babelea/Babelea)のPreviewフォークであり、次世代のRAGシステムであり、革新的なアーキテクチャそのものです。本家に先行してphase5〜9の追加要素を実装した版です。
+Babeleaは、次世代のRAGシステムであり、革新的なアーキテクチャそのものです。
 
 ## Why this product?
 
-- **embeddingモデルを一切使用しない**
+- **embeddingモデルを一切使用しない** 
 - **圧倒的な精度** BM25よりも300分の1軽いトークンで2倍以上の性能
 - **圧倒的なアーキテクチャ** 約412兆文字まで対応でき、RAGのサーチは1msを切る、圧倒的なコストパフォーマンス
-- **Preview追加（phase5〜9）** 原文のまま探せる検索、知識の信頼格付け、矛盾の検出、知識の差分・統合、小さな証明での真正性確認、7つの観点のベンチマークまで、本家未収録の32モジュールを先行実装
+- **長いコンテキストを失わない記憶** 二重時制の履歴、プレフィックスが変わらない KV キャッシュ配置、原文を1バイト単位で復元できる決定的な圧縮
+- **マルチモーダル取り込み** PNG、PPM/BMP、WAV、動画の動きベクトルを同じ知識ファイルに格納。FFmpeg からの入力にも任意で対応
+
+## How do we install it?
+
+```bash
+cargo install babelea   # CLI / MCPサーバー
+cargo add babelea       # Rustライブラリ
+```
+
+Rust 1.85 以降が必要です。既定のビルドは内蔵トークナイザーを使い、外部クレートに依存しません。OpenAI の `o200k_base` と同じトークン ID を使うには、`BABELEA_BVOCAB_PATH` に `o200k_base.bvocab` のパスを指定するか、`--features tiktoken` でオプションの `tiktoken-rs` を有効にします。
+
+未リリースの最新 `main` 反映は `cargo install --git https://github.com/Babelea/Babelea`
 
 ## Where this product?
 
@@ -32,15 +46,6 @@ Babelea Previewは、[Babelea](https://github.com/Babelea/Babelea)のPreviewフ�
 - ローカルのSSD,HDDで保存可能なデータストレージであり、ローカルLLMやセキュアな環境に最適
 - コーディングエージェントの性能向上、従来のRAGより圧倒的に実装しやすく、LLMの速度やキャッシュヒットの精度向上
 
-## How do we install it?
-
-```bash
-cargo install --git https://github.com/deshihito/Babelea-preview   # CLI / MCPサーバー
-cargo add babelea --git https://github.com/deshihito/Babelea-preview   # Rustライブラリ
-```
-
-Rust 1.85 以降。既定ビルドは外部クレート依存ゼロで、外部の `o200k_base.bvocab`（`$BABELEA_BVOCAB_PATH`）を配置するか `--features tiktoken` を有効にすると厳密な OpenAI `o200k_base` BPE ID で動作します（未配置時は内蔵のフォールバックコーデックを使用）。
-安定版は本家の `cargo install babelea`。
 
 ## 使い方
 
@@ -60,7 +65,7 @@ babelea query-pack knowledge.bpack "What region is prod in?" --budget 256 --show
 
 ### MCPサーバーとして
 
-任意のMCPクライアントを同じファイルへ向ける。
+MCP クライアントに同じファイルを指定します。検索、記憶の管理、Web 検索、証明の検証などに使える [21 個のツール](docs/SPEC.md#7-mcp--json-rpc-20-server-babelea-serve) があります。
 
 ```json
 {
@@ -112,14 +117,19 @@ assert!(pack.total_tokens <= 500);
 
 ## 状態
 
-Babelea v0.4.0 ベース＋Preview（phase 5〜9 / Sigma、Phase 15〜17 マルチモーダル）。本家への取り込み前の先行実装であり、仕様は変わることがあります。
+現在のリリースは [v0.6.0](CHANGELOG.md#060---2026-12-22) です。その後の `main` の変更は [Unreleased](CHANGELOG.md#unreleased) に掲載しています。
 
 ## ドキュメント
 
 - [仕様](docs/SPEC.md) — フォーマット、パイプライン、契約の詳細
 - [連携](integrations/README.md) — Hermes Agent、Claude Code、MCPのセットアップ
-- [本家Babelea](https://github.com/Babelea/Babelea)
+- [APIリファレンス](https://docs.rs/babelea)
 - [変更履歴](CHANGELOG.md) · [貢献](CONTRIBUTING.md) · [セキュリティ](SECURITY.md)
+
+## Super Thanks
+
+- [@sahenjp](https://github.com/sahenjp)
+- [@GrEarl](https://github.com/GrEarl)
 
 ## ライセンス
 

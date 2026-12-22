@@ -2,45 +2,49 @@
   <img src="assets/babelea-icon.svg" alt="Babelea" width="128" height="128" />
 </p>
 
-<h1 align="center">Babelea Preview</h1>
+<h1 align="center">Babelea</h1>
 
 <p align="center">
-  <strong>Next-generation RAG for LLM agents (Preview)</strong>
+  <strong>Next-generation RAG for LLM agents</strong>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-  <a href="https://github.com/deshihito/Babelea-preview/actions/workflows/ci.yml"><img src="https://github.com/deshihito/Babelea-preview/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://crates.io/crates/babelea"><img src="https://img.shields.io/crates/v/babelea.svg" alt="crates.io" /></a>
+  <a href="https://docs.rs/babelea"><img src="https://docs.rs/babelea/badge.svg" alt="docs.rs" /></a>
+  <a href="https://github.com/Babelea/Babelea/actions/workflows/ci.yml"><img src="https://github.com/Babelea/Babelea/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
 <p align="center"><strong>English</strong> | <a href="README.ja.md">日本語</a></p>
 
 ---
 
-Babelea Preview is the preview fork of [Babelea](https://github.com/Babelea/Babelea), a next-generation RAG system and a revolutionary architecture in itself. It carries the phase 5–9 additions ahead of the mainline.
+Babelea is a next-generation RAG system, and a revolutionary architecture in itself.
 
 ## Why this product?
 
 - **No embedding models at all**
 - **Overwhelming accuracy** More than 2x the performance of BM25 at 1/300 the tokens
 - **Overwhelming architecture** Scales to roughly 412 trillion characters, RAG search under 1ms, overwhelming cost performance
-- **Preview additions (phase 5–9)** 32 modules not yet in the mainline, implemented ahead of it: verbatim search over the original text, trust grading of knowledge, contradiction detection, knowledge diff and merge, small-certificate authenticity proofs, and a seven-dimension benchmark
+- **Lossless long-context memory** Bi-temporal history, a prefix-stable KV-cache layout, and deterministic compaction that restores the original text byte for byte
+- **Multimodal ingestion** PNG, PPM/BMP, WAV, and motion-vector video tokens in the same knowledge file, with optional FFmpeg input
+
+## How do we install it?
+
+```bash
+cargo install babelea   # CLI / MCP server
+cargo add babelea       # Rust library
+```
+
+Babelea requires Rust 1.85 or later. The default build uses a built-in tokenizer and has no external crate dependencies. For exact OpenAI `o200k_base` token IDs, point `BABELEA_BVOCAB_PATH` at `o200k_base.bvocab` or enable the optional `tiktoken-rs` dependency with `--features tiktoken`.
+
+For the latest unreleased `main`: `cargo install --git https://github.com/Babelea/Babelea`
 
 ## Where this product?
 
 - Native integration with harnesses: CLI, MCP, Rust library, Hermes Agent, Claude Code, Codex, T3 code, and more
 - Data storage that lives on a local SSD/HDD, ideal for local LLMs and secure environments
 - Boosts coding agent performance, overwhelmingly easier to implement than conventional RAG, and improves LLM speed and cache-hit accuracy
-
-## How do we install it?
-
-```bash
-cargo install --git https://github.com/deshihito/Babelea-preview   # CLI / MCP server
-cargo add babelea --git https://github.com/deshihito/Babelea-preview   # Rust library
-```
-
-Rust 1.85 or later. The default build has zero external crate dependencies and falls back to a built-in tokenizer codec unless an external `o200k_base.bvocab` file is supplied (`$BABELEA_BVOCAB_PATH`) or `--features tiktoken` is enabled for exact OpenAI `o200k_base` BPE IDs.
-For the stable release, use the mainline: `cargo install babelea`
 
 ## How to use it
 
@@ -60,7 +64,7 @@ babelea query-pack knowledge.bpack "What region is prod in?" --budget 256 --show
 
 ### As an MCP server
 
-Point any MCP client at the same file.
+Point your MCP client at the same file. The server exposes [21 tools](docs/SPEC.md#7-mcp--json-rpc-20-server-babelea-serve) for retrieval, memory, web search, and proof verification.
 
 ```json
 {
@@ -112,14 +116,19 @@ For an in-repo reproducible synthetic check, run `babelea sigma-bench`.
 
 ## Status
 
-Babelea v0.4.0 base + Preview (phase 5–9 / Sigma, Phase 15–17 multimodal). This is a preview implementation ahead of mainline adoption, and its specification may change.
+The current release is [v0.6.0](CHANGELOG.md#060---2026-12-22). See [Unreleased](CHANGELOG.md#unreleased) for subsequent changes on `main`.
 
 ## Docs
 
 - [Specification](docs/SPEC.md) — formats, pipeline, and contracts in detail
 - [Integrations](integrations/README.md) — Hermes Agent, Claude Code, and MCP setup
-- [Mainline Babelea](https://github.com/Babelea/Babelea)
+- [API reference](https://docs.rs/babelea)
 - [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+## Super Thanks
+
+- [@sahenjp](https://github.com/sahenjp)
+- [@GrEarl](https://github.com/GrEarl)
 
 ## License
 

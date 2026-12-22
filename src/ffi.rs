@@ -658,14 +658,15 @@ pub fn build_mtp_grafted_draft_tree_into(
         let blen = branch.len as usize;
         let support = (branch.score_q8 >> 6).max(1);
         let mut cur_parent: i16 = -1;
-        for step in 0..blen {
+        let slots = branch_anchors[b_idx].iter_mut().zip(&branch.tokens);
+        for (step, (anchor, &token)) in slots.enumerate().take(blen) {
             let depth = (step + 1) as u8;
             if (depth as usize) > max_depth {
                 break;
             }
             match builder.insert_or_merge_child(
                 cur_parent,
-                branch.tokens[step],
+                token,
                 depth,
                 support,
                 BABELEA_MTP_SOURCE_FACT_ORD,
@@ -673,7 +674,7 @@ pub fn build_mtp_grafted_draft_tree_into(
                 max_branch,
             ) {
                 Some(ins) => {
-                    branch_anchors[b_idx][step] = ins as i16;
+                    *anchor = ins as i16;
                     cur_parent = ins as i16;
                 }
                 None => break,

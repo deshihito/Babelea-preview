@@ -3513,16 +3513,15 @@ fn collect_sync_files(
         } else if ft.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             if matches!(ext, "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "md" | "txt") {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    let rel = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .to_string();
-                    let hash = crate::fact::fnv1a(&bytes);
-                    on_file(&rel, bytes);
-                    out.insert(rel, hash);
-                }
+                let bytes = std::fs::read(&path)?;
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .to_string();
+                let hash = crate::fact::fnv1a(&bytes);
+                on_file(&rel, bytes);
+                out.insert(rel, hash);
             }
         }
     }
@@ -3886,6 +3885,25 @@ func serve(cfg struct{ Port int }, v interface{}) interface{} {
             go_edges.iter().any(|e| e.caller == "serve" && e.callee == "helper"),
             "{go_edges:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_reports_unreadable_files_instead_of_deletions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("babelea_sync_read_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("tracked.rs");
+        std::fs::write(&path, "fn tracked() {}").unwrap();
+        let (_, manifest) = SyncManifest::default().diff_directory(&root).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Privileged processes may still be able to read a mode-000 file.
+        if std::fs::read(&path).is_err() {
+            let err = manifest.diff_directory(&root).expect_err("sync should fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

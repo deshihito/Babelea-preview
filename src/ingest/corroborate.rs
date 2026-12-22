@@ -141,13 +141,64 @@ pub const fn simhash64_hamming_distance(a: u64, b: u64) -> u32 {
 /// (e.g. `sub.news.example.co.jp` -> `example.co.jp`, `lab.co.de` -> `co.de`,
 /// `alpha.k12.ca.us` -> `alpha.k12.ca.us`, `www.city.nagoya.jp` -> `city.nagoya.jp`).
 /// Only `http`, `https` and scheme-less URLs name a web source; anything else returns `None`.
+fn parse_whatwg_ipv4_number(label: &str) -> Option<u32> {
+    if label.is_empty() {
+        return None;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if !label.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if label.len() > 1 && label.starts_with('0') {
+        if !label.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        return u32::from_str_radix(label, 8).ok();
+    }
+    label.parse::<u32>().ok()
+}
+
+fn parse_whatwg_ipv4(labels: &[&str]) -> Option<std::net::Ipv4Addr> {
+    if labels.is_empty() || labels.len() > 4 {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(labels.len());
+    for lbl in labels {
+        nums.push(parse_whatwg_ipv4_number(lbl)?);
+    }
+    let last = *nums.last()?;
+    for &n in &nums[..nums.len() - 1] {
+        if n > 255 {
+            return None;
+        }
+    }
+    let remaining = 5 - nums.len();
+    let max_last = if remaining == 4 {
+        u32::MAX
+    } else {
+        (1u32 << (8 * remaining)) - 1
+    };
+    if last > max_last {
+        return None;
+    }
+    let mut ipv4 = last;
+    for (i, &n) in nums[..nums.len() - 1].iter().enumerate() {
+        ipv4 |= n << (8 * (3 - i));
+    }
+    Some(std::net::Ipv4Addr::from(ipv4))
+}
+
 pub fn extract_registrable_domain(url: &str) -> Option<String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    // `://` after the first `/`, `?` or `#` belongs to the path or query, not to a scheme.
     let scheme = trimmed
         .split_once("://")
         .filter(|(scheme, _)| !scheme.contains(['/', '?', '#', '\\']));
@@ -165,7 +216,6 @@ pub fn extract_registrable_domain(url: &str) -> Option<String> {
         .find(['/', '?', '#', '\\'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
-    // Without a scheme, `user@host` is a mail address or a URI such as `mailto:user@host`.
     if authority.is_empty() || (scheme.is_none() && authority.contains('@')) {
         return None;
     }
@@ -178,27 +228,41 @@ pub fn extract_registrable_domain(url: &str) -> Option<String> {
         return None;
     }
 
-    // Handle bracketed IPv6 literals `[2001:db8::1]:8080`.
     if host_port.starts_with('[') {
         let close = host_port.find(']')?;
-        if close <= 1 {
+        let rest = &host_port[close + 1..];
+        if close <= 1 || (!rest.is_empty() && !rest.starts_with(':')) {
             return None;
         }
-        let ip = host_port[1..close].parse::<std::net::Ipv6Addr>().ok()?;
-        if let Some(v4) = ip.to_ipv4_mapped() {
+        let ipv6 = host_port[1..close].parse::<std::net::Ipv6Addr>().ok()?;
+        if let Some(v4) = ipv6.to_ipv4_mapped() {
             return Some(v4.to_string());
         }
-        return Some(format!("[{ip}]"));
+        return Some(format!("[{ipv6}]"));
     }
 
-    let host = match host_port.find(':') {
+    let raw_host = match host_port.find(':') {
         Some(colon) => &host_port[..colon],
         None => host_port,
-    }
-    .trim_end_matches('.')
-    .to_lowercase();
+    };
+    let host = if raw_host.is_ascii() {
+        raw_host.trim_end_matches('.').to_ascii_lowercase()
+    } else {
+        let normalized_host: String = raw_host
+            .chars()
+            .map(|c| match c {
+                '\u{3002}' | '\u{FF0E}' | '\u{FF61}' => '.',
+                _ => c,
+            })
+            .collect();
+        normalized_host.trim_end_matches('.').to_lowercase()
+    };
 
     if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+
+    if !host.is_ascii() {
         return None;
     }
 
@@ -207,39 +271,16 @@ pub fn extract_registrable_domain(url: &str) -> Option<String> {
         return None;
     }
 
-    // Preserve valid dotted IPv4 literals in canonical form (`192.168.1.10` -> `192.168.1.10`),
-    // including WHATWG URL octal/hex/leading-zero octets (e.g. `192.0.2.001` -> `192.0.2.1`).
-    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
-        return Some(v4.to_string());
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(ip.to_string());
     }
-    if labels.len() == 4 {
-        let mut octets = [0u8; 4];
-        let mut all_valid = true;
-        for (idx, part) in labels.iter().enumerate() {
-            let parsed = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-                if hex.is_empty() {
-                    None
-                } else {
-                    u32::from_str_radix(hex, 16).ok()
-                }
-            } else if part.len() > 1 && part.starts_with('0') {
-                u32::from_str_radix(&part[1..], 8).ok()
-            } else {
-                part.parse::<u32>().ok()
-            };
-            match parsed {
-                Some(v) if v <= 255 => octets[idx] = v as u8,
-                _ => {
-                    all_valid = false;
-                    break;
-                }
-            }
-        }
-        if all_valid {
-            return Some(std::net::Ipv4Addr::from(octets).to_string());
-        }
+    if let Some(ip) = parse_whatwg_ipv4(&labels) {
+        return Some(ip.to_string());
     }
-    if labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit())) {
+    if labels
+        .iter()
+        .all(|l| l.chars().all(|c| c.is_ascii_digit()) || l.starts_with("0x") || l.starts_with("0X"))
+    {
         return None;
     }
 
@@ -248,27 +289,23 @@ pub fn extract_registrable_domain(url: &str) -> Option<String> {
         return None;
     }
 
-    // Byte start offset of each label in `host` for zero-allocation suffix slicing.
     let mut label_starts = Vec::with_capacity(m);
     let mut cur_off = 0usize;
     for (idx, lbl) in labels.iter().enumerate() {
         label_starts.push(cur_off);
         cur_off += lbl.len();
         if idx + 1 < m {
-            cur_off += 1; // '.'
+            cur_off += 1;
         }
     }
 
-    // 1. PSL Exception rules (`!rule`) always take highest priority; public suffix drops leading label.
     for k in (2..=m).rev() {
         let tail = &host[label_starts[m - k]..];
         if PSL_EXCEPTIONS.binary_search(&tail).is_ok() {
-            // Exception has `k` labels -> public suffix has `k - 1` labels -> eTLD+1 has `k` labels.
             return Some(tail.to_string());
         }
     }
 
-    // 2. Longest matching rule across Exact multi-label rules, Wildcard (`*.base`) rules, and default `*` (1).
     let mut suffix_labels = 1usize;
     let exact_rules = psl_exact_rules();
     for k in (2..=m).rev() {
@@ -515,7 +552,6 @@ fn preprocess_claim_for_canonical_key(text: &str) -> String {
             i += 1;
             continue;
         }
-        // Collapse `,` strictly when acting as a thousands separator (`1,000` -> `1000`).
         if ch == ','
             && i > 0
             && to_halfwidth_digit(chars[i - 1]).is_some()
@@ -540,6 +576,16 @@ fn preprocess_claim_for_canonical_key(text: &str) -> String {
             '’' | '‘' | '‛' | '＇' => out.push('\''),
             '“' | '”' | '„' | '‟' | '＂' => out.push('"'),
             '−' | '－' | '\u{2010}'..='\u{2015}' => out.push('-'),
+            '＜' => out.push('<'),
+            '＞' => out.push('>'),
+            '＝' => out.push('='),
+            '！' => out.push('!'),
+            '≦' | '≤' => out.push_str("<="),
+            '≧' | '≥' => out.push_str(">="),
+            '≠' => out.push_str("!="),
+            '＄' => out.push('$'),
+            '￥' => out.push('¥'),
+            '％' => out.push('%'),
             '\u{00a0}' | '\u{3000}' => out.push(' '),
             'Ａ'..='Ｚ' | 'ａ'..='ｚ' => {
                 let mapped = char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch);
@@ -554,13 +600,13 @@ fn preprocess_claim_for_canonical_key(text: &str) -> String {
 
 fn push_ascii_claim_segment(seg: &str, tokens: &mut Vec<String>) {
     let trimmed = seg.trim_matches(|c: char| {
-        !c.is_ascii_alphanumeric() && c != '-' && c != '.' && c != '\''
+        !c.is_ascii_alphanumeric()
+            && !matches!(c, '-' | '.' | '\'' | '<' | '>' | '=' | '!' | '$' | '%')
     });
     if trimmed.is_empty() {
         return;
     }
 
-    // Signed or unsigned integer / decimal literal (`-12.5`, `3.0`, `2026`).
     let is_numeric = {
         let body = trimmed.strip_prefix('-').unwrap_or(trimmed);
         !body.is_empty()
@@ -577,7 +623,6 @@ fn push_ascii_claim_segment(seg: &str, tokens: &mut Vec<String>) {
 
     let low = trimmed.to_ascii_lowercase();
 
-    // Handle English `n't` contractions while preserving modal polarity & word order.
     if let Some(stem_before_nt) = low.strip_suffix("n't") {
         match stem_before_nt {
             "ca" => {
@@ -608,7 +653,6 @@ fn push_ascii_claim_segment(seg: &str, tokens: &mut Vec<String>) {
         }
     }
 
-    // Split remaining punctuation (e.g. `v3.0`, `High-speed`, `alpha/beta`) in strict order.
     let mut cur = String::new();
     let bytes = low.as_bytes();
     let mut idx = 0usize;
@@ -618,8 +662,8 @@ fn push_ascii_claim_segment(seg: &str, tokens: &mut Vec<String>) {
             cur.push(b as char);
             idx += 1;
         } else if b == b'.'
-            && !cur.is_empty()
-            && cur.bytes().all(|x| x.is_ascii_digit())
+            && !cur.strip_prefix('-').unwrap_or(&cur).is_empty()
+            && cur.strip_prefix('-').unwrap_or(&cur).bytes().all(|x| x.is_ascii_digit())
             && idx + 1 < bytes.len()
             && bytes[idx + 1].is_ascii_digit()
             && !cur.contains('.')
@@ -632,6 +676,38 @@ fn push_ascii_claim_segment(seg: &str, tokens: &mut Vec<String>) {
             && bytes[idx + 1].is_ascii_digit()
         {
             cur.push('-');
+            idx += 1;
+        } else if b == b'<' && bytes.get(idx + 1) == Some(&b'=') {
+            flush_ascii_atom(&mut cur, tokens);
+            tokens.push("@le".to_string());
+            idx += 2;
+        } else if b == b'>' && bytes.get(idx + 1) == Some(&b'=') {
+            flush_ascii_atom(&mut cur, tokens);
+            tokens.push("@ge".to_string());
+            idx += 2;
+        } else if b == b'!' && bytes.get(idx + 1) == Some(&b'=') {
+            flush_ascii_atom(&mut cur, tokens);
+            tokens.push("@ne".to_string());
+            idx += 2;
+        } else if b == b'<' {
+            flush_ascii_atom(&mut cur, tokens);
+            tokens.push("@lt".to_string());
+            idx += 1;
+        } else if b == b'>' {
+            flush_ascii_atom(&mut cur, tokens);
+            tokens.push("@gt".to_string());
+            idx += 1;
+        } else if b == b'=' {
+            flush_ascii_atom(&mut cur, tokens);
+            tokens.push("@eq".to_string());
+            idx += 1;
+        } else if b == b'$' {
+            flush_ascii_atom(&mut cur, tokens);
+            tokens.push("@cur_usd".to_string());
+            idx += 1;
+        } else if b == b'%' {
+            flush_ascii_atom(&mut cur, tokens);
+            tokens.push("@pct".to_string());
             idx += 1;
         } else {
             flush_ascii_atom(&mut cur, tokens);
@@ -732,8 +808,6 @@ fn push_non_ascii_claim_segment(seg: &str, tokens: &mut Vec<String>) {
                 }
             }
             Some(RunKind::Hiragana) => {
-                // Preserve directional/case particles, passive voice, and negation markers in order
-                // while normalizing polite vs plain verb endings (`した` vs `しました`).
                 if s.contains("され") || s.contains("られ") {
                     out.push("@passive".to_string());
                 }
@@ -747,8 +821,6 @@ fn push_non_ascii_claim_segment(seg: &str, tokens: &mut Vec<String>) {
                         break;
                     }
                 }
-                // Subject/topic marker (`は` / `が`) normalized to a single subject-boundary marker
-                // so `A社はB社を買収した` and `A社がB社を買収しました` unify while `B社がA社を買収した` differs.
                 if trimmed_hira == "は" || trimmed_hira == "が" {
                     out.push("@subj".to_string());
                 }
@@ -757,7 +829,37 @@ fn push_non_ascii_claim_segment(seg: &str, tokens: &mut Vec<String>) {
         }
     };
 
-    for ch in seg.chars() {
+    let mut chars = seg.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let symbol_tok = match ch {
+            '<' if chars.peek() == Some(&'=') => {
+                chars.next();
+                Some("@le")
+            }
+            '>' if chars.peek() == Some(&'=') => {
+                chars.next();
+                Some("@ge")
+            }
+            '!' if chars.peek() == Some(&'=') => {
+                chars.next();
+                Some("@ne")
+            }
+            '<' => Some("@lt"),
+            '>' => Some("@gt"),
+            '=' => Some("@eq"),
+            '$' => Some("@cur_usd"),
+            '¥' => Some("@cur_jpy"),
+            '€' => Some("@cur_eur"),
+            '£' => Some("@cur_gbp"),
+            '%' => Some("@pct"),
+            _ => None,
+        };
+        if let Some(tok) = symbol_tok {
+            flush(&mut cur, cur_kind.take(), tokens);
+            tokens.push(tok.to_string());
+            continue;
+        }
+
         let k = classify(ch);
         if k.is_none() {
             flush(&mut cur, cur_kind.take(), tokens);
@@ -9446,4 +9548,82 @@ mod tests {
             QuarantineVerdict::CleanData("Redis  listens on port 6380.".to_string())
         );
     }
+
+
+    #[test]
+    fn issue193_ip_whatwg_dots_and_idn_domain_canonicalization() {
+        assert_eq!(
+            extract_registrable_domain("https://[2001:0db8:0:0:0:0:0:1]:8443/a"),
+            Some("[2001:db8::1]".to_string())
+        );
+        assert_eq!(
+            extract_registrable_domain("http://[2001:DB8::1]/b"),
+            Some("[2001:db8::1]".to_string())
+        );
+        assert_eq!(
+            extract_registrable_domain("https://[::ffff:192.0.2.1]/a"),
+            Some("192.0.2.1".to_string())
+        );
+        assert_eq!(
+            registrable_domain_hash32("https://[::ffff:192.0.2.1]/a"),
+            registrable_domain_hash32("https://192.0.2.1/b")
+        );
+        for variant in [
+            "https://192.0.2.1/",
+            "https://0300.0000.0002.0001/",
+            "https://0xc0.0x00.0x02.0x01/",
+            "https://0xc0000201/",
+            "https://192.0.513/",
+        ] {
+            assert_eq!(
+                extract_registrable_domain(variant).as_deref(),
+                Some("192.0.2.1"),
+                "{variant}"
+            );
+        }
+        assert_eq!(
+            extract_registrable_domain("https://sub。example．co｡jp/path"),
+            Some("example.co.jp".to_string())
+        );
+        assert_eq!(extract_registrable_domain("https://例え.jp/"), None);
+    }
+
+    #[test]
+    fn issue193_claim_key_preserves_operators_currency_percent_and_unary_minus() {
+        let distinct_claims = [
+            "limit <= 100",
+            "limit >= 100",
+            "limit != 100",
+            "limit < 100",
+            "limit > 100",
+            "limit = 100",
+            "limit 100",
+        ];
+        for i in 0..distinct_claims.len() {
+            for j in (i + 1)..distinct_claims.len() {
+                assert_ne!(
+                    CorroborationTracker::canonical_claim_key(distinct_claims[i]),
+                    CorroborationTracker::canonical_claim_key(distinct_claims[j])
+                );
+            }
+        }
+        let unit_claims = ["$100", "¥100", "€100", "£100", "100%", "100"];
+        for i in 0..unit_claims.len() {
+            for j in (i + 1)..unit_claims.len() {
+                assert_ne!(
+                    CorroborationTracker::canonical_claim_key(unit_claims[i]),
+                    CorroborationTracker::canonical_claim_key(unit_claims[j])
+                );
+            }
+        }
+        assert_ne!(
+            CorroborationTracker::canonical_claim_key("delta -5"),
+            CorroborationTracker::canonical_claim_key("delta 5")
+        );
+        assert_eq!(
+            CorroborationTracker::canonical_claim_key("temp <= -5.2"),
+            CorroborationTracker::canonical_claim_key("temp <=-5.2")
+        );
+    }
+
 }

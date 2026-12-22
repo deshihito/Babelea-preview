@@ -731,19 +731,26 @@ impl KvMonotonicSessionLedger {
             }
         };
         let pack_cfg = ModalPackerConfig::with_budget(cfg.turn1_prefix_budget);
-        let packed =
+        let mut packed =
             pack_modal_submodular_with_tokenizer(modality, mask40, &modal_cands, &pack_cfg, tokenizer);
-        let rendered = packed.render_frame(&modal_cands);
-        let real_prefix_tokens = if rendered.is_empty() {
-            0
-        } else {
-            tokenizer.encode_text(&rendered).len()
+        // Trim whole items so the ledger only suppresses facts actually delivered.
+        let (rendered, real_prefix_tokens) = loop {
+            let text = packed.render_frame(&modal_cands);
+            if text.is_empty() {
+                break (text, 0);
+            }
+            let tokens = tokenizer.encode_text(&text).len();
+            if tokens <= cfg.turn1_prefix_budget {
+                break (text, tokens);
+            }
+            if packed.skeletons.pop().is_none() {
+                packed.verbatim_fact_ids.pop();
+            }
         };
-        debug_assert!(real_prefix_tokens <= cfg.turn1_prefix_budget);
 
         self.pinned_prefix_bytes = rendered.into_bytes();
         self.pinned_prefix_digest = fnv1a(&self.pinned_prefix_bytes);
-        self.pinned_prefix_tokens = packed.total_tokens.max(real_prefix_tokens);
+        self.pinned_prefix_tokens = real_prefix_tokens;
         self.turn_count = 1;
 
         let mut emitted =
@@ -1301,6 +1308,29 @@ mod tests {
             is_superseded: false,
             supersedes_fact_id: supersedes,
         }
+    }
+
+    #[test]
+    fn turn1_checks_rendered_bytes_before_recording_emissions() {
+        let mut ledger = KvMonotonicSessionLedger::new();
+        let cfg = KvDeltaConfig {
+            turn1_prefix_budget: 24,
+            ..KvDeltaConfig::default()
+        };
+        let tok = crate::tokenizer::NaiveTokenizer;
+        let short = mk_cand(7, 1, ("Gateway", "port", "80"), "Gateway port 80", 7, 3, None);
+        // Selection uses candidate indices, but rendering looks up the first matching ID.
+        let mut long = short.clone();
+        long.verbatim_span = "Gateway port 80 ".repeat(40);
+        long.verbatim_tokens = 120;
+        long.relevance = 0.0;
+        let frame =
+            ledger.advance_turn_with_tokenizer("Gateway port", &[long, short], &cfg, &tok);
+        let prefix = std::str::from_utf8(&ledger.pinned_prefix_bytes).unwrap();
+        assert!(tok.encode_text(prefix).len() <= cfg.turn1_prefix_budget);
+        assert!(frame.prefix_tokens <= cfg.turn1_prefix_budget);
+        assert_eq!(frame.newly_emitted_fact_ids.is_empty(), prefix.is_empty());
+        assert_eq!(ledger.pinned_fact_ids.is_empty(), prefix.is_empty());
     }
 
     #[test]
