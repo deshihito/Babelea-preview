@@ -1458,6 +1458,7 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
         live_trust_tiers: &[],
         expected_fact_spans: &[],
         enforce_bitemporal_window: true,
+        enforce_valid_window: false,
         full_source_audit: false,
     };
 

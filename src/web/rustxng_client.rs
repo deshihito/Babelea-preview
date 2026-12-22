@@ -603,7 +603,23 @@ impl RustXngClient {
 
     /// Issue `GET /config` and verify that the JSON `version` field starts with `"RustXNG"`.
     pub fn fetch_config(&self) -> Result<RustXngServiceConfig, RustXngError> {
-        let raw = self.get_raw("/config")?;
+        Self::parse_config(self.get_raw("/config")?)
+    }
+
+    /// [`Self::search`] on the very addresses at which [`Self::fetch_config`] finds a RustXNG
+    /// service, so that a second name lookup cannot redirect the query.
+    pub fn search_verified(
+        &self,
+        req: &RustXngSearchRequest,
+    ) -> Result<RustXngSearchResponse, RustXngError> {
+        let addrs = self.endpoint.resolve_addrs(self.config.allow_non_loopback)?;
+        let (raw, addr) = self.get_raw_at(&addrs, "/config")?;
+        Self::parse_config(raw)?;
+        let (raw, _) = self.get_raw_at(&[addr], &req.to_path_and_query())?;
+        Self::parse_search(raw, &req.query)
+    }
+
+    fn parse_config(raw: RawHttpResponse) -> Result<RustXngServiceConfig, RustXngError> {
         if !(200..300).contains(&raw.status_code) {
             let lossy = String::from_utf8_lossy(&raw.body);
             return Err(RustXngError::HttpStatus {
@@ -639,8 +655,13 @@ impl RustXngClient {
 
     /// Issue `GET /search?format=json&...` and parse results + `unresponsive_engines`.
     pub fn search(&self, req: &RustXngSearchRequest) -> Result<RustXngSearchResponse, RustXngError> {
-        let path_and_query = req.to_path_and_query();
-        let raw = self.get_raw(&path_and_query)?;
+        Self::parse_search(self.get_raw(&req.to_path_and_query())?, &req.query)
+    }
+
+    fn parse_search(
+        raw: RawHttpResponse,
+        query: &str,
+    ) -> Result<RustXngSearchResponse, RustXngError> {
         if !(200..300).contains(&raw.status_code) {
             let lossy = String::from_utf8_lossy(&raw.body);
             return Err(RustXngError::HttpStatus {
@@ -652,17 +673,26 @@ impl RustXngClient {
         let body_str = String::from_utf8(raw.body)
             .map_err(|e| RustXngError::MalformedHttp(format!("non-UTF-8 /search body: {e}")))?;
         let json = parse_json(&body_str).map_err(RustXngError::JsonParseError)?;
-        parse_search_response(&json, &req.query)
+        parse_search_response(&json, query)
     }
 
     fn get_raw(&self, path_and_query: &str) -> Result<RawHttpResponse, RustXngError> {
         let addrs = self.endpoint.resolve_addrs(self.config.allow_non_loopback)?;
+        self.get_raw_at(&addrs, path_and_query).map(|(raw, _)| raw)
+    }
+
+    /// The response of the first of `addrs` that accepts a connection, and that address.
+    fn get_raw_at(
+        &self,
+        addrs: &[SocketAddr],
+        path_and_query: &str,
+    ) -> Result<(RawHttpResponse, SocketAddr), RustXngError> {
         let mut last_err: Option<io::Error> = None;
-        let mut stream_opt: Option<TcpStream> = None;
-        for addr in addrs {
+        let mut stream_opt: Option<(TcpStream, SocketAddr)> = None;
+        for &addr in addrs {
             match TcpStream::connect_timeout(&addr, self.config.connect_timeout) {
                 Ok(s) => {
-                    stream_opt = Some(s);
+                    stream_opt = Some((s, addr));
                     break;
                 }
                 Err(e) => {
@@ -670,7 +700,7 @@ impl RustXngClient {
                 }
             }
         }
-        let mut stream = match stream_opt {
+        let (mut stream, addr) = match stream_opt {
             Some(s) => s,
             None => {
                 let err = last_err.unwrap_or_else(|| {
@@ -709,7 +739,9 @@ impl RustXngClient {
             stream: &mut stream,
             deadline,
         };
-        read_http_response(&mut deadline_stream, self.config.max_response_bytes, deadline)
+        let raw =
+            read_http_response(&mut deadline_stream, self.config.max_response_bytes, deadline)?;
+        Ok((raw, addr))
     }
 }
 

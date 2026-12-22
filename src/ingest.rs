@@ -796,6 +796,20 @@ pub fn ingest_raw_facts<T: Tokenizer>(
     source_pack: &str,
     recorded_at: Day,
 ) -> Vec<FactId> {
+    ingest_raw_facts_guarded(store, index, tokenizer, raws, source_pack, recorded_at, &|_, _| true)
+}
+
+/// [`ingest_raw_facts`] in which one fact supersedes another only when
+/// `may_supersede(newer, older)` allows it.
+pub(crate) fn ingest_raw_facts_guarded<T: Tokenizer>(
+    store: &mut Store,
+    index: &mut Index,
+    tokenizer: &T,
+    raws: &[RawFact],
+    source_pack: &str,
+    recorded_at: Day,
+    may_supersede: &dyn Fn(FactId, FactId) -> bool,
+) -> Vec<FactId> {
     let mut ids = Vec::new();
     for raw in raws {
         let statement = normalize_text(&raw.statement, recorded_at);
@@ -1041,14 +1055,16 @@ pub fn ingest_raw_facts<T: Tokenizer>(
             superseder_id = candidates
                 .iter()
                 .filter_map(|&cid| store.get(cid))
-                .filter(|f| should_supersede_fact(f, &fact, false))
+                .filter(|f| should_supersede_fact(f, &fact, false) && may_supersede(f.id, fact.id))
                 .min_by_key(|f| (f.valid_from, f.id))
                 .map(|f| f.id);
             if superseder_id.is_none() {
                 old_ids = candidates
                     .iter()
                     .filter_map(|&cid| store.get(cid))
-                    .filter(|f| should_supersede_fact(&fact, f, true))
+                    .filter(|f| {
+                        should_supersede_fact(&fact, f, true) && may_supersede(fact.id, f.id)
+                    })
                     .map(|f| f.id)
                     .collect();
                 old_ids.sort_unstable();
@@ -2083,6 +2099,7 @@ mod tests {
 }
 
 pub mod biba_manifest;
+pub(crate) mod directives;
 pub mod ingest_gate;
 pub mod corroborate;
 pub mod ffmpeg_bridge;

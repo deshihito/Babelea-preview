@@ -1601,6 +1601,16 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {
 const BMEM_V2_MAGIC: [u8; 8] = *b"BMEM\x00\x02\x00\x00";
 const BMEM_V2_HEADER_LEN: usize = 40;
 
+/// How many of a turn's `tokens` a `.bmem` v3 shard stores. A turn with more than its length field
+/// can hold is stored without any, and readers encode its text instead.
+fn stored_token_len(tokens: &[TokenId]) -> usize {
+    if tokens.len() <= u16::MAX as usize {
+        tokens.len()
+    } else {
+        0
+    }
+}
+
 const BMEM_V3_MAGIC: [u8; 8] = *b"BMEM\x00\x03\x00\x00";
 const BMEM_V3_HEADER_LEN: usize = 64;
 const BMEM_V3_NUM_SECTIONS: usize = 8;
@@ -2012,7 +2022,7 @@ impl MemoryIndex {
 
             let (tok_off, tok_len) = if has_tokens {
                 let tv = &token_vecs[i];
-                let tlen = tv.len().min(u16::MAX as usize);
+                let tlen = stored_token_len(tv);
                 let toff = cur_tok_off;
                 if use_u24 {
                     for &tok in &tv[..tlen] {
@@ -2659,6 +2669,12 @@ impl MappedMemoryPack {
                         }
                         lexicon_cache.push((k, exps));
                     }
+                }
+                if n_stems_sec != num_stems || pos != stem_dir_offset {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "mismatched stem directory in .bmem header and payload",
+                    ));
                 }
             }
             let speaker_stems_cache: Vec<String> = speaker_stems_set.into_iter().collect();
@@ -3415,7 +3431,7 @@ pub fn merge_bmem_shards<T: Tokenizer>(
                     (off, meta.tok_len)
                 } else if let Some(tok) = tokenizer {
                     let tv = sh.turn_tokens_or_encode(ti, tok);
-                    let tlen = tv.len().min(u16::MAX as usize);
+                    let tlen = stored_token_len(&tv);
                     if use_u24 && tv[..tlen].iter().any(|&t_id| t_id >= (1u32 << 24)) {
                         // Dynamically widen already-emitted u24 arena entries to u32 without changing token-count offsets.
                         let mut widened = Vec::with_capacity((token_arena.len() / 3) * 4);
@@ -4973,6 +4989,36 @@ mod tests {
         assert!(tokyo[0].1.contains("Tokyo"), "{tokyo:?}");
         let runbook = search(&[&old, &new], &empty, "failover runbook");
         assert!(runbook.iter().any(|(t, _)| t == "t_next"), "{runbook:?}");
+    }
+
+    #[test]
+    fn a_turn_with_more_tokens_than_the_length_field_holds_is_read_whole() {
+        let tok = O200kTokenizer::new();
+        let text = "Alice: ".to_string() + &"alpha beta gamma ".repeat(30_000);
+        let mut idx = MemoryIndex::new();
+        idx.add_turn(&tok, "s1", "t1", 19_900, &text);
+        idx.add_turn(&tok, "s1", "t2", 19_900, "Bob: Short turn.");
+        let mapped = MappedMemoryPack::from_bytes(idx.to_bytes_with_tokenizer(&tok)).unwrap();
+        let merged = merge_bmem_shards(&[&mapped], Some(&tok)).unwrap();
+        let merged = MappedMemoryPack::from_bytes(merged).unwrap();
+        for pack in [&mapped, &merged] {
+            for ti in 0..2 {
+                let whole = tok.encode_text(pack.turn_view(ti).unwrap().3);
+                assert!(ti == 1 || whole.len() > u16::MAX as usize);
+                assert!(pack.turn_tokens_or_encode(ti, &tok) == whole, "turn {ti}");
+            }
+        }
+    }
+
+    #[test]
+    fn bmem_v2_rejects_a_header_that_disagrees_with_its_payload() {
+        let good = build_legacy_bmem_v2(&[(19_700, "s1", "t1", "Alice: vintage espresso grinder")], &[]);
+        assert!(MappedMemoryPack::from_bytes(good.clone()).is_ok());
+        for (at, delta) in [(8, 1u8), (12, 1), (24, 0xf8)] {
+            let mut bad = good.clone();
+            bad[at] = bad[at].wrapping_add(delta);
+            assert!(MappedMemoryPack::from_bytes(bad).is_err(), "header byte {at}");
+        }
     }
 
     #[test]

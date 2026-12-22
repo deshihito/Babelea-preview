@@ -449,6 +449,13 @@ pub fn compress_bpack_bytes_with_report(
         dir_spans.push((tag, off, len));
     }
     dir_spans.sort_unstable_by_key(|&(tag, off, len)| (off, len, tag));
+    let mut covered = dir_end;
+    for &(_, off, len) in dir_spans.iter().filter(|&&(_, _, len)| len > 0) {
+        if off < covered {
+            return Err(BpackCompressError::InvalidSectionTable("sections overlap"));
+        }
+        covered = off + len;
+    }
 
     // Cover any non-zero inter-section or trailing bytes so decompression is always bit-exact.
     let mut cursor = dir_end;

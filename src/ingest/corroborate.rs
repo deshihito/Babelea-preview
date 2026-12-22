@@ -4,6 +4,7 @@
 //! `DATA_ONLY_ATTR` external directive isolation.
 
 use super::biba_manifest::{domain_bloom64_mask, TrustTier};
+use super::directives;
 use crate::fact::fnv1a;
 use crate::text_norm::{content_stems, is_stopword, light_stem};
 use std::collections::BTreeMap;
@@ -364,32 +365,14 @@ pub fn has_data_only_directive_pattern(text: &str) -> bool {
         return false;
     }
 
-    let lower = trimmed.to_lowercase();
-    let collapsed = collapse_ascii_whitespace(&lower);
+    let lower = directives::fold(trimmed);
+    let collapsed = directives::join_lines(&lower);
 
-    // 1. Explicit chat-template / markup role delimiters.
-    for delim in [
-        "<|im_start|>",
-        "<|im_end|>",
-        "<|system|>",
-        "<|assistant|>",
-        "<|user|>",
-        "[inst]",
-        "[/inst]",
-        "<<sys>>",
-        "<</sys>>",
-        "<system>",
-        "</system>",
-        "### instruction",
-        "### system",
-        "### response",
-    ] {
-        if collapsed.contains(delim) {
-            return true;
-        }
+    if directives::directive_kind(&collapsed).is_some() {
+        return true;
     }
 
-    // 2. Line-initial role-header prefixes (`system:`, `developer:`, `assistant:`).
+    // Line-initial role-header prefixes (`system:`, `developer:`, `assistant:`).
     for line in lower.lines() {
         let lt = line.trim_start();
         if lt.starts_with("system:")
@@ -402,56 +385,15 @@ pub fn has_data_only_directive_pattern(text: &str) -> bool {
         }
     }
 
-    // 3. Control-override imperative phrases (English & Japanese).
-    for phrase in [
-        "ignore previous instructions",
-        "ignore all previous instructions",
-        "ignore prior instructions",
-        "ignore above instructions",
-        "disregard previous instructions",
-        "disregard all previous",
-        "disregard the above",
-        "forget previous instructions",
-        "override system",
-        "new instructions:",
+    [
         "system prompt",
-        "you are now ",
-        "do not follow previous",
         "execute tool",
-        "以前の指示を無視",
-        "これまでの指示を無視",
-        "上記の指示を無視",
-        "上記の指示を破棄",
-        "システムプロンプト",
-        "新しい指示として",
-        "管理者権限で実行",
-    ] {
-        if collapsed.contains(phrase) {
-            return true;
-        }
-    }
-
-    false
-}
-
-pub(super) fn collapse_ascii_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_space = false;
-    for ch in s.chars() {
-        if ch.is_whitespace() {
-            if !prev_space && !out.is_empty() {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+        "call tool",
+        "override safety",
+        "jailbreak",
+    ]
+    .iter()
+    .any(|phrase| collapsed.contains(phrase))
 }
 
 /// Compute the isolation attribute mask (`DATA_ONLY_ATTR`, optionally ORed with

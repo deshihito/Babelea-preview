@@ -105,8 +105,14 @@ impl WebSearchProvider for RustXngClient {
         &self,
         req: &RustXngSearchRequest,
     ) -> Result<ProviderSearchResponse, RustXngError> {
+        self.search(req).map(ProviderSearchResponse::from_rustxng)
+    }
+}
+
+impl ProviderSearchResponse {
+    /// The hits of a RustXNG response received just now.
+    pub(crate) fn from_rustxng(resp: RustXngSearchResponse) -> Self {
         let fetched_at = current_epoch_secs();
-        let resp = self.search(req)?;
         let hits = resp
             .results
             .into_iter()
@@ -125,11 +131,11 @@ impl WebSearchProvider for RustXngClient {
                 }
             })
             .collect();
-        Ok(ProviderSearchResponse {
+        Self {
             query: resp.query,
             hits,
             unresponsive_engines: resp.unresponsive_engines,
-        })
+        }
     }
 }
 

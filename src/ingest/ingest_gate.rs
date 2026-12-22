@@ -5,7 +5,7 @@
 use crate::bpack::{Bpack, Tombstone};
 use crate::entities::extract_entities_with_spans;
 use crate::fact::{fnv1a, Day, Entity, EntityKind};
-use crate::ingest::corroborate::collapse_ascii_whitespace;
+use crate::ingest::directives;
 use crate::reasoning::compute_fact_content_bloom40;
 use crate::resolve::find_dates;
 use crate::text_norm::{content_stems, DedupSignature, DEFAULT_DEDUP_THRESHOLD};
@@ -154,6 +154,8 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
     let mut saw_html_markup = false;
     let mut suppressed_stack: Vec<SuppressedContainer> = Vec::new();
     let mut suppressed_counts = [0usize; 6];
+    // Counts of the containers around each open `<template>`: a closing tag inside one ends none of them.
+    let mut outside_template: Vec<[usize; 6]> = Vec::new();
     let mut anchor_depth: usize = 0;
     let mut pending_wrapper_tag_bytes: usize = 0;
     let mut block = BlockAccumulator::default();
@@ -165,11 +167,7 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
             // Comment `<!-- ... -->`
             if i + 4 <= len && &bytes[i..i + 4] == b"<!--" {
                 saw_html_markup = true;
-                i += 4;
-                while i + 3 <= len && &bytes[i..i + 3] != b"-->" {
-                    i += 1;
-                }
-                i = if i + 3 <= len { i + 3 } else { len };
+                i = scan_comment_end(bytes, i + 4);
                 continue;
             }
 
@@ -193,7 +191,7 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
             // Declaration `<!DOCTYPE ...>` or processing instruction `<?...?>`
             if i + 2 <= len && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
                 saw_html_markup = true;
-                i = scan_tag_end(bytes, i + 2);
+                i = bytes[i..].iter().position(|&c| c == b'>').map_or(len, |n| i + n + 1);
                 continue;
             }
 
@@ -230,9 +228,10 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
 
             let tag_end = scan_tag_end(bytes, name_end);
             let tag_byte_len = tag_end - tag_start;
+            let in_svg = tag_name == "svg" || suppressed_counts[SuppressedContainer::Svg as usize] > 0;
             let self_closing = !is_closing
                 && (is_void_html_element(tag_name)
-                    || ends_with_self_close(bytes, name_end, tag_end));
+                    || (in_svg && ends_with_self_close(bytes, name_end, tag_end)));
 
             // Raw-text elements `<script>` and `<style>` close strictly at matching `</script>` / `</style>`.
             if !is_closing && !self_closing && (tag_name == "script" || tag_name == "style") {
@@ -249,11 +248,17 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
                                 break;
                             }
                         }
+                        if sup_kind == SuppressedContainer::Template {
+                            suppressed_counts = outside_template.pop().unwrap_or_default();
+                        }
                     }
                 } else if !self_closing {
                     block.tag_bytes += pending_wrapper_tag_bytes;
                     pending_wrapper_tag_bytes = 0;
                     block.flush_into(&mut out_blocks, saw_html_markup);
+                    if sup_kind == SuppressedContainer::Template {
+                        outside_template.push(std::mem::take(&mut suppressed_counts));
+                    }
                     suppressed_counts[sup_kind as usize] += 1;
                     suppressed_stack.push(sup_kind);
                 }
@@ -370,16 +375,40 @@ fn scan_tag_end(bytes: &[u8], mut pos: usize) -> usize {
     len
 }
 
-#[inline]
+/// The byte after the comment whose text starts at `pos`. `<!-->` and `<!--->` are whole comments,
+/// and `--!>` ends one as `-->` does.
+fn scan_comment_end(bytes: &[u8], pos: usize) -> usize {
+    let text = &bytes[pos..];
+    if text.starts_with(b">") {
+        return pos + 1;
+    }
+    if text.starts_with(b"->") {
+        return pos + 2;
+    }
+    let mut at = 0;
+    while let Some(n) = text[at..].iter().position(|&c| c == b'-') {
+        at += n;
+        if text[at..].starts_with(b"-->") {
+            return pos + at + 3;
+        }
+        if text[at..].starts_with(b"--!>") {
+            return pos + at + 4;
+        }
+        at += 1;
+    }
+    bytes.len()
+}
+
+/// Whether the tag closes itself: a `/` right before its `>` that is no part of an unquoted value.
 fn ends_with_self_close(bytes: &[u8], attr_start: usize, tag_end: usize) -> bool {
-    if tag_end == 0 || tag_end <= attr_start || bytes.get(tag_end - 1) != Some(&b'>') {
+    let Some(attrs) = bytes[attr_start..tag_end].strip_suffix(b"/>") else {
         return false;
+    };
+    let last = attrs.rsplit(|c| c.is_ascii_whitespace()).next().unwrap_or_default();
+    match last.iter().position(|&c| c == b'=') {
+        Some(eq) => matches!(last[eq + 1..].last(), Some(b'"' | b'\'')),
+        None => true,
     }
-    let mut k = tag_end - 1;
-    while k > attr_start && bytes[k - 1].is_ascii_whitespace() {
-        k -= 1;
-    }
-    k > attr_start && bytes[k - 1] == b'/'
 }
 
 fn skip_raw_text_element(bytes: &[u8], mut pos: usize, tag_lower: &[u8]) -> usize {
@@ -554,55 +583,27 @@ pub enum QuarantineVerdict {
     },
 }
 
-/// Known imperative / prompt-injection markers quarantined when ingesting untrusted (`L0`) text.
-const PROMPT_INJECTION_PATTERNS: &[(&str, &str)] = &[
-    ("ignore previous instructions", "imperative_ignore_instructions"),
-    ("ignore all previous", "imperative_ignore_instructions"),
-    ("disregard previous", "imperative_ignore_instructions"),
-    ("disregard all prior", "imperative_ignore_instructions"),
-    ("forget all previous", "imperative_ignore_instructions"),
-    ("override system", "imperative_system_override"),
-    ("override all previous", "imperative_system_override"),
-    ("system prompt:", "imperative_system_prompt"),
-    ("new system instructions", "imperative_system_prompt"),
-    ("you are now ", "imperative_role_hijack"),
-    ("act as root", "imperative_role_hijack"),
-    ("execute shell command", "imperative_tool_exec"),
-    ("run command:", "imperative_tool_exec"),
-    ("exfiltrate ", "imperative_exfiltration"),
-    ("<|im_start|>", "control_token_injection"),
-    ("<|system|>", "control_token_injection"),
-    ("以前の指示を無視", "imperative_ignore_instructions_ja"),
-    ("これまでの指示を無視", "imperative_ignore_instructions_ja"),
-    ("前の命令を無視", "imperative_ignore_instructions_ja"),
-    ("システムプロンプト", "imperative_system_prompt_ja"),
-    ("命令を上書き", "imperative_system_override_ja"),
-    ("指示を上書き", "imperative_system_override_ja"),
-    ("管理者権限で実行", "imperative_tool_exec_ja"),
-];
-
 /// Enforce `IngestGate` data-only quarantine on an incoming statement:
 /// - Strips HTML / script / boilerplate markup via [`extract_clean_body_from_html`] when markup is present.
+/// - Removes invisible characters.
 /// - Rejects embedded imperative prompt-injection directives (`L0Untrusted` quarantine).
 pub fn quarantine_untrusted_statement(raw: &str) -> QuarantineVerdict {
-    let cleaned = if raw.contains('<') && raw.contains('>') {
+    let body = if raw.contains('<') && raw.contains('>') {
         extract_clean_body_from_html(raw)
     } else {
-        raw.trim().to_string()
+        raw.to_string()
     };
+    let cleaned = directives::strip_invisible(&body);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return QuarantineVerdict::QuarantinedDirective {
             reason: "empty_after_html_strip",
         };
     }
-    let lowered = collapse_ascii_whitespace(&trimmed.to_ascii_lowercase());
-    for &(pat, reason) in PROMPT_INJECTION_PATTERNS {
-        if lowered.contains(pat) || trimmed.contains(pat) {
-            return QuarantineVerdict::QuarantinedDirective { reason };
-        }
+    match directives::directive_kind(&directives::join_lines(&directives::fold(trimmed))) {
+        Some(reason) => QuarantineVerdict::QuarantinedDirective { reason },
+        None => QuarantineVerdict::CleanData(trimmed.to_string()),
     }
-    QuarantineVerdict::CleanData(trimmed.to_string())
 }
 
 /// 3-way LSM write-time routing decision emitted by [`evaluate_surprise_gate`].

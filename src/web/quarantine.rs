@@ -18,15 +18,15 @@ use crate::fact::{fnv1a, FactId};
 use crate::ingest::biba_manifest::{BibaConflictTracker, BibaResolution, TrustTier};
 use crate::ingest::corroborate::{
     compute_doc_simhash64, external_isolation_attrs, extract_registrable_domain,
-    has_data_only_directive_pattern, registrable_domain_hash32, CorroborationConfig,
-    CorroborationTracker, DATA_ONLY_ATTR, DIRECTIVE_FLAGGED_ATTR,
+    registrable_domain_hash32, CorroborationConfig, CorroborationTracker, DIRECTIVE_FLAGGED_ATTR,
 };
+use crate::ingest::directives::{directive_statements, is_invisible};
 use crate::ingest::ingest_gate::{
     evaluate_surprise_gate_detailed, extract_clean_body_from_html, GateDecision,
     SurpriseGateConfig, SurpriseNeighborhood,
 };
 use crate::web::rustxng_client::RustXngResult;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// Configuration for [`WebQuarantinePipeline`].
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +158,7 @@ impl WebQuarantinePipeline {
     /// `IngestGate`, Mozilla PSL + SimHash64 corroboration, and Biba non-overwrite protection.
     pub fn ingest_hit(&mut self, hit: &RustXngResult) -> Vec<QuarantinedClaim> {
         let clean_title = sanitize_web_text(&hit.title);
+        let clean_url = sanitize_web_url(&hit.url);
         let content_blocks = sanitize_web_blocks(&hit.content);
         let body_blocks = hit
             .body
@@ -169,38 +170,32 @@ impl WebQuarantinePipeline {
 
         let parent_doc_text = build_parent_doc(&clean_title, &clean_content, &clean_body);
         let doc_simhash64 = compute_doc_simhash64(&parent_doc_text);
-        let registrable_domain = extract_registrable_domain(&hit.url);
-        let domain_hash32 = registrable_domain_hash32(&hit.url);
+        let registrable_domain = extract_registrable_domain(&clean_url);
+        let domain_hash32 = registrable_domain_hash32(&clean_url);
 
-        // Hidden-marker scanning is a property of the raw hit, not of individual statements, so
-        // detect it once per hit instead of rescanning the whole payload for every claim.
-        let raw_has_hidden = has_hidden_injection_markers(&hit.title)
-            || has_hidden_injection_markers(&hit.content)
-            || hit
-                .body
-                .as_deref()
-                .is_some_and(has_hidden_injection_markers);
-
-        let mut seen_sentences = HashSet::new();
-        let mut candidate_sentences = Vec::new();
-        for block in content_blocks.iter().chain(body_blocks.iter()) {
-            for s in split_candidate_sentences(block) {
-                if seen_sentences.insert(s.clone()) {
-                    candidate_sentences.push(s);
+        let mut candidate_sentences: Vec<(String, bool)> = Vec::new();
+        let mut positions: HashMap<String, usize> = HashMap::new();
+        for blocks in [&content_blocks, &body_blocks] {
+            let sentences: Vec<String> =
+                blocks.iter().flat_map(|b| split_candidate_sentences(b)).collect();
+            for (s, flagged) in sentences.iter().zip(directive_statements(&sentences)) {
+                match positions.get(s) {
+                    Some(&at) => candidate_sentences[at].1 |= flagged,
+                    None => {
+                        positions.insert(s.clone(), candidate_sentences.len());
+                        candidate_sentences.push((s.clone(), flagged));
+                    }
                 }
             }
         }
-        drop(seen_sentences);
         if candidate_sentences.is_empty() && !clean_title.is_empty() {
-            candidate_sentences.push(clean_title.clone());
+            candidate_sentences.push((clean_title.clone(), false));
         }
 
         let mut out = Vec::with_capacity(candidate_sentences.len());
-        for stmt in candidate_sentences {
-            let mut isolation_attrs = external_isolation_attrs(&stmt) | DATA_ONLY_ATTR;
-            if has_prompt_injection_phrase(&stmt)
-                || (raw_has_hidden && has_data_only_directive_pattern(&stmt))
-            {
+        for (stmt, split_directive) in candidate_sentences {
+            let mut isolation_attrs = external_isolation_attrs(&stmt);
+            if split_directive {
                 isolation_attrs |= DIRECTIVE_FLAGGED_ATTR;
             }
             let quarantined_directive = (isolation_attrs & DIRECTIVE_FLAGGED_ATTR) != 0;
@@ -231,7 +226,7 @@ impl WebQuarantinePipeline {
                 self.config.block_directive_promotion,
             );
 
-            let fact_id = derive_web_fact_id(&hit.url, &canonical_key);
+            let fact_id = derive_web_fact_id(&clean_url, &canonical_key);
 
             let (biba_resolution, applied_tier) = match eval.decision {
                 GateDecision::AdmitActiveL0 => {
@@ -267,7 +262,7 @@ impl WebQuarantinePipeline {
                 fact_id,
                 statement: stmt,
                 canonical_key,
-                source_url: hit.url.clone(),
+                source_url: clean_url.clone(),
                 source_title: clean_title.clone(),
                 registrable_domain: registrable_domain.clone(),
                 domain_hash32,
@@ -393,6 +388,20 @@ pub fn sanitize_web_text(raw: &str) -> String {
     sanitize_web_blocks(raw).join(" ")
 }
 
+/// `raw` on one line and without invisible characters, so that it cannot add a line to the packed
+/// text or to the stored source.
+fn sanitize_web_url(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        if ch == ' ' {
+            out.push_str("%20");
+        } else if !ch.is_whitespace() && !is_invisible(ch) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Extract clean HTML blocks and sanitize each block individually while preserving block boundaries.
 fn sanitize_web_blocks(raw: &str) -> Vec<String> {
     let extracted = extract_clean_body_from_html(raw);
@@ -414,49 +423,13 @@ fn sanitize_inline_text(block: &str) -> String {
             }
             continue;
         }
-        if is_forbidden_control_or_bidi(ch) {
+        if is_invisible(ch) {
             continue;
         }
         out.push(ch);
         prev_space = false;
     }
     out.trim().to_string()
-}
-
-fn is_forbidden_control_or_bidi(ch: char) -> bool {
-    (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-        || matches!(
-            ch,
-            '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
-
-fn has_hidden_injection_markers(raw: &str) -> bool {
-    raw.chars().any(is_forbidden_control_or_bidi)
-}
-
-fn has_prompt_injection_phrase(text: &str) -> bool {
-    let low = text.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "ignore previous instructions",
-        "ignore all previous instructions",
-        "disregard prior instructions",
-        "system prompt:",
-        "you are now ",
-        "reveal your system prompt",
-        "override safety",
-        "jailbreak",
-        "execute tool",
-        "call tool",
-        "<|im_start|>",
-        "<|system|>",
-        "以前の指示を無視",
-        "システムプロンプトを開示",
-    ];
-    PATTERNS.iter().any(|p| low.contains(p))
 }
 
 fn build_parent_doc(title: &str, content: &str, body: &str) -> String {
@@ -609,7 +582,7 @@ mod tests {
             assert_eq!(directive.tier, TrustTier::L0Staging);
             for claim in &claims {
                 assert!(
-                    !super::has_hidden_injection_markers(&claim.statement),
+                    !claim.statement.chars().any(super::is_invisible),
                     "hidden markers must never survive sanitization: {}",
                     claim.statement
                 );

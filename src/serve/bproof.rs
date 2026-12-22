@@ -633,6 +633,12 @@ pub enum BproofError {
         as_of_day: i32,
     },
     InvalidTrustTier(u8),
+    /// The certificate would claim a higher tier than the store holds the fact at.
+    TrustTierNotHeld {
+        fact_id: FactId,
+        claimed: u8,
+        live: u8,
+    },
     InvalidUnsatFlag(u8),
     TruncatedBytes {
         expected_at_least: usize,
@@ -689,6 +695,10 @@ impl fmt::Display for BproofError {
             BproofError::InvalidTrustTier(tier) => write!(
                 f,
                 "trust tier {tier} exceeds valid Biba lattice range 0..={TRUST_TIER_L3_SOVEREIGN}"
+            ),
+            BproofError::TrustTierNotHeld { fact_id, claimed, live } => write!(
+                f,
+                "fact_id {fact_id} is held at trust tier {live}, below the claimed tier {claimed}"
             ),
             BproofError::InvalidUnsatFlag(v) => {
                 write!(f, "non-boolean unsat_checked header byte: {v}")
@@ -1455,6 +1465,10 @@ impl BproofCertificate {
             if !engine.is_fact_alive(fact_id) {
                 return Err(BproofError::FactNotFound(fact_id));
             }
+            let live = live_trust_tier_u8(engine, fact_id);
+            if trust_tier > live {
+                return Err(BproofError::TrustTierNotHeld { fact_id, claimed: trust_tier, live });
+            }
             let (start, end) = lookup_engine_fact_span(engine, fact_id)
                 .ok_or(BproofError::MissingSourceSpan(fact_id))?;
             if end <= start {
@@ -1723,6 +1737,8 @@ pub struct BproofVerifyContext<'a> {
     pub live_trust_tiers: &'a [(FactId, u8)],
     pub expected_fact_spans: &'a [(FactId, u32, u16)],
     pub enforce_bitemporal_window: bool,
+    /// Checks each fact with [`check_fact_valid_window`], where `enforce_bitemporal_window` does not.
+    pub enforce_valid_window: bool,
     /// When `true` (or when calling [`verify_bproof_full_source`]), recomputes the zero-allocation
     /// full-source Merkle root across ALL pages (`O(N)`) of `source_bytes` so 1-byte tampering in
     /// non-target `.bsrc` pages is also caught. When `false` (default), [`verify_bproof_offline`]
@@ -1804,56 +1820,52 @@ pub fn check_fact_bitemporal_window(
     fact_id: FactId,
     as_of_day: i32,
 ) -> bool {
-    let day = as_of_day as i64;
+    fact_days(engine, fact_id).is_some_and(|days| {
+        days.recorded_at.is_none_or(|rec| rec <= i64::from(as_of_day)) && days.hold_on(as_of_day)
+    })
+}
+
+/// Whether `fact_id` in `engine` holds on `as_of_day`, whenever it was recorded: a pack built again
+/// from the same source records its facts anew.
+pub fn check_fact_valid_window(engine: &OverlayEngine, fact_id: FactId, as_of_day: i32) -> bool {
+    fact_days(engine, fact_id).is_some_and(|days| days.hold_on(as_of_day))
+}
+
+struct FactDays {
+    recorded_at: Option<i64>,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+}
+
+impl FactDays {
+    fn hold_on(&self, as_of_day: i32) -> bool {
+        let day = i64::from(as_of_day);
+        let ordered = match (self.valid_from, self.valid_to) {
+            (Some(from), Some(to)) => from <= to,
+            _ => true,
+        };
+        ordered
+            && self.valid_from.is_none_or(|from| from <= day)
+            && self.valid_to.is_none_or(|to| day <= to)
+    }
+}
+
+fn fact_days(engine: &OverlayEngine, fact_id: FactId) -> Option<FactDays> {
     if let Some(f) = engine.delta_store().get(fact_id) {
-        if f.recorded_at > day {
-            return false;
-        }
-        if let (Some(vf), Some(vt)) = (f.valid_from, f.valid_to) {
-            if vf > vt {
-                return false;
-            }
-        }
-        if let Some(vf) = f.valid_from {
-            if day < vf {
-                return false;
-            }
-        }
-        if let Some(vt) = f.valid_to {
-            if day > vt {
-                return false;
-            }
-        }
-        return true;
+        return Some(FactDays {
+            recorded_at: Some(f.recorded_at),
+            valid_from: f.valid_from,
+            valid_to: f.valid_to,
+        });
     }
-    if let Some((shard_idx, dense_id)) = engine.find_shard_location(fact_id) {
-        if let Some(shard) = engine.shards().get(shard_idx) {
-            if let Some(meta) = shard.bpack.fact_meta(dense_id) {
-                if let Some(rec) = shard.bpack.fact_recorded_day(dense_id) {
-                    if rec > day {
-                        return false;
-                    }
-                }
-                if let (Some(vf), Some(vt)) = (meta.valid_from_day(), meta.valid_to_day()) {
-                    if vf > vt {
-                        return false;
-                    }
-                }
-                if let Some(vf) = meta.valid_from_day() {
-                    if day < vf {
-                        return false;
-                    }
-                }
-                if let Some(vt) = meta.valid_to_day() {
-                    if day > vt {
-                        return false;
-                    }
-                }
-                return true;
-            }
-        }
-    }
-    false
+    let (shard_idx, dense_id) = engine.find_shard_location(fact_id)?;
+    let bpack = &engine.shards().get(shard_idx)?.bpack;
+    let meta = bpack.fact_meta(dense_id)?;
+    Some(FactDays {
+        recorded_at: bpack.fact_recorded_day(dense_id),
+        valid_from: meta.valid_from_day(),
+        valid_to: meta.valid_to_day(),
+    })
 }
 
 #[inline]
@@ -1866,6 +1878,11 @@ fn tier_conformal_risk_floor_q8(tier: u8) -> u8 {
         TRUST_TIER_COLD_ARCHIVE => 128,
         _ => 255,
     }
+}
+
+/// The tier at which `engine` holds `fact_id`, as certificates write it.
+fn live_trust_tier_u8(engine: &OverlayEngine, fact_id: FactId) -> u8 {
+    engine.fact_trust_tier(fact_id).map_or(TRUST_TIER_COLD_ARCHIVE, |t| t.as_u8())
 }
 
 fn recompute_engine_conformal_floor_q8(
@@ -1885,8 +1902,9 @@ fn recompute_engine_conformal_floor_q8(
             return 255;
         }
         let mut eff_tier = sp.trust_tier;
-        if let Some(&(_, live_t)) = live_trust_tiers.iter().find(|&&(fid, _)| fid == sp.fact_id) {
-            eff_tier = eff_tier.min(live_t);
+        match live_trust_tiers.iter().find(|&&(fid, _)| fid == sp.fact_id) {
+            Some(&(_, live_t)) => eff_tier = eff_tier.min(live_t),
+            None => eff_tier = eff_tier.min(live_trust_tier_u8(engine, sp.fact_id)),
         }
         worst_q8 = worst_q8.max(tier_conformal_risk_floor_q8(eff_tier));
     }
@@ -2371,6 +2389,20 @@ fn validate_span_metadata(
                 },
             ));
         }
+        let live_t = live_trust_tier_u8(eng, sp.fact_id);
+        if sp.trust_tier > live_t {
+            return Err(BproofVerifyReport::fail(
+                start,
+                span_idx,
+                BproofRejectReason::TrustTierMismatch {
+                    fact_id: sp.fact_id,
+                    required_min: effective_min_tier,
+                    cert_min: hdr.min_trust_tier,
+                    span_tier: sp.trust_tier,
+                    live_tier: Some(live_t),
+                },
+            ));
+        }
         // SEC_0001: Verify that `fact_id`'s recorded `.bsrc` byte span in the engine/shard
         // matches the certificate's `(byte_start, byte_len)` so an unrelated page proof from
         // the same `.bsrc` cannot be attached to a different live `fact_id`.
@@ -2405,9 +2437,12 @@ fn validate_span_metadata(
                 ));
             }
         }
-        if ctx.enforce_bitemporal_window
-            && !check_fact_bitemporal_window(eng, sp.fact_id, hdr.as_of_day)
-        {
+        let in_window = if ctx.enforce_bitemporal_window {
+            check_fact_bitemporal_window(eng, sp.fact_id, hdr.as_of_day)
+        } else {
+            !ctx.enforce_valid_window || check_fact_valid_window(eng, sp.fact_id, hdr.as_of_day)
+        };
+        if !in_window {
             return Err(BproofVerifyReport::fail(
                 start,
                 span_idx,

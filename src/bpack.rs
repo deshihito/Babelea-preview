@@ -725,9 +725,6 @@ impl Drop for Backing {
     }
 }
 
-/// Atomically write `bytes` to `path` via a unique same-directory temp file,
-/// `sync_all()`, and `rename`, preserving existing `mmap`ped inodes (avoiding
-/// `SIGBUS` / torn reads in concurrent readers).
 /// Atomically persist pre-serialized `.bpack` bytes to `path` via a unique
 /// same-directory temporary file, `sync_all()`, and `rename`.
 ///
@@ -737,28 +734,52 @@ pub fn write_bpack_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_bytes(path, bytes)
 }
 
-pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// `path` with `suffix` after its file name.
+pub(crate) fn path_with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
+}
+
+/// Create a new file next to `path`. An existing file or link of the same name is never opened.
+/// With `private`, only the owner can read it on Unix.
+pub(crate) fn create_temp_beside(
+    path: &Path,
+    private: bool,
+) -> io::Result<(File, std::path::PathBuf)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut attempts = 0;
+    loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path_with_suffix(path, &format!(".tmp.{}.{seq}", std::process::id()));
+        match options.open(&tmp_path) {
+            Ok(f) => return Ok((f, tmp_path)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 1024 => attempts += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = std::path::PathBuf::from(format!(
-        "{}.tmp.{}.{}",
-        path.display(),
-        std::process::id(),
-        seq
-    ));
-    let write_res = (|| -> io::Result<()> {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
+    let (mut f, tmp_path) = create_temp_beside(path, false)?;
+    let write_res = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
@@ -1280,6 +1301,15 @@ fn compute_v2_header_checksum_with_total_len(buf: &[u8], dir_end: usize, total_l
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+fn reject_overlapping_sections(spans: impl Iterator<Item = (usize, usize)>) -> io::Result<()> {
+    let mut spans: Vec<(usize, usize)> = spans.filter(|&(_, len)| len > 0).collect();
+    spans.sort_unstable();
+    if spans.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "overlapping sections"));
+    }
+    Ok(())
 }
 
 fn compute_v2_header_checksum(buf: &[u8], dir_end: usize) -> u64 {
@@ -2664,6 +2694,7 @@ impl Bpack {
                 ));
             }
         }
+        reject_overlapping_sections(sections.values().copied())?;
 
         if let Some(&(_off, len)) = sections.get(&TAG_FACT_META) {
             let meta_stride = if header.version >= BPACK_VERSION { 64 } else { 56 };
@@ -6662,10 +6693,14 @@ impl BsrcStore {
                 "overflow in .bsrc payload end",
             ));
         };
-        if slice.len() < payload_end {
+        if slice.len() != payload_end {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "truncated .bsrc payload",
+                if slice.len() < payload_end {
+                    "truncated .bsrc payload"
+                } else {
+                    "trailing bytes after .bsrc payload"
+                },
             ));
         }
         let payload = &slice[BSRC_HEADER_LEN..payload_end];
@@ -6963,6 +6998,7 @@ impl<F: crate::tokenizer::paged_backing::PageFetcher> PagedBpackEdgeView<F> {
                 ));
             }
         }
+        reject_overlapping_sections(sections.values().copied())?;
 
         for tag in ALL_INFINITE_SECTION_TAGS {
             if let Some(&(_off, len)) = sections.get(&tag) {

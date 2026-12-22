@@ -1,6 +1,7 @@
 //! Built-in **Neveremem** 3-layer deterministic structural memory engine & zero-LLM write-time distiller.
 
 use crate::normalize::{canonical_iso_date, parse_iso_day, resolve_relative_date_additive};
+use crate::overlay::StoreLockGuard;
 use crate::text_norm::{
     bm25_term_score, content_stems, is_kanji, is_katakana, is_near_duplicate, DedupSignature,
 };
@@ -828,7 +829,7 @@ pub fn apply_deterministic_decay(
         return Ok((0, 0));
     }
     let root_dir = repo_root_dir(repo_dir);
-    let _lock = NeverememLockGuard::acquire(root_dir)?;
+    let _lock = lock_repo(root_dir)?;
     let archive_dir = root_dir.join("archive");
     let entries = load_memory_repo(root_dir)?;
 
@@ -871,8 +872,8 @@ pub fn apply_deterministic_decay(
             }
             match e.etype {
                 EntryType::Episode if elapsed_since_dec >= 30 => {
-                    let steps = (elapsed_since_dec / 30) as i32;
-                    e.salience = (e.salience - steps).max(0);
+                    let steps = i32::try_from(elapsed_since_dec / 30).unwrap_or(i32::MAX);
+                    e.salience = e.salience.saturating_sub(steps).max(0);
                     let next_dec_day = ref_day_opt
                         .map(|d| d + (steps as i64) * 30)
                         .unwrap_or(now_days);
@@ -883,8 +884,8 @@ pub fn apply_deterministic_decay(
                     }
                 }
                 EntryType::Fact if elapsed_since_dec >= 90 => {
-                    let steps = (elapsed_since_dec / 90) as i32;
-                    e.salience = (e.salience - steps).max(1);
+                    let steps = i32::try_from(elapsed_since_dec / 90).unwrap_or(i32::MAX);
+                    e.salience = e.salience.saturating_sub(steps).max(1);
                     let next_dec_day = ref_day_opt
                         .map(|d| d + (steps as i64) * 90)
                         .unwrap_or(now_days);
@@ -920,69 +921,12 @@ pub fn apply_deterministic_decay(
     Ok((updated_count, archived_count))
 }
 
-struct NeverememLockGuard {
-    #[cfg(unix)]
-    _file: fs::File,
-    #[cfg(not(unix))]
-    lock_path: PathBuf,
-}
-
-impl NeverememLockGuard {
-    fn acquire(root_dir: &Path) -> Result<Self, String> {
-        fs::create_dir_all(root_dir)
-            .map_err(|e| format!("failed to create {}: {e}", root_dir.display()))?;
-        let lock_path = root_dir.join(".neveremem.lock");
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            const LOCK_EX: i32 = 2;
-            extern "C" {
-                fn flock(fd: i32, operation: i32) -> i32;
-            }
-            let f = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
-            loop {
-                let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX) };
-                if rc == 0 {
-                    break;
-                }
-                let err = std::io::Error::last_os_error();
-                if err.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(format!("failed to lock {}: {err}", lock_path.display()));
-                }
-            }
-            Ok(Self { _file: f })
-        }
-        #[cfg(not(unix))]
-        {
-            for _ in 0..200 {
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&lock_path)
-                {
-                    Ok(_) => return Ok(Self { lock_path }),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(e) => return Err(format!("failed to lock {}: {e}", lock_path.display())),
-                }
-            }
-            Err(format!("timed out waiting for lock {}", lock_path.display()))
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for NeverememLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
-    }
+fn lock_repo(root_dir: &Path) -> Result<StoreLockGuard, String> {
+    fs::create_dir_all(root_dir)
+        .map_err(|e| format!("failed to create {}: {e}", root_dir.display()))?;
+    let anchor = root_dir.join(".neveremem");
+    StoreLockGuard::acquire(Some(&anchor))
+        .map_err(|e| format!("failed to lock {}.lock: {e}", anchor.display()))
 }
 
 fn write_archive_entry_exclusive(
@@ -1303,6 +1247,9 @@ pub struct IngestOptions {
     pub audience: Option<String>,
     pub force_core: bool,
     pub pin: bool,
+    /// The text comes from an unverified source: statements that carry a directive are left out,
+    /// and only `force_core` makes an entry core.
+    pub untrusted: bool,
 }
 
 impl Default for IngestOptions {
@@ -1314,6 +1261,7 @@ impl Default for IngestOptions {
             audience: None,
             force_core: false,
             pin: false,
+            untrusted: false,
         }
     }
 }
@@ -1324,6 +1272,8 @@ pub struct IngestReport {
     pub updated_ids: Vec<String>,
     pub superseded_ids: Vec<String>,
     pub total_active: usize,
+    /// Statements of an untrusted text that were left out.
+    pub quarantined: usize,
 }
 
 pub fn ingest_raw_text_to_repo(
@@ -1335,7 +1285,7 @@ pub fn ingest_raw_text_to_repo(
         return Err(format!("invalid ISO date '{}' (expected YYYY-MM-DD)", opts.today_iso));
     }
     let root_dir = repo_root_dir(repo_dir);
-    let _lock = NeverememLockGuard::acquire(root_dir)?;
+    let _lock = lock_repo(root_dir)?;
     let entries_dir = root_dir.join("entries");
     fs::create_dir_all(&entries_dir)
         .map_err(|e| format!("failed to create {}: {e}", entries_dir.display()))?;
@@ -1344,14 +1294,21 @@ pub fn ingest_raw_text_to_repo(
     let mut report = IngestReport::default();
     let base_day = parse_iso_day(&opts.today_iso);
 
-    let statements = extract_ingest_statements(raw_text);
+    let statements = if opts.untrusted {
+        let (clean, quarantined) = quarantined_statements(raw_text);
+        report.quarantined = quarantined;
+        clean
+    } else {
+        extract_ingest_statements(raw_text)
+    };
     for stmt in statements {
         let etype = classify_ingest_type(&stmt);
         let subject = match opts.subject_override.as_deref() {
             Some(s) if !s.is_empty() && s != "auto" => s.to_string(),
             _ => classify_ingest_subject(&stmt, etype).to_string(),
         };
-        let depth = if opts.force_core || is_core_persona_statement(&stmt, &subject) {
+        let core_by_content = !opts.untrusted && is_core_persona_statement(&stmt, &subject);
+        let depth = if opts.force_core || core_by_content {
             Depth::Core
         } else {
             Depth::Surface
@@ -1758,6 +1715,26 @@ fn extract_ingest_statements(raw: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The statements of `raw` that carry no directive, and how many were left out.
+fn quarantined_statements(raw: &str) -> (Vec<String>, usize) {
+    use crate::ingest::directives::{directive_statements, strip_invisible};
+    let body = if raw.contains('<') && raw.contains('>') {
+        crate::ingest::ingest_gate::extract_clean_body_from_html(raw)
+    } else {
+        raw.to_string()
+    };
+    let statements = extract_ingest_statements(&strip_invisible(&body));
+    let flagged = directive_statements(&statements);
+    let clean: Vec<String> = statements
+        .iter()
+        .zip(&flagged)
+        .filter(|(_, &f)| !f)
+        .map(|(s, _)| s.clone())
+        .collect();
+    let quarantined = statements.len() - clean.len();
+    (clean, quarantined)
 }
 
 fn is_trivial_greeting(s: &str) -> bool {

@@ -2,10 +2,11 @@
 //! diagnostic reporting, and `Bproof` cryptographic URL/span proof generation for web search.
 
 use crate::bpack::{write_bpack_with_source, Bpack, BsrcStore, BuildOptions};
-use crate::fact::FactId;
+use crate::fact::{fact_id_for_source, FactId};
 use crate::index::Index;
 use crate::ingest::biba_manifest::TrustTier;
 use crate::ingest::{ingest_raw_facts, RawFact};
+use crate::normalize::normalize_text;
 use crate::serve::bproof::{
     compute_bsrc_merkle_root, hash256, hex_decode_32, hex_encode_32, verify_bproof_offline,
     BproofCertificate, BproofError, BproofIssueParams, BproofSpanInput, BproofVerifyContext,
@@ -601,13 +602,22 @@ impl WebCachePacker {
         let mut seen_fact_idx: BTreeMap<FactId, usize> = BTreeMap::new();
 
         for (mut rec, raw_fact) in candidate_records.into_iter().zip(raw_facts) {
+            let as_of = self.config.as_of_day as i64;
+            let block = tokenizer.encode_fact(&normalize_text(&raw_fact.statement, as_of));
+            let same_id = fact_id_for_source(&block, &pack_name, raw_fact.title.as_deref());
+            if let Some(&at) = seen_fact_idx.get(&same_id) {
+                let existing: &mut CachedClaimRecord = &mut cached_claims[at];
+                existing.tier = existing.tier.max(rec.tier);
+                existing.quarantined_directive |= rec.quarantined_directive;
+                continue;
+            }
             let ids = ingest_raw_facts(
                 &mut store,
                 &mut index,
                 tokenizer,
                 &[raw_fact],
                 &pack_name,
-                self.config.as_of_day as i64,
+                as_of,
             );
             let Some(&persisted_id) = ids.first() else {
                 continue;
@@ -623,22 +633,8 @@ impl WebCachePacker {
             rec.fact_id = persisted_id;
             rec.bsrc_byte_start = span_start;
             rec.bsrc_byte_len = span_len;
-
-            if let Some(&existing_idx) = seen_fact_idx.get(&persisted_id) {
-                // Deduplicate identical persisted FactId so every FactId maps to exactly one
-                // .bsrc span; keep the stronger trust tier and update span to match Store.
-                let existing = &mut cached_claims[existing_idx];
-                if rec.tier.as_u8() > existing.tier.as_u8() {
-                    existing.tier = rec.tier;
-                }
-                existing.bsrc_byte_start = span_start;
-                existing.bsrc_byte_len = span_len;
-                existing.quarantined_directive &= rec.quarantined_directive;
-            } else {
-                let idx = cached_claims.len();
-                seen_fact_idx.insert(persisted_id, idx);
-                cached_claims.push(rec);
-            }
+            seen_fact_idx.insert(persisted_id, cached_claims.len());
+            cached_claims.push(rec);
         }
 
         // 4. Write all generation files to unique immutable paths, then atomically swap `.current`.
@@ -820,6 +816,14 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether `name` is one that this cache gives to its files.
+fn is_cache_file_name(name: &str) -> bool {
+    name.starts_with(".tmp.")
+        || name.split_once('.').is_some_and(|(key, _)| {
+            key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
 fn ensure_private_cache_dir(dir: &Path) -> io::Result<()> {
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
@@ -850,7 +854,21 @@ fn ensure_private_cache_dir(dir: &Path) -> io::Result<()> {
                 }
             }
             if (meta.mode() & 0o077) != 0 {
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+                let mut only_cache_files = true;
+                for entry in fs::read_dir(dir)? {
+                    only_cache_files &= is_cache_file_name(&entry?.file_name().to_string_lossy());
+                }
+                if only_cache_files {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+                } else if (meta.mode() & 0o022) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "web cache directory {} holds other files and is writable by other users",
+                            dir.display()
+                        ),
+                    ));
+                }
             }
         }
         return Ok(());

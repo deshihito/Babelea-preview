@@ -446,8 +446,6 @@ impl KvMonotonicSessionLedger {
     /// so private memory pack contents are never exposed to other local users.
     pub fn save_atomic(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -482,27 +480,9 @@ impl KvMonotonicSessionLedger {
         }
 
         let bytes = self.encode();
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = std::path::PathBuf::from(format!(
-            "{}.tmp.{}.{}",
-            path.display(),
-            std::process::id(),
-            seq
-        ));
-
-        let write_res = (|| -> std::io::Result<()> {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&tmp_path)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            Ok(())
-        })();
+        let (mut f, tmp_path) = crate::bpack::create_temp_beside(path, true)?;
+        let write_res = f.write_all(&bytes).and_then(|()| f.sync_all());
+        drop(f);
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
