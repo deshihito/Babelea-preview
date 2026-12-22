@@ -20,6 +20,7 @@ use crate::federated::epistemic_diff::{
     extract_numeric_mentions, has_negation_marker, is_bpack_fact_live, numeric_values_approx_eq,
     NumericMention, TrustTier,
 };
+use crate::text_norm::{is_negated_contraction, straight_apostrophes};
 use crate::tokenizer::Tokenizer;
 use std::collections::{HashMap, HashSet};
 
@@ -1001,17 +1002,6 @@ fn is_english_negation_word(w: &str) -> bool {
             | "no"
             | "none"
             | "cannot"
-            | "can't"
-            | "mustn't"
-            | "shouldn't"
-            | "won't"
-            | "don't"
-            | "doesn't"
-            | "didn't"
-            | "isn't"
-            | "aren't"
-            | "wasn't"
-            | "weren't"
             | "without"
             | "prohibited"
             | "forbidden"
@@ -1021,7 +1011,7 @@ fn is_english_negation_word(w: &str) -> bool {
             | "false"
             | "off"
             | "inactive"
-    )
+    ) || is_negated_contraction(w.as_bytes())
 }
 
 #[inline]
@@ -1192,7 +1182,7 @@ fn is_kanji_char(ch: char) -> bool {
 }
 
 fn analyze_clauses(masked_text: &str) -> Vec<ClauseAnalysis> {
-    let raw_clauses = split_into_atomic_clauses(masked_text);
+    let raw_clauses = split_into_atomic_clauses(&straight_apostrophes(masked_text));
     let mut analyses = Vec::with_capacity(raw_clauses.len());
 
     for clause in raw_clauses {

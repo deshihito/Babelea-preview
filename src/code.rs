@@ -859,7 +859,7 @@ fn expand_use(header: &str) -> Vec<String> {
     fn expand(prefix: &str, s: &str, out: &mut Vec<String>) {
         let s = s.trim();
         if let Some(open) = s.find('{') {
-            if let Some(close) = s.rfind('}') {
+            if let Some(close) = s.rfind('}').filter(|&close| close > open) {
                 let head = s[..open].trim_end_matches("::").trim();
                 let base = if prefix.is_empty() {
                     head.to_string()
@@ -3531,6 +3531,14 @@ fn collect_sync_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unbalanced_use_braces_do_not_panic() {
+        assert_eq!(expand_use("use a::{b, c::{d, self}};"), ["a::b", "a::c::d", "a::c"]);
+        for header in ["use }a{;", "use a::}b, {c;", "use {;", "use };"] {
+            expand_use(header);
+        }
+    }
 
     fn sample() -> Vec<(String, String)> {
         vec![

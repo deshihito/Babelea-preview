@@ -686,9 +686,38 @@ pub fn submodular_marginal_gain(
     cov
 }
 
+/// `true` for an English negated contraction (`couldn't`, `hasn't`, ...), in any letter case.
+#[inline]
+pub(crate) fn is_negated_contraction(word: &[u8]) -> bool {
+    word.len() >= 5 && word[word.len() - 3..].eq_ignore_ascii_case(b"n't")
+}
+
+/// `text` with typographic apostrophes replaced by `'`.
+#[inline]
+pub(crate) fn straight_apostrophes(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() || !text.contains('\u{2019}') {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.replace('\u{2019}', "'"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_negated_contraction_reads_as_a_negation() {
+        for word in ["didn't", "couldn\u{2019}t", "Hasn't", "wouldn't", "can\u{2019}t", "ain't"] {
+            let text = format!("The server {word} accept 5432.");
+            assert!(crate::serialize::evidence_frame::detect_text_negation(&text), "{text}");
+            assert!(crate::federated::epistemic_diff::has_negation_marker(&text), "{text}");
+        }
+        for text in ["The server\u{2019}s port is 5432.", "Its tenant is ant 5432."] {
+            assert!(!crate::serialize::evidence_frame::detect_text_negation(text), "{text}");
+            assert!(!crate::federated::epistemic_diff::has_negation_marker(text), "{text}");
+        }
+    }
 
     fn light_stem_reference(w: &str) -> String {
         let mut s = w.to_ascii_lowercase();

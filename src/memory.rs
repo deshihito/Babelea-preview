@@ -26,6 +26,7 @@ use crate::resolve::civil_from_days;
 use crate::text_norm::{bm25_term_score, char_trigrams, is_stopword, light_stem, submodular_marginal_gain};
 pub use crate::text_norm::content_stems;
 use crate::tokenizer::Tokenizer;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -35,7 +36,8 @@ pub struct MemoryTurn {
     pub turn_id: String,
     pub day: Day,
     norm_text: String,
-    tokens_cache: OnceLock<Vec<TokenId>>,
+    /// The turn's tokens, with a hash of the ID of the tokenizer that made them.
+    tokens_cache: OnceLock<(u64, Vec<TokenId>)>,
     speaker: Option<String>,
     speaker_stem: Option<String>,
     stem_tf: HashMap<String, usize>,
@@ -46,9 +48,15 @@ pub struct MemoryTurn {
 }
 
 impl MemoryTurn {
-    fn tokens<T: Tokenizer>(&self, tokenizer: &T) -> &[TokenId] {
-        self.tokens_cache
-            .get_or_init(|| tokenizer.encode_text(&self.norm_text))
+    fn tokens<T: Tokenizer>(&self, tokenizer: &T) -> Cow<'_, [TokenId]> {
+        let id = crate::fact::fnv1a(tokenizer.id().as_bytes());
+        let (cached_id, tokens) =
+            self.tokens_cache.get_or_init(|| (id, tokenizer.encode_text(&self.norm_text)));
+        if *cached_id == id {
+            Cow::Borrowed(tokens)
+        } else {
+            Cow::Owned(tokenizer.encode_text(&self.norm_text))
+        }
     }
 }
 
@@ -1060,7 +1068,7 @@ impl MemoryIndex {
             taken[bi] = true;
             let (ti, sc) = candidates[bi];
             let turn_tokens = self.turns[ti].tokens(tokenizer);
-            let excerpt = best_token_window(turn_tokens, &q_tok_set, cfg.max_excerpt_tokens);
+            let excerpt = best_token_window(&turn_tokens, &q_tok_set, cfg.max_excerpt_tokens);
             let delim_cost = if hits.is_empty() { 0 } else { 1 };
             if used_tokens + delim_cost + excerpt.len() > cfg.budget_tokens {
                 continue;
@@ -1924,7 +1932,7 @@ impl MemoryIndex {
         &self,
         tokenizer: &T,
     ) -> std::io::Result<Vec<u8>> {
-        let enc = |turn: &MemoryTurn| -> Vec<TokenId> { turn.tokens(tokenizer).to_vec() };
+        let enc = |turn: &MemoryTurn| -> Vec<TokenId> { turn.tokens(tokenizer).into_owned() };
         self.encode_bmem_v3(Some(&enc))
     }
 
@@ -1939,10 +1947,12 @@ impl MemoryIndex {
     /// returning `Err(InvalidInput)` if any string pool offset or turn length exceeds 4 GiB.
     pub fn try_to_bytes(&self) -> std::io::Result<Vec<u8>> {
         let cached_enc = |turn: &MemoryTurn| -> Vec<TokenId> {
-            turn.tokens_cache.get().cloned().unwrap_or_default()
+            turn.tokens_cache.get().map(|(_, tokens)| tokens.clone()).unwrap_or_default()
         };
-        let all_cached = !self.turns.is_empty()
-            && self.turns.iter().all(|t| t.tokens_cache.get().is_some());
+        let cached_id = |t: &MemoryTurn| t.tokens_cache.get().map(|&(id, _)| id);
+        let all_cached = self.turns.first().and_then(cached_id).is_some_and(|id| {
+            self.turns.iter().all(|t| cached_id(t) == Some(id))
+        });
         if all_cached {
             self.encode_bmem_v3(Some(&cached_enc))
         } else {
@@ -4490,7 +4500,7 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
             return c.clone();
         }
         let toks = if tref.shard_ord == live_ord {
-            live.turns[tref.turn_idx as usize].tokens(tokenizer).to_vec()
+            live.turns[tref.turn_idx as usize].tokens(tokenizer).into_owned()
         } else {
             shards[tref.shard_ord as usize].turn_tokens_or_encode(tref.turn_idx as usize, tokenizer)
         };
@@ -4596,7 +4606,19 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tokenizer::O200kTokenizer;
+    use crate::tokenizer::{NaiveTokenizer, O200kTokenizer};
+
+    #[test]
+    fn cached_turn_tokens_belong_to_the_tokenizer_that_made_them() {
+        let (o200k, naive) = (O200kTokenizer::new(), NaiveTokenizer);
+        let mut idx = MemoryIndex::new();
+        idx.add_turn(&o200k, "D1", "D1:1", 19_500, "Caroline painted a sunrise.");
+        let turn = &idx.turns[0];
+        let text = turn.norm_text.clone();
+        assert_eq!(*turn.tokens(&naive), naive.encode_text(&text));
+        assert_eq!(*turn.tokens(&o200k), o200k.encode_text(&text));
+        assert_eq!(*turn.tokens(&naive), naive.encode_text(&text));
+    }
 
     #[test]
     fn stemmer_unifies_silent_e_and_doubled_consonants() {

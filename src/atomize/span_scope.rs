@@ -489,7 +489,9 @@ pub(crate) fn scan_guard_triggers(stmt: &str) -> (u16, Vec<(usize, usize, u16)>)
             }
             if ws < we && stmt.is_char_boundary(ws) && stmt.is_char_boundary(we) {
                 if let Ok(word) = std::str::from_utf8(&lower_bytes[ws..we]) {
-                    if ASCII_NEG_WORDS.contains(&word) {
+                    if ASCII_NEG_WORDS.contains(&word)
+                        || crate::text_norm::is_negated_contraction(word.as_bytes())
+                    {
                         flags |= SCOPE_NEGATED;
                         hits.push((ws, we, SCOPE_NEGATED));
                     }

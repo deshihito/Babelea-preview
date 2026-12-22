@@ -20,6 +20,9 @@
 //!   root directory.
 //! - **Argument Injection Guard**: Rejects leading-dash filenames (`-foo.mp4`) and
 //!   restricts `ffmpeg` to local files via `-protocol_whitelist file` and validated paths.
+//! - **Container Allowlist**: `-format_whitelist` leaves out playlist and concatenation formats,
+//!   whose files name other files to read.
+//! - **Bounded Runtime**: A subprocess that runs longer than [`MAX_FFMPEG_RUNTIME`] is killed.
 
 use crate::fact::TokenId;
 use crate::ingest::biba_manifest::TrustTier;
@@ -28,9 +31,21 @@ use crate::tokenizer::multimodal::{encode_rgb_image_patches, AUDIO_END, AUDIO_ST
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{self, RecvTimeoutError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex, MutexGuard};
+
+const ALLOWED_DEMUXERS: &str = "mov,matroska,avi,mpegts,mpeg,mpegvideo,flv,ogg,wav,w64,mp3,flac,\
+aac,aiff,au,caf,amr,ac3,eac3,asf,gif,apng,h264,hevc,av1,obu,m4v,mjpeg,ivf,rm,image2,png_pipe,\
+jpeg_pipe,webp_pipe,bmp_pipe,tiff_pipe";
+
+/// Longest time a spawned `ffmpeg` may run before it is killed.
+pub const MAX_FFMPEG_RUNTIME: Duration = Duration::from_secs(600);
 
 /// Maximum permitted video frame dimension (width or height) in pixels (`4096`).
 pub const MAX_FRAME_DIMENSION: u32 = 4096;
@@ -785,6 +800,8 @@ impl FfmpegBridge {
             String::from("-xerror"),
             String::from("-protocol_whitelist"),
             String::from("file"),
+            String::from("-format_whitelist"),
+            String::from(ALLOWED_DEMUXERS),
             String::from("-i"),
             safe_input,
             String::from("-an"),
@@ -822,6 +839,8 @@ impl FfmpegBridge {
             String::from("-xerror"),
             String::from("-protocol_whitelist"),
             String::from("file"),
+            String::from("-format_whitelist"),
+            String::from(ALLOWED_DEMUXERS),
             String::from("-i"),
             safe_input,
             String::from("-vn"),
@@ -864,7 +883,7 @@ impl FfmpegBridge {
         input_path: &Path,
     ) -> Result<QuarantinedMediaBatch, FfmpegBridgeError> {
         let args = self.build_video_rgb24_args(input_path)?;
-        self.spawn_and_stream(&args, MediaStreamKind::VideoRgb24)
+        self.spawn_and_stream(&args, MediaStreamKind::VideoRgb24, MAX_FFMPEG_RUNTIME)
     }
 
     /// Spawn `ffmpeg` out-of-process to decode `input_path` into mono `s16le` PCM over `stdout`
@@ -878,7 +897,7 @@ impl FfmpegBridge {
         input_path: &Path,
     ) -> Result<QuarantinedMediaBatch, FfmpegBridgeError> {
         let args = self.build_audio_pcm_args(input_path)?;
-        self.spawn_and_stream(&args, MediaStreamKind::AudioPcmS16Le)
+        self.spawn_and_stream(&args, MediaStreamKind::AudioPcmS16Le, MAX_FFMPEG_RUNTIME)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -886,6 +905,7 @@ impl FfmpegBridge {
         &self,
         args: &[String],
         kind: MediaStreamKind,
+        max_runtime: Duration,
     ) -> Result<QuarantinedMediaBatch, FfmpegBridgeError> {
         let mut child = Command::new(&self.config.ffmpeg_binary)
             .args(args)
@@ -903,17 +923,45 @@ impl FfmpegBridge {
         let stderr_pipe = child.stderr.take();
         let stderr_handle = std::thread::spawn(move || drain_bounded_stderr(stderr_pipe));
 
+        let child = Arc::new(Mutex::new(child));
+        let watched = Arc::clone(&child);
+        let (finished, watch) = mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            let timed_out = watch.recv_timeout(max_runtime) == Err(RecvTimeoutError::Timeout);
+            if timed_out {
+                let _ = lock_child(&watched).kill();
+            }
+            timed_out
+        });
+
         let read_result = match kind {
             MediaStreamKind::VideoRgb24 => read_raw_rgb24_frames_from_reader(&mut stdout, &self.config),
             MediaStreamKind::AudioPcmS16Le => read_raw_pcm_s16le_from_reader(&mut stdout, &self.config),
         };
 
         drop(stdout);
+        if read_result.is_err() {
+            // Fail-closed: ensure the child process is terminated and reaped on cap breach.
+            let _ = lock_child(&child).kill();
+        }
+        let status = loop {
+            if let Some(status) = lock_child(&child).try_wait()? {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        drop(finished);
+        let timed_out = watchdog.join().unwrap_or(false);
+        let stderr = stderr_handle.join().unwrap_or_default();
+        if timed_out {
+            return Err(FfmpegBridgeError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("ffmpeg ran longer than {} s", max_runtime.as_secs_f64()),
+            )));
+        }
 
         match read_result {
             Ok(batch) => {
-                let status = child.wait()?;
-                let stderr = stderr_handle.join().unwrap_or_default();
                 if !status.success() {
                     return Err(FfmpegBridgeError::ProcessFailed {
                         code: status.code(),
@@ -922,15 +970,14 @@ impl FfmpegBridge {
                 }
                 Ok(batch)
             }
-            Err(err) => {
-                // Fail-closed: ensure the child process is terminated and reaped on cap breach.
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stderr_handle.join();
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_child(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
+    child.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -955,4 +1002,29 @@ fn drain_bounded_stderr(stderr_pipe: Option<std::process::ChildStderr>) -> Strin
         }
     }
     String::from_utf8_lossy(&retained).trim().to_string()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decoder_that_never_ends_is_stopped() {
+        let bridge = FfmpegBridge::new(MediaPipeConfig {
+            ffmpeg_binary: "sleep".to_string(),
+            ..MediaPipeConfig::default()
+        })
+        .unwrap();
+        let started = std::time::Instant::now();
+        let result = bridge.spawn_and_stream(
+            &["30".to_string()],
+            MediaStreamKind::AudioPcmS16Le,
+            Duration::from_millis(100),
+        );
+        assert!(
+            matches!(&result, Err(FfmpegBridgeError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 }

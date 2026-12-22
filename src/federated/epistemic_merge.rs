@@ -399,6 +399,18 @@ struct FactIndexFingerprint {
     alias_byte_len: usize,
 }
 
+impl FactIndexFingerprint {
+    /// The order that picks one of two copies of a fact, whichever branch each came from.
+    fn rank(&self) -> (usize, u32, u64, u64) {
+        (
+            self.alias_byte_len,
+            self.posting_term_count,
+            self.meta_and_alias_hash,
+            self.posting_hash,
+        )
+    }
+}
+
 /// Zero-retokenize 3-way epistemic `.bpack` merge (pure token/binary space, `0` BPE calls).
 pub fn three_way_merge_epistemic(
     base: EpistemicBranchInput<'_>,
@@ -687,18 +699,14 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                     (false, true) => ChosenSource::Theirs,
                     (false, false) => ChosenSource::Theirs,
                     (true, true) => {
-                        if (o_fp.alias_byte_len, o_fp.posting_term_count)
-                            > (t_fp.alias_byte_len, t_fp.posting_term_count)
-                        {
+                        if o_fp.rank() > t_fp.rank() {
                             ChosenSource::Ours
                         } else {
                             ChosenSource::Theirs
                         }
                     }
                 }
-            } else if (o_fp.alias_byte_len, o_fp.posting_term_count)
-                > (t_fp.alias_byte_len, t_fp.posting_term_count)
-            {
+            } else if o_fp.rank() > t_fp.rank() {
                 ChosenSource::Ours
             } else {
                 ChosenSource::Theirs
@@ -898,7 +906,10 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
         }
     }
 
-    conflict_forks.sort_by_key(|f| (f.ours_fact.fact_id, f.theirs_fact.fact_id));
+    conflict_forks.sort_by_key(|f| {
+        let (a, b) = (f.ours_fact.fact_id, f.theirs_fact.fact_id);
+        (a.min(b), a.max(b), a)
+    });
     trust_promotions.sort_by_key(|p| (p.old_fact_id, p.new_fact_id));
     stats.conflict_forks = conflict_forks.len();
 

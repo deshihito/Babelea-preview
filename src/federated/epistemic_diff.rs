@@ -16,6 +16,7 @@
 
 use crate::bpack::{Bpack, FactMetaV2, Tombstone};
 use crate::fact::{fnv1a, Day, FactId, TokenId};
+use crate::text_norm::{is_negated_contraction, straight_apostrophes};
 use crate::tokenizer::Tokenizer;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -1539,27 +1540,17 @@ pub fn primary_numeric_mention_display(text: &str) -> Option<String> {
 
 /// Detect negation / prohibition polarity markers in English or Japanese fact statements.
 pub fn has_negation_marker(text: &str) -> bool {
-    for w in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'') {
+    for w in straight_apostrophes(text).split(|c: char| !c.is_ascii_alphanumeric() && c != '\'') {
         if w.len() >= 2
             && (w.eq_ignore_ascii_case("not")
                 || w.eq_ignore_ascii_case("never")
                 || w.eq_ignore_ascii_case("no")
                 || w.eq_ignore_ascii_case("none")
                 || w.eq_ignore_ascii_case("cannot")
-                || w.eq_ignore_ascii_case("can't")
-                || w.eq_ignore_ascii_case("mustn't")
-                || w.eq_ignore_ascii_case("shouldn't")
-                || w.eq_ignore_ascii_case("won't")
-                || w.eq_ignore_ascii_case("don't")
-                || w.eq_ignore_ascii_case("doesn't")
-                || w.eq_ignore_ascii_case("didn't")
-                || w.eq_ignore_ascii_case("isn't")
-                || w.eq_ignore_ascii_case("aren't")
-                || w.eq_ignore_ascii_case("wasn't")
-                || w.eq_ignore_ascii_case("weren't")
                 || w.eq_ignore_ascii_case("prohibited")
                 || w.eq_ignore_ascii_case("forbidden")
-                || w.eq_ignore_ascii_case("disabled"))
+                || w.eq_ignore_ascii_case("disabled")
+                || is_negated_contraction(w.as_bytes()))
         {
             return true;
         }
@@ -1774,14 +1765,7 @@ fn compute_decoded_anchors_with_spanned(
             || raw_tok.eq_ignore_ascii_case("never")
             || raw_tok.eq_ignore_ascii_case("no")
             || raw_tok.eq_ignore_ascii_case("cannot")
-            || raw_tok.eq_ignore_ascii_case("isn't")
-            || raw_tok.eq_ignore_ascii_case("aren't")
-            || raw_tok.eq_ignore_ascii_case("wasn't")
-            || raw_tok.eq_ignore_ascii_case("weren't")
-            || raw_tok.eq_ignore_ascii_case("mustn't")
-            || raw_tok.eq_ignore_ascii_case("don't")
-            || raw_tok.eq_ignore_ascii_case("doesn't")
-            || raw_tok.eq_ignore_ascii_case("didn't")
+            || is_negated_contraction(straight_apostrophes(raw_tok).as_bytes())
         {
             continue;
         }

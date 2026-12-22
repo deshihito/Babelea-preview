@@ -45,8 +45,8 @@ use crate::code::constraint_atoms::{
 };
 use crate::code::muc_trace::{format_unsat_trace, MinimalUnsatCore};
 use crate::code::unsat_engine::{
-    check_neighborhood_satisfiability, difference_var_key, DifferenceConstraint, SatResult,
-    UnsatKind, UnsatWitness, MAX_NEIGHBORHOOD_ATOMS,
+    check_neighborhood_satisfiability, difference_var_key, excluded_point_witness, DiffEdge,
+    DifferenceConstraint, SatResult, UnsatKind, UnsatWitness, MAX_NEIGHBORHOOD_ATOMS,
 };
 pub use crate::federated::epistemic_diff::TrustTier;
 use crate::ingest::media_deflate::crc32;
@@ -1396,18 +1396,6 @@ fn check_pair_functional_clash(
     }
 }
 
-#[derive(Clone, Copy)]
-struct HeapEdge {
-    from: usize,
-    to: usize,
-    weight: f64,
-    half_ulp: f64,
-    strict: i8,
-    dense_id: u32,
-    valid_from: i16,
-    valid_to: i16,
-}
-
 fn intern_heap_var(
     vars: &mut Vec<u32>,
     var_units: &mut Vec<UnitDimension>,
@@ -1428,7 +1416,7 @@ fn intern_heap_var(
 }
 
 fn bellman_ford_unbounded_at_day(
-    edges: &[HeapEdge],
+    edges: &[DiffEdge],
     num_vars: usize,
     probe_day: i16,
 ) -> Option<UnsatWitness> {
@@ -2243,7 +2231,7 @@ fn check_unbounded_numeric_satisfiability(
     let mut var_units: Vec<UnitDimension> = vec![UnitDimension::Dimensionless];
     let mut var_map: HashMap<u32, usize> = HashMap::new();
     var_map.insert(0, 0);
-    let mut edges: Vec<HeapEdge> = Vec::with_capacity(diff_edges.len() + atoms.len());
+    let mut edges: Vec<DiffEdge> = Vec::with_capacity(diff_edges.len() + atoms.len());
 
     for dc in diff_edges {
         if !dc.max_diff.is_finite() {
@@ -2253,7 +2241,7 @@ fn check_unbounded_numeric_satisfiability(
         let v_key = dc.var_v & SAFE_HASH30_MASK;
         let u_node = intern_heap_var(&mut vars, &mut var_units, &mut var_map, u_key);
         let v_node = intern_heap_var(&mut vars, &mut var_units, &mut var_map, v_key);
-        edges.push(HeapEdge {
+        edges.push(DiffEdge {
             from: v_node,
             to: u_node,
             weight: dc.max_diff as f64,
@@ -2282,6 +2270,11 @@ fn check_unbounded_numeric_satisfiability(
             let u_node = intern_heap_var(&mut vars, &mut var_units, &mut var_map, u_key);
             let v_node = intern_heap_var(&mut vars, &mut var_units, &mut var_map, v_key);
             let dim = atom.unit();
+            if !units_compatible(var_units[u_node], dim)
+                || !units_compatible(var_units[v_node], dim)
+            {
+                continue;
+            }
             if dim != UnitDimension::Dimensionless {
                 if var_units[u_node] == UnitDimension::Dimensionless {
                     var_units[u_node] = dim;
@@ -2290,7 +2283,7 @@ fn check_unbounded_numeric_satisfiability(
                     var_units[v_node] = dim;
                 }
             }
-            edges.push(HeapEdge {
+            edges.push(DiffEdge {
                 from: v_node,
                 to: u_node,
                 weight: atom.val_hi as f64,
@@ -2319,7 +2312,7 @@ fn check_unbounded_numeric_satisfiability(
             continue;
         }
         if atom.val_hi.is_finite() {
-            edges.push(HeapEdge {
+            edges.push(DiffEdge {
                 from: 0,
                 to: u_node,
                 weight: atom.val_hi as f64,
@@ -2331,7 +2324,7 @@ fn check_unbounded_numeric_satisfiability(
             });
         }
         if atom.val_lo.is_finite() {
-            edges.push(HeapEdge {
+            edges.push(DiffEdge {
                 from: u_node,
                 to: 0,
                 weight: -(atom.val_lo as f64),
@@ -2358,7 +2351,16 @@ fn check_unbounded_numeric_satisfiability(
         }
     }
 
-    SatResult::Sat
+    let excluded: Vec<(usize, TypedConstraintAtom)> = atoms
+        .iter()
+        .filter(|a| a.op() == ConstraintOp::Ne)
+        .filter_map(|a| Some((*var_map.get(&difference_var_key(a.subj_hash32, a.prop_id))?, *a)))
+        .filter(|&(node, a)| units_compatible(var_units[node], a.unit()))
+        .collect();
+    match excluded_point_witness(&edges, vars.len(), &excluded) {
+        Some(witness) => SatResult::Unsat(witness),
+        None => SatResult::Sat,
+    }
 }
 
 /// Dispatch numeric satisfiability check to `< 10µs` stack fast-path (`<= 256`) or exact

@@ -376,6 +376,7 @@ pub fn try_reflex_short_circuit_detailed(
             && !cand.subject.contains('|')
             && cand.attribute_key.is_ascii()
             && !cand.attribute_key.contains('|')
+            && has_single_ascii_spaces(cand.subject.trim())
         {
             // Zero-allocation ASCII fast path for the 64+ candidate loop!
             let cs = strip_en_article(cand.subject.trim());
@@ -448,7 +449,7 @@ fn ascii_attr_matches_top(
     top_attr_group: Option<&'static str>,
 ) -> bool {
     let trimmed = strip_en_attr_determiners(cand_attr_raw.trim());
-    if !trimmed.contains(['_', '-']) && !trimmed.contains("  ") {
+    if !trimmed.contains(['_', '-']) && has_single_ascii_spaces(trimmed) {
         if trimmed.eq_ignore_ascii_case(top_norm_attr) {
             return true;
         }
@@ -499,6 +500,9 @@ fn classify_reflex_window_and_strip(
         if tok.is_empty() {
             continue;
         }
+        if crate::text_norm::is_negated_contraction(tok.as_bytes()) {
+            return None;
+        }
         if matches!(
             tok,
             "compare"
@@ -524,11 +528,6 @@ fn classify_reflex_window_and_strip(
                 | "would"
                 | "should"
                 | "could"
-                | "isn't"
-                | "doesn't"
-                | "wasn't"
-                | "don't"
-                | "aren't"
                 | "and"
                 | "or"
                 | "both"
@@ -1276,9 +1275,26 @@ fn has_coordinate_or_ambiguous_phrase(target_subject: &str, target_attribute: &s
     false
 }
 
+/// `true` when `s` is ASCII and its only whitespace is single spaces.
+#[inline]
+fn has_single_ascii_spaces(s: &str) -> bool {
+    let mut prev_space = false;
+    s.bytes().all(|b| {
+        let ok = if b == b' ' { !prev_space } else { b > b' ' && b < 0x7f };
+        prev_space = b == b' ';
+        ok
+    })
+}
+
+#[inline]
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
 fn collapse_ascii_spaces(s: &str) -> String {
     let t = s.trim();
-    if t.is_ascii() && !t.as_bytes().windows(2).any(|w| w[0].is_ascii_whitespace() && w[1].is_ascii_whitespace()) && !t.bytes().any(|b| b.is_ascii_whitespace() && b != b' ') {
+    if has_single_ascii_spaces(t) {
         return t.to_string();
     }
     let mut out = String::with_capacity(t.len());
@@ -1300,9 +1316,9 @@ fn collapse_ascii_spaces(s: &str) -> String {
 #[inline]
 fn strip_en_article(s: &str) -> &str {
     let t = s.trim();
-    t.strip_prefix("the ")
-        .or_else(|| t.strip_prefix("a "))
-        .or_else(|| t.strip_prefix("an "))
+    ["the ", "a ", "an "]
+        .into_iter()
+        .find_map(|article| strip_prefix_ignore_ascii_case(t, article))
         .unwrap_or(t)
         .trim()
 }
@@ -1311,7 +1327,7 @@ fn strip_en_article(s: &str) -> &str {
 fn strip_en_attr_determiners(s: &str) -> &str {
     let mut cur = strip_en_article(s);
     for det in ["current ", "latest ", "active ", "現在の", "今の"] {
-        if let Some(rest) = cur.strip_prefix(det) {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(cur, det) {
             cur = rest.trim();
         }
     }
@@ -1476,7 +1492,7 @@ fn subjects_match_exact(a: &str, b: &str) -> bool {
     if a.is_ascii() && b.is_ascii() && !a.contains('|') && !b.contains('|') {
         let sa = strip_en_article(a.trim());
         let sb = strip_en_article(b.trim());
-        if !sa.contains("  ") && !sb.contains("  ") {
+        if has_single_ascii_spaces(sa) && has_single_ascii_spaces(sb) {
             return !sa.is_empty() && sa.eq_ignore_ascii_case(sb);
         }
     }
@@ -1620,6 +1636,34 @@ mod tests {
             valid_from_day: None,
             valid_to_day: None,
             source_hash: 0xdead_beef_cafe_0001,
+        }
+    }
+
+    #[test]
+    fn a_conflict_is_found_whatever_the_case_and_spacing_of_its_slot() {
+        for (subject, attribute) in [
+            ("The BabeleaRPC", "port"),
+            ("BabeleaRPC", "Current port"),
+            ("the\tBabeleaRPC", "port"),
+            ("BabeleaRPC", "tcp\tport"),
+            ("The  BabeleaRPC", "THE  port"),
+        ] {
+            let mut rival = sample_candidate();
+            rival.fact_id = 99;
+            rival.score = 1.0;
+            rival.subject = subject.to_string();
+            rival.attribute_key = attribute.to_string();
+            rival.normalized_value = "8080".to_string();
+            let (_, reason) = try_reflex_short_circuit_detailed(
+                "What is the port of BabeleaRPC?",
+                &[sample_candidate(), rival],
+                &ReflexConfig::default(),
+            );
+            assert_eq!(
+                reason,
+                Some(ReflexFallbackReason::ActiveConflict),
+                "{subject:?} / {attribute:?}"
+            );
         }
     }
 

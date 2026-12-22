@@ -1,5 +1,13 @@
-use babelea::bpack::{compile_to_bytes, write_bpack, Bpack, BuildOptions, Tombstone};
+use babelea::bpack::{compile_to_bytes, write_bpack, Bpack, BsrcStore, BuildOptions, Tombstone};
+use babelea::cli_media::{
+    run_ingest_media, run_query_media, IngestMediaArgs, MediaModality, QueryMediaArgs, QueryMediaMode,
+};
 use babelea::fact::fnv1a;
+use babelea::federated::epistemic_merge::{three_way_merge_epistemic, EpistemicBranchInput};
+use babelea::ffi::{
+    babelea_draft_handle_free, babelea_draft_handle_new, babelea_draft_handle_push_fact,
+    babelea_draft_propose, BabeleaDraftNode, BABELEA_OK,
+};
 use babelea::index::Index;
 use babelea::ingest::biba_manifest::TrustTier;
 use babelea::ingest::{ingest_raw_facts, RawFact};
@@ -676,4 +684,157 @@ fn a_planted_temp_link_is_not_followed() {
     let index = Index::new();
     write_bpack(&pack, &store, &index, &tok, &BuildOptions::default()).unwrap();
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+}
+
+fn vq_pack(dir: &TempDir, tok: &O200kTokenizer) -> (PathBuf, PathBuf) {
+    let (media, pack) = (dir.join("clip.vq"), dir.join("media.bpack"));
+    std::fs::write(&media, "101 202 303 404\n").unwrap();
+    let args = IngestMediaArgs {
+        input_path: media.clone(),
+        pack_path: pack.clone(),
+        caption: None,
+        modality: MediaModality::VqTokens,
+        width: None,
+        height: None,
+        store_raw_bsrc: true,
+        as_json: true,
+    };
+    run_ingest_media(tok, &args).unwrap();
+    (media, pack)
+}
+
+#[test]
+fn a_media_query_leaves_out_tombstoned_facts() {
+    let tok = O200kTokenizer::new();
+    let dir = TempDir::new("mediatomb");
+    let (media, pack) = vq_pack(&dir, &tok);
+    let query = |mode, verify_proof| {
+        run_query_media(&QueryMediaArgs {
+            query_path: media.clone(),
+            pack_path: pack.clone(),
+            modality: MediaModality::VqTokens,
+            width: None,
+            height: None,
+            top_k: 5,
+            mode,
+            verify_proof,
+            as_json: true,
+        })
+    };
+    let mcp_hits = |eng: &mut OverlayEngine, mode: &str| {
+        let args = format!(
+            r#"{{"pack_path":"media.bpack","modality":"vq_tokens","tokens":[101,202,303,404],"mode":"{mode}"}}"#
+        );
+        len(&try_call(eng, &tok, "babelea_query_media", &args).unwrap(), "hits")
+    };
+    let modes = [(QueryMediaMode::Wand, "wand"), (QueryMediaMode::Bfmi, "bfmi")];
+    let mut eng = OverlayEngine::open(&pack, None).unwrap();
+    for (mode, name) in modes {
+        assert_eq!(query(mode, true).unwrap().hits.len(), 1);
+        assert_eq!(mcp_hits(&mut eng, name), 1);
+    }
+
+    let mut tomb = Tombstone::new(1);
+    tomb.mark_dead(0);
+    tomb.save_to_path(&dir.join("media.bpack.btomb")).unwrap();
+    let mut eng = OverlayEngine::open(&pack, None).unwrap();
+    for (mode, name) in modes {
+        assert!(query(mode, false).unwrap().hits.is_empty());
+        assert!(query(mode, true).is_err());
+        assert_eq!(mcp_hits(&mut eng, name), 0);
+    }
+}
+
+#[test]
+fn a_pack_with_overlapping_sections_is_refused() {
+    let tok = O200kTokenizer::new();
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let raw = RawFact { statement: "The staging port is 5432.".to_string(), ..Default::default() };
+    ingest_raw_facts(&mut store, &mut index, &tok, &[raw], "ops", 20_000);
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let field = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let sections = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+    let entries: Vec<usize> = (0..sections)
+        .map(|i| 64 + i * 24)
+        .filter(|&e| field(&bytes, e + 16) > 0)
+        .collect();
+    let mut bad = bytes.clone();
+    let first = field(&bytes, entries[0] + 8);
+    bad[entries[1] + 8..entries[1] + 16].copy_from_slice(&first.to_le_bytes());
+    assert!(Bpack::from_bytes(bytes).is_ok());
+    assert!(Bpack::from_bytes(bad).is_err());
+}
+
+#[test]
+fn a_bsrc_with_trailing_bytes_is_refused() {
+    let tok = O200kTokenizer::new();
+    let dir = TempDir::new("bsrctail");
+    vq_pack(&dir, &tok);
+    let path = dir.join("media.bsrc");
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert!(BsrcStore::open(&path).is_ok());
+    bytes.push(b'x');
+    std::fs::write(&path, bytes).unwrap();
+    assert!(BsrcStore::open(&path).is_err());
+}
+
+#[test]
+fn a_merge_does_not_depend_on_which_side_is_ours() {
+    let tok = O200kTokenizer::new();
+    let pack = |alias: &str| {
+        let mut store = Store::new();
+        let mut index = Index::new();
+        let raw = RawFact {
+            statement: "The staging port is 5432.".to_string(),
+            aliases: vec![("staging".to_string(), alias.to_string())],
+            ..Default::default()
+        };
+        ingest_raw_facts(&mut store, &mut index, &tok, &[raw], "ops", 20_000);
+        let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+        Bpack::from_bytes(bytes).unwrap()
+    };
+    let base = compile_to_bytes(&Store::new(), &Index::new(), &tok, &BuildOptions::default());
+    let base = Bpack::from_bytes(base).unwrap();
+    let (a, b) = (pack("alpha"), pack("gamma"));
+    let merged = |ours: &Bpack, theirs: &Bpack| {
+        three_way_merge_epistemic(
+            EpistemicBranchInput::new(&base),
+            EpistemicBranchInput::new(ours),
+            EpistemicBranchInput::new(theirs),
+            &BuildOptions::default(),
+        )
+        .unwrap()
+        .merged_bpack_bytes
+    };
+    assert!(merged(&a, &b) == merged(&b, &a));
+}
+
+#[test]
+fn ffi_accepts_unaligned_token_pointers() {
+    let tokens: [u32; 6] = [11, 12, 13, 14, 15, 16];
+    let mut raw = [0u32; 8];
+    let shifted = unsafe {
+        let at = raw.as_mut_ptr().cast::<u8>().add(1);
+        std::ptr::copy_nonoverlapping(tokens.as_ptr().cast::<u8>(), at, 24);
+        at.cast::<u32>().cast_const()
+    };
+    let mut nodes = [BabeleaDraftNode {
+        token: 0,
+        parent: 0,
+        depth: 0,
+        reserved: 0,
+        support_count: 0,
+        source_fact_ord: 0,
+    }; 128];
+    let mut written = 0usize;
+    unsafe {
+        let handle = babelea_draft_handle_new();
+        assert_eq!(babelea_draft_handle_push_fact(handle, shifted, 6), BABELEA_OK);
+        let out = nodes.as_mut_ptr();
+        let status = babelea_draft_propose(handle, shifted, 3, std::ptr::null(), out, 128, &mut written);
+        assert_eq!(status, BABELEA_OK);
+        babelea_draft_handle_free(handle);
+    }
+    assert_eq!(nodes[..written].iter().map(|n| n.token).collect::<Vec<_>>(), [14, 15, 16]);
 }
