@@ -22,15 +22,29 @@ This release merges the Babelea-preview work (Phases 15–22) with the fixes mad
 ### Changed
 - Web ingestion reuses page fingerprints, and MCP session turns share search results across the regular and KV delta responses.
 - `babelea sync` reuses source bytes and batches file updates. Pack compilation releases intermediate buffers earlier to reduce peak memory.
+- `babelea sync` no longer stores the transitive closure of the call graph. Calls still combine with every other relation. A first sync of this repository's `src/` (118 files, 67,000 facts) takes about 14 seconds; it did not finish in 190 seconds before. A store that already holds such conclusions drops them at the next sync that changes or removes a call.
+- Searches and `babelea_upsert` are faster while many facts are not flushed yet, and `babelea hook ingest` no longer rewrites the pack when it admits nothing.
 
 ### Security
 - **Web cache & `.bproof` verification (`src/web/cache_pack.rs`)**: Eliminate circular self-verification in `verify_packed_bproof` by requiring `bsrc_merkle_root_hex`, checking persisted `.bproof` file bytes against the in-memory certificate, and verifying `PackedWebSpan` slices against `.bsrc` contents. Validate `.bsrc` Merkle root and claim byte spans on warm TTL cache loads.
-- **Default Biba quarantine on MCP `babelea_upsert` (`src/serve.rs`)**: Route `babelea_upsert` calls without an explicit `trust_tier` (when `supersede_fact_id` is omitted) through `L0Staging` (`IngestGate` + Biba non-overwrite policy) instead of bypassing quarantine.
+- **Default Biba quarantine on MCP `babelea_upsert` (`src/serve.rs`)**: Route `babelea_upsert` calls without an explicit `trust_tier` through `L0Staging` (`IngestGate` + Biba non-overwrite policy) instead of bypassing quarantine. With `supersede_fact_id`, the statement passes the same gate and takes the tier of the live fact it replaces, at most `L2Verified`.
+- `babelea_upsert` and `babelea_tombstone` cannot replace or remove a fact of a higher trust tier, a dated fact cannot supersede one of a higher tier, and conclusions derived across shards take the tier of their weakest premise.
+- Unknown WAL trust tiers replay as untrusted, and `babelea sync` records the tier of its sources.
+- Directive detection covers invisible characters, HTML comments, templates, and other disguises. Raw conversation turns no longer become core memories because of their wording.
+- Web results cannot add lines to packed text, a repeated claim keeps its quarantine, and a search goes to the same address that passed the RustXNG check. The web cache refuses a directory that holds other files and is writable by other users, and leaves the permissions of other directories alone.
+- Proofs and media and infinite-context tools check facts as the store reads them: tombstoned and superseded facts are left out, and a certificate cannot claim a higher tier than the store holds.
+- FFmpeg ingestion accepts only a fixed list of container formats and stops after 10 minutes.
 
 ### Fixed
 - Epistemic merge gives the same sidecar regardless of branch order, keeps a fact multi-valued when any branch marks it so, and clamps each peer to its trust cap.
 - A second write of an identical fact at a lower trust tier keeps the existing fact without recording a dispute. A different statement under the same `fact_id` records a disputed fork.
 - Preserve the higher trust tier when an identical fact is written again. Default searches exclude staged facts before and after asynchronous compaction.
+- WAL replay continues after a record type it does not know, a tombstone file of another pack generation is ignored, and tombstones known only from the WAL survive a memory flush.
+- Conclusions are retracted with their premises after a flush, and compaction across shards reaches the same conclusions as a single store. A conclusion that a source states directly is no longer stored twice.
+- `.bpack` files with overlapping sections, `.bsrc` files with trailing bytes, and concept indexes with unordered postings are refused.
+- The contradiction solver detects `!=` against values fixed by differences.
+- Negated contractions (`isn't`, `won't`) count as negations everywhere, with straight or curly apostrophes.
+- The C ABI accepts unaligned pointers, and cached memory tokens are tied to the tokenizer that made them.
 - Stop `babelea sync` on file read errors so unreadable files cannot be mistaken for deletions.
 - Return web search `spans[].fact_id` as decimal strings to preserve all 64 bits in JavaScript.
 - Enforce the Turn 1 token budget before recording delivered facts. MCP session turns send only the current KV frame, and Hermes shares pending prefetch results for the same session and query.
