@@ -1207,7 +1207,7 @@ pub unsafe extern "C" fn babelea_mtp_graft_propose(
         let branches: &[BabeleaMtpBranch] = if mtp_branches_len == 0 {
             &[]
         } else {
-            unsafe { &*input_slice(mtp_branches, mtp_branches_len) }
+            unsafe { &input_slice(mtp_branches, mtp_branches_len) }
         };
         let rust_cfg = if cfg.is_null() {
             DraftTreeConfig::default()
@@ -1728,7 +1728,7 @@ pub unsafe extern "C" fn babelea_uketori_sign_l3_witness(
         let tokens_slice: &[u32] = if accepted_tokens_len == 0 {
             &[]
         } else {
-            unsafe { &*input_slice(accepted_tokens, accepted_tokens_len) }
+            unsafe { &input_slice(accepted_tokens, accepted_tokens_len) }
         };
 
         if adapter_str.is_empty() || request_str.is_empty() || tokenizer_str.is_empty() {

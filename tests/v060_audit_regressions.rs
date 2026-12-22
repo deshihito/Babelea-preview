@@ -1042,3 +1042,23 @@ fn a_hook_that_admits_nothing_leaves_the_pack_alone() {
     ingest("The archive bucket lives in Frankfurt.");
     assert_ne!(stamp(), before);
 }
+
+#[test]
+fn an_upsert_conflicts_with_every_kind_of_live_statement() {
+    let tok = O200kTokenizer::new();
+    let (pack, ids) = pack_of(&tok, &["The staging port is 5432.", "The archive bucket is cold."]);
+    let mut eng = OverlayEngine::from_bpack(pack);
+    let mut upsert = |text: &str, tier: TrustTier| {
+        eng.upsert_fact_with_biba_policy(&tok, text, "ops", None, Vec::new(), tier).unwrap()
+    };
+    let first = upsert("The staging port is 6432.", TrustTier::L2Verified);
+    assert_eq!(first.superseded_ids, [ids[0]]);
+    let second = upsert("The staging port is 7432.", TrustTier::L2Verified);
+    assert_eq!(second.superseded_ids, first.fact_ids);
+    let again = upsert("The staging port is 6432.", TrustTier::L2Verified);
+    assert_eq!(again.superseded_ids, second.fact_ids);
+    let untrusted = upsert("The staging port is 9999.", TrustTier::L0Staging);
+    assert_eq!(untrusted.protected_ids, again.fact_ids);
+    assert!(untrusted.fact_ids.is_empty());
+    assert_eq!(live(&eng, &tok, "What is the staging port?"), ["The staging port is 6432."]);
+}

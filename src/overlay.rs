@@ -1166,6 +1166,8 @@ pub struct OverlayEngine {
     delta_index: Index,
     delta_facets: HashMap<FactId, u64>,
     delta_tiers: HashMap<FactId, TrustTier>,
+    /// Conflict signatures of statements compared with an upsert. A `FactId` fixes the text.
+    conflict_signatures: HashMap<FactId, std::sync::Arc<ConflictSignature>>,
     delta_upsert_log: Vec<WalUpsertEntry>,
     memory: MemoryIndex,
     memory_turn_log: Vec<WalTurnEntry>,
@@ -1270,6 +1272,13 @@ struct PendingCompaction {
     retired_shard_files: Vec<PathBuf>,
     baseline: CompactionDiskBaseline,
     external_conflict: bool,
+}
+
+/// Stated relations that conclusions are derived from.
+struct DerivationPremises<'a> {
+    /// Per shard, each dense id with whether the fact is a code call.
+    shards: Vec<Vec<(u32, bool)>>,
+    delta: Vec<&'a Fact>,
 }
 
 struct LoadedAnchorState {
@@ -1379,6 +1388,36 @@ fn split_name(text: &str) -> Option<(String, Vec<String>)> {
         .to_ascii_lowercase();
     let whole = crate::text_norm::light_stem(&joined);
     (word.is_ascii() && stems.len() > 1 && stems.contains(&whole)).then_some((whole, stems))
+}
+
+/// What an upsert compares with a stored statement to find a conflict.
+struct ConflictSignature {
+    text: String,
+    stems: Vec<String>,
+    slot: std::sync::OnceLock<Option<(String, String)>>,
+}
+
+impl ConflictSignature {
+    fn new(text: String) -> Self {
+        Self {
+            stems: content_stems(&text),
+            text,
+            slot: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn slot(&self) -> Option<&(String, String)> {
+        self.slot
+            .get_or_init(|| {
+                crate::ingest::biba_manifest::BibaConflictTracker::slot_key_for_statement(&self.text)
+            })
+            .as_ref()
+    }
+
+    /// How many of `predicate` the statement shares.
+    fn shared_stems(&self, predicate: &HashSet<String>) -> usize {
+        predicate.iter().filter(|stem| self.stems.contains(stem)).count()
+    }
 }
 
 fn is_about_subject(stems: &[String], subject: &str, shared_predicate: &HashSet<String>) -> bool {
@@ -1685,6 +1724,7 @@ impl OverlayEngine {
             delta_index: Index::new(),
             delta_facets: HashMap::new(),
             delta_tiers: HashMap::new(),
+            conflict_signatures: HashMap::new(),
             delta_upsert_log: Vec::new(),
             memory: MemoryIndex::new(),
             memory_turn_log: Vec::new(),
@@ -1932,6 +1972,7 @@ impl OverlayEngine {
             delta_index: Index::new(),
             delta_facets: HashMap::new(),
             delta_tiers: HashMap::new(),
+            conflict_signatures: HashMap::new(),
             delta_upsert_log: Vec::new(),
             memory: MemoryIndex::new(),
             memory_turn_log: Vec::new(),
@@ -2489,6 +2530,42 @@ impl OverlayEngine {
         self.delta_tiers.extend(tiers);
     }
 
+    fn conflict_signature(
+        &mut self,
+        fact_id: FactId,
+        text: impl FnOnce() -> String,
+    ) -> std::sync::Arc<ConflictSignature> {
+        const MAX_SHARD_SIGNATURES: usize = 4096;
+        if self.conflict_signatures.len() > self.delta_store.len() * 2 + MAX_SHARD_SIGNATURES {
+            let store = &self.delta_store;
+            self.conflict_signatures.retain(|&id, _| store.get(id).is_some());
+        }
+        let signature = self
+            .conflict_signatures
+            .entry(fact_id)
+            .or_insert_with(|| std::sync::Arc::new(ConflictSignature::new(text())));
+        std::sync::Arc::clone(signature)
+    }
+
+    /// The live facts of `delta_store` in the order of their ids.
+    fn delta_conflict_signatures<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+    ) -> Vec<(FactId, std::sync::Arc<ConflictSignature>)> {
+        for f in self.delta_store.active_facts() {
+            self.conflict_signatures.entry(f.id).or_insert_with(|| {
+                std::sync::Arc::new(ConflictSignature::new(tokenizer.decode(&f.block.tokens)))
+            });
+        }
+        let mut signatures: Vec<_> = self
+            .delta_store
+            .active_facts()
+            .map(|f| (f.id, std::sync::Arc::clone(&self.conflict_signatures[&f.id])))
+            .collect();
+        signatures.sort_unstable_by_key(|&(id, _)| id);
+        signatures
+    }
+
     /// Insert a live fact and automatically tombstone older live facts across all `.bpack` shards
     /// and `delta_store` sharing the same primary entity and predicate stems.
     /// Skip the similarity-based deletion for certain Japanese negative
@@ -2565,16 +2642,13 @@ impl OverlayEngine {
                 if (recorded_at as i64) > day {
                     continue;
                 }
-                let base_text = tokenizer.decode(&base_toks);
-                if base_text.trim().eq_ignore_ascii_case(text.trim()) {
+                let base = self.conflict_signature(fact_id, || tokenizer.decode(&base_toks));
+                if base.text.trim().eq_ignore_ascii_case(text.trim())
+                    || !is_about_subject(&base.stems, primary_ent, &pred_stems)
+                {
                     continue;
                 }
-                let base_stems = content_stems(&base_text);
-                if !is_about_subject(&base_stems, primary_ent, &pred_stems) {
-                    continue;
-                }
-                let base_stems: HashSet<String> = base_stems.into_iter().collect();
-                let shared_pred = pred_stems.intersection(&base_stems).count();
+                let shared_pred = base.shared_stems(&pred_stems);
                 if shared_pred >= 1
                     && (shared_pred * 2 >= pred_stems.len().min(4))
                     && evaluate_biba_write(
@@ -2582,35 +2656,27 @@ impl OverlayEngine {
                         self.fact_trust_tier(fact_id).unwrap_or(self.shards[s_idx].trust_tier),
                     )
                         == BibaResolution::Supersede
-                    && !relations_coexist(&base_text, text)
+                    && !relations_coexist(&base.text, text)
                 {
                     self.tombstone_fact_locked(fact_id)?;
                     superseded.push(fact_id);
                 }
             }
 
-            let delta_candidates: Vec<(FactId, String)> = self
-                .delta_store
-                .active_facts()
-                .map(|f| (f.id, tokenizer.decode(&f.block.tokens)))
-                .collect();
-            for (dfid, dtext) in delta_candidates {
-                if dtext.trim().eq_ignore_ascii_case(text.trim()) {
+            for (dfid, stored) in self.delta_conflict_signatures(tokenizer) {
+                if stored.text.trim().eq_ignore_ascii_case(text.trim())
+                    || !is_about_subject(&stored.stems, primary_ent, &pred_stems)
+                {
                     continue;
                 }
-                let dstems = content_stems(&dtext);
-                if !is_about_subject(&dstems, primary_ent, &pred_stems) {
-                    continue;
-                }
-                let dstems: HashSet<String> = dstems.into_iter().collect();
-                let shared_pred = pred_stems.intersection(&dstems).count();
+                let shared_pred = stored.shared_stems(&pred_stems);
                 let existing_tier =
                     self.fact_trust_tier(dfid).unwrap_or(TrustTier::L2Verified);
                 if shared_pred >= 1
                     && (shared_pred * 2 >= pred_stems.len().min(4))
                     && evaluate_biba_write(TrustTier::L2Verified, existing_tier)
                         == BibaResolution::Supersede
-                    && !relations_coexist(&dtext, text)
+                    && !relations_coexist(&stored.text, text)
                 {
                     self.tombstone_fact_locked(dfid)?;
                     superseded.push(dfid);
@@ -2785,26 +2851,22 @@ impl OverlayEngine {
         let mut replaced_id = None;
         let nonassertive_ja = has_nonassertive_ja_ending(&match_text);
 
-        let conflicts_with = |existing_text: &str| -> bool {
-            if existing_text.trim().eq_ignore_ascii_case(match_text.trim()) {
+        let subject_and_predicate = subject_anchors.first().map(|primary_ent| {
+            let mut ent_stems: HashSet<String> = content_stems(primary_ent).into_iter().collect();
+            ent_stems.extend(name.iter().flat_map(|(_, stems)| stems.iter().cloned()));
+            let pred_stems: HashSet<String> = new_stems.difference(&ent_stems).cloned().collect();
+            (primary_ent, pred_stems)
+        });
+        let conflicts_with = |existing: &ConflictSignature| -> bool {
+            if existing.text.trim().eq_ignore_ascii_case(match_text.trim()) {
                 return false;
             }
-            if let (Some(ref s_in), Some(ref s_ex)) = (
-                &incoming_slot,
-                BibaConflictTracker::slot_key_for_statement(existing_text),
-            ) {
-                if s_in == s_ex {
-                    return true;
-                }
+            if incoming_slot.is_some() && existing.slot() == incoming_slot.as_ref() {
+                return true;
             }
-            if let Some(primary_ent) = subject_anchors.first() {
-                let mut ent_stems: HashSet<String> = content_stems(primary_ent).into_iter().collect();
-                ent_stems.extend(name.iter().flat_map(|(_, stems)| stems.iter().cloned()));
-                let pred_stems: HashSet<String> = new_stems.difference(&ent_stems).cloned().collect();
-                let ex_stems = content_stems(existing_text);
-                if is_about_subject(&ex_stems, primary_ent, &pred_stems) {
-                    let ex_stems: HashSet<String> = ex_stems.into_iter().collect();
-                    let shared_pred = pred_stems.intersection(&ex_stems).count();
+            if let Some((primary_ent, pred_stems)) = &subject_and_predicate {
+                if is_about_subject(&existing.stems, primary_ent, pred_stems) {
+                    let shared_pred = existing.shared_stems(pred_stems);
                     if shared_pred >= 1 && (shared_pred * 2 >= pred_stems.len().min(4)) {
                         return true;
                     }
@@ -2868,15 +2930,15 @@ impl OverlayEngine {
             if (recorded_at as i64) > day {
                 continue;
             }
-            let base_text = tokenizer.decode(&base_toks);
-            if !conflicts_with(&base_text) {
+            let base = self.conflict_signature(fact_id, || tokenizer.decode(&base_toks));
+            if !conflicts_with(&base) {
                 continue;
             }
             match evaluate_biba_write(incoming_tier, existing_tier) {
                 BibaResolution::Supersede
                     if allow_supersede
                         && !nonassertive_ja
-                        && !relations_coexist(&base_text, &match_text) =>
+                        && !relations_coexist(&base.text, &match_text) =>
                 {
                     self.tombstone_fact_locked(fact_id)?;
                     superseded_ids.push(fact_id);
@@ -2890,23 +2952,22 @@ impl OverlayEngine {
         }
 
         // 2. Check all live facts in delta_store
-        let delta_candidates: Vec<(FactId, String, TrustTier)> = self
-            .delta_store
-            .active_facts()
-            .map(|f| {
-                let tier = self.fact_trust_tier(f.id).unwrap_or(TrustTier::L2Verified);
-                (f.id, tokenizer.decode(&f.block.tokens), tier)
+        let delta_conflicts: Vec<_> = self
+            .delta_conflict_signatures(tokenizer)
+            .into_iter()
+            .filter(|(id, stored)| {
+                target.is_none_or(|(old_id, _)| old_id != *id) && conflicts_with(stored)
+            })
+            .map(|(id, stored)| {
+                (id, stored, self.fact_trust_tier(id).unwrap_or(TrustTier::L2Verified))
             })
             .collect();
-        for (dfid, dtext, existing_tier) in delta_candidates {
-            if target.is_some_and(|(old_id, _)| old_id == dfid) || !conflicts_with(&dtext) {
-                continue;
-            }
+        for (dfid, stored, existing_tier) in delta_conflicts {
             match evaluate_biba_write(incoming_tier, existing_tier) {
                 BibaResolution::Supersede
                     if allow_supersede
                         && !nonassertive_ja
-                        && !relations_coexist(&dtext, &match_text) =>
+                        && !relations_coexist(&stored.text, &match_text) =>
                 {
                     self.tombstone_fact_locked(dfid)?;
                     superseded_ids.push(dfid);
@@ -3974,7 +4035,7 @@ impl OverlayEngine {
                 let toks = self.shards[h.shard_idx].bpack.fact_tokens(h.dense_id);
                 let matched_anchors = anchor_seqs
                     .iter()
-                    .filter(|seq| contains_subseq(&toks, seq))
+                    .filter(|seq| crate::retrieve::contains_sequence(&toks, seq))
                     .count();
                 if matched_anchors > 0 {
                     anchor_matched = true;
@@ -4099,7 +4160,7 @@ impl OverlayEngine {
                     if let Some(fact) = self.delta_store.get(fid) {
                         let matched_anchors = anchor_seqs
                             .iter()
-                            .filter(|seq| contains_subseq(&fact.block.tokens, seq))
+                            .filter(|seq| crate::retrieve::contains_sequence(&fact.block.tokens, seq))
                             .count();
                         if matched_anchors > 0 {
                             anchor_matched = true;
@@ -4244,8 +4305,15 @@ impl OverlayEngine {
 
         let q_matcher = crate::reasoning::QueryContentMatcher::new(query_text);
         let q_bloom = q_matcher.disjunctive_bloom40();
-        let mut results: Vec<OverlayHit> = merged
-            .into_values()
+        let mut ranked: Vec<OverlayHit> = merged.into_values().collect();
+        ranked.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.fact_id.cmp(&b.fact_id))
+        });
+        let results: Vec<OverlayHit> = ranked
+            .into_iter()
             .filter(|h| {
                 if self
                     .delta_store
@@ -4287,14 +4355,8 @@ impl OverlayEngine {
                     }),
                 }
             })
+            .take(top_k)
             .collect();
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.fact_id.cmp(&b.fact_id))
-        });
-        results.truncate(top_k);
 
         let stats = OverlaySearchStats {
             base_stats: mstats.stats,
@@ -4710,12 +4772,11 @@ impl OverlayEngine {
     /// `per_shard_rel` and the relations stated in `delta_store`, without the code calls that no
     /// conclusion rests on. Calls do not compose with one another, so a call counts only within
     /// derivation reach of another relation, or when it already states what would be concluded.
-    /// Each shard premise comes with whether it is a call.
     fn without_idle_calls(
         &self,
         shard_snaps: &[(std::sync::Arc<Bpack>, Tombstone)],
         per_shard_rel: &[Vec<u32>],
-    ) -> (Vec<Vec<(u32, bool)>>, Vec<&Fact>) {
+    ) -> DerivationPremises<'_> {
         struct Call {
             subject: u64,
             object: u64,
@@ -4809,7 +4870,7 @@ impl OverlayEngine {
             premise += 1;
             !crate::derive::is_code_call(fact) || counts.contains(&(premise - 1))
         });
-        (premises, delta_premises)
+        DerivationPremises { shards: premises, delta: delta_premises }
     }
 
     /// Conclusions that follow from the shard premises in `per_shard_rel` together with the live
@@ -4823,13 +4884,12 @@ impl OverlayEngine {
         if per_shard_rel.iter().all(Vec::is_empty) {
             return Vec::new();
         }
-        let (shard_premises, delta_premises) =
-            self.without_idle_calls(shard_snaps, per_shard_rel);
+        let premises = self.without_idle_calls(shard_snaps, per_shard_rel);
         let fallback_day = today_day();
         // Oldest first, as the premises were recorded: a conclusion holds as of its last premise.
         let mut by_day_pack: BTreeMap<(Day, String), Vec<(TrustTier, RawFact)>> = BTreeMap::new();
         let call_marker = TypedRelationEdge::code(CodeEdgeKind::Calls, "", "", 0);
-        for (s_idx, dense_list) in shard_premises.iter().enumerate() {
+        for (s_idx, dense_list) in premises.shards.iter().enumerate() {
             let bp = &shard_snaps[s_idx].0;
             let bit_to_pack: HashMap<u8, String> = bp.facet_names().iter().cloned().collect();
             for &(d, is_call) in dense_list {
@@ -4859,7 +4919,7 @@ impl OverlayEngine {
                     .push((self.shards[s_idx].trust_tier, raw));
             }
         }
-        for f in delta_premises {
+        for f in premises.delta {
             let text = tokenizer.decode(&f.block.tokens);
             let raw = RawFact {
                 source_span: f.source.span,
@@ -6303,13 +6363,6 @@ impl OverlayEngine {
         Ok(self.stats())
     }
 }
-fn contains_subseq(haystack: &[TokenId], needle: &[TokenId]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 /// The alias registrations that ingest attached to the entities and the predicate of `fact`.
 fn registered_aliases<T: Tokenizer>(fact: &Fact, tokenizer: &T) -> Vec<(String, String)> {
     let entities = fact.entities.iter().flat_map(|e| {
