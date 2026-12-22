@@ -22,25 +22,38 @@ pub fn kind_weight(kind: FactKind) -> f64 {
 /// Score one fact against a query in token space: sum of surprisal over
 /// shared surface tokens, weighted by fact kind.
 pub fn score(index: &Index, fact: &Fact, query_tokens: &[TokenId]) -> f64 {
-    let query_set: std::collections::HashSet<TokenId> = query_tokens.iter().copied().collect();
-    score_set(index, fact, &query_set)
+    score_set(fact, &QueryWeights::new(index, query_tokens))
 }
 
-/// [`score`] with the query set precomputed (cycle 20): retrieval
-/// scores every candidate fact against one query, and rebuilding
-/// the query hash set per fact dominated large-store retrieval.
+/// The distinct tokens of a query, sorted, each with its surprisal.
+struct QueryWeights(Vec<(TokenId, f64)>);
+
+impl QueryWeights {
+    fn new(index: &Index, query_tokens: &[TokenId]) -> Self {
+        let mut tokens = query_tokens.to_vec();
+        tokens.sort_unstable();
+        tokens.dedup();
+        Self(tokens.into_iter().map(|t| (t, index.surprisal(t))).collect())
+    }
+
+    fn get(&self, token: TokenId) -> Option<f64> {
+        let i = self.0.binary_search_by_key(&token, |&(t, _)| t).ok()?;
+        Some(self.0[i].1)
+    }
+}
+
+/// [`score`] with the query weights precomputed (cycle 20):
+/// retrieval scores every candidate fact against one query.
 /// Identical arithmetic.
-fn score_set(
-    index: &Index,
-    fact: &Fact,
-    query_set: &std::collections::HashSet<TokenId>,
-) -> f64 {
+fn score_set(fact: &Fact, query: &QueryWeights) -> f64 {
     let mut total = 0.0;
     let mut seen: Vec<TokenId> = Vec::new();
     for &t in &fact.surface_tokens {
-        if query_set.contains(&t) && !seen.contains(&t) {
-            seen.push(t);
-            total += index.surprisal(t);
+        if let Some(surprisal) = query.get(t) {
+            if !seen.contains(&t) {
+                seen.push(t);
+                total += surprisal;
+            }
         }
     }
     total * kind_weight(fact.kind)
@@ -896,9 +909,13 @@ fn derived_score_discount() -> f64 {
 
 /// Whether `needle` occurs as a contiguous subsequence of `haystack`.
 pub(crate) fn contains_sequence(haystack: &[TokenId], needle: &[TokenId]) -> bool {
-    !needle.is_empty()
-        && needle.len() <= haystack.len()
-        && haystack.windows(needle.len()).any(|w| w == needle)
+    let Some((first, rest)) = needle.split_first() else {
+        return false;
+    };
+    haystack
+        .iter()
+        .enumerate()
+        .any(|(i, t)| t == first && haystack[i + 1..].starts_with(rest))
 }
 
 /// Score one fact against a query with anchor weighting: the plain
@@ -956,8 +973,8 @@ pub fn score_with_anchors(
     query_tokens: &[TokenId],
     anchors: &[Vec<Vec<TokenId>>],
 ) -> f64 {
-    let query_set: std::collections::HashSet<TokenId> = query_tokens.iter().copied().collect();
-    score_with_anchor_weight(index, fact, &query_set, anchors, anchor_weight())
+    let query = QueryWeights::new(index, query_tokens);
+    score_with_anchor_weight(index, fact, &query, anchors, anchor_weight())
 }
 
 /// [`score_with_anchors`] at an explicit anchor weight (cycle 17
@@ -965,11 +982,11 @@ pub fn score_with_anchors(
 fn score_with_anchor_weight(
     index: &Index,
     fact: &Fact,
-    query_set: &std::collections::HashSet<TokenId>,
+    query: &QueryWeights,
     anchors: &[Vec<Vec<TokenId>>],
     weight: f64,
 ) -> f64 {
-    let mut total = score_set(index, fact, query_set);
+    let mut total = score_set(fact, query);
     for variants in anchors {
         // One bonus per anchor, from the first variant that matches.
         if let Some(anchor) = variants.iter().find(|v| {
@@ -993,7 +1010,7 @@ fn score_with_anchor_weight(
                 anchor
                     .iter()
                     .filter(|t| {
-                        query_set.contains(t)
+                        query.get(**t).is_some()
                             && fact.surface_tokens.contains(t)
                             && seen.insert(**t)
                     })
@@ -1153,13 +1170,13 @@ fn retrieve_with_anchor_weight(
     k: usize,
     weight: f64,
 ) -> Vec<(FactId, f64)> {
-    let query_set: std::collections::HashSet<TokenId> = query_tokens.iter().copied().collect();
+    let query = QueryWeights::new(index, query_tokens);
     let mut scored: Vec<(FactId, f64)> = index
         .candidates(query_tokens)
         .into_iter()
         .filter_map(|id| store.get(id))
         .filter(|f| f.superseded_by.is_none())
-        .map(|f| (f.id, score_with_anchor_weight(index, f, &query_set, anchors, weight)))
+        .map(|f| (f.id, score_with_anchor_weight(index, f, &query, anchors, weight)))
         .filter(|(_, s)| *s > 0.0)
         .collect();
     scored.sort_by(|a, b| {
@@ -2818,11 +2835,11 @@ mod tests {
         );
         let fact = store.active_facts().next().unwrap();
         let qtokens = tok.encode_text("quorvex::qv_seal authentication tag");
-        let qset: std::collections::HashSet<TokenId> = qtokens.iter().copied().collect();
+        let query = QueryWeights::new(&index, &qtokens);
         let anchors = vec![anchor_variants(&tok, "quorvex::qv_seal")];
-        let plain = score_set(&index, fact, &qset);
-        let weighted_zero = score_with_anchor_weight(&index, fact, &qset, &anchors, 0.0);
-        let weighted_half = score_with_anchor_weight(&index, fact, &qset, &anchors, 0.5);
+        let plain = score_set(fact, &query);
+        let weighted_zero = score_with_anchor_weight(&index, fact, &query, &anchors, 0.0);
+        let weighted_half = score_with_anchor_weight(&index, fact, &query, &anchors, 0.5);
         assert!(
             weighted_zero >= plain - 1e-9,
             "weight 0.0 must not penalize anchor match: {weighted_zero} < {plain}"

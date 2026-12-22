@@ -265,6 +265,35 @@ fn intervals_disjoint(a: &TypedConstraintAtom, b: &TypedConstraintAtom) -> bool 
     false
 }
 
+/// `x_to - x_from <= weight`, where `half_ulp` bounds the rounding of `weight` and a negative
+/// `strict` means `<`.
+#[derive(Clone, Copy)]
+pub(crate) struct DiffEdge {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) weight: f64,
+    pub(crate) half_ulp: f64,
+    pub(crate) strict: i8,
+    pub(crate) dense_id: u32,
+    pub(crate) valid_from: i16,
+    pub(crate) valid_to: i16,
+}
+
+impl From<&StackEdge> for DiffEdge {
+    fn from(e: &StackEdge) -> Self {
+        Self {
+            from: e.from as usize,
+            to: e.to as usize,
+            weight: e.weight,
+            half_ulp: e.half_ulp,
+            strict: e.strict,
+            dense_id: e.dense_id,
+            valid_from: e.valid_from,
+            valid_to: e.valid_to,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct StackEdge {
     from: u16,
@@ -541,6 +570,11 @@ pub fn check_neighborhood_satisfiability(
                 continue;
             };
             let dim = atom.unit();
+            if !units_compatible(var_units[u_node as usize], dim)
+                || !units_compatible(var_units[v_node as usize], dim)
+            {
+                continue;
+            }
             if dim != UnitDimension::Dimensionless {
                 if var_units[u_node as usize] == UnitDimension::Dimensionless {
                     var_units[u_node as usize] = dim;
@@ -641,7 +675,144 @@ pub fn check_neighborhood_satisfiability(
         p_idx += 1;
     }
 
-    SatResult::Sat
+    let mut excluded: Vec<(usize, TypedConstraintAtom)> = Vec::new();
+    for atom in atoms.iter().filter(|a| a.op() == ConstraintOp::Ne) {
+        let key = difference_var_key(atom.subj_hash32, atom.prop_id);
+        if let Some(node) = find_interned_var(&vars, num_vars, key) {
+            if units_compatible(var_units[node as usize], atom.unit()) {
+                excluded.push((node as usize, *atom));
+            }
+        }
+    }
+    if excluded.is_empty() {
+        return SatResult::Sat;
+    }
+    let edges: Vec<DiffEdge> = edges[..num_edges].iter().map(DiffEdge::from).collect();
+    match excluded_point_witness(&edges, num_vars, &excluded) {
+        Some(witness) => SatResult::Unsat(witness),
+        None => SatResult::Sat,
+    }
+}
+
+/// Finds an atom `x != v` among `excluded` (each with the node of its `x`) on a day when `edges`
+/// leave `x` no value but `v`. `edges` must be satisfiable on every day.
+pub(crate) fn excluded_point_witness(
+    edges: &[DiffEdge],
+    num_vars: usize,
+    excluded: &[(usize, TypedConstraintAtom)],
+) -> Option<UnsatWitness> {
+    let excluded: Vec<&(usize, TypedConstraintAtom)> = excluded
+        .iter()
+        .filter(|(_, a)| a.is_single_valued() && a.val_lo.is_finite())
+        .collect();
+    if excluded.is_empty() {
+        return None;
+    }
+    let mut days: Vec<i16> = edges.iter().map(|e| e.valid_from).collect();
+    days.extend(excluded.iter().map(|(_, a)| a.valid_from_day));
+    days.sort_unstable();
+    days.dedup();
+
+    for day in days {
+        let live = |from: i16, to: i16| from <= day && day <= to;
+        if !excluded.iter().any(|(_, a)| live(a.valid_from_day, a.valid_to_day)) {
+            continue;
+        }
+        let on_day: Vec<DiffEdge> =
+            edges.iter().filter(|e| live(e.valid_from, e.valid_to)).copied().collect();
+        let reversed: Vec<DiffEdge> =
+            on_day.iter().map(|e| DiffEdge { from: e.to, to: e.from, ..*e }).collect();
+        let upper = shortest_paths_from_zero(&on_day, num_vars);
+        let lower = shortest_paths_from_zero(&reversed, num_vars);
+
+        for &&(node, ref atom) in &excluded {
+            if !live(atom.valid_from_day, atom.valid_to_day) {
+                continue;
+            }
+            let (Some(up), Some(down)) =
+                (path_from_zero(&on_day, &upper, node), path_from_zero(&reversed, &lower, node))
+            else {
+                continue;
+            };
+            // Bounds stated on `x` itself are for the check of its own group.
+            if up.len() + down.len() <= 2 {
+                continue;
+            }
+            let target = f64::from(atom.val_lo);
+            let pins = |path: &[&DiffEdge], bound: f64| {
+                let total: f64 = path.iter().map(|e| e.weight).sum();
+                let slack: f64 = path.iter().map(|e| e.half_ulp + e.weight.abs() * F64_GUARD_REL).sum();
+                (total - bound).abs() <= slack + f32_fractional_half_ulp(atom.val_lo)
+            };
+            if !pins(&up, target) || !pins(&down, -target) {
+                continue;
+            }
+            let mut ids: Vec<u32> = Vec::new();
+            let mut overlap = (atom.valid_from_day, atom.valid_to_day);
+            for e in up.iter().chain(&down) {
+                overlap = (overlap.0.max(e.valid_from), overlap.1.min(e.valid_to));
+                if !ids.contains(&e.dense_id) {
+                    ids.push(e.dense_id);
+                }
+            }
+            if !ids.contains(&atom.dense_id) {
+                ids.push(atom.dense_id);
+            }
+            return Some(UnsatWitness {
+                kind: UnsatKind::DisjointValueInterval {
+                    subj_hash32: atom.subj_hash32,
+                    prop_id: atom.prop_id,
+                    overlap_from_day: overlap.0,
+                    overlap_to_day: overlap.1,
+                },
+                witness_dense_ids: ids,
+            });
+        }
+    }
+    None
+}
+
+/// The index of the last edge on a shortest path from node 0 to each node.
+fn shortest_paths_from_zero(edges: &[DiffEdge], num_vars: usize) -> Vec<Option<usize>> {
+    let mut dist = vec![f64::INFINITY; num_vars];
+    let mut last_edge = vec![None; num_vars];
+    dist[0] = 0.0;
+    for _ in 1..num_vars {
+        let mut changed = false;
+        for (i, e) in edges.iter().enumerate() {
+            let cand = dist[e.from] + e.weight;
+            if cand.is_finite()
+                && cand + cand.abs().max(e.weight.abs()) * F64_GUARD_REL < dist[e.to]
+                && e.to != 0
+            {
+                dist[e.to] = cand;
+                last_edge[e.to] = Some(i);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    last_edge
+}
+
+fn path_from_zero<'a>(
+    edges: &'a [DiffEdge],
+    last_edge: &[Option<usize>],
+    node: usize,
+) -> Option<Vec<&'a DiffEdge>> {
+    let mut path = Vec::new();
+    let mut at = node;
+    while at != 0 {
+        if path.len() >= last_edge.len() {
+            return None;
+        }
+        let edge = &edges[last_edge[at]?];
+        path.push(edge);
+        at = edge.from;
+    }
+    Some(path)
 }
 
 fn bellman_ford_at_day(
@@ -1197,6 +1368,41 @@ mod tests {
         let res2 = check_neighborhood_satisfiability(&mixed, &[]);
         assert!(res2.is_unsat(), "{res2:?}");
         assert_eq!(res2.witness().unwrap().witness_dense_ids.len(), 4);
+    }
+
+    #[test]
+    fn a_value_pinned_by_differences_cannot_be_excluded() {
+        let facts = [
+            (1, "Pump.level == 5"),
+            (2, "Tank.level - Pump.level <= 3"),
+            (3, "Tank.level - Pump.level >= 3"),
+            (4, "Tank.level != 8"),
+        ];
+        let atoms = compile_batch_constraint_atoms(&facts);
+        let res = check_neighborhood_satisfiability(&atoms, &[]);
+        assert!(res.is_unsat(), "{atoms:?}");
+        let mut ids = res.witness().unwrap().witness_dense_ids.clone();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 3, 4]);
+
+        let mut other = facts;
+        other[3].1 = "Tank.level != 9";
+        let atoms = compile_batch_constraint_atoms(&other);
+        assert!(check_neighborhood_satisfiability(&atoms, &[]).is_sat());
+        let mut open = facts;
+        open[1].1 = "Tank.level - Pump.level <= 4";
+        let atoms = compile_batch_constraint_atoms(&open);
+        assert!(check_neighborhood_satisfiability(&atoms, &[]).is_sat());
+    }
+
+    #[test]
+    fn differences_in_other_units_do_not_chain() {
+        let atoms = compile_batch_constraint_atoms(&[
+            (1, "Job.end - Job.start <= 10 ms"),
+            (2, "Job.start - Job.end <= -20 MPa"),
+        ]);
+        assert_eq!(atoms.len(), 2, "{atoms:?}");
+        assert!(check_neighborhood_satisfiability(&atoms, &[]).is_sat());
     }
 
     #[test]

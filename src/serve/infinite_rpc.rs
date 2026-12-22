@@ -20,7 +20,9 @@ use super::bproof::{
     BproofVerifyContext, BsrcMerkleTree, TRUST_TIER_L1_CORROBORATED, TRUST_TIER_L2_VERIFIED,
     TRUST_TIER_L3_SOVEREIGN,
 };
-use super::{normalize_for_compare, obj, parse_optional_day_arg, tool_schema, JsonVal};
+use super::{
+    normalize_for_compare, obj, parse_optional_day_arg, read_file_capped, tool_schema, JsonVal,
+};
 use crate::bpack::{Bpack, Tombstone};
 use crate::bpack_compress::open_bpack_auto;
 use crate::bsrc_compress::UnifiedBsrcView;
@@ -60,6 +62,7 @@ pub const MAX_EXPAND_BSRC_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum hex-encoded `.bproof` certificate byte payload (`256 KiB`).
 pub const MAX_BPROOF_WIRE_BYTES: usize = 256 * 1024;
+const MAX_SESSION_LEDGER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum prefix token length accepted by `babelea_draft_graft`.
 pub const MAX_GRAFT_PREFIX_TOKENS: usize = 4_096;
@@ -878,14 +881,31 @@ fn resolve_optional_pack_path(
     Ok(None)
 }
 
-struct ConfinedPackContext {
-    pack: Bpack,
-    tombstone: Tombstone,
+pub(super) struct ConfinedPackContext {
+    pub(super) pack: Bpack,
+    pub(super) tombstone: Tombstone,
     has_any_tombstone: bool,
     /// `Some(tier)` when `pack_path` is a bound engine shard or listed in a verified `.bmanifest`;
     /// `None` when `pack_path` is an unauthenticated external `.bpack` lacking a `.bmanifest`.
     verified_pack_tier: Option<TrustTier>,
     is_bound_engine_shard: bool,
+}
+
+impl ConfinedPackContext {
+    /// Whether the fact at `dense_id` is superseded, tombstoned, or dead in `engine`.
+    pub(super) fn is_revoked(&self, engine: &OverlayEngine, dense_id: u32) -> bool {
+        let meta = self.pack.fact_meta_v2(dense_id);
+        meta.as_ref().is_some_and(|m| m.is_superseded())
+            || self.tombstone.is_dead(dense_id)
+            || is_fact_dead_in_engine(engine, meta.map_or(u64::from(dense_id), |m| m.fact_id_hash))
+    }
+
+    /// The tier the fact at `dense_id` is held at, as certificates write it.
+    pub(super) fn live_tier_u8(&self, engine: &OverlayEngine, dense_id: u32) -> u8 {
+        let fid =
+            self.pack.fact_meta_v2(dense_id).map_or(u64::from(dense_id), |m| m.fact_id_hash);
+        trust_tier_to_bproof_u8(resolve_pack_fact_trust_tier(engine, self, dense_id, fid))
+    }
 }
 
 fn merge_tombstone_into(dst: &mut Tombstone, src: &Tombstone, num_facts: u32) -> bool {
@@ -900,7 +920,7 @@ fn merge_tombstone_into(dst: &mut Tombstone, src: &Tombstone, num_facts: u32) ->
     any
 }
 
-fn open_confined_pack_context(
+pub(super) fn open_confined_pack_context(
     engine: &OverlayEngine,
     allowed_root: &Path,
     pack_path: &Path,
@@ -2316,20 +2336,7 @@ fn handle_expand_in_root<T: Tokenizer>(
             BproofCertificate::from_bytes(&raw)
                 .map_err(|e| format!("invalid BproofCertificate: {e}"))?
         } else if let Some(bp) = &explicit_bproof_path {
-            let bmeta = std::fs::metadata(bp)
-                .map_err(|e| format!("failed to stat confined .bproof: {e}"))?;
-            if bmeta.len() > MAX_BPROOF_WIRE_BYTES as u64 {
-                return Err(format!(
-                    "confined .bproof exceeds maximum wire limit ({MAX_BPROOF_WIRE_BYTES} bytes)"
-                ));
-            }
-            let raw =
-                std::fs::read(bp).map_err(|e| format!("failed to read confined .bproof: {e}"))?;
-            if raw.len() > MAX_BPROOF_WIRE_BYTES {
-                return Err(format!(
-                    "confined .bproof exceeds maximum wire limit ({MAX_BPROOF_WIRE_BYTES} bytes)"
-                ));
-            }
+            let raw = read_file_capped(bp, MAX_BPROOF_WIRE_BYTES, "confined .bproof")?;
             BproofCertificate::from_bytes(&raw)
                 .map_err(|e| format!("invalid .bproof certificate: {e}"))?
         } else {
@@ -2522,63 +2529,33 @@ fn handle_expand_in_root<T: Tokenizer>(
                 {
                     revoked_ids.push(sp.fact_id);
                 }
-                if is_external_proof {
-                    for pctx in &check_ctxs {
-                        for d in 0..pctx.pack.num_facts() {
-                            let Some((fs, fe)) = pctx.pack.fact_span(d) else {
-                                continue;
-                            };
-                            if fe <= fs || !(fs < sp_e && fe > sp_s) {
-                                continue;
-                            }
-                            let fid = pctx
-                                .pack
-                                .fact_meta_v2(d)
-                                .map_or(u64::from(d), |m| m.fact_id_hash);
-                            let dead = pctx.pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded())
-                                || (pctx.has_any_tombstone && pctx.tombstone.is_dead(d))
-                                || is_fact_dead_in_engine(engine, fid);
-                            if dead {
-                                return Err(format!(
-                                    "refusing .bsrc expansion: offline .bproof verification failed (revoked_fact {fid})"
-                                ));
-                            }
-                        }
+            }
+            if !is_external_proof {
+                continue;
+            }
+            // An external certificate chooses its own fact ids, so every fact that overlaps the span
+            // must be live and held at the tier it claims.
+            for pctx in &check_ctxs {
+                for d in 0..pctx.pack.num_facts() {
+                    let Some((fs, fe)) = pctx.pack.fact_span(d) else {
+                        continue;
+                    };
+                    if fe <= fs || !(fs < sp_e && fe > sp_s) {
+                        continue;
                     }
-                }
-            } else if is_external_proof {
-                // If an external certificate supplies `fact_id == 0`, verify that no overlapping
-                // fact across any governing pack is revoked or has lower live trust tier than
-                // `sp.trust_tier`, preventing `fact_id == 0` revocation/trust-tier spoofing!
-                for pctx in &check_ctxs {
-                    for d in 0..pctx.pack.num_facts() {
-                        let Some((fs, fe)) = pctx.pack.fact_span(d) else {
-                            continue;
-                        };
-                        if fe <= fs || !(fs < sp_e && fe > sp_s) {
-                            continue;
-                        }
-                        let fid = pctx
-                            .pack
-                            .fact_meta_v2(d)
-                            .map_or(u64::from(d), |m| m.fact_id_hash);
-                        let dead = pctx.pack.fact_meta_v2(d).is_some_and(|m| m.is_superseded())
-                            || (pctx.has_any_tombstone && pctx.tombstone.is_dead(d))
-                            || is_fact_dead_in_engine(engine, fid);
-                        if dead {
-                            return Err(format!(
-                                "refusing .bsrc expansion: offline .bproof verification failed (revoked_fact {fid})"
-                            ));
-                        }
-                        let live_u8 = trust_tier_to_bproof_u8(resolve_pack_fact_trust_tier(
-                            engine, pctx, d, fid,
+                    if pctx.is_revoked(engine, d) {
+                        let fid =
+                            pctx.pack.fact_meta_v2(d).map_or(u64::from(d), |m| m.fact_id_hash);
+                        return Err(format!(
+                            "refusing .bsrc expansion: offline .bproof verification failed (revoked_fact {fid})"
                         ));
-                        if live_u8 < sp.trust_tier || live_u8 < required_min_tier_u8 {
-                            return Err(
-                                "refusing .bsrc expansion: offline .bproof verification failed (trust_tier_mismatch)"
-                                    .to_string(),
-                            );
-                        }
+                    }
+                    let live_u8 = pctx.live_tier_u8(engine, d);
+                    if live_u8 < sp.trust_tier || live_u8 < required_min_tier_u8 {
+                        return Err(
+                            "refusing .bsrc expansion: offline .bproof verification failed (trust_tier_mismatch)"
+                                .to_string(),
+                        );
                     }
                 }
             }
@@ -2599,6 +2576,7 @@ fn handle_expand_in_root<T: Tokenizer>(
             live_trust_tiers: &live_trust_tiers,
             expected_fact_spans: &[],
             enforce_bitemporal_window: false,
+            enforce_valid_window: false,
             full_source_audit: true,
         };
         let report = verify_bproof_offline(&cert, &bsrc_bytes, &verify_ctx);
@@ -3232,15 +3210,16 @@ fn handle_epoch_compact<T: Tokenizer>(
 
     let (mut working_ledger, mut session_origin_meta) = if let Some(lp) = &ledger_path_opt {
         if lp.is_file() {
-            let raw = std::fs::read(lp)
-                .map_err(|e| format!("failed to read confined .bkvl ledger: {e}"))?;
+            let raw = read_file_capped(lp, MAX_SESSION_LEDGER_BYTES, "confined .bkvl ledger")?;
             let decoded_ledger = KvMonotonicSessionLedger::decode(&raw)
                 .map_err(|e| format!("invalid .bkvl ledger: {e}"))?;
             let loaded_meta = if let Some(sp) = &ledger_origin_sidecar_opt {
                 if sp.is_file() {
-                    let sraw = std::fs::read(sp).map_err(|e| {
-                        format!("failed to read confined .bkvlo session origin sidecar: {e}")
-                    })?;
+                    let sraw = read_file_capped(
+                        sp,
+                        MAX_SESSION_LEDGER_BYTES,
+                        "confined .bkvlo session origin sidecar",
+                    )?;
                     SessionOriginMeta::decode_bkvlo(&sraw)?
                 } else {
                     // Legacy `.bkvl` without `.bkvlo`: keep `fact_origins` empty so unknown-origin

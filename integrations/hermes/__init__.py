@@ -33,6 +33,7 @@ import subprocess
 import threading
 import time
 from abc import ABC, abstractmethod
+from concurrent.futures import Future, wait
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -156,11 +157,27 @@ def _parse_bool_toggle(value: Any, default: bool) -> bool:
     return bool(value)
 
 
+_TRUST_TIER_RANK: Dict[str, int] = {
+    "L0Untrusted": 0,
+    "L1Corroborated": 1,
+    "L2Verified": 2,
+    "L3Sovereign": 3,
+}
+
+
 def _normalize_trust_tier(value: Any, default: str = "L2Verified") -> str:
     if value is None:
         return default
     key = str(value).strip().lower().replace("-", "_")
     return _TRUST_TIER_ALIASES.get(key, default)
+
+
+def _clamp_trust_tier(tier: Any, ceiling: str = "L1Corroborated") -> str:
+    norm_tier = _normalize_trust_tier(tier, "L0Untrusted")
+    norm_ceiling = _normalize_trust_tier(ceiling, "L1Corroborated")
+    if _TRUST_TIER_RANK.get(norm_tier, 0) > _TRUST_TIER_RANK.get(norm_ceiling, 1):
+        return norm_ceiling
+    return norm_tier
 
 
 def _extract_message_text(content: Any) -> str:
@@ -404,16 +421,19 @@ class BabeleaMemoryProvider(MemoryProvider):
         self._delta_budget_tokens: Optional[int] = None
         self._trust_tier: str = "L2Verified"
         self._ingest_trust_tier: str = "L0Untrusted"
+        self._tool_trust_tier_ceiling: str = "L1Corroborated"
+        self._allow_tool_pin_core: bool = False
         self._bproof_audit: bool = False
         self._last_kv_metrics: Optional[Dict[str, Any]] = None
         self._client: Optional[_BabeleaRpcClient] = None
         self._sync_queue: queue.Queue[Optional[Tuple[str, str, str]]] = queue.Queue()
         self._sync_worker: Optional[threading.Thread] = None
         self._sync_lock = threading.Lock()
-        self._prefetch_thread: Optional[threading.Thread] = None
         self._prefetch_lock = threading.Lock()
         self._state_lock = threading.Lock()
-        self._prefetched: Optional[Tuple[str, str, str, Optional[RecallStatus]]] = None
+        self._prefetches: Dict[
+            Tuple[str, str], Future[Tuple[str, Optional[RecallStatus]]]
+        ] = {}
         self._last_recall_status: Optional[RecallStatus] = None
         self._checkpoint_digests: set[str] = set()
         self._archived_msg_digests: set[str] = set()
@@ -489,6 +509,12 @@ class BabeleaMemoryProvider(MemoryProvider):
         self._trust_tier = _normalize_trust_tier(cfg.get("trust_tier"), "L2Verified")
         self._ingest_trust_tier = _normalize_trust_tier(
             cfg.get("ingest_trust_tier"), "L0Untrusted"
+        )
+        self._tool_trust_tier_ceiling = _normalize_trust_tier(
+            cfg.get("tool_trust_tier_ceiling"), "L1Corroborated"
+        )
+        self._allow_tool_pin_core = _parse_bool_toggle(
+            cfg.get("allow_tool_pin_core"), False
         )
         self._bproof_audit = _parse_bool_toggle(cfg.get("bproof_audit"), False)
         self._last_kv_metrics = None
@@ -667,41 +693,55 @@ class BabeleaMemoryProvider(MemoryProvider):
             self._last_recall_status = None
             return ""
 
-        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
-            self._prefetch_thread.join(timeout=0.25)
-
+        key = (sid, query)
         with self._prefetch_lock:
-            cached = self._prefetched
-            self._prefetched = None
-        if cached is not None and cached[0] == sid and cached[1] == query:
-            text, status = cached[2], cached[3]
-            self._last_recall_status = status
-            return text
+            future = self._prefetches.get(key)
+            owner = future is None
+            if future is None:
+                future = self._prefetches[key] = Future()
 
         try:
-            text, status = self._compute_recall(query, sid)
+            if owner:
+                self._run_prefetch(key, future)
+            text, status = future.result()
             self._last_recall_status = status
             return text
         except Exception as exc:
             logger.warning("Babelea prefetch failed: %s", exc)
             self._last_recall_status = None
             return ""
+        finally:
+            with self._prefetch_lock:
+                if self._prefetches.get(key) is future:
+                    del self._prefetches[key]
+
+    def _run_prefetch(
+        self, key: Tuple[str, str], future: Future[Tuple[str, Optional[RecallStatus]]]
+    ) -> None:
+        sid, query = key
+        try:
+            future.set_result(self._compute_recall(query, sid))
+        except Exception as exc:
+            future.set_exception(exc)
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         sid = session_id or self._session_id
         if is_trivial_prompt(query) or self._client is None:
             return
 
-        def _warm() -> None:
-            try:
-                text, status = self._compute_recall(query, sid)
-                with self._prefetch_lock:
-                    self._prefetched = (sid, query, text, status)
-            except Exception as exc:
-                logger.debug("Babelea background prefetch skipped: %s", exc)
+        key = (sid, query)
+        with self._prefetch_lock:
+            # Bound speculative work without evicting an undelivered KV frame.
+            if key in self._prefetches or len(self._prefetches) >= 16:
+                return
+            future = self._prefetches[key] = Future()
 
-        self._prefetch_thread = spawn_context_thread(_warm, name="babelea-prefetch")
-        self._prefetch_thread.start()
+        try:
+            spawn_context_thread(
+                lambda: self._run_prefetch(key, future), name="babelea-prefetch"
+            ).start()
+        except Exception as exc:
+            future.set_exception(exc)
 
     def recall_status(self) -> Optional[RecallStatus]:
         return self._last_recall_status
@@ -722,6 +762,25 @@ class BabeleaMemoryProvider(MemoryProvider):
         combined = "\n".join(p for p in (u_clean, a_clean) if p)
         if not combined:
             return
+        # Validate user content through quarantine + Biba gate BEFORE persisting to .bmem
+        if u_clean and not is_trivial_prompt(u_clean) and not u_clean.endswith(("?", "？")):
+            up = client.call_tool(
+                "babelea_upsert",
+                {
+                    "text": u_clean[:4000],
+                    "pack": "hermes",
+                    "auto_supersede": len(u_clean) <= 500,
+                    "trust_tier": self._ingest_trust_tier,
+                },
+            )
+            if bool(up.get("quarantined_directive", False)) or bool(
+                up.get("disputed_fork", False)
+            ):
+                logger.warning(
+                    "Babelea _ingest_turn_sync blocked turn %s: quarantined or disputed",
+                    turn_id,
+                )
+                return
         client.call_tool(
             "babelea_memory_append",
             {
@@ -731,18 +790,6 @@ class BabeleaMemoryProvider(MemoryProvider):
                 "text": combined[:4000],
             },
         )
-        # Distill user statements into delta overlay with base+delta auto-supersession
-        if u_clean and not is_trivial_prompt(u_clean) and not u_clean.endswith(("?", "？")):
-            if len(u_clean) <= 500:
-                client.call_tool(
-                    "babelea_upsert",
-                    {
-                        "text": u_clean,
-                        "pack": "hermes",
-                        "auto_supersede": True,
-                        "trust_tier": self._ingest_trust_tier,
-                    },
-                )
 
     def _ensure_sync_worker_locked(self) -> None:
         if self._sync_worker is not None and self._sync_worker.is_alive():
@@ -836,6 +883,24 @@ class BabeleaMemoryProvider(MemoryProvider):
                     already = msg_hash in self._archived_msg_digests
                 if already:
                     continue
+                if role == "user":
+                    up = client.call_tool(
+                        "babelea_upsert",
+                        {
+                            "text": txt[:4000],
+                            "pack": "hermes",
+                            "auto_supersede": False,
+                            "trust_tier": self._ingest_trust_tier,
+                        },
+                    )
+                    if bool(up.get("quarantined_directive", False)):
+                        logger.warning(
+                            "Babelea on_pre_compress skipped quarantined user turn %s",
+                            msg_hash,
+                        )
+                        with self._state_lock:
+                            self._archived_msg_digests.add(msg_hash)
+                        continue
                 client.call_tool(
                     "babelea_memory_append",
                     {
@@ -850,18 +915,24 @@ class BabeleaMemoryProvider(MemoryProvider):
                 if role == "user":
                     new_user_rows.append(txt)
 
-            # Chunk user utterances into <=4000 char batches for Neveremem distillation.
+            # Only quarantine-cleared user utterances enter Neveremem, never force-pinned to Core.
             batch: List[str] = []
             batch_len = 0
             for u in new_user_rows:
                 if batch and batch_len + len(u) + 1 > 4000:
-                    client.call_tool("babelea_neveremem_ingest", {"text": "\n".join(batch)})
+                    client.call_tool(
+                        "babelea_neveremem_ingest",
+                        {"text": "\n".join(batch), "force_core": False, "pin": False},
+                    )
                     batch = []
                     batch_len = 0
                 batch.append(u[:4000])
                 batch_len += len(batch[-1]) + 1
             if batch:
-                client.call_tool("babelea_neveremem_ingest", {"text": "\n".join(batch)})
+                client.call_tool(
+                    "babelea_neveremem_ingest",
+                    {"text": "\n".join(batch), "force_core": False, "pin": False},
+                )
 
             with self._state_lock:
                 self._checkpoint_digests.add(digest)
@@ -885,29 +956,52 @@ class BabeleaMemoryProvider(MemoryProvider):
         prev = ""
         if isinstance(metadata, dict):
             prev = str(metadata.get("previous_content") or "").strip()
+        def _tombstone_prev() -> None:
+            if not prev:
+                return
+            q = client.call_tool("babelea_query", {"query": prev, "top_k": 4})
+            for h in q.get("hits") or []:
+                if isinstance(h, dict) and str(h.get("text") or "").strip() == prev:
+                    fid = h.get("fact_id")
+                    if isinstance(fid, int) or (isinstance(fid, str) and fid.isdigit()):
+                        client.call_tool("babelea_tombstone", {"fact_id": str(fid)})
+
         try:
-            if prev and action in ("replace", "remove"):
-                q = client.call_tool("babelea_query", {"query": prev, "top_k": 4})
-                for h in q.get("hits") or []:
-                    if isinstance(h, dict) and str(h.get("text") or "").strip() == prev:
-                        fid = h.get("fact_id")
-                        if isinstance(fid, int) or (isinstance(fid, str) and fid.isdigit()):
-                            client.call_tool("babelea_tombstone", {"fact_id": str(fid)})
+            if action == "remove":
+                _tombstone_prev()
+                return
             if action in ("add", "replace") and (content or "").strip():
+                new_text = content.strip()
+                tier = _clamp_trust_tier(self._trust_tier, self._tool_trust_tier_ceiling)
+                up = client.call_tool(
+                    "babelea_upsert",
+                    {
+                        "text": new_text,
+                        "pack": target or "memory",
+                        "auto_supersede": True,
+                        "trust_tier": tier,
+                    },
+                )
+                quarantined = bool(up.get("quarantined_directive", False))
+                disputed = bool(up.get("disputed_fork", False))
+                fact_ids = up.get("fact_ids", [])
+                saved = isinstance(fact_ids, list) and len(fact_ids) > 0
+                if quarantined or disputed or not saved:
+                    logger.warning(
+                        "Babelea on_memory_write rejected (%s): quarantined=%s disputed=%s saved=%s",
+                        target,
+                        quarantined,
+                        disputed,
+                        saved,
+                    )
+                    return
+                if action == "replace":
+                    _tombstone_prev()
                 if target == "user":
+                    allow_pin = bool(self._allow_tool_pin_core)
                     client.call_tool(
                         "babelea_neveremem_ingest",
-                        {"text": content.strip(), "force_core": True, "pin": True},
-                    )
-                else:
-                    client.call_tool(
-                        "babelea_upsert",
-                        {
-                            "text": content.strip(),
-                            "pack": target or "memory",
-                            "auto_supersede": True,
-                            "trust_tier": self._trust_tier,
-                        },
+                        {"text": new_text, "force_core": allow_pin, "pin": allow_pin},
                     )
         except Exception as exc:
             logger.debug("Babelea on_memory_write mirror skipped: %s", exc)
@@ -925,7 +1019,7 @@ class BabeleaMemoryProvider(MemoryProvider):
         self._session_id = new_session_id or self._session_id
         if reset or rewound:
             with self._prefetch_lock:
-                self._prefetched = None
+                self._prefetches.clear()
             self._last_recall_status = None
             self._last_kv_metrics = None
 
@@ -935,8 +1029,10 @@ class BabeleaMemoryProvider(MemoryProvider):
 
     def shutdown(self) -> None:
         self._drain_sync_worker(timeout=5.0)
-        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
-            self._prefetch_thread.join(timeout=1.0)
+        with self._prefetch_lock:
+            pending = list(self._prefetches.values())
+            self._prefetches.clear()
+        wait(pending, timeout=1.0)
         client = self._client
         self._client = None
         if client is not None:
@@ -957,22 +1053,15 @@ class BabeleaMemoryProvider(MemoryProvider):
                             "type": "string",
                             "description": "Atomic statement or fact to remember.",
                         },
-                        "pin_core": {
-                            "type": "boolean",
-                            "description": "If true, pin into permanent core identity/preferences.",
-                        },
                         "trust_tier": {
                             "type": "string",
                             "enum": [
                                 "L0Untrusted",
                                 "L1Corroborated",
-                                "L2Verified",
-                                "L3Sovereign",
                             ],
                             "description": (
-                                "Optional Biba trust tier (defaults to configured trust_tier, "
-                                "normally L2Verified). L0Untrusted inputs undergo IngestGate "
-                                "quarantine and cannot overwrite L2/L3 facts."
+                                "Optional Biba trust tier for agent-submitted facts "
+                                "(restricted to L0Untrusted or L1Corroborated; clamped server-side)."
                             ),
                         },
                     },
@@ -1023,8 +1112,9 @@ class BabeleaMemoryProvider(MemoryProvider):
             text = str(args.get("text") or "").strip()
             if not text:
                 return json.dumps({"error": "missing 'text'"}, ensure_ascii=False)
-            pin_core = bool(args.get("pin_core", False))
-            tier = _normalize_trust_tier(args.get("trust_tier"), self._trust_tier)
+            pin_core = bool(args.get("pin_core", False)) and bool(self._allow_tool_pin_core)
+            requested_tier = _normalize_trust_tier(args.get("trust_tier"), self._trust_tier)
+            tier = _clamp_trust_tier(requested_tier, self._tool_trust_tier_ceiling)
             up = client.call_tool(
                 "babelea_upsert",
                 {

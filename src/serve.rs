@@ -576,6 +576,22 @@ fn parse_optional_fact_id_arg(
     }
 }
 
+fn parse_optional_trust_tier_arg(
+    args: &JsonVal,
+) -> Result<Option<crate::ingest::biba_manifest::TrustTier>, DispatchError> {
+    match args.get("trust_tier") {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(JsonVal::Str(raw)) => crate::ingest::biba_manifest::TrustTier::parse_str(raw)
+            .map(Some)
+            .ok_or_else(|| {
+                format!("invalid 'trust_tier' '{raw}': expected L0Untrusted | L1Corroborated | L2Verified | L3Sovereign").into()
+            }),
+        Some(_) => Err(DispatchError::InvalidParams(
+            "optional field 'trust_tier' must be a string".to_string(),
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JSON-RPC 2.0 / MCP request dispatcher
 // ---------------------------------------------------------------------------
@@ -702,14 +718,17 @@ fn tools_list_result() -> JsonVal {
                     ("title", "string", "Optional fact title."),
                     ("supersede_fact_id", "string", "Optional 64-bit base FactId (decimal string; integer also accepted) to mark dead in .btomb."),
                     ("auto_supersede", "boolean", "Automatically supersede conflicting older facts in the same subject/predicate (default false)."),
-                    ("trust_tier", "string", "Optional Biba trust tier (L0Untrusted | L1Corroborated | L2Verified | L3Sovereign). Defaults to L0Untrusted when supersede_fact_id is omitted, enforcing IngestGate quarantine and Biba non-overwrite policy."),
+                    ("trust_tier", "string", "Optional Biba trust tier (L0Untrusted | L1Corroborated | L2Verified | L3Sovereign). When omitted, the text passes the IngestGate quarantine and takes the tier of the live fact named by supersede_fact_id (at most L2Verified), or L0Untrusted without one. Facts of a higher tier are never overwritten."),
                 ],
                 &["text"],
             ),
             tool_schema(
                 "babelea_tombstone",
                 "Mark a fact ID dead in .btomb (or remove it from the live delta layer).",
-                vec![("fact_id", "string", "64-bit FactId to tombstone (decimal string; integer also accepted).")],
+                vec![
+                    ("fact_id", "string", "64-bit FactId to tombstone (decimal string; integer also accepted)."),
+                    ("trust_tier", "string", "Optional Biba trust tier of the caller (default L2Verified). Facts of a higher tier stay live and are reported as protected."),
+                ],
                 &["fact_id"],
             ),
             tool_schema(
@@ -757,7 +776,7 @@ fn tools_list_result() -> JsonVal {
             ),
             tool_schema(
                 "babelea_neveremem_ingest",
-                "Distill raw conversation turns or notes into a 3-layer Neveremem Markdown memory repo (<repo_dir>/entries/*.md) with zero LLM calls, additive [YYYY-MM-DD] relative-date grounding, duplicate confirmation, automatic surface->settled temporal supersession, 1-hop related linking, and INDEX.md/index.json rebuild.",
+                "Distill raw conversation turns or notes into a 3-layer Neveremem Markdown memory repo (<repo_dir>/entries/*.md) with zero LLM calls, additive [YYYY-MM-DD] relative-date grounding, duplicate confirmation, automatic surface->settled temporal supersession, 1-hop related linking, and INDEX.md/index.json rebuild. Statements that carry instructions for the model are left out and counted in quarantined_count; only force_core makes an entry core.",
                 vec![
                     ("text", "string", "Raw utterance, conversation turn, or note text to distill."),
                     ("repo_dir", "string", "Path to Neveremem repository directory (must match --mem-repo bound on babelea serve)."),
@@ -1569,99 +1588,34 @@ fn dispatch_tool<T: Tokenizer>(
                 .get("auto_supersede")
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
-            let trust_tier_opt = match args.get("trust_tier") {
-                None | Some(JsonVal::Null) => None,
-                Some(JsonVal::Str(raw)) => Some(
-                    crate::ingest::biba_manifest::TrustTier::parse_str(raw).ok_or_else(|| {
-                        format!("invalid 'trust_tier' '{raw}': expected L0Untrusted | L1Corroborated | L2Verified | L3Sovereign")
-                    })?,
-                ),
-                Some(_) => {
-                    return Err(DispatchError::InvalidParams(
-                        "optional field 'trust_tier' must be a string".to_string(),
-                    ));
-                }
-            };
-            if supersede_id.is_none() {
-                let tier = trust_tier_opt.unwrap_or(crate::ingest::biba_manifest::TrustTier::L0Staging);
-                let rep = engine
-                    .upsert_fact_with_biba_policy_options(
-                        tokenizer,
-                        text,
-                        pack,
-                        title,
-                        Vec::new(),
-                        tier,
-                        auto_super,
-                    )
-                    .map_err(|e| e.to_string())?;
-                return Ok(obj(vec![
-                    (
-                        "fact_ids",
-                        JsonVal::Arr(
-                            rep.fact_ids
-                                .into_iter()
-                                .map(|id| JsonVal::Str(id.to_string()))
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "superseded_ids",
-                        JsonVal::Arr(
-                            rep.superseded_ids
-                                .into_iter()
-                                .map(|id| JsonVal::Str(id.to_string()))
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "protected_ids",
-                        JsonVal::Arr(
-                            rep.protected_ids
-                                .into_iter()
-                                .map(|id| JsonVal::Str(id.to_string()))
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "quarantined_directive",
-                        JsonVal::Bool(rep.quarantined_directive),
-                    ),
-                    ("disputed_fork", JsonVal::Bool(rep.disputed_fork)),
-                    (
-                        "trust_tier",
-                        JsonVal::Str(rep.trust_tier.as_str().to_string()),
-                    ),
-                    ("delta_facts", JsonVal::Num(engine.stats().delta_facts as f64)),
-                ]));
-            }
-            let (ids, auto_superseded) = if auto_super && supersede_id.is_none() {
-                engine
-                    .upsert_fact_auto_supersede(tokenizer, text, pack, title, Vec::new())
-                    .map_err(|e| e.to_string())?
-            } else {
-                let ids = engine
-                    .upsert_fact(tokenizer, text, pack, title, Vec::new(), supersede_id)
-                    .map_err(|e| e.to_string())?;
-                (ids, Vec::new())
+            let trust_tier_opt = parse_optional_trust_tier_arg(args)?;
+            let rep = engine
+                .upsert_fact_superseding(
+                    tokenizer,
+                    text,
+                    pack,
+                    title,
+                    Vec::new(),
+                    trust_tier_opt,
+                    auto_super,
+                    supersede_id,
+                )
+                .map_err(|e| e.to_string())?;
+            let ids = |ids: Vec<u64>| {
+                JsonVal::Arr(ids.into_iter().map(|id| JsonVal::Str(id.to_string())).collect())
             };
             Ok(obj(vec![
+                ("fact_ids", ids(rep.fact_ids)),
+                ("superseded_ids", ids(rep.superseded_ids)),
+                ("protected_ids", ids(rep.protected_ids)),
                 (
-                    "fact_ids",
-                    JsonVal::Arr(
-                        ids.into_iter()
-                            .map(|id| JsonVal::Str(id.to_string()))
-                            .collect(),
-                    ),
+                    "quarantined_directive",
+                    JsonVal::Bool(rep.quarantined_directive),
                 ),
+                ("disputed_fork", JsonVal::Bool(rep.disputed_fork)),
                 (
-                    "superseded_ids",
-                    JsonVal::Arr(
-                        auto_superseded
-                            .into_iter()
-                            .map(|id| JsonVal::Str(id.to_string()))
-                            .collect(),
-                    ),
+                    "trust_tier",
+                    JsonVal::Str(rep.trust_tier.as_str().to_string()),
                 ),
                 ("delta_facts", JsonVal::Num(engine.stats().delta_facts as f64)),
             ]))
@@ -1671,12 +1625,15 @@ fn dispatch_tool<T: Tokenizer>(
                 Some(v) => parse_fact_id_val(v, "fact_id")?,
                 None => return Err(DispatchError::InvalidParams("missing required integer/string 'fact_id'".to_string())),
             };
-            let removed = engine
-                .tombstone_fact_synced(tokenizer, fact_id)
+            let caller_tier = parse_optional_trust_tier_arg(args)?
+                .unwrap_or(crate::ingest::biba_manifest::TrustTier::L2Verified);
+            let rep = engine
+                .tombstone_fact_with_biba_policy(tokenizer, fact_id, caller_tier)
                 .map_err(|e| e.to_string())?;
             Ok(obj(vec![
                 ("fact_id", JsonVal::Str(fact_id.to_string())),
-                ("tombstoned", JsonVal::Bool(removed)),
+                ("tombstoned", JsonVal::Bool(!rep.superseded_ids.is_empty())),
+                ("protected", JsonVal::Bool(!rep.protected_ids.is_empty())),
                 ("base_dead", JsonVal::Num(engine.stats().base_dead as f64)),
             ]))
         }
@@ -1832,6 +1789,7 @@ fn dispatch_tool<T: Tokenizer>(
                     .and_then(JsonVal::as_bool)
                     .unwrap_or(false),
                 pin: args.get("pin").and_then(JsonVal::as_bool).unwrap_or(false),
+                untrusted: true,
             };
             let rep = ingest_raw_text_to_repo(&repo_path, text, &opts)?;
             Ok(obj(vec![
@@ -1852,6 +1810,7 @@ fn dispatch_tool<T: Tokenizer>(
                     JsonVal::Arr(rep.superseded_ids.into_iter().map(JsonVal::Str).collect()),
                 ),
                 ("total_active", JsonVal::Num(rep.total_active as f64)),
+                ("quarantined_count", JsonVal::Num(rep.quarantined as f64)),
             ]))
         }
         "babelea_neveremem_inject"
@@ -2047,6 +2006,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("kv_delta_mode", JsonVal::Bool(kv_delta)),
             ];
             if let Some(kv) = kv {
+                fields.push(("pack_text", JsonVal::Str(kv.delivered_text)));
                 fields.push(("kv_turn", JsonVal::UInt(kv.turn as u64)));
                 fields.push((
                     "prefix_byte_identical",
@@ -2228,8 +2188,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ) -> Result<ProviderSearchResponse, RustXngError> {
                     // Verify the target loopback endpoint is actually RustXNG before /search
                     // so MCP callers cannot probe unrelated local HTTP services.
-                    self.0.fetch_config()?;
-                    self.0.search_hits(req)
+                    self.0.search_verified(req).map(ProviderSearchResponse::from_rustxng)
                 }
             }
 
@@ -2383,6 +2342,21 @@ fn dispatch_tool<T: Tokenizer>(
     }
 }
 
+const MAX_BPROOF_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads the file at `path`, refusing one of more than `max` bytes. `what` names it in errors.
+fn read_file_capped(path: &Path, max: usize, what: &str) -> Result<Vec<u8>, String> {
+    let read = |e: std::io::Error| format!("failed to read {what}: {e}");
+    let file = std::fs::File::open(path).map_err(read)?;
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, max as u64 + 1), &mut raw)
+        .map_err(read)?;
+    if raw.len() > max {
+        return Err(format!("{what} exceeds maximum wire limit ({max} bytes)"));
+    }
+    Ok(raw)
+}
+
 fn normalize_for_compare(path: &Path) -> Option<std::path::PathBuf> {
     if let Ok(c) = std::fs::canonicalize(path) {
         return Some(c);
@@ -2440,7 +2414,9 @@ fn resolve_compact_out_path(
     };
     if let Some(req) = requested {
         let req_p = Path::new(req);
-        if !same_target_path(req_p, bound) {
+        let is_other_link = req_p != bound
+            && std::fs::symlink_metadata(req_p).is_ok_and(|m| m.file_type().is_symlink());
+        if is_other_link || !same_target_path(req_p, bound) {
             return Err(format!(
                 "refusing 'out_path' outside server's bound .bpack ({})",
                 bound.display()
@@ -2900,6 +2876,31 @@ mod tests {
                         assert!(slots.iter().any(|s| s.as_str().unwrap().contains("ORION")));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn session_turn_delivers_only_the_current_kv_frame() {
+        let (tok, mut engine) = build_two_facet_engine();
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"babelea_session_turn","arguments":{"session_id":"kv","query":"Alpha secret launch code"}
+        }}"#;
+        for turn in 1..=2 {
+            let response = handle_rpc_line(&mut engine, &tok, request).unwrap();
+            let parsed = parse_json(&response).unwrap();
+            let result = parsed.get("result").unwrap();
+            let payload = result.get("structuredContent").unwrap();
+            let content = result.get("content").unwrap().as_arr().unwrap();
+            let text = content[0].get("text").unwrap().as_str().unwrap();
+            assert_eq!(payload.get("pack_text").unwrap().as_str(), Some(text));
+            let prefix = payload.get("kv_prefix_text").unwrap().as_str().unwrap();
+            assert!(!prefix.is_empty());
+            if turn == 1 {
+                assert_eq!(text, prefix);
+            } else {
+                assert_eq!(text, payload.get("tail_delta_text").unwrap().as_str().unwrap());
+                assert!(!text.contains(prefix));
             }
         }
     }

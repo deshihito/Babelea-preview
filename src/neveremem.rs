@@ -1,6 +1,7 @@
 //! Built-in **Neveremem** 3-layer deterministic structural memory engine & zero-LLM write-time distiller.
 
 use crate::normalize::{canonical_iso_date, parse_iso_day, resolve_relative_date_additive};
+use crate::overlay::StoreLockGuard;
 use crate::text_norm::{
     bm25_term_score, content_stems, is_kanji, is_katakana, is_near_duplicate, DedupSignature,
 };
@@ -617,32 +618,30 @@ fn inject_within_budget_impl<F: Fn(&str) -> usize>(
         .copied()
         .filter(|e| e.depth != Depth::Core)
         .collect();
-    let bm25_map = score_entries_bm25(&non_core, query);
+    let scored: Vec<(&MemoryEntry, f64)> =
+        non_core.iter().copied().zip(score_entries_bm25(&non_core, query)).collect();
 
     let mut pinned: Vec<&MemoryEntry> = non_core.iter().copied().filter(|e| e.pin).collect();
     pinned.sort_by(|a, b| b.salience.cmp(&a.salience).then_with(|| a.id.cmp(&b.id)));
     pinned.truncate(MAX_PINNED);
 
-    let mut intentions: Vec<&MemoryEntry> = non_core
+    let mut intentions: Vec<(&MemoryEntry, f64)> = scored
         .iter()
         .copied()
-        .filter(|e| e.etype == EntryType::Intention && !e.pin)
+        .filter(|(e, _)| e.etype == EntryType::Intention && !e.pin)
         .collect();
-    intentions.sort_by(|a, b| {
-        let sa = bm25_map.get(&a.id).copied().unwrap_or(0.0);
-        let sb = bm25_map.get(&b.id).copied().unwrap_or(0.0);
-        sb.total_cmp(&sa)
+    intentions.sort_by(|(a, sa), (b, sb)| {
+        sb.total_cmp(sa)
             .then_with(|| b.salience.cmp(&a.salience))
             .then_with(|| a.id.cmp(&b.id))
     });
     intentions.truncate(MAX_INTENTIONS);
 
-    let mut relevant: Vec<(&MemoryEntry, f64)> = non_core
+    let mut relevant: Vec<(&MemoryEntry, f64)> = scored
         .iter()
         .copied()
-        .filter(|e| !e.pin && e.etype != EntryType::Intention)
-        .filter_map(|e| {
-            let s = bm25_map.get(&e.id).copied().unwrap_or(0.0);
+        .filter(|(e, _)| !e.pin && e.etype != EntryType::Intention)
+        .filter_map(|(e, s)| {
             if s > 0.0 {
                 let depth_mult = if e.depth == Depth::Surface {
                     1.20
@@ -668,12 +667,12 @@ fn inject_within_budget_impl<F: Fn(&str) -> usize>(
         ordered_candidates.push(p);
     }
     for (re, _) in &relevant {
-        if !ordered_candidates.iter().any(|x| x.id == re.id) {
+        if !ordered_candidates.iter().any(|x| std::ptr::eq(*x, *re)) {
             ordered_candidates.push(re);
         }
     }
-    for it in &intentions {
-        if !ordered_candidates.iter().any(|x| x.id == it.id) {
+    for (it, _) in &intentions {
+        if !ordered_candidates.iter().any(|x| std::ptr::eq(*x, *it)) {
             ordered_candidates.push(it);
         }
     }
@@ -830,7 +829,7 @@ pub fn apply_deterministic_decay(
         return Ok((0, 0));
     }
     let root_dir = repo_root_dir(repo_dir);
-    let _lock = NeverememLockGuard::acquire(root_dir)?;
+    let _lock = lock_repo(root_dir)?;
     let archive_dir = root_dir.join("archive");
     let entries = load_memory_repo(root_dir)?;
 
@@ -873,8 +872,8 @@ pub fn apply_deterministic_decay(
             }
             match e.etype {
                 EntryType::Episode if elapsed_since_dec >= 30 => {
-                    let steps = (elapsed_since_dec / 30) as i32;
-                    e.salience = (e.salience - steps).max(0);
+                    let steps = i32::try_from(elapsed_since_dec / 30).unwrap_or(i32::MAX);
+                    e.salience = e.salience.saturating_sub(steps).max(0);
                     let next_dec_day = ref_day_opt
                         .map(|d| d + (steps as i64) * 30)
                         .unwrap_or(now_days);
@@ -885,8 +884,8 @@ pub fn apply_deterministic_decay(
                     }
                 }
                 EntryType::Fact if elapsed_since_dec >= 90 => {
-                    let steps = (elapsed_since_dec / 90) as i32;
-                    e.salience = (e.salience - steps).max(1);
+                    let steps = i32::try_from(elapsed_since_dec / 90).unwrap_or(i32::MAX);
+                    e.salience = e.salience.saturating_sub(steps).max(1);
                     let next_dec_day = ref_day_opt
                         .map(|d| d + (steps as i64) * 90)
                         .unwrap_or(now_days);
@@ -922,69 +921,12 @@ pub fn apply_deterministic_decay(
     Ok((updated_count, archived_count))
 }
 
-struct NeverememLockGuard {
-    #[cfg(unix)]
-    _file: fs::File,
-    #[cfg(not(unix))]
-    lock_path: PathBuf,
-}
-
-impl NeverememLockGuard {
-    fn acquire(root_dir: &Path) -> Result<Self, String> {
-        fs::create_dir_all(root_dir)
-            .map_err(|e| format!("failed to create {}: {e}", root_dir.display()))?;
-        let lock_path = root_dir.join(".neveremem.lock");
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            const LOCK_EX: i32 = 2;
-            extern "C" {
-                fn flock(fd: i32, operation: i32) -> i32;
-            }
-            let f = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
-            loop {
-                let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX) };
-                if rc == 0 {
-                    break;
-                }
-                let err = std::io::Error::last_os_error();
-                if err.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(format!("failed to lock {}: {err}", lock_path.display()));
-                }
-            }
-            Ok(Self { _file: f })
-        }
-        #[cfg(not(unix))]
-        {
-            for _ in 0..200 {
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&lock_path)
-                {
-                    Ok(_) => return Ok(Self { lock_path }),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(e) => return Err(format!("failed to lock {}: {e}", lock_path.display())),
-                }
-            }
-            Err(format!("timed out waiting for lock {}", lock_path.display()))
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for NeverememLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
-    }
+fn lock_repo(root_dir: &Path) -> Result<StoreLockGuard, String> {
+    fs::create_dir_all(root_dir)
+        .map_err(|e| format!("failed to create {}: {e}", root_dir.display()))?;
+    let anchor = root_dir.join(".neveremem");
+    StoreLockGuard::acquire(Some(&anchor))
+        .map_err(|e| format!("failed to lock {}.lock: {e}", anchor.display()))
 }
 
 fn write_archive_entry_exclusive(
@@ -1305,6 +1247,9 @@ pub struct IngestOptions {
     pub audience: Option<String>,
     pub force_core: bool,
     pub pin: bool,
+    /// The text comes from an unverified source: statements that carry a directive are left out,
+    /// and only `force_core` makes an entry core.
+    pub untrusted: bool,
 }
 
 impl Default for IngestOptions {
@@ -1316,6 +1261,7 @@ impl Default for IngestOptions {
             audience: None,
             force_core: false,
             pin: false,
+            untrusted: false,
         }
     }
 }
@@ -1326,6 +1272,8 @@ pub struct IngestReport {
     pub updated_ids: Vec<String>,
     pub superseded_ids: Vec<String>,
     pub total_active: usize,
+    /// Statements of an untrusted text that were left out.
+    pub quarantined: usize,
 }
 
 pub fn ingest_raw_text_to_repo(
@@ -1333,8 +1281,11 @@ pub fn ingest_raw_text_to_repo(
     raw_text: &str,
     opts: &IngestOptions,
 ) -> Result<IngestReport, String> {
+    if parse_iso_day(&opts.today_iso).is_none() {
+        return Err(format!("invalid ISO date '{}' (expected YYYY-MM-DD)", opts.today_iso));
+    }
     let root_dir = repo_root_dir(repo_dir);
-    let _lock = NeverememLockGuard::acquire(root_dir)?;
+    let _lock = lock_repo(root_dir)?;
     let entries_dir = root_dir.join("entries");
     fs::create_dir_all(&entries_dir)
         .map_err(|e| format!("failed to create {}: {e}", entries_dir.display()))?;
@@ -1343,14 +1294,21 @@ pub fn ingest_raw_text_to_repo(
     let mut report = IngestReport::default();
     let base_day = parse_iso_day(&opts.today_iso);
 
-    let statements = extract_ingest_statements(raw_text);
+    let statements = if opts.untrusted {
+        let (clean, quarantined) = quarantined_statements(raw_text);
+        report.quarantined = quarantined;
+        clean
+    } else {
+        extract_ingest_statements(raw_text)
+    };
     for stmt in statements {
         let etype = classify_ingest_type(&stmt);
         let subject = match opts.subject_override.as_deref() {
             Some(s) if !s.is_empty() && s != "auto" => s.to_string(),
             _ => classify_ingest_subject(&stmt, etype).to_string(),
         };
-        let depth = if opts.force_core || is_core_persona_statement(&stmt, &subject) {
+        let core_by_content = !opts.untrusted && is_core_persona_statement(&stmt, &subject);
+        let depth = if opts.force_core || core_by_content {
             Depth::Core
         } else {
             Depth::Surface
@@ -1470,12 +1428,12 @@ pub fn ingest_raw_text_to_repo(
     Ok(report)
 }
 
-fn score_entries_bm25(entries: &[&MemoryEntry], query: &str) -> HashMap<String, f64> {
-    let mut scores = HashMap::new();
+/// The score of each of `entries`, by position: two entry files can carry the same `id`.
+fn score_entries_bm25(entries: &[&MemoryEntry], query: &str) -> Vec<f64> {
     let q_terms = content_stems(query);
     let q_phon = crate::reasoning::extract_phonetic_tokens(query);
     if entries.is_empty() || (q_terms.is_empty() && q_phon.is_empty()) {
-        return scores;
+        return vec![0.0; entries.len()];
     }
 
     let n_docs = entries.len() as f64;
@@ -1549,12 +1507,7 @@ fn score_entries_bm25(entries: &[&MemoryEntry], query: &str) -> HashMap<String, 
         }
     }
 
-    for (idx, e) in entries.iter().enumerate() {
-        if final_scores[idx] > 0.0 {
-            scores.insert(e.id.clone(), final_scores[idx]);
-        }
-    }
-    scores
+    final_scores
 }
 
 fn sentence_overlap_score(sent: &str, query: &str, q_terms: &[String]) -> f64 {
@@ -1762,6 +1715,26 @@ fn extract_ingest_statements(raw: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The statements of `raw` that carry no directive, and how many were left out.
+fn quarantined_statements(raw: &str) -> (Vec<String>, usize) {
+    use crate::ingest::directives::{directive_statements, strip_invisible};
+    let body = if raw.contains('<') && raw.contains('>') {
+        crate::ingest::ingest_gate::extract_clean_body_from_html(raw)
+    } else {
+        raw.to_string()
+    };
+    let statements = extract_ingest_statements(&strip_invisible(&body));
+    let flagged = directive_statements(&statements);
+    let clean: Vec<String> = statements
+        .iter()
+        .zip(&flagged)
+        .filter(|(_, &f)| !f)
+        .map(|(s, _)| s.clone())
+        .collect();
+    let quarantined = statements.len() - clean.len();
+    (clean, quarantined)
 }
 
 fn is_trivial_greeting(s: &str) -> bool {
@@ -2023,8 +1996,20 @@ fn extract_statement_topic_head(s: &str) -> String {
             clean = clean[..b_idx].trim();
         }
     }
+    // A leading time word with `は` (`昨日は本番環境は…`) sets when, not what the statement is about.
+    for time in [
+        "一昨日", "昨日", "今日", "明日", "今朝", "先週", "今週", "来週", "先月", "今月", "来月", "去年",
+        "昨年", "今年", "来年",
+    ] {
+        if let Some(rest) = clean.strip_prefix(time).and_then(|r| r.strip_prefix('は')) {
+            clean = rest.trim_start_matches(['、', '，', ',', ' ']);
+            break;
+        }
+    }
     if let Some(idx) = clean.find('は') {
         let before_wa = clean[..idx].trim();
+        // `では` and `には` end in `は`; `本番環境では` is about `本番環境`.
+        let before_wa = before_wa.strip_suffix(['で', 'に']).unwrap_or(before_wa);
         let clause = before_wa
             .rsplit(['、', '，', ','])
             .next()
@@ -2038,7 +2023,12 @@ fn extract_statement_topic_head(s: &str) -> String {
             .trim_start_matches("以前")
             .trim_start_matches("旧")
             .trim();
-        if stripped.chars().count() >= 2 && stripped.chars().count() <= 18 {
+        // A pronoun or demonstrative before `は` names nothing two statements could share.
+        let deictic = [
+            "自分", "私たち", "僕たち", "彼ら", "彼女", "あなた", "これ", "それ", "あれ", "ここ", "そこ",
+            "あそこ", "こちら", "そちら",
+        ];
+        if stripped.chars().count() >= 2 && stripped.chars().count() <= 18 && !deictic.contains(&stripped) {
             return stripped.to_string();
         }
     }
@@ -2056,7 +2046,8 @@ fn extract_statement_topic_head(s: &str) -> String {
                 .trim_start_matches("now ")
                 .trim_start_matches("the ")
                 .trim();
-            if head.len() >= 3 && head.len() <= 32 {
+            let deictic = ["this", "that", "these", "those", "there", "here", "they", "she", "you"];
+            if head.len() >= 3 && head.len() <= 32 && !deictic.contains(&head) {
                 return head.to_string();
             }
         }
@@ -2100,9 +2091,22 @@ fn shares_strong_keyword_bridge(
     old_kws: &[String],
     old_body: &str,
 ) -> bool {
+    // An ASCII keyword is a word, as `extract_ingest_keywords` reads words, with the same stem in
+    // any case: `cat` is not in `location`, while `API` is `api` and `server` is `servers`. Other
+    // keywords are found anywhere in the body.
+    let stem = |w: &str| crate::text_norm::light_stem(&w.to_ascii_lowercase());
+    let same_word = |a: &str, b: &str| a.eq_ignore_ascii_case(b) || (a.is_ascii() && stem(a) == stem(b));
+    let in_body = |kw: &str| {
+        if !kw.is_ascii() {
+            return old_body.contains(kw);
+        }
+        old_body
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .any(|w| !w.is_empty() && same_word(w, kw))
+    };
     let mut hits = 0usize;
     for kw in new_kws {
-        if old_kws.contains(kw) || old_body.contains(kw.as_str()) {
+        if old_kws.iter().any(|k| same_word(k, kw)) || in_body(kw) {
             if kw.chars().count() >= 3 {
                 return true;
             }
@@ -2208,6 +2212,30 @@ mod tests {
     }
 
     #[test]
+    fn a_pronoun_is_not_a_topic_that_supersedes() {
+        for s in ["自分は毎朝6時に起きる。", "それは3番目の案です。", "There is 1 primary node.", "This is port 8080."] {
+            assert_eq!(extract_statement_topic_head(s), "", "{s}");
+        }
+        assert_eq!(extract_statement_topic_head("本番環境は東京リージョンで稼働している。"), "本番環境");
+        assert_eq!(extract_statement_topic_head("The database is Postgres 16."), "database");
+        let base = std::env::temp_dir().join(format!("babelea_pronoun_topic_{}", std::process::id()));
+        for (old, new) in [
+            ("自分は毎朝6時に起きる。", "自分は週3回ジムに通う。"),
+            ("There is 1 primary node.", "There is 3 replica nodes."),
+            ("This is port 8080.", "This is cluster 2."),
+        ] {
+            let _ = fs::remove_dir_all(&base);
+            let opts = IngestOptions::default();
+            ingest_raw_text_to_repo(&base, old, &opts).unwrap();
+            let report = ingest_raw_text_to_repo(&base, new, &opts).unwrap();
+            assert!(report.superseded_ids.is_empty(), "{old} / {new}");
+            let entries = load_memory_repo(&base).unwrap();
+            assert!(entries.iter().all(|e| e.depth == Depth::Surface), "{old} / {new}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn compress_pack_strips_markers_and_guards_numeric_conflicts() {
         let tok = O200kTokenizer::new();
         let raw = "[CURRENT] API cost is 8 dollars per month.<|endoftext|>[PAST] API cost is 4 dollars per month.<|endoftext|>API cost is 8 dollars a month.";
@@ -2215,6 +2243,20 @@ mod tests {
         assert!(compressed.used_tokens <= 40);
         assert_eq!(compressed.items.len(), 2);
         assert!(!compressed.to_unlabeled_prose().contains("[CURRENT]"));
+    }
+
+    #[test]
+    fn the_topic_before_dewa_and_niwa_drops_the_particle() {
+        assert_eq!(extract_statement_topic_head("本番環境では大阪リージョンを使用する。"), "本番環境");
+        assert_eq!(extract_statement_topic_head("決済基盤にはポート9443を割り当てる。"), "決済基盤");
+        assert_eq!(extract_statement_topic_head("本番環境は東京リージョンで稼働している。"), "本番環境");
+        let base = std::env::temp_dir().join(format!("babelea_dewa_topic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let opts = IngestOptions::default();
+        let old = ingest_raw_text_to_repo(&base, "本番環境では大阪リージョンで稼働している。", &opts).unwrap();
+        let new = ingest_raw_text_to_repo(&base, "本番環境は東京リージョンで稼働している。", &opts).unwrap();
+        assert_eq!(new.superseded_ids, old.created_ids);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2291,6 +2333,21 @@ related: []
     }
 
     #[test]
+    fn a_leading_time_word_is_not_the_topic() {
+        assert_eq!(extract_statement_topic_head("昨日は本番環境は東京リージョンへ移行した。"), "本番環境");
+        assert_eq!(extract_statement_topic_head("今日は、本番環境は東京リージョンで稼働している。"), "本番環境");
+        assert_eq!(extract_statement_topic_head("昨日は雨だった。"), "");
+        assert_eq!(extract_statement_topic_head("今日子は東京に住んでいる。"), "今日子");
+        let base = std::env::temp_dir().join(format!("babelea_time_topic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let opts = IngestOptions::default();
+        let old = ingest_raw_text_to_repo(&base, "本番環境は大阪リージョンで稼働している。", &opts).unwrap();
+        let new = ingest_raw_text_to_repo(&base, "昨日は本番環境は東京リージョンへ移行した。", &opts).unwrap();
+        assert_eq!(new.superseded_ids, old.created_ids);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn sanitize_rel_path_blocks_leading_slash_and_traversal_in_index_generation() {
         assert_eq!(sanitize_rel_path("/tmp/escaped"), "tmp/escaped");
         assert_eq!(sanitize_rel_path("///../etc//passwd"), "etc/passwd");
@@ -2362,6 +2419,20 @@ related: []
     }
 
     #[test]
+    fn keyword_bridge_matches_ascii_words_in_any_case() {
+        let kws = |ws: &[&str]| ws.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let body = "The office location moved to the capital district.";
+        assert!(!shares_strong_keyword_bridge(&kws(&["cat", "api"]), &[], body));
+        assert!(!shares_strong_keyword_bridge(&kws(&["port"]), &[], "Support filed a report."));
+        assert!(shares_strong_keyword_bridge(&kws(&["API"]), &[], "Gateway routes to the billing api service."));
+        assert!(shares_strong_keyword_bridge(&kws(&["API"]), &kws(&["api"]), ""));
+        assert!(shares_strong_keyword_bridge(&kws(&["office"]), &[], body));
+        assert!(shares_strong_keyword_bridge(&kws(&["server"]), &[], "Two servers were added."));
+        assert!(shares_strong_keyword_bridge(&kws(&["deploy"]), &[], "We deployed it on Friday."));
+        assert!(shares_strong_keyword_bridge(&kws(&["決済基盤"]), &[], "新しい決済基盤を導入した。"));
+    }
+
+    #[test]
     fn issue80_frontmatter_handles_bom_trailing_spaces_and_body_hr() {
         let raw = "\u{FEFF}---  \nid: bom-01\ntype: fact\nsubject: parser\nupdated: 2026-01-01\nsalience: 3\nstatus: active\nrelated: []\n---   \n\nFirst paragraph.\n\n---\n\nSecond paragraph after hr.\n";
         assert!(is_neveremem_entry_markdown(raw));
@@ -2376,6 +2447,20 @@ related: []
         assert_eq!(fm, "");
         assert!(body.starts_with("Body before hr"));
         assert!(!is_neveremem_entry_markdown(empty_fm));
+    }
+
+    #[test]
+    fn ingest_rejects_a_today_that_is_not_a_date() {
+        let base = std::env::temp_dir().join(format!("babelea_bad_today_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for today in ["not-an-iso-date", "2026-13-01", ""] {
+            let opts = IngestOptions { today_iso: today.to_string(), ..IngestOptions::default() };
+            assert!(ingest_raw_text_to_repo(&base, "Valid statement text here.", &opts).is_err(), "{today}");
+        }
+        assert!(load_memory_repo(&base).unwrap_or_default().is_empty());
+        let report = ingest_raw_text_to_repo(&base, "Valid statement text here.", &IngestOptions::default()).unwrap();
+        assert_eq!(report.created_ids.len(), 1);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2408,6 +2493,36 @@ related: []
         assert!(base.join("index").join("subject-仕事/設計.md").is_file());
         assert!(base.join("index").join("subject-趣味/料理.md").is_file());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn entries_sharing_an_id_keep_their_own_scores() {
+        let base = std::env::temp_dir().join(format!("babelea_dup_id_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("entries")).unwrap();
+        for (file, body) in [
+            ("a.md", "Pulsar magnetosphere synchrotron emission spectrum."),
+            ("b.md", "Quasar accretion disk relativistic jet luminosity."),
+        ] {
+            let md = format!(
+                "---\nid: dup-01\ntype: fact\nsubject: astro\nupdated: 2026-05-01\nsalience: 3\nstatus: active\n---\n\n{body}\n"
+            );
+            fs::write(base.join("entries").join(file), md).unwrap();
+        }
+        let loaded = load_memory_repo(&base).unwrap();
+        assert_eq!(loaded.len(), 2);
+        let inject = |entries: &[MemoryEntry], query: &str| {
+            inject_within_budget(entries, query, 256, Some("2026-05-02"), None).to_unlabeled_prose()
+        };
+        for entries in [loaded.clone(), loaded.iter().rev().cloned().collect()] {
+            let only_pulsar = inject(&entries, "pulsar magnetosphere synchrotron");
+            assert!(only_pulsar.contains("Pulsar") && !only_pulsar.contains("Quasar"), "{only_pulsar}");
+            let only_quasar = inject(&entries, "quasar luminosity");
+            assert!(only_quasar.contains("Quasar") && !only_quasar.contains("Pulsar"), "{only_quasar}");
+            let both = inject(&entries, "pulsar synchrotron quasar luminosity");
+            assert!(both.contains("Pulsar") && both.contains("Quasar"), "{both}");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 

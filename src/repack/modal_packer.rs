@@ -770,7 +770,7 @@ fn pack_fast_128<T: Tokenizer + ?Sized>(
     let mut slot_ids = [0u16; 256];
     let mut num_slots = 0u16;
 
-    let mut src_keys = [u32::MAX; 256];
+    let mut src_keys = [u64::MAX; 256];
     let mut src_ids = [0u16; 256];
     let mut num_srcs = 0u16;
 
@@ -811,13 +811,13 @@ fn pack_fast_128<T: Tokenizer + ?Sized>(
         let mut spos = ((sk_raw as usize).wrapping_mul(0x9e37_79b1)) & 255;
         let src_idx = loop {
             let k = src_keys[spos];
-            if k == u32::MAX {
-                src_keys[spos] = c.source_id;
+            if k == u64::MAX {
+                src_keys[spos] = u64::from(c.source_id);
                 src_ids[spos] = num_srcs;
                 let id = num_srcs;
                 num_srcs += 1;
                 break id;
-            } else if k == c.source_id {
+            } else if k == u64::from(c.source_id) {
                 break src_ids[spos];
             }
             spos = (spos + 1) & 255;

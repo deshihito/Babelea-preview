@@ -440,14 +440,19 @@ fn classify_word_script(word: &str) -> PhoneticScript {
 
 #[inline]
 fn is_short_vowelless_ascii_acronym(word: &str) -> bool {
-    if !word.is_ascii() {
-        return false;
+    let mut len = 0usize;
+    for c in word.chars() {
+        // Fullwidth Latin letters are read as ASCII, as in the projection.
+        let c = match c {
+            'Ａ'..='Ｚ' | 'ａ'..='ｚ' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        };
+        if !c.is_ascii() || matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y') {
+            return false;
+        }
+        len += 1;
     }
-    let bytes = word.as_bytes();
-    bytes.len() <= 5
-        && !bytes
-            .iter()
-            .any(|b| matches!(b.to_ascii_lowercase(), b'a' | b'e' | b'i' | b'o' | b'u' | b'y'))
+    len <= 5
 }
 
 // ============================================================================
@@ -1201,6 +1206,18 @@ mod tests {
                 "3-phoneme guard should reject short/acronym token {short_or_acronym:?}"
             );
         }
+    }
+
+    #[test]
+    fn fullwidth_acronyms_are_blocked_like_ascii() {
+        for acronym in ["ＳＱＬ", "ＨＴＴＰ", "ｇｒｐｃ", "ＪＷＴ"] {
+            assert_eq!(universal_phonetic_skeleton(acronym), None, "{acronym}");
+            assert!(extract_multi_script_phonetics(acronym).is_empty(), "{acronym}");
+        }
+        assert_eq!(
+            universal_phonetic_skeleton("ＲＥＤＩＳ"),
+            universal_phonetic_skeleton("REDIS")
+        );
     }
 
     #[test]

@@ -51,7 +51,7 @@ Babelea shifts fact atomization, calendar date resolution, entity typing, contra
 
 `MemoryIndex` (`src/memory.rs`) stores and indexes conversational turns using a 4-pass morphological stemmer, `CamelCase` splitter, CJK script-boundary bigrams, cross-script phonetic postings, lightweight common abbreviation normalization, BM25 + Per-Facet RRF, role-aware RM3 pseudo-relevance feedback, 1-hop/2-hop rare-stem expansion, and submodular saturation packing:
 - **`.bmem` v3 `mmap` Shards (`MappedMemoryPack`, with `.bmem` v2 read compatibility)**: Provides $O(1)$ header-and-directory FNV-1a verification on `mmap` open, fixed-width 48-byte `TurnMetaV3` random access, pre-encoded 3-byte `u24` BPE `TokenArena` excerpts (`0` candidate-turn BPE re-encodings at query time), 64-Kbit 2-hash stem-and-phonetic Shard Bloom pruning, and zero-re-stem K-way binary merge (`merge_bmem_shards`).
-- **Zero-WAL-Bloat LSM Integration (`OverlayEngine`)**: `flush_memory_shard`, `set_auto_flush_memory`, `flush_delta_shard`, `compact_to_path`, and `start_async_compaction` flush live `L0` turns into `L1`/`L2+` `.bmem` v3 `mmap` shards tracked by `.bmanifest` (`BMAN v2`), shrinking `.bwal` back to its 8-byte header after flush while querying shards sparsely via `retrieve_and_pack_multi_shard`.
+- **Zero-WAL-Bloat LSM Integration (`OverlayEngine`)**: `flush_memory_shard`, `set_auto_flush_memory`, `flush_delta_shard`, `compact_to_path`, and `start_async_compaction` flush live `L0` turns into `L1`/`L2+` `.bmem` v3 `mmap` shards tracked by `.bmanifest` (`BMAN v3`, with read compatibility for v1 and v2), shrinking `.bwal` back to its 8-byte header after flush while querying shards sparsely via `retrieve_and_pack_multi_shard`.
 
 Evaluated as evidence-turn / session recall (`examples/mem_retrieval_bench.rs`, external TSV datasets not bundled) under `o200k_base` at an exact **500-token budget** (`max_excerpt_tokens = 8`, `0` neural weights, `0` domain thesaurus inside `MemoryIndex`, while `src/reasoning/concept_csr.rs` provides an optional built-in synset table):
 
@@ -62,11 +62,18 @@ Evaluated as evidence-turn / session recall (`examples/mem_retrieval_bench.rs`, 
 
 ## 7. MCP / JSON-RPC 2.0 Server (`babelea serve`)
 
-`babelea serve` runs a zero-dependency newline-delimited JSON-RPC 2.0 / MCP (`protocolVersion: "2024-11-05"`) server on stdio. `babelea serve` provides 21 tools:
+`babelea serve` runs a zero-dependency newline-delimited JSON-RPC 2.0 / MCP (`protocolVersion: "2024-11-05"`) server on stdio. The `tools/list` response advertises 21 tools.
 - **Core & Memory (17 tools in `src/serve.rs`)**: `babelea_query`, `babelea_reason`, `babelea_repack`, `babelea_upsert`, `babelea_tombstone`, `babelea_compact`, `babelea_memory_append`, `babelea_memory_pack`, `babelea_hybrid_pack`, `babelea_neveremem_ingest`, `babelea_neveremem_inject`, `babelea_neveremem_decay`, `babelea_session_turn`, `babelea_preconscious`, `babelea_stigmergy`, `babelea_stats`, and `babelea_web_search`.
 - **Babelea Σ (4 tools in `src/serve/sigma_rpc.rs`)**: `babelea_issue_proof`, `babelea_verify_proof`, `babelea_sigma_capabilities`, and `babelea_sigma_bench`.
 
-Since `v0.1.1`, all 64-bit `fact_id` values in MCP tool responses (including `fact_id`, `fact_ids`, and `superseded_ids`) are serialized as decimal strings to avoid IEEE-754 53-bit precision loss in JavaScript/V8 clients, while request parameters accept either unsigned 64-bit JSON integers or decimal strings.
+Extension tools are callable at any time but listed only when `tools/list` asks for them with `profile` (`"media"`, `"infinite"`, `"uketori"`, or `"all"`) or `include_all`:
+- **Media (3 tools in `src/serve/media_rpc.rs`)**: `babelea_ingest_media`, `babelea_query_media`, and `babelea_get_media_meta`.
+- **Infinite context (3 tools in `src/serve/infinite_rpc.rs`)**: `babelea_expand`, `babelea_epoch_compact`, and `babelea_draft_graft`.
+- **Uketori (`src/serve/uketori_rpc.rs`)**: `uketori_*` delivery-receipt tools such as `uketori_prepare`.
+
+64-bit fact IDs in MCP tool responses (including `fact_id`, `fact_ids`, `superseded_ids`, and web search `spans[].fact_id`) are serialized as decimal strings to avoid IEEE-754 53-bit precision loss in JavaScript/V8 clients, while request parameters accept either unsigned 64-bit JSON integers or decimal strings.
+
+When `kv_delta` is enabled, `babelea_session_turn` returns the same text in `content[0].text` and `structuredContent.pack_text`. Turn 1 delivers the frozen prefix within the token budget. Later turns deliver only the delta, which may be empty. The full prefix remains available in `structuredContent.kv_prefix_text`.
 
 ## 8. Babelea Σ & v0.4.0 Subsystems
 
@@ -131,3 +138,13 @@ Building directly after Phase 18's `TAG_COMPRESSED_SECTION_TABLE = 20`, `v0.6.0`
   - **Bi-Temporal & Biba Draft Masking (`0%` Stale Leakage)**: Masks out all MUC-invalidated pre-refactor facts (`invalid_at <= current_epoch`) and Biba `L0Staging` quarantined spans prior to draft tree emission, preventing refactored or deprecated API names from ever entering speculative draft trees.
   - **128-bit Topological Causal Masks & `ModalityPlane` Isolation**: Enforces strict topological node ordering (`parent < node_idx`), emits exact 128-bit ancestor attention masks (`mask(node) == mask(parent) | (1u128 << node_idx)`) compatible with zero-allocation C-ABI verification (`babelea_mtp_graft_propose`), and blocks illegal cross-plane grafting between text BPE (`0x00_0000..=0x0F_FFFF`) and multimodal `u24` VQ planes (`0x10_0000..=0xFF_FFFF`).
   - **4D Deterministic Quality Gate (`infinite_audit`)**: Continuously verified alongside the 7D `sigma-bench` suite across Dimensions `I1` (100-Turn Lossless Compaction & `.bproof` Audit), `I2` (Bi-Temporal Sigma MUC Invalidation & Time-Travel Precision), `I3` (Intra-Epoch Prefix Byte-Identity & Biba `L0Staging` Quarantine), and `I4` (`0%` Stale-Symbol Leakage & $\tau_{\text{graft}} > \max(\tau_{\text{mtp}}, \tau_{\text{suffix}})$).
+
+## 10. SpanMDL Span Retrieval (`src/spanmdl.rs`)
+
+`SpanIndex` is a library-only retriever over raw text, independent of the `.bpack` fact store. It needs no atomization, chunking, word segmentation, or embeddings.
+
+- **Gain**: an order-3 character model prices the query. A range copied from a record saves its bits and pays `1.35 * log2(window) + rarity(df)` for the pointer. Each copy is capped at the information it carries about which record to select, so text found in half of the records carries none.
+- **Selection**: greedy over the residual query bits, discounted for sentences that repeat selected text. Nearby turns of the same `(source, session)` corroborate each other.
+- **Verdict**: `Grounded`, `Partial`, or `Abstain`, from the share of informative query words that evidence windows attest. The cut rises with corpus size, because larger corpora match unrelated queries by chance more often. A name or identifier that was never recorded always abstains.
+- **Budget**: spans are encoded independently with `Tokenizer::encode_fact` and joined by `Tokenizer::delimiter()`. `SpanPack::total_tokens()` is the length of that sequence and never exceeds `budget_tokens`.
+- **Verbatim text**: `RetrievedSpan::text` is always the byte-exact slice `bytes` of its record. Only `rendered` may append `[YYYY-MM-DD]` to lines with a relative date.

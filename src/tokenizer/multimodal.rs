@@ -615,6 +615,18 @@ impl ExternalVqProjector {
         })
     }
 
+    /// Number of codebook slots.
+    #[inline]
+    pub const fn num_slots(&self) -> u32 {
+        self.num_slots
+    }
+
+    /// Number of codes in each slot.
+    #[inline]
+    pub const fn codes_per_slot(&self) -> u32 {
+        self.codes_per_slot
+    }
+
     /// Project `(slot_id, code_id)` to a `u24` token in `0xA0_0000..=0xEF_FFFF`.
     #[inline]
     pub const fn encode(&self, slot_id: u32, code_id: u32) -> Option<TokenId> {

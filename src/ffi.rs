@@ -30,6 +30,7 @@ use crate::serialize::draft_tree::{
 use crate::tokenizer::{
     O200kTokenizer, PluggableBpeTokenizer, Tokenizer, CL100K_DELIMITER, O200K_DELIMITER,
 };
+use std::borrow::Cow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 use std::sync::OnceLock;
@@ -658,14 +659,15 @@ pub fn build_mtp_grafted_draft_tree_into(
         let blen = branch.len as usize;
         let support = (branch.score_q8 >> 6).max(1);
         let mut cur_parent: i16 = -1;
-        for step in 0..blen {
+        let slots = branch_anchors[b_idx].iter_mut().zip(&branch.tokens);
+        for (step, (anchor, &token)) in slots.enumerate().take(blen) {
             let depth = (step + 1) as u8;
             if (depth as usize) > max_depth {
                 break;
             }
             match builder.insert_or_merge_child(
                 cur_parent,
-                branch.tokens[step],
+                token,
                 depth,
                 support,
                 BABELEA_MTP_SOURCE_FACT_ORD,
@@ -673,7 +675,7 @@ pub fn build_mtp_grafted_draft_tree_into(
                 max_branch,
             ) {
                 Some(ins) => {
-                    branch_anchors[b_idx][step] = ins as i16;
+                    *anchor = ins as i16;
                     cur_parent = ins as i16;
                 }
                 None => break,
@@ -916,7 +918,7 @@ unsafe fn parse_ffi_spans(
     if spans.is_null() || spans_len == 0 || exceeds_max_slice_len::<BabeleaSpanInput>(spans_len) {
         return None;
     }
-    let raw_spans = unsafe { slice::from_raw_parts(spans, spans_len) };
+    let raw_spans = unsafe { &*input_slice(spans, spans_len) };
     let mut rust_spans = Vec::with_capacity(spans_len);
     for s in raw_spans {
         if s.span_id_ptr.is_null()
@@ -932,7 +934,7 @@ unsafe fn parse_ffi_spans(
             return None;
         }
         let sid_bytes = unsafe { slice::from_raw_parts(s.span_id_ptr, s.span_id_len) };
-        let tok_slice = unsafe { slice::from_raw_parts(s.tokens_ptr, s.tokens_len) };
+        let tok_slice = unsafe { &*input_slice(s.tokens_ptr, s.tokens_len) };
         let text_bytes = unsafe { slice::from_raw_parts(s.verbatim_ptr, s.verbatim_len) };
 
         let sid_str = std::str::from_utf8(sid_bytes).ok()?;
@@ -950,6 +952,19 @@ fn decode_dfa_state(raw: u32) -> Option<DfaState> {
         BABELEA_DFA_VERBATIM_QUOTE => Some(DfaState::VerbatimQuote),
         BABELEA_DFA_GROUNDED_NUMERIC_OR_IDENTIFIER => Some(DfaState::GroundedNumericOrIdentifier),
         _ => None,
+    }
+}
+
+/// The `len` values at `ptr`, copied when `ptr` is not aligned for `T`.
+///
+/// # Safety
+/// `ptr` must be non-null and point to `len` initialized values that outlive `'a`.
+#[inline]
+unsafe fn input_slice<'a, T: Copy>(ptr: *const T, len: usize) -> Cow<'a, [T]> {
+    if ptr.is_aligned() {
+        Cow::Borrowed(unsafe { slice::from_raw_parts(ptr, len) })
+    } else {
+        Cow::Owned((0..len).map(|i| unsafe { ptr.add(i).read_unaligned() }).collect())
     }
 }
 
@@ -1031,7 +1046,7 @@ pub unsafe extern "C" fn babelea_draft_handle_push_fact(
     }
     catch_unwind(AssertUnwindSafe(|| {
         let h = unsafe { &mut *handle };
-        let toks = unsafe { slice::from_raw_parts(tokens, len) };
+        let toks = unsafe { &*input_slice(tokens, len) };
         match h.arena.push_fact_tokens(toks) {
             Some(_) => BABELEA_OK,
             None => BABELEA_ERR_CAPACITY_EXCEEDED,
@@ -1069,7 +1084,7 @@ pub unsafe extern "C" fn babelea_draft_propose(
         return BABELEA_ERR_NULL_PTR;
     }
     unsafe {
-        *out_written = 0;
+        out_written.write_unaligned(0);
     }
     if handle.is_null() || prefix_tokens.is_null() || out_nodes.is_null() {
         return BABELEA_ERR_NULL_PTR;
@@ -1084,7 +1099,7 @@ pub unsafe extern "C" fn babelea_draft_propose(
 
     catch_unwind(AssertUnwindSafe(|| {
         let h = unsafe { &*handle };
-        let prefix = unsafe { slice::from_raw_parts(prefix_tokens, prefix_len) };
+        let prefix = unsafe { &*input_slice(prefix_tokens, prefix_len) };
         let rust_cfg = if cfg.is_null() {
             DraftTreeConfig::default()
         } else {
@@ -1113,7 +1128,7 @@ pub unsafe extern "C" fn babelea_draft_propose(
             }
         }
         unsafe {
-            *out_written = count;
+            out_written.write_unaligned(count);
         }
         BABELEA_OK
     }))
@@ -1167,7 +1182,7 @@ pub unsafe extern "C" fn babelea_mtp_graft_propose(
         return BABELEA_ERR_NULL_PTR;
     }
     unsafe {
-        *out_written = 0;
+        out_written.write_unaligned(0);
     }
     if handle.is_null() || prefix_tokens.is_null() || out_nodes.is_null() {
         return BABELEA_ERR_NULL_PTR;
@@ -1188,11 +1203,11 @@ pub unsafe extern "C" fn babelea_mtp_graft_propose(
 
     catch_unwind(AssertUnwindSafe(|| {
         let h = unsafe { &*handle };
-        let prefix = unsafe { slice::from_raw_parts(prefix_tokens, prefix_len) };
+        let prefix = unsafe { &*input_slice(prefix_tokens, prefix_len) };
         let branches: &[BabeleaMtpBranch] = if mtp_branches_len == 0 {
             &[]
         } else {
-            unsafe { slice::from_raw_parts(mtp_branches, mtp_branches_len) }
+            unsafe { &input_slice(mtp_branches, mtp_branches_len) }
         };
         let rust_cfg = if cfg.is_null() {
             DraftTreeConfig::default()
@@ -1228,7 +1243,7 @@ pub unsafe extern "C" fn babelea_mtp_graft_propose(
             }
         }
         unsafe {
-            *out_written = count;
+            out_written.write_unaligned(count);
         }
         BABELEA_OK
     }))
@@ -1257,7 +1272,7 @@ pub unsafe extern "C" fn babelea_dfa_handle_new(
         let Some(tok) = shared_o200k_tokenizer() else {
             return std::ptr::null_mut();
         };
-        let raw_spans = unsafe { slice::from_raw_parts(spans, spans_len) };
+        let raw_spans = unsafe { &*input_slice(spans, spans_len) };
         let mut rust_spans = Vec::with_capacity(spans_len);
         for s in raw_spans {
             if s.span_id_ptr.is_null()
@@ -1273,7 +1288,7 @@ pub unsafe extern "C" fn babelea_dfa_handle_new(
                 return std::ptr::null_mut();
             }
             let sid_bytes = unsafe { slice::from_raw_parts(s.span_id_ptr, s.span_id_len) };
-            let tok_slice = unsafe { slice::from_raw_parts(s.tokens_ptr, s.tokens_len) };
+            let tok_slice = unsafe { &*input_slice(s.tokens_ptr, s.tokens_len) };
             let text_bytes = unsafe { slice::from_raw_parts(s.verbatim_ptr, s.verbatim_len) };
 
             let Ok(sid_str) = std::str::from_utf8(sid_bytes) else {
@@ -1351,7 +1366,7 @@ pub unsafe extern "C" fn babelea_dfa_vocab_mask(
         let recent = if recent_len == 0 {
             &[]
         } else {
-            unsafe { slice::from_raw_parts(recent_tokens, recent_len) }
+            unsafe { &*input_slice(recent_tokens, recent_len) }
         };
 
         if (out_mask_words as usize) % std::mem::align_of::<VocabBitmask200k>() == 0 {
@@ -1419,7 +1434,7 @@ pub unsafe extern "C" fn babelea_projection_handle_new(
     catch_unwind(AssertUnwindSafe(|| {
         let mut proj = ModalityVocabProjection::new(text_passthrough_limit);
         if rules_len > 0 {
-            let slice = unsafe { slice::from_raw_parts(rules, rules_len) };
+            let slice = unsafe { &*input_slice(rules, rules_len) };
             for &r in slice {
                 if !proj.add_rule(r) {
                     return std::ptr::null_mut();
@@ -1467,7 +1482,7 @@ pub unsafe extern "C" fn babelea_projection_to_decoder(
         match h.projection.to_decoder(babelea_token) {
             Some(tok) => {
                 unsafe {
-                    *out_decoder_token = tok;
+                    out_decoder_token.write_unaligned(tok);
                 }
                 BABELEA_OK
             }
@@ -1498,7 +1513,7 @@ pub unsafe extern "C" fn babelea_projection_from_decoder(
         match h.projection.from_decoder(decoder_token) {
             Some(tok) => {
                 unsafe {
-                    *out_babelea_token = tok;
+                    out_babelea_token.write_unaligned(tok);
                 }
                 BABELEA_OK
             }
@@ -1537,7 +1552,7 @@ pub unsafe extern "C" fn babelea_draft_propose_projected(
         return BABELEA_ERR_NULL_PTR;
     }
     unsafe {
-        *out_written = 0;
+        out_written.write_unaligned(0);
     }
     if handle.is_null()
         || projection.is_null()
@@ -1557,7 +1572,7 @@ pub unsafe extern "C" fn babelea_draft_propose_projected(
     catch_unwind(AssertUnwindSafe(|| {
         let h = unsafe { &*handle };
         let p = unsafe { &*projection };
-        let prefix = unsafe { slice::from_raw_parts(decoder_prefix_tokens, prefix_len) };
+        let prefix = unsafe { &*input_slice(decoder_prefix_tokens, prefix_len) };
         let rust_cfg = if cfg.is_null() {
             DraftTreeConfig::default()
         } else {
@@ -1592,7 +1607,7 @@ pub unsafe extern "C" fn babelea_draft_propose_projected(
             }
         }
         unsafe {
-            *out_written = count;
+            out_written.write_unaligned(count);
         }
         BABELEA_OK
     }))
@@ -1713,7 +1728,7 @@ pub unsafe extern "C" fn babelea_uketori_sign_l3_witness(
         let tokens_slice: &[u32] = if accepted_tokens_len == 0 {
             &[]
         } else {
-            unsafe { slice::from_raw_parts(accepted_tokens, accepted_tokens_len) }
+            unsafe { &input_slice(accepted_tokens, accepted_tokens_len) }
         };
 
         if adapter_str.is_empty() || request_str.is_empty() || tokenizer_str.is_empty() {

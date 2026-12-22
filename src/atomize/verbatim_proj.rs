@@ -228,6 +228,13 @@ fn bind_trigger_immediate_arg(
         }
     }
     if arg_end > arg_start && full_bsrc.is_char_boundary(arg_end) {
+        // An article or `be` is not the argument: bind the word after it as well.
+        let word = &full_bsrc[arg_start..arg_end];
+        if ["a", "an", "the", "be"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+            let (_, next_end) =
+                bind_trigger_immediate_arg(full_bsrc, (arg_start, arg_end), bound_end);
+            return (ts, next_end);
+        }
         (ts, arg_end)
     } else {
         (ts, te)
@@ -270,7 +277,12 @@ fn collect_mandatory_guard_clauses(
 
     if merged_trigs.is_empty() {
         if let Some((gs, ge)) = scope.guard_span(span) {
-            if gs < ge && ge <= span.1 {
+            // The record is read from the pack: its span must also fall on character boundaries.
+            if gs < ge
+                && ge <= span.1
+                && full_bsrc.is_char_boundary(gs)
+                && full_bsrc.is_char_boundary(ge)
+            {
                 return vec![MandatoryGuardClause {
                     abs_clause: (gs, ge),
                     triggers: vec![MandatoryTriggerSpan {
@@ -1137,6 +1149,34 @@ mod tests {
     use crate::tokenizer::O200kTokenizer;
 
     #[test]
+    fn a_guard_span_inside_a_character_fails_closed() {
+        let doc = "日本語 の 技術 仕様 文 は マルチバイト 文字 を 多く 含む 段落 と して 記録 される。".repeat(4);
+        let dir = std::env::temp_dir().join(format!("babelea_vproj_boundary_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ja.bsrc");
+        BsrcStore::write(&path, &doc).unwrap();
+        let bsrc = BsrcStore::open(&path).unwrap();
+        // Without a text trigger, projection must validate both endpoints from the record.
+        let scope = SpanScopeRecord {
+            heading_rel_back_off: 0,
+            subj_entity_hash32: 1,
+            heading_span_len: 0,
+            guard_rel_off: 1,
+            guard_byte_len: 8,
+            scope_flags: crate::atomize::span_scope::SCOPE_NEGATED,
+        };
+        let tok = crate::tokenizer::NaiveTokenizer;
+        let query = tok.encode_text("技術 仕様");
+        for guard_rel_off in [1, 0] {
+            let record = SpanScopeRecord { guard_rel_off, ..scope };
+            let projected =
+                project_discontiguous_verbatim(&bsrc, (0, doc.len()), &record, &query, &tok, 8);
+            assert_eq!(projected, None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn adjacent_intervals_within_12_bytes_merge_contiguously() {
         let src = "Alpha guard, beta core, and distant omega value.";
         let omega_s = src.find("omega").unwrap();
@@ -1144,6 +1184,19 @@ mod tests {
         assert_eq!(rendered, "Alpha guard, beta core … omega value.");
         for seg in rendered.split(DISCONTIGUOUS_JOINER) {
             assert!(src.contains(seg), "non-verbatim segment: {seg:?}");
+        }
+    }
+
+    #[test]
+    fn a_trigger_binds_past_an_article_or_be() {
+        for (s, trigger, bound) in [
+            ("Interlock must not be bypassed during purge", "not", "not be bypassed"),
+            ("Rotate keys prior to the 2027-03-01 freeze", "prior to", "prior to the 2027-03-01"),
+            ("Never open a valve under load", "Never", "Never open"),
+        ] {
+            let at = s.find(trigger).unwrap();
+            let (start, end) = bind_trigger_immediate_arg(s, (at, at + trigger.len()), s.len());
+            assert_eq!(&s[start..end], bound);
         }
     }
 

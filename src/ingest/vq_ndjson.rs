@@ -939,14 +939,15 @@ pub fn project_vq_record_with_projectors(
                             return Err(VqNdjsonError::SlotIdOutOfRange {
                                 line: line_number,
                                 slot_id: record.slot_id,
-                                max_slot_exclusive: EXTERNAL_VQ_DEFAULT_SLOTS as u16,
+                                max_slot_exclusive: u16::try_from(proj.num_slots())
+                                    .unwrap_or(u16::MAX),
                             });
                         }
                         return Err(VqNdjsonError::CodeOutOfRange {
                             line: line_number,
                             index,
                             code,
-                            max_code_inclusive: u16::MAX as u32,
+                            max_code_inclusive: proj.codes_per_slot() - 1,
                         });
                     };
                     framed.push(tok);

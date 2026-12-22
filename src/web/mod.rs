@@ -105,8 +105,14 @@ impl WebSearchProvider for RustXngClient {
         &self,
         req: &RustXngSearchRequest,
     ) -> Result<ProviderSearchResponse, RustXngError> {
+        self.search(req).map(ProviderSearchResponse::from_rustxng)
+    }
+}
+
+impl ProviderSearchResponse {
+    /// The hits of a RustXNG response received just now.
+    pub(crate) fn from_rustxng(resp: RustXngSearchResponse) -> Self {
         let fetched_at = current_epoch_secs();
-        let resp = self.search(req)?;
         let hits = resp
             .results
             .into_iter()
@@ -125,11 +131,11 @@ impl WebSearchProvider for RustXngClient {
                 }
             })
             .collect();
-        Ok(ProviderSearchResponse {
+        Self {
             query: resp.query,
             hits,
             unresponsive_engines: resp.unresponsive_engines,
-        })
+        }
     }
 }
 
@@ -282,7 +288,7 @@ pub fn web_search_result_to_json(res: &WebSearchPackedResult, provider: &str) ->
         .iter()
         .map(|sp| {
             let mut m = BTreeMap::new();
-            m.insert("fact_id".to_string(), JsonVal::UInt(sp.fact_id));
+            m.insert("fact_id".to_string(), JsonVal::Str(sp.fact_id.to_string()));
             m.insert("url".to_string(), JsonVal::Str(sp.url.clone()));
             m.insert("title".to_string(), JsonVal::Str(sp.title.clone()));
             m.insert("statement".to_string(), JsonVal::Str(sp.statement.clone()));

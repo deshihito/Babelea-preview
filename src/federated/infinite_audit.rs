@@ -531,7 +531,7 @@ impl LosslessSummaryDag {
             pos += 36;
             let txt_len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
             pos += 4;
-            if pos.checked_add(txt_len + 4).is_none_or(|e| e > payload_end) {
+            if pos.checked_add(txt_len).and_then(|e| e.checked_add(4)).is_none_or(|e| e > payload_end) {
                 return Err("truncated TAG_SUMMARY_DAG summary text".to_string());
             }
             let summary_text = std::str::from_utf8(&buf[pos..pos + txt_len])
@@ -1903,6 +1903,9 @@ impl EpochFilteredSuffixDrafter {
         }
         if count > 262_144 {
             return Err("TAG_SUFFIX_AUTOMATON block count exceeds safety cap".to_string());
+        }
+        if count > (payload_end - BSFX_HEADER_BYTES) / 8 {
+            return Err("truncated TAG_SUFFIX_AUTOMATON block headers".to_string());
         }
         let mut arena = DraftTreeArena::with_capacity(count, count * 24);
         let mut active_dense_ids = Vec::with_capacity(count);

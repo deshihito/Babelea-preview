@@ -111,6 +111,8 @@ pub fn light_stem(w: &str) -> String {
         stripped_doubleable = true;
     }
 
+    // A suffix can only match when it ends with the word's last byte.
+    let last = s.as_bytes().last().copied();
     for (suf, rep, min_len, doubleable) in [
         ("ational", "ate", 9, false),
         ("tional", "tion", 8, false),
@@ -149,7 +151,7 @@ pub fn light_stem(w: &str) -> String {
         ("al", "", 5, false),
         ("ic", "", 5, false),
     ] {
-        if s.len() >= min_len && s.ends_with(suf) {
+        if s.len() >= min_len && suf.as_bytes().last().copied() == last && s.ends_with(suf) {
             s.truncate(s.len() - suf.len());
             s.push_str(rep);
             if doubleable {
@@ -684,9 +686,173 @@ pub fn submodular_marginal_gain(
     cov
 }
 
+/// `true` for an English negated contraction (`couldn't`, `hasn't`, ...), in any letter case.
+#[inline]
+pub(crate) fn is_negated_contraction(word: &[u8]) -> bool {
+    word.len() >= 5 && word[word.len() - 3..].eq_ignore_ascii_case(b"n't")
+}
+
+/// `text` with typographic apostrophes replaced by `'`.
+#[inline]
+pub(crate) fn straight_apostrophes(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() || !text.contains('\u{2019}') {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.replace('\u{2019}', "'"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_negated_contraction_reads_as_a_negation() {
+        for word in ["didn't", "couldn\u{2019}t", "Hasn't", "wouldn't", "can\u{2019}t", "ain't"] {
+            let text = format!("The server {word} accept 5432.");
+            assert!(crate::serialize::evidence_frame::detect_text_negation(&text), "{text}");
+            assert!(crate::federated::epistemic_diff::has_negation_marker(&text), "{text}");
+        }
+        for text in ["The server\u{2019}s port is 5432.", "Its tenant is ant 5432."] {
+            assert!(!crate::serialize::evidence_frame::detect_text_negation(text), "{text}");
+            assert!(!crate::federated::epistemic_diff::has_negation_marker(text), "{text}");
+        }
+    }
+
+    fn light_stem_reference(w: &str) -> String {
+        let mut s = w.to_ascii_lowercase();
+        if let Some(lem) = irregular_lemma(&s) {
+            return lem.to_string();
+        }
+        if s.len() >= 5 && s.ends_with("ies") {
+            s.truncate(s.len() - 3);
+            s.push('i');
+        } else if s.len() >= 4 && s.ends_with("es") && !s.ends_with("ss") {
+            s.truncate(s.len() - 2);
+        } else if s.len() >= 4
+            && s.ends_with('s')
+            && !s.ends_with("ss")
+            && !s.ends_with("us")
+            && !s.ends_with("is")
+        {
+            s.truncate(s.len() - 1);
+        }
+        if let Some(lem) = irregular_lemma(&s) {
+            return lem.to_string();
+        }
+
+        let mut stripped_doubleable = false;
+        if s.len() >= 5 && s.ends_with("ied") {
+            s.truncate(s.len() - 3);
+            s.push('i');
+        } else if s.len() >= 5 && s.ends_with("ing") {
+            s.truncate(s.len() - 3);
+            stripped_doubleable = true;
+        } else if s.len() >= 4 && s.ends_with("ed") {
+            s.truncate(s.len() - 2);
+            stripped_doubleable = true;
+        }
+
+        for (suf, rep, min_len, doubleable) in [
+            ("ational", "ate", 9, false),
+            ("tional", "tion", 8, false),
+            ("ization", "ize", 9, false),
+            ("fulness", "ful", 9, false),
+            ("iveness", "ive", 9, false),
+            ("ousness", "ous", 9, false),
+            ("ologist", "olog", 9, false),
+            ("ology", "olog", 7, false),
+            ("grapher", "graph", 9, false),
+            ("graphy", "graph", 8, false),
+            ("ically", "ic", 8, false),
+            ("ement", "", 7, false),
+            ("ation", "", 7, false),
+            ("ition", "", 7, false),
+            ("hood", "", 7, false),
+            ("ship", "", 7, false),
+            ("ment", "", 6, false),
+            ("ness", "", 6, false),
+            ("able", "", 6, false),
+            ("ible", "", 6, false),
+            ("ance", "", 6, false),
+            ("ence", "", 6, false),
+            ("ical", "", 6, false),
+            ("ious", "", 6, false),
+            ("tion", "", 6, false),
+            ("sion", "", 6, false),
+            ("ist", "", 5, false),
+            ("ism", "", 5, false),
+            ("ity", "", 5, false),
+            ("ive", "", 5, false),
+            ("ous", "", 5, false),
+            ("ly", "", 5, false),
+            ("er", "", 5, true),
+            ("or", "", 5, false),
+            ("al", "", 5, false),
+            ("ic", "", 5, false),
+        ] {
+            if s.len() >= min_len && s.ends_with(suf) {
+                s.truncate(s.len() - suf.len());
+                s.push_str(rep);
+                if doubleable {
+                    stripped_doubleable = true;
+                }
+                break;
+            }
+        }
+
+        if stripped_doubleable && s.len() >= 4 {
+            let b = s.as_bytes();
+            let last = b[b.len() - 1];
+            if last == b[b.len() - 2]
+                && matches!(last, b'b' | b'd' | b'f' | b'g' | b'm' | b'n' | b'p' | b'r' | b't')
+            {
+                s.pop();
+            }
+        }
+
+        if s.len() >= 4
+            && s.ends_with('e')
+            && !s.ends_with("ee")
+            && !s.ends_with("oe")
+            && !s.ends_with("ye")
+        {
+            s.pop();
+        }
+        if s.len() >= 4 && s.ends_with('y') {
+            s.pop();
+            s.push('i');
+        }
+
+        s
+    }
+
+    #[test]
+    fn light_stem_matches_the_full_suffix_scan() {
+        let suffixes = [
+            "ational", "tional", "ization", "fulness", "iveness", "ousness", "ologist", "ology",
+            "grapher", "graphy", "ically", "ement", "ation", "ition", "hood", "ship", "ment",
+            "ness", "able", "ible", "ance", "ence", "ical", "ious", "tion", "sion", "ist", "ism",
+            "ity", "ive", "ous", "ly", "er", "or", "al", "ic", "ies", "es", "s", "ss", "us", "is",
+            "ied", "ing", "ed", "e", "ee", "oe", "ye", "y", "",
+        ];
+        let stems = ["", "a", "ab", "run", "jogg", "stat", "happ", "brok", "Nation", "x"];
+        let mut inputs = Vec::new();
+        for stem in stems {
+            for a in suffixes {
+                for b in suffixes {
+                    inputs.push(format!("{stem}{a}{b}"));
+                }
+            }
+        }
+        inputs.extend(
+            ["broke", "children", "Bought", "running", "studies", "café", "naïveness"]
+                .map(String::from),
+        );
+        for w in &inputs {
+            assert_eq!(light_stem(w), light_stem_reference(w), "{w}");
+        }
+    }
 
     #[test]
     fn shared_stemmer_and_submodular_primitives_work() {

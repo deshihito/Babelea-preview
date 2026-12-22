@@ -22,8 +22,7 @@ use crate::bpack::BsrcStore;
 use crate::fact::fnv1a;
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 /// 8-byte magic identifier for `.bfmi` v1 files.
@@ -527,39 +526,6 @@ impl Drop for BfmiBacking {
     }
 }
 
-fn write_atomic_bfmi(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = std::path::PathBuf::from(format!(
-        "{}.tmp.{}.{}",
-        path.display(),
-        std::process::id(),
-        seq
-    ));
-    let res = (|| -> io::Result<()> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
 #[cfg(unix)]
 fn mmap_bfmi_readonly(path: &Path) -> io::Result<BfmiBacking> {
     use core::ffi::{c_int, c_void};
@@ -567,7 +533,7 @@ fn mmap_bfmi_readonly(path: &Path) -> io::Result<BfmiBacking> {
     const PROT_READ: c_int = 1;
     const MAP_PRIVATE: c_int = 2;
 
-    let file = File::open(path)?;
+    let file = std::fs::File::open(path)?;
     let raw_len = file.metadata()?.len();
     let len = usize::try_from(raw_len).map_err(|_| {
         io::Error::new(
@@ -912,7 +878,7 @@ impl BfmiIndex {
         fact_spans: &[(usize, usize)],
     ) -> io::Result<usize> {
         let bytes = Self::compile_to_bytes(source_text, fact_spans);
-        write_atomic_bfmi(path, &bytes)?;
+        crate::bpack::write_atomic_bytes(path, &bytes)?;
         Ok(bytes.len())
     }
 
@@ -1108,7 +1074,7 @@ impl BfmiIndex {
             *wm_start_slot = cur;
         }
 
-        Ok(Self {
+        let index = Self {
             backing,
             header,
             c_table,
@@ -1121,7 +1087,19 @@ impl BfmiIndex {
             isa_samples_off,
             isa_samples_len,
             span_table_off,
-        })
+        };
+        // Searches trust the table to keep every row inside the BWT.
+        let counts_match = (0..=u8::MAX).all(|b| {
+            let range = index.c_table[b as usize + 1] - index.c_table[b as usize];
+            range == index.occ(b, bwt_len)
+        });
+        if index.c_table[0] != 1 || !counts_match {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ".bfmi c_table disagrees with its BWT",
+            ));
+        }
+        Ok(index)
     }
 
     /// Borrow the 64-byte `.bfmi` header.

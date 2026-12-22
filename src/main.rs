@@ -1202,6 +1202,9 @@ fn sync_dir_inner<T: Tokenizer>(
         }
         write_bpack(pack_p, &store, &index, tok, &BuildOptions::default())
             .map_err(|e| format!("cannot write {pack_path}: {e}"))?;
+        OverlayEngine::open(pack_p, None)
+            .and_then(|mut eng| eng.set_base_trust_tier(trust_tier))
+            .map_err(|e| format!("cannot record the trust tier of {pack_path}: {e}"))?;
     } else if !diff.added.is_empty() || !diff.modified.is_empty() || !diff.deleted.is_empty() {
         let auto_tomb = pack_p.with_extension("btomb");
         let auto_wal = pack_p.with_extension("bwal");
@@ -1224,7 +1227,7 @@ fn sync_dir_inner<T: Tokenizer>(
             .chain(&diff.modified)
             .map(String::as_str)
             .collect();
-        eng.refresh_source_files(tok, &paths, load_facts)
+        eng.refresh_source_files_with_tier(tok, &paths, trust_tier, load_facts)
             .map_err(|e| format!("cannot refresh source files: {e}"))?;
         eng.compact_to_path(tok, pack_p)
             .map_err(|e| format!("cannot compact {pack_path}: {e}"))?;
@@ -1439,9 +1442,44 @@ fn extract_text_from_json_content(val: &babelea::serve::JsonVal) -> Option<Strin
     None
 }
 
+/// Largest hook payload, and largest part of a transcript, that is read into memory.
+const MAX_HOOK_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_hook_stdin(input: impl std::io::Read) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    input.take(MAX_HOOK_INPUT_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_HOOK_INPUT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("hook input is larger than {MAX_HOOK_INPUT_BYTES} bytes"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// The whole lines within the last `max` bytes of `path`.
+fn read_file_tail(path: &Path, max: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let skipped = meta.len().saturating_sub(max);
+    file.seek(SeekFrom::Start(skipped))?;
+    let mut buf = Vec::new();
+    file.take(max).read_to_end(&mut buf)?;
+    if skipped > 0 {
+        let first_line = buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |n| n + 1);
+        buf.drain(..first_line);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn extract_from_transcript_jsonl(path: &str) -> Option<String> {
     let expanded = expand_tilde_path(path);
-    let raw = std::fs::read_to_string(&expanded).ok()?;
+    let raw = read_file_tail(Path::new(&expanded), MAX_HOOK_INPUT_BYTES).ok()?;
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut parts = Vec::new();
     for line in lines.iter().rev().take(16).rev() {
@@ -1558,13 +1596,16 @@ fn run_hook_prefetch<T: Tokenizer>(
     no_kv_delta: bool,
     json_out: bool,
 ) {
-    use std::io::Read;
     let (query, stdin_sid) = if let Some(q) = explicit_query {
         (q.trim().to_string(), None)
     } else {
-        let mut buf = String::new();
-        let _ = std::io::stdin().read_to_string(&mut buf);
-        extract_hook_payload(&buf)
+        match read_hook_stdin(std::io::stdin()) {
+            Ok(buf) => extract_hook_payload(&buf),
+            Err(e) => {
+                eprintln!("cannot read stdin: {e}");
+                return;
+            }
+        }
     };
     if query.is_empty() || budget == 0 {
         return;
@@ -1749,14 +1790,11 @@ fn run_hook_ingest_inner<T: Tokenizer>(
     auto_compact: Option<usize>,
     trust_tier: babelea::ingest::biba_manifest::TrustTier,
 ) -> Result<(), String> {
-    use std::io::Read;
     let (raw_text, stdin_sid) = if let Some(t) = explicit_text {
         (t.trim().to_string(), None)
     } else {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("cannot read stdin: {e}"))?;
+        let buf =
+            read_hook_stdin(std::io::stdin()).map_err(|e| format!("cannot read stdin: {e}"))?;
         extract_hook_payload(&buf)
     };
     if raw_text.is_empty() {
@@ -1799,6 +1837,7 @@ fn run_hook_ingest_inner<T: Tokenizer>(
     let mut quarantined_directives = 0usize;
     let mut protected_conflicts = 0usize;
     let mut admitted_facts = 0usize;
+    let mut superseded_facts = 0usize;
     let mut clean_memory_sentences: Vec<String> = Vec::new();
     for raw in SentenceAtomizer.atomize(&sanitized_input) {
         let st = raw.statement.trim();
@@ -1806,6 +1845,7 @@ fn run_hook_ingest_inner<T: Tokenizer>(
             let rep = engine
                 .upsert_fact_with_biba_policy(tok, st, pack_name, None, Vec::new(), trust_tier)
                 .map_err(|e| format!("cannot upsert fact into {pack_path}: {e}"))?;
+            superseded_facts += rep.superseded_ids.len();
             if rep.quarantined_directive {
                 quarantined_directives += 1;
             } else if rep.disputed_fork && rep.fact_ids.is_empty() {
@@ -1852,7 +1892,8 @@ fn run_hook_ingest_inner<T: Tokenizer>(
             .map_err(|e| format!("cannot append memory turn to {pack_path}: {e}"))?;
     }
 
-    if wal_path.is_none() {
+    let changed = admitted_facts + superseded_facts > 0 || !clean_memory_text.is_empty();
+    if wal_path.is_none() && changed {
         engine
             .compact_to_path(tok, pack_p)
             .map_err(|e| format!("cannot persist {pack_path}: {e}"))?;
@@ -1867,6 +1908,7 @@ fn run_hook_ingest_inner<T: Tokenizer>(
                 audience: None,
                 force_core: false,
                 pin: false,
+                untrusted: trust_tier <= babelea::ingest::biba_manifest::TrustTier::L0Staging,
             };
             ingest_raw_text_to_repo(Path::new(mr), &clean_memory_text, &opts)
                 .map_err(|e| format!("cannot ingest into memory repo {mr}: {e}"))?;
@@ -2267,75 +2309,35 @@ fn run_verify_proof_cmd(proof_path: &str, bsrc_path: &str, opts: &VerifyProofCli
         }
     };
 
-    // Strictly read-only `.bpack` + `.btomb` revocation & span verification (zero `.lock` writes
-    // so read-only mounted artifacts verify cleanly).
-    let mut revoked_fact_ids: Vec<u64> = Vec::new();
-    let mut expected_fact_spans: Vec<(u64, u32, u16)> = Vec::new();
-
-    if let Some(bp) = opts.bpack_path {
-        let pack = Bpack::open(Path::new(bp)).unwrap_or_else(|e| {
+    // Opened without a lock file, so that artifacts on read-only mounts verify.
+    let engine = opts.bpack_path.map(|bp| {
+        let tomb_path = opts.tomb_path.map(std::path::PathBuf::from).or_else(|| {
+            [
+                std::path::PathBuf::from(format!("{bp}.btomb")),
+                Path::new(bp).with_extension("btomb"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+        });
+        if let Some(tp) = &tomb_path {
+            if let Err(e) = Tombstone::load_from_path(tp) {
+                eprintln!("cannot read tombstone {}: {e}", tp.display());
+                std::process::exit(1);
+            }
+        }
+        OverlayEngine::open_read_only(Path::new(bp), tomb_path.as_deref()).unwrap_or_else(|e| {
             eprintln!("cannot open {bp}: {e}");
             std::process::exit(1);
-        });
-        let tomb: Option<Tombstone> = if let Some(tp) = opts.tomb_path {
-            let loaded = Tombstone::load_from_path(Path::new(tp)).unwrap_or_else(|e| {
-                eprintln!("cannot read tombstone {tp}: {e}");
-                std::process::exit(1);
-            });
-            Some(loaded)
-        } else {
-            let cand1 = format!("{bp}.btomb");
-            let cand2 = Path::new(bp).with_extension("btomb");
-            let auto_path = if Path::new(&cand1).is_file() {
-                Some(std::path::PathBuf::from(cand1))
-            } else if cand2.is_file() {
-                Some(cand2)
-            } else {
-                None
-            };
-            auto_path.map(|ap| {
-                Tombstone::load_from_path(&ap).unwrap_or_else(|e| {
-                    eprintln!("cannot read auto-detected tombstone {}: {e}", ap.display());
-                    std::process::exit(1);
-                })
-            })
-        };
-
-        for sp in &cert.spans {
-            let Some(dense_id) = pack.find_dense_id(sp.fact_id) else {
-                revoked_fact_ids.push(sp.fact_id);
-                continue;
-            };
-            let is_superseded = pack
-                .fact_meta_v2(dense_id)
-                .is_some_and(|m| m.is_superseded());
-            let is_tombstoned = tomb.as_ref().is_some_and(|t| t.is_dead(dense_id));
-            if is_superseded || is_tombstoned {
-                revoked_fact_ids.push(sp.fact_id);
-                continue;
-            }
-            if let Some((start, end)) = pack.fact_span(dense_id) {
-                let len = end.saturating_sub(start);
-                expected_fact_spans.push((
-                    sp.fact_id,
-                    u32::try_from(start).unwrap_or(u32::MAX),
-                    u16::try_from(len).unwrap_or(u16::MAX),
-                ));
-            }
-        }
-        if !revoked_fact_ids.is_empty() {
-            expected_fact_spans.clear();
-        }
-    }
+        })
+    });
 
     let ctx = BproofVerifyContext {
         expected_merkle_root: opts.expected_merkle_root,
         expected_commitment_digest: opts.expected_commitment_digest,
         expected_manifest_gen: opts.expected_manifest_gen,
         required_as_of_day: opts.required_as_of_day,
-        engine: None,
-        revoked_fact_ids: &revoked_fact_ids,
-        expected_fact_spans: &expected_fact_spans,
+        engine: engine.as_ref(),
+        enforce_valid_window: true,
         full_source_audit: opts.full_source_audit,
         ..BproofVerifyContext::default()
     };
@@ -3767,6 +3769,7 @@ fn run_expand_node_cmd(cli_args: &[String]) {
             live_trust_tiers: &[],
             expected_fact_spans: &[],
             enforce_bitemporal_window: false,
+            enforce_valid_window: false,
             full_source_audit: true,
         };
         let report = verify_bproof_offline(&cert, &bsrc_bytes, &verify_ctx);
@@ -5315,7 +5318,9 @@ fn main() {
                         i += 2;
                     }
                     "--as-of-day" => {
-                        let raw = require_flag_value(&args, i);
+                        let Some(raw) = args.get(i + 1) else {
+                            usage();
+                        };
                         required_as_of_day = Some(raw.parse::<i32>().unwrap_or_else(|_| {
                             eprintln!("verify-proof error: invalid --as-of-day: {raw}");
                             std::process::exit(2);

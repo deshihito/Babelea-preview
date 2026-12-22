@@ -22,6 +22,7 @@ use crate::serialize::dfa_mask::{
 };
 use crate::store::Store;
 use crate::tokenizer::Tokenizer;
+use crate::text_norm::{is_negated_contraction, straight_apostrophes};
 use std::collections::HashMap;
 
 /// Maximum fraction of serialized tokens permitted for structural frame headers & delimiters (`12%`).
@@ -95,7 +96,7 @@ pub fn detect_text_negation(text: &str) -> bool {
         }
     }
 
-    let lower = text.to_ascii_lowercase();
+    let lower = straight_apostrophes(text).to_ascii_lowercase();
     for raw_word in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'') {
         let word = raw_word.trim_matches('\'');
         if matches!(
@@ -107,23 +108,14 @@ pub fn detect_text_negation(text: &str) -> bool {
                 | "neither"
                 | "nor"
                 | "cannot"
-                | "can't"
-                | "won't"
-                | "doesn't"
-                | "don't"
-                | "isn't"
-                | "aren't"
-                | "wasn't"
-                | "weren't"
-                | "shouldn't"
-                | "mustn't"
                 | "without"
                 | "prohibited"
                 | "forbidden"
                 | "unsupported"
                 | "disabled"
                 | "disallowed"
-        ) {
+        ) || is_negated_contraction(word.as_bytes())
+        {
             return true;
         }
     }

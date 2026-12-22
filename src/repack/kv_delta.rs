@@ -446,8 +446,6 @@ impl KvMonotonicSessionLedger {
     /// so private memory pack contents are never exposed to other local users.
     pub fn save_atomic(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -482,27 +480,9 @@ impl KvMonotonicSessionLedger {
         }
 
         let bytes = self.encode();
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = std::path::PathBuf::from(format!(
-            "{}.tmp.{}.{}",
-            path.display(),
-            std::process::id(),
-            seq
-        ));
-
-        let write_res = (|| -> std::io::Result<()> {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&tmp_path)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            Ok(())
-        })();
+        let (mut f, tmp_path) = crate::bpack::create_temp_beside(path, true)?;
+        let write_res = f.write_all(&bytes).and_then(|()| f.sync_all());
+        drop(f);
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
@@ -731,19 +711,26 @@ impl KvMonotonicSessionLedger {
             }
         };
         let pack_cfg = ModalPackerConfig::with_budget(cfg.turn1_prefix_budget);
-        let packed =
+        let mut packed =
             pack_modal_submodular_with_tokenizer(modality, mask40, &modal_cands, &pack_cfg, tokenizer);
-        let rendered = packed.render_frame(&modal_cands);
-        let real_prefix_tokens = if rendered.is_empty() {
-            0
-        } else {
-            tokenizer.encode_text(&rendered).len()
+        // Trim whole items so the ledger only suppresses facts actually delivered.
+        let (rendered, real_prefix_tokens) = loop {
+            let text = packed.render_frame(&modal_cands);
+            if text.is_empty() {
+                break (text, 0);
+            }
+            let tokens = tokenizer.encode_text(&text).len();
+            if tokens <= cfg.turn1_prefix_budget {
+                break (text, tokens);
+            }
+            if packed.skeletons.pop().is_none() {
+                packed.verbatim_fact_ids.pop();
+            }
         };
-        debug_assert!(real_prefix_tokens <= cfg.turn1_prefix_budget);
 
         self.pinned_prefix_bytes = rendered.into_bytes();
         self.pinned_prefix_digest = fnv1a(&self.pinned_prefix_bytes);
-        self.pinned_prefix_tokens = packed.total_tokens.max(real_prefix_tokens);
+        self.pinned_prefix_tokens = real_prefix_tokens;
         self.turn_count = 1;
 
         let mut emitted =
@@ -1301,6 +1288,29 @@ mod tests {
             is_superseded: false,
             supersedes_fact_id: supersedes,
         }
+    }
+
+    #[test]
+    fn turn1_checks_rendered_bytes_before_recording_emissions() {
+        let mut ledger = KvMonotonicSessionLedger::new();
+        let cfg = KvDeltaConfig {
+            turn1_prefix_budget: 24,
+            ..KvDeltaConfig::default()
+        };
+        let tok = crate::tokenizer::NaiveTokenizer;
+        let short = mk_cand(7, 1, ("Gateway", "port", "80"), "Gateway port 80", 7, 3, None);
+        // Selection uses candidate indices, but rendering looks up the first matching ID.
+        let mut long = short.clone();
+        long.verbatim_span = "Gateway port 80 ".repeat(40);
+        long.verbatim_tokens = 120;
+        long.relevance = 0.0;
+        let frame =
+            ledger.advance_turn_with_tokenizer("Gateway port", &[long, short], &cfg, &tok);
+        let prefix = std::str::from_utf8(&ledger.pinned_prefix_bytes).unwrap();
+        assert!(tok.encode_text(prefix).len() <= cfg.turn1_prefix_budget);
+        assert!(frame.prefix_tokens <= cfg.turn1_prefix_budget);
+        assert_eq!(frame.newly_emitted_fact_ids.is_empty(), prefix.is_empty());
+        assert_eq!(ledger.pinned_fact_ids.is_empty(), prefix.is_empty());
     }
 
     #[test]

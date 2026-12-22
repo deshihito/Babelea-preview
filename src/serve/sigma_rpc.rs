@@ -13,7 +13,8 @@ use super::bproof::{
 };
 use super::{
     current_utc_day, normalize_for_compare, obj, parse_fact_id_val, parse_optional_day_arg,
-    str_list, tool_schema, JsonVal, MAX_BUDGET_TOKENS, MAX_TOP_K,
+    read_file_capped, str_list, tool_schema, JsonVal, MAX_BPROOF_FILE_BYTES, MAX_BUDGET_TOKENS,
+    MAX_TOP_K,
 };
 use crate::fact::FactId;
 use crate::overlay::OverlayEngine;
@@ -314,7 +315,8 @@ impl SigmaFeatureToggles {
         Self::default().with_json_overrides(Some(val))
     }
 
-    /// Return a copy of `self` with boolean overrides applied from an optional JSON object.
+    /// Return a copy of `self` without the features that an optional JSON object turns off. A feature
+    /// that is off in `self` stays off.
     pub fn with_json_overrides(&self, val: Option<&JsonVal>) -> Result<Self, String> {
         let Some(v) = val else {
             return Ok(*self);
@@ -331,13 +333,13 @@ impl SigmaFeatureToggles {
                 .as_bool()
                 .ok_or_else(|| format!("feature toggle '{k}' must be a boolean"))?;
             match k.as_str() {
-                "bproof_verifier" => out.bproof_verifier = b,
-                "associative_coprocessor" => out.associative_coprocessor = b,
-                "conformal_packing" => out.conformal_packing = b,
-                "unsat_gate" => out.unsat_gate = b,
-                "vocab_mask" => out.vocab_mask = b,
-                "epistemic_git" => out.epistemic_git = b,
-                "benchmark_suite" => out.benchmark_suite = b,
+                "bproof_verifier" => out.bproof_verifier &= b,
+                "associative_coprocessor" => out.associative_coprocessor &= b,
+                "conformal_packing" => out.conformal_packing &= b,
+                "unsat_gate" => out.unsat_gate &= b,
+                "vocab_mask" => out.vocab_mask &= b,
+                "epistemic_git" => out.epistemic_git &= b,
+                "benchmark_suite" => out.benchmark_suite &= b,
                 unknown => return Err(format!("unknown Sigma feature toggle '{unknown}'")),
             }
         }
@@ -692,6 +694,14 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     .ok_or_else(|| "invalid 'manifest_gen': expected unsigned integer".to_string())?,
             };
             let bind_engine_spans = parse_bool_field(args, "check_engine_liveness", true)?;
+            let has = |key: &str| args.get(key).is_some_and(|v| !matches!(v, JsonVal::Null));
+            let unbound = has("spans") && !bind_engine_spans;
+            if unbound && has("out_proof_path") {
+                return Err(
+                    "refusing 'out_proof_path' with 'check_engine_liveness': false: only a certificate checked against the store is written to disk"
+                        .to_string(),
+                );
+            }
 
             let params = BproofIssueParams {
                 manifest_gen,
@@ -699,7 +709,7 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 modality,
                 conformal_alpha_q8,
                 min_trust_tier,
-                unsat_checked,
+                unsat_checked: unsat_checked && !unbound,
             };
 
             let mut coproc_hints_used: Vec<String> = Vec::new();
@@ -756,11 +766,6 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                                 "span ({byte_start}..+{byte_len}) does not match engine provenance span ({eng_s}..{eng_e}) for fact_id {fact_id}"
                             ));
                         }
-                        if !check_fact_bitemporal_window(engine, fact_id, as_of_day) {
-                            return Err(format!(
-                                "fact_id {fact_id} is outside bitemporal validity window at as_of_day {as_of_day}"
-                            ));
-                        }
                     }
                     inputs.push(BproofSpanInput {
                         fact_id,
@@ -769,7 +774,14 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                         trust_tier,
                     });
                 }
-                BproofCertificate::issue(&tree, params, &inputs).map_err(|e| e.to_string())?
+                if bind_engine_spans {
+                    let fact_tiers: Vec<(FactId, u8)> =
+                        inputs.iter().map(|sp| (sp.fact_id, sp.trust_tier)).collect();
+                    BproofCertificate::issue_from_engine(engine, &tree, params, &fact_tiers)
+                } else {
+                    BproofCertificate::issue(&tree, params, &inputs)
+                }
+                .map_err(|e| e.to_string())?
             } else if let Some(fid_val) = args
                 .get("fact_ids")
                 .filter(|v| !matches!(v, JsonVal::Null))
@@ -921,7 +933,7 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     return Err("field 'proof_path' must be a string".to_string());
                 };
                 let path = resolve_bound_sidecar_path(engine, p_str, "proof_path", "bproof")?;
-                std::fs::read(&path).map_err(|e| format!("failed to read bound .bproof: {e}"))?
+                read_file_capped(&path, MAX_BPROOF_FILE_BYTES, "bound .bproof")?
             } else {
                 return Err(
                     "missing proof certificate: provide 'certificate_hex' or bound 'proof_path'"
@@ -1049,6 +1061,7 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 live_trust_tiers: &live_tiers,
                 expected_fact_spans: &[],
                 enforce_bitemporal_window,
+                enforce_valid_window: false,
                 full_source_audit,
             };
 
@@ -1196,7 +1209,7 @@ mod tests {
         let override_json =
             super::super::parse_json(r#"{"vocab_mask":true,"unsat_gate":false}"#).unwrap();
         let merged = toggles.with_json_overrides(Some(&override_json)).unwrap();
-        assert!(merged.vocab_mask);
+        assert!(!merged.vocab_mask);
         assert!(!merged.unsat_gate);
     }
 }

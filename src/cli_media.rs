@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::atomize::bfmi::BfmiIndex;
-use crate::bpack::{write_atomic_bytes, write_bpack, Bpack, BsrcStore, BuildOptions};
+use crate::bpack::{write_atomic_bytes, write_bpack, Bpack, BsrcStore, BuildOptions, Tombstone};
 use crate::fact::{fact_id_for, Day, Fact, FactId, FactKind, SourceRef, TokenBlock, TokenId};
 use crate::index::Index;
 use crate::ingest::media_png::{png_to_visual_tokens, PNG_SIGNATURE};
@@ -1385,9 +1385,21 @@ pub fn run_ingest_media<T: Tokenizer>(
     })
 }
 
+/// The tombstones saved beside a pack (`<file>.bpack.btomb`, else `<stem>.btomb`).
+fn load_pack_tombstone(pack_path: &Path, pack: &Bpack) -> Result<Tombstone, CliMediaError> {
+    let beside = PathBuf::from(format!("{}.btomb", pack_path.display()));
+    let path = if beside.is_file() { beside } else { pack_path.with_extension("btomb") };
+    if !path.is_file() {
+        return Ok(Tombstone::new(pack.num_facts()));
+    }
+    Tombstone::load_from_path(&path)
+        .map_err(|e| CliMediaError::Io(format!("cannot read .btomb '{}': {e}", path.display())))
+}
+
 fn verify_pack_bproof(
     pack_path: &Path,
     pack: &Bpack,
+    tombstone: &Tombstone,
 ) -> Result<(QueryMediaProofSummary, BTreeSet<FactId>), CliMediaError> {
     let Some(proof_path) = locate_sidecar(pack_path, "bproof") else {
         return Err(CliMediaError::ProofFailed(format!(
@@ -1436,9 +1448,8 @@ fn verify_pack_bproof(
             revoked_fact_ids.push(sp.fact_id);
             continue;
         };
-        if pack
-            .fact_meta_v2(dense_id)
-            .is_some_and(|m| m.is_superseded())
+        if tombstone.is_dead(dense_id)
+            || pack.fact_meta_v2(dense_id).is_some_and(|m| m.is_superseded())
         {
             revoked_fact_ids.push(sp.fact_id);
             continue;
@@ -1528,8 +1539,14 @@ pub fn run_query_media_with_tokenizer(
         ))
     })?;
 
+    let tombstone = load_pack_tombstone(&args.pack_path, &pack)?;
+    let is_live = |dense_id: u32| {
+        !tombstone.is_dead(dense_id)
+            && !pack.fact_meta_v2(dense_id).is_some_and(|m| m.is_superseded())
+    };
+
     let (proof, attested_fact_ids) = if args.verify_proof {
-        let (summary, attested) = verify_pack_bproof(&args.pack_path, &pack)?;
+        let (summary, attested) = verify_pack_bproof(&args.pack_path, &pack, &tombstone)?;
         (Some(summary), Some(attested))
     } else {
         (None, None)
@@ -1549,11 +1566,12 @@ pub fn run_query_media_with_tokenizer(
                 &query_tokens,
                 plane_filter,
                 None,
-                None,
+                Some(&tombstone),
                 args.top_k,
             );
             raw_hits
                 .into_iter()
+                .filter(|h| is_live(h.dense_id))
                 .map(|h| {
                     let token_count = pack.fact_tokens(h.dense_id).len();
                     let bsrc_span = pack.fact_span(h.dense_id);
@@ -1600,7 +1618,10 @@ pub fn run_query_media_with_tokenizer(
             } else {
                 slice
             };
-            let mut dense_ids = bfmi.locate_u24_subsequence(pattern, args.top_k);
+            let max_scan = (pack.num_facts() as usize).max(args.top_k);
+            let mut dense_ids = bfmi.locate_u24_subsequence(pattern, max_scan);
+            dense_ids.retain(|&d| is_live(d));
+            dense_ids.truncate(args.top_k);
             // For sliced PCM audio clips, `encode_pcm_stream` computes frame 0's 5-bit `onset_q`
             // without a preceding frame (`prev_log_energy_q = None`), whereas the same frame inside
             // a longer ingested stream used the previous frame's energy. Probe the remaining 31
@@ -1614,14 +1635,13 @@ pub fn run_query_media_with_tokenizer(
                 if let Some(fp0) = decode_acoustic_fingerprint(pattern[0]) {
                     let mut cand = pattern.to_vec();
                     let mut seen: BTreeSet<u32> = dense_ids.iter().copied().collect();
-                    let max_scan = (pack.num_facts() as usize).max(args.top_k);
                     for onset_q in 0u8..=31 {
                         if onset_q == fp0.onset_q {
                             continue;
                         }
                         cand[0] = pack_acoustic_fingerprint(AcousticFingerprint { onset_q, ..fp0 });
                         for did in bfmi.locate_u24_subsequence(&cand, max_scan) {
-                            if seen.contains(&did) {
+                            if seen.contains(&did) || !is_live(did) {
                                 continue;
                             }
                             let fact_toks = pack.fact_tokens(did);

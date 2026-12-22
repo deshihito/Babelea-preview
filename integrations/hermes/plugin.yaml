@@ -1,5 +1,5 @@
 name: babelea
-version: "0.4.0"
+version: "0.6.0"
 description: "Deterministic zero-weight cognitive memory provider for Hermes Agent: sub-millisecond mmap .bpack + WAL overlay, monotonic KV-cache prefix, cross-script phonetics, 2-3 hop Stigmergy, and zero-noise passthrough."
 author: Babelea
 license: MIT

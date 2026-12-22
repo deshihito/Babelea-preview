@@ -16,8 +16,8 @@ use crate::serve::{parse_json, JsonVal};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
 /// Default TCP port used by a local RustXNG instance.
 pub const DEFAULT_RUSTXNG_PORT: u16 = 29483;
@@ -154,18 +154,71 @@ struct ParsedEndpoint {
 }
 
 /// Link-local addresses (`169.254.0.0/16`, `fe80::/10`) include the cloud metadata service.
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    v4.is_unspecified()
+        || oct[0] == 0
+        || v4.is_link_local()
+        || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
+        || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+        || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+        || (oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
+        || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+        || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113)
+        || oct[0] >= 240
+}
+
 fn is_link_local(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.is_link_local(),
-            None => v6.segments()[0] & 0xffc0 == 0xfe80,
-        },
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return false;
+            }
+            if v6.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ipv4(v4);
+            }
+            let s = v6.segments();
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+                let embedded = Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                );
+                return is_forbidden_ipv4(embedded);
+            }
+            if s[0] & 0xffc0 == 0xfe80 {
+                return true;
+            }
+            if s[0] & 0xfe00 == 0xfc00 {
+                return true;
+            }
+            if (s[0] == 0x0064
+                && s[1] == 0xff9b
+                && s[2] == 0
+                && s[3] == 0
+                && s[4] == 0
+                && s[5] == 0)
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+            {
+                return true;
+            }
+            if s[0] == 0x2001 && s[1] == 0x0db8 {
+                return true;
+            }
+            false
+        }
     }
 }
 
 fn link_local_error(ip: IpAddr) -> RustXngError {
-    RustXngError::InvalidBaseUrl(format!("link-local address {ip} is not permitted"))
+    RustXngError::InvalidBaseUrl(format!(
+        "link-local or reserved address {ip} is not permitted"
+    ))
 }
 
 impl ParsedEndpoint {
@@ -326,8 +379,9 @@ fn has_parent_segment(path: &str) -> bool {
         .replace("%2e", ".")
         .replace("%2f", "/")
         .replace("%5c", "/")
+        .replace("%3b", ";")
         .split(['/', '\\'])
-        .any(|segment| segment == "..")
+        .any(|segment| segment.split(';').next().unwrap_or("") == "..")
 }
 
 #[cfg(test)]
@@ -549,7 +603,23 @@ impl RustXngClient {
 
     /// Issue `GET /config` and verify that the JSON `version` field starts with `"RustXNG"`.
     pub fn fetch_config(&self) -> Result<RustXngServiceConfig, RustXngError> {
-        let raw = self.get_raw("/config")?;
+        Self::parse_config(self.get_raw("/config")?)
+    }
+
+    /// [`Self::search`] on the very addresses at which [`Self::fetch_config`] finds a RustXNG
+    /// service, so that a second name lookup cannot redirect the query.
+    pub fn search_verified(
+        &self,
+        req: &RustXngSearchRequest,
+    ) -> Result<RustXngSearchResponse, RustXngError> {
+        let addrs = self.endpoint.resolve_addrs(self.config.allow_non_loopback)?;
+        let (raw, addr) = self.get_raw_at(&addrs, "/config")?;
+        Self::parse_config(raw)?;
+        let (raw, _) = self.get_raw_at(&[addr], &req.to_path_and_query())?;
+        Self::parse_search(raw, &req.query)
+    }
+
+    fn parse_config(raw: RawHttpResponse) -> Result<RustXngServiceConfig, RustXngError> {
         if !(200..300).contains(&raw.status_code) {
             let lossy = String::from_utf8_lossy(&raw.body);
             return Err(RustXngError::HttpStatus {
@@ -585,8 +655,13 @@ impl RustXngClient {
 
     /// Issue `GET /search?format=json&...` and parse results + `unresponsive_engines`.
     pub fn search(&self, req: &RustXngSearchRequest) -> Result<RustXngSearchResponse, RustXngError> {
-        let path_and_query = req.to_path_and_query();
-        let raw = self.get_raw(&path_and_query)?;
+        Self::parse_search(self.get_raw(&req.to_path_and_query())?, &req.query)
+    }
+
+    fn parse_search(
+        raw: RawHttpResponse,
+        query: &str,
+    ) -> Result<RustXngSearchResponse, RustXngError> {
         if !(200..300).contains(&raw.status_code) {
             let lossy = String::from_utf8_lossy(&raw.body);
             return Err(RustXngError::HttpStatus {
@@ -598,17 +673,26 @@ impl RustXngClient {
         let body_str = String::from_utf8(raw.body)
             .map_err(|e| RustXngError::MalformedHttp(format!("non-UTF-8 /search body: {e}")))?;
         let json = parse_json(&body_str).map_err(RustXngError::JsonParseError)?;
-        parse_search_response(&json, &req.query)
+        parse_search_response(&json, query)
     }
 
     fn get_raw(&self, path_and_query: &str) -> Result<RawHttpResponse, RustXngError> {
         let addrs = self.endpoint.resolve_addrs(self.config.allow_non_loopback)?;
+        self.get_raw_at(&addrs, path_and_query).map(|(raw, _)| raw)
+    }
+
+    /// The response of the first of `addrs` that accepts a connection, and that address.
+    fn get_raw_at(
+        &self,
+        addrs: &[SocketAddr],
+        path_and_query: &str,
+    ) -> Result<(RawHttpResponse, SocketAddr), RustXngError> {
         let mut last_err: Option<io::Error> = None;
-        let mut stream_opt: Option<TcpStream> = None;
-        for addr in addrs {
+        let mut stream_opt: Option<(TcpStream, SocketAddr)> = None;
+        for &addr in addrs {
             match TcpStream::connect_timeout(&addr, self.config.connect_timeout) {
                 Ok(s) => {
-                    stream_opt = Some(s);
+                    stream_opt = Some((s, addr));
                     break;
                 }
                 Err(e) => {
@@ -616,7 +700,7 @@ impl RustXngClient {
                 }
             }
         }
-        let mut stream = match stream_opt {
+        let (mut stream, addr) = match stream_opt {
             Some(s) => s,
             None => {
                 let err = last_err.unwrap_or_else(|| {
@@ -626,11 +710,13 @@ impl RustXngClient {
             }
         };
 
+        let deadline = Instant::now() + self.config.read_timeout;
+        let initial_timeout = remaining_until(deadline)?;
         stream
-            .set_read_timeout(Some(self.config.read_timeout))
+            .set_read_timeout(Some(initial_timeout))
             .map_err(|e| RustXngError::IoError(e.to_string()))?;
         stream
-            .set_write_timeout(Some(self.config.read_timeout))
+            .set_write_timeout(Some(initial_timeout))
             .map_err(|e| RustXngError::IoError(e.to_string()))?;
 
         let full_target = if self.endpoint.base_path.is_empty() {
@@ -640,15 +726,22 @@ impl RustXngClient {
         };
 
         let request = format!(
-            "GET {full_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Babelea/0.4.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-            self.endpoint.host_header()
+            "GET {full_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Babelea/{}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            self.endpoint.host_header(),
+            env!("CARGO_PKG_VERSION")
         );
         stream
             .write_all(request.as_bytes())
             .map_err(classify_io_error)?;
         stream.flush().map_err(classify_io_error)?;
 
-        read_http_response(&mut stream, self.config.max_response_bytes)
+        let mut deadline_stream = DeadlineStream {
+            stream: &mut stream,
+            deadline,
+        };
+        let raw =
+            read_http_response(&mut deadline_stream, self.config.max_response_bytes, deadline)?;
+        Ok((raw, addr))
     }
 }
 
@@ -685,9 +778,37 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+fn remaining_until(deadline: Instant) -> Result<Duration, RustXngError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(RustXngError::Timeout(
+            "overall request deadline exceeded".to_string(),
+        ));
+    }
+    Ok(remaining)
+}
+
+fn remaining_timeout(deadline: Instant) -> io::Result<Duration> {
+    remaining_until(deadline).map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e.to_string()))
+}
+
+struct DeadlineStream<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = remaining_timeout(self.deadline)?;
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buf)
+    }
+}
+
 fn read_http_response<R: Read>(
     reader: &mut R,
     max_body_bytes: usize,
+    deadline: Instant,
 ) -> Result<RawHttpResponse, RustXngError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -708,6 +829,7 @@ fn read_http_response<R: Read>(
                     "HTTP response headers exceeded 64 KiB limit".to_string(),
                 ));
             }
+            remaining_until(deadline)?;
             let n = reader.read(&mut tmp).map_err(classify_io_error)?;
             if n == 0 {
                 return Err(RustXngError::MalformedHttp(
@@ -782,7 +904,7 @@ fn read_http_response<R: Read>(
     let body = if status_code == 204 || status_code == 304 {
         Vec::new()
     } else if is_chunked {
-        read_chunked_body(reader, leftover, max_body_bytes)?
+        read_chunked_body(reader, leftover, max_body_bytes, deadline)?
     } else if let Some(cl_val) = headers.get("content-length") {
         let content_len: usize = cl_val.trim().parse().map_err(|_| {
             RustXngError::MalformedHttp(format!("invalid Content-Length '{cl_val}'"))
@@ -792,9 +914,9 @@ fn read_http_response<R: Read>(
                 limit: max_body_bytes,
             });
         }
-        read_exact_bounded(reader, leftover, content_len)?
+        read_exact_bounded(reader, leftover, content_len, deadline)?
     } else {
-        read_until_eof_bounded(reader, leftover, max_body_bytes)?
+        read_until_eof_bounded(reader, leftover, max_body_bytes, deadline)?
     };
 
     Ok(RawHttpResponse {
@@ -833,6 +955,7 @@ fn read_exact_bounded<R: Read>(
     reader: &mut R,
     mut buf: Vec<u8>,
     expected_len: usize,
+    deadline: Instant,
 ) -> Result<Vec<u8>, RustXngError> {
     if buf.len() >= expected_len {
         buf.truncate(expected_len);
@@ -841,6 +964,7 @@ fn read_exact_bounded<R: Read>(
     buf.reserve((expected_len - buf.len()).min(64 * 1024));
     let mut tmp = [0u8; 4096];
     while buf.len() < expected_len {
+        remaining_until(deadline)?;
         let remaining = expected_len - buf.len();
         let to_read = remaining.min(tmp.len());
         let n = reader.read(&mut tmp[..to_read]).map_err(classify_io_error)?;
@@ -859,6 +983,7 @@ fn read_until_eof_bounded<R: Read>(
     reader: &mut R,
     mut buf: Vec<u8>,
     max_body_bytes: usize,
+    deadline: Instant,
 ) -> Result<Vec<u8>, RustXngError> {
     if buf.len() > max_body_bytes {
         return Err(RustXngError::ResponseTooLarge {
@@ -867,6 +992,7 @@ fn read_until_eof_bounded<R: Read>(
     }
     let mut tmp = [0u8; 4096];
     loop {
+        remaining_until(deadline)?;
         let n = reader.read(&mut tmp).map_err(classify_io_error)?;
         if n == 0 {
             break;
@@ -885,14 +1011,16 @@ struct BufferedReader<'a, R: Read> {
     inner: &'a mut R,
     buf: Vec<u8>,
     pos: usize,
+    deadline: Instant,
 }
 
 impl<'a, R: Read> BufferedReader<'a, R> {
-    fn new(inner: &'a mut R, initial: Vec<u8>) -> Self {
+    fn new(inner: &'a mut R, initial: Vec<u8>, deadline: Instant) -> Self {
         Self {
             inner,
             buf: initial,
             pos: 0,
+            deadline,
         }
     }
 
@@ -947,6 +1075,7 @@ impl<'a, R: Read> BufferedReader<'a, R> {
     }
 
     fn refill(&mut self) -> Result<(), RustXngError> {
+        remaining_until(self.deadline)?;
         self.buf.clear();
         self.pos = 0;
         let mut tmp = [0u8; 4096];
@@ -965,8 +1094,9 @@ fn read_chunked_body<R: Read>(
     reader: &mut R,
     leftover: Vec<u8>,
     max_body_bytes: usize,
+    deadline: Instant,
 ) -> Result<Vec<u8>, RustXngError> {
-    let mut br = BufferedReader::new(reader, leftover);
+    let mut br = BufferedReader::new(reader, leftover, deadline);
     let mut decoded = Vec::new();
     loop {
         let size_line = br.read_line_crlf(MAX_CHUNK_LINE_BYTES)?;
@@ -985,7 +1115,6 @@ fn read_chunked_body<R: Read>(
         })?;
 
         if chunk_size == 0 {
-            // Consume optional trailer headers until empty CRLF line (bounded to prevent DoS).
             let mut trailer_lines = 0usize;
             loop {
                 let trailer = br.read_line_crlf(MAX_CHUNK_LINE_BYTES)?;
@@ -1160,7 +1289,7 @@ mod link_local_tests {
             let url = format!("http://{host}/latest/meta-data");
             assert!(parse_and_validate_endpoint(&url, true).is_err(), "{url}");
         }
-        for host in ["127.0.0.1", "192.168.1.10", "[2001:db8::1]"] {
+        for host in ["127.0.0.1", "192.168.1.10", "[2606:2800:220:1:248:1893:25c8:1946]"] {
             let url = format!("http://{host}:8080");
             assert!(parse_and_validate_endpoint(&url, true).is_ok(), "{url}");
         }
@@ -1172,5 +1301,41 @@ mod link_local_tests {
             base_path: String::new(),
         };
         assert!(resolved.resolve_addrs(true).is_err());
+    }
+
+    #[test]
+    fn issue196_expanded_ssrf_matrix_path_and_overall_deadline() {
+        for host in [
+            "0.0.0.0",
+            "[::]",
+            "100.100.100.200",
+            "192.0.0.192",
+            "[fd00:ec2::254]",
+            "[64:ff9b::169.254.169.254]",
+            "[2001:db8::1]",
+            "[::ffff:100.100.100.200]",
+        ] {
+            let url = format!("http://{host}/latest/meta-data");
+            assert!(parse_and_validate_endpoint(&url, true).is_err(), "{url}");
+        }
+        for path in [
+            "/api/..;param/admin",
+            "/api/%2e%2e;v=1/admin",
+            "/api/..%3bparam/admin",
+        ] {
+            let url = format!("http://127.0.0.1:8080{path}");
+            assert!(parse_and_validate_endpoint(&url, false).is_err(), "{url}");
+        }
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        struct EmptyReader;
+        impl std::io::Read for EmptyReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        assert!(matches!(
+            super::read_exact_bounded(&mut EmptyReader, Vec::new(), 4, expired),
+            Err(super::RustXngError::Timeout(_))
+        ));
     }
 }

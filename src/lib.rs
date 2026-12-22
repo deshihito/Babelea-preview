@@ -1,6 +1,6 @@
 //! Babelea — a deterministic knowledge layer one level above RAG.
 //!
-//! Pipeline stages, core types, and contracts from `SPEC.md` (v0.2–v0.4.0 Σ):
+//! Pipeline stages, core types, and contracts from `SPEC.md` (v0.2–v0.6.0):
 //! - **Write time**: sentence atomization, normalization, date resolution,
 //!   rule-based entity typing, and automatic supersession.
 //! - **Query time**: deterministic surprisal retrieval, bridge expansion,
@@ -21,6 +21,7 @@ pub mod bpack_infinite_wire;
 pub mod cli_media;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cli_uketori;
+pub mod chronoresonance;
 pub mod code;
 pub mod derive;
 pub mod entities;
@@ -44,6 +45,7 @@ pub mod retrieve;
 pub mod serialize;
 pub mod serve;
 pub mod soa_compress;
+pub mod spanmdl;
 pub mod store;
 pub mod text_norm;
 pub mod tokenizer;
@@ -51,7 +53,7 @@ pub mod tune;
 pub mod uketori;
 pub mod web;
 
-// Core v0.4.0 high-level re-exports.
+// Core high-level re-exports.
 pub use bpack::{Bpack, BsrcStore, BuildOptions, Tombstone};
 pub use index::Index;
 pub use overlay::OverlayEngine;

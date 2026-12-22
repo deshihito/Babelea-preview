@@ -16,6 +16,7 @@
 
 use crate::bpack::{Bpack, FactMetaV2, Tombstone};
 use crate::fact::{fnv1a, Day, FactId, TokenId};
+use crate::text_norm::{is_negated_contraction, straight_apostrophes};
 use crate::tokenizer::Tokenizer;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -57,10 +58,12 @@ impl TrustTier {
         self as u8
     }
 
-    /// Auto-promote `L0 -> L1` when independent domain observations reach `popcnt >= 2`.
+    /// Auto-promote `L0 -> L1` when independent domain observations reach `popcnt >= 3`.
+    /// With `domain_bloom64_mask` setting `k = 2` bits per domain, a single domain
+    /// sets at most 2 bits and must never self-promote `L0 -> L1`.
     #[inline]
     pub fn effective_with_domain_bloom(self, origin_domain_bloom: u64) -> Self {
-        if self == TrustTier::L0 && origin_domain_bloom.count_ones() >= 2 {
+        if self == TrustTier::L0 && origin_domain_bloom.count_ones() >= 3 {
             TrustTier::L1
         } else {
             self
@@ -1236,11 +1239,11 @@ struct SpannedNumericMention {
 /// (handles arbitrary orders of magnitude from `1e-18` to `1e+24` without absolute-epsilon blindness).
 #[inline]
 pub fn numeric_values_approx_eq(a: f64, b: f64) -> bool {
-    if a == b {
-        return true;
-    }
     if !a.is_finite() || !b.is_finite() {
         return false;
+    }
+    if a == b {
+        return true;
     }
     let scale = a.abs().max(b.abs());
     if scale == 0.0 {
@@ -1537,27 +1540,17 @@ pub fn primary_numeric_mention_display(text: &str) -> Option<String> {
 
 /// Detect negation / prohibition polarity markers in English or Japanese fact statements.
 pub fn has_negation_marker(text: &str) -> bool {
-    for w in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'') {
+    for w in straight_apostrophes(text).split(|c: char| !c.is_ascii_alphanumeric() && c != '\'') {
         if w.len() >= 2
             && (w.eq_ignore_ascii_case("not")
                 || w.eq_ignore_ascii_case("never")
                 || w.eq_ignore_ascii_case("no")
                 || w.eq_ignore_ascii_case("none")
                 || w.eq_ignore_ascii_case("cannot")
-                || w.eq_ignore_ascii_case("can't")
-                || w.eq_ignore_ascii_case("mustn't")
-                || w.eq_ignore_ascii_case("shouldn't")
-                || w.eq_ignore_ascii_case("won't")
-                || w.eq_ignore_ascii_case("don't")
-                || w.eq_ignore_ascii_case("doesn't")
-                || w.eq_ignore_ascii_case("didn't")
-                || w.eq_ignore_ascii_case("isn't")
-                || w.eq_ignore_ascii_case("aren't")
-                || w.eq_ignore_ascii_case("wasn't")
-                || w.eq_ignore_ascii_case("weren't")
                 || w.eq_ignore_ascii_case("prohibited")
                 || w.eq_ignore_ascii_case("forbidden")
-                || w.eq_ignore_ascii_case("disabled"))
+                || w.eq_ignore_ascii_case("disabled")
+                || is_negated_contraction(w.as_bytes()))
         {
             return true;
         }
@@ -1772,14 +1765,7 @@ fn compute_decoded_anchors_with_spanned(
             || raw_tok.eq_ignore_ascii_case("never")
             || raw_tok.eq_ignore_ascii_case("no")
             || raw_tok.eq_ignore_ascii_case("cannot")
-            || raw_tok.eq_ignore_ascii_case("isn't")
-            || raw_tok.eq_ignore_ascii_case("aren't")
-            || raw_tok.eq_ignore_ascii_case("wasn't")
-            || raw_tok.eq_ignore_ascii_case("weren't")
-            || raw_tok.eq_ignore_ascii_case("mustn't")
-            || raw_tok.eq_ignore_ascii_case("don't")
-            || raw_tok.eq_ignore_ascii_case("doesn't")
-            || raw_tok.eq_ignore_ascii_case("didn't")
+            || is_negated_contraction(straight_apostrophes(raw_tok).as_bytes())
         {
             continue;
         }

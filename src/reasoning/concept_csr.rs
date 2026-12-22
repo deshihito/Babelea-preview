@@ -1940,6 +1940,9 @@ impl ConceptCsrIndex {
                 {
                     return Err(ConceptCsrError::CorruptAutomaton("invalid posting score"));
                 }
+                if postings.last().is_some_and(|p: &ConceptPosting| p.doc_id >= doc_id) {
+                    return Err(ConceptCsrError::CorruptAutomaton("postings out of order"));
+                }
                 postings.push(ConceptPosting {
                     doc_id,
                     tf_weighted,
@@ -1947,6 +1950,15 @@ impl ConceptCsrIndex {
                 });
                 tf_pairs.push((doc_id, tf_weighted));
                 pos += 12;
+            }
+            for blk in &blocks {
+                let held = &postings[blk.start_idx as usize..blk.end_idx as usize];
+                if held.last().map(|p| p.doc_id) != Some(blk.max_doc_id)
+                    || held.iter().any(|p| p.score > blk.max_score)
+                    || blk.max_score > max_score
+                {
+                    return Err(ConceptCsrError::CorruptAutomaton("block bounds do not match postings"));
+                }
             }
 
             raw_tf.insert(concept_id, tf_pairs);
@@ -2612,6 +2624,30 @@ mod tests {
         let mid = bad.len() / 2;
         bad[mid] ^= 0x55;
         assert_eq!(ConceptPivotFst::from_bytes(&bad), Err(ConceptCsrError::ChecksumMismatch));
+    }
+
+    #[test]
+    fn csr_rejects_postings_out_of_order_or_beyond_their_block() {
+        let fst = ConceptPivotFst::builtin();
+        let mut csr = ConceptCsrIndex::new();
+        for (id, text) in [(1, "server alpha"), (2, "server beta gamma"), (3, "server")] {
+            csr.add_fact(id, text, 0, 5, &fst);
+        }
+        csr.finalize();
+        assert!(ConceptCsrIndex::from_bytes(&csr.to_bytes()).is_ok());
+        let edits: [fn(&mut ConceptPostingList); 3] = [
+            |l| l.postings.swap(0, 1),
+            |l| l.blocks[0].max_doc_id = 0,
+            |l| l.blocks[0].max_score = 0.0,
+        ];
+        for edit in edits {
+            let mut bad = csr.clone();
+            edit(bad.lists.values_mut().find(|l| l.postings.len() == 3).unwrap());
+            assert!(matches!(
+                ConceptCsrIndex::from_bytes(&bad.to_bytes()),
+                Err(ConceptCsrError::CorruptAutomaton(_))
+            ));
+        }
     }
 
     #[test]

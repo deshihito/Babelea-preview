@@ -19,6 +19,7 @@ use crate::serialize::dfa_mask::{
     is_technical_identifier, GroundedDecodingDfa,
 };
 use crate::serialize::evidence_frame::{EvidenceEntry, EvidenceFrame, FrameStatus, TrustTier};
+use crate::text_norm::{is_negated_contraction, straight_apostrophes};
 use crate::tokenizer::Tokenizer;
 
 /// Mandatory provenance tag required on any sub-claim backed by `FrameStatus::L0Unverified`.
@@ -617,6 +618,7 @@ fn fast_detect_negation(text: &str) -> bool {
             }
         }
     }
+    let text = straight_apostrophes(text);
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -640,34 +642,18 @@ fn fast_detect_negation(text: &str) -> bool {
                 2 => w.eq_ignore_ascii_case(b"no"),
                 3 => w.eq_ignore_ascii_case(b"not") || w.eq_ignore_ascii_case(b"nor"),
                 4 => w.eq_ignore_ascii_case(b"none"),
-                5 => {
-                    w.eq_ignore_ascii_case(b"never")
-                        || w.eq_ignore_ascii_case(b"can't")
-                        || w.eq_ignore_ascii_case(b"won't")
-                        || w.eq_ignore_ascii_case(b"don't")
-                        || w.eq_ignore_ascii_case(b"isn't")
-                }
-                6 => {
-                    w.eq_ignore_ascii_case(b"cannot")
-                        || w.eq_ignore_ascii_case(b"aren't")
-                        || w.eq_ignore_ascii_case(b"wasn't")
-                }
-                7 => {
-                    w.eq_ignore_ascii_case(b"neither")
-                        || w.eq_ignore_ascii_case(b"without")
-                        || w.eq_ignore_ascii_case(b"doesn't")
-                        || w.eq_ignore_ascii_case(b"weren't")
-                        || w.eq_ignore_ascii_case(b"mustn't")
-                }
+                5 => w.eq_ignore_ascii_case(b"never"),
+                6 => w.eq_ignore_ascii_case(b"cannot"),
+                7 => w.eq_ignore_ascii_case(b"neither") || w.eq_ignore_ascii_case(b"without"),
                 8 => w.eq_ignore_ascii_case(b"disabled"),
-                9 => w.eq_ignore_ascii_case(b"forbidden") || w.eq_ignore_ascii_case(b"shouldn't"),
+                9 => w.eq_ignore_ascii_case(b"forbidden"),
                 10 => {
                     w.eq_ignore_ascii_case(b"prohibited") || w.eq_ignore_ascii_case(b"disallowed")
                 }
                 11 => w.eq_ignore_ascii_case(b"unsupported"),
                 _ => false,
             };
-            if matched {
+            if matched || is_negated_contraction(w) {
                 return true;
             }
         } else {

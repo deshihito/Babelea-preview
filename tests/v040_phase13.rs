@@ -1797,6 +1797,14 @@ fn issue92_json_bproof_path_matches_budget_and_null_when_empty() {
     });
     let r500 = search_with_provider(&p500, &client, &req, &tok, 1_700_000_000).unwrap();
     let j500 = web_search_result_to_json(&r500, client.provider_name());
+    let mut large_id = r500.clone();
+    large_id.packed_spans[0].fact_id = u64::MAX;
+    let json = web_search_result_to_json(&large_id, client.provider_name());
+    let spans = json.get("spans").unwrap().as_arr().unwrap();
+    assert_eq!(
+        spans[0].get("fact_id").and_then(JsonVal::as_str),
+        Some("18446744073709551615")
+    );
     let path500 = j500.get("bproof_path").and_then(JsonVal::as_str).unwrap();
 
     // Hit with tighter budget (10 tokens) -> different bproof_path matching the smaller span set

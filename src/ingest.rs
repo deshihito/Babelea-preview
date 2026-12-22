@@ -547,21 +547,6 @@ fn interval_contains_exception(
     from_ok && to_ok && !(outer_from == inner_from && outer_to == Some(inner_to))
 }
 
-/// Remove one whole patch (batch) from the store and index: every
-/// fact whose source pack equals `pack` is deleted, and supersession
-/// links from surviving facts into the removed set are cleared (a
-/// fact whose superseder was removed becomes active again). This is
-/// the production library's update operation (SPEC §11): applying a
-/// new patch replaces the previous one — patches never accumulate.
-/// Derived facts are reconciled in the same operation (SPEC
-/// §9.3): conclusions whose premises were removed are retracted,
-/// and conclusions a removed direct fact was blocking are
-/// materialized, so the patched store matches a fresh store of
-/// the surviving patches. `recorded_at` is the day derivation's
-/// current-conclusion gate is evaluated against. Returns the
-/// number of facts removed.
-/// Canonical supersession predicate shared by forward ingest, reverse-order
-/// ingest, and reactivated-fact reconciliation in [`remove_patch`].
 /// Whether two statements are the same kind of multi-valued relation with different objects
 /// (`Ulm is located in Bavaria.`, `Ulm is located in Swabia.`), so that both hold at once. Objects
 /// that differ only in their numbers (`requires Rust 1.85`, `requires Rust 1.90`) are one value.
@@ -582,6 +567,8 @@ pub(crate) fn relations_coexist(a: &str, b: &str) -> bool {
     }
 }
 
+/// Canonical supersession predicate shared by forward ingest, reverse-order
+/// ingest, and reactivated-fact reconciliation in [`remove_patch`].
 fn should_supersede_fact(newer: &Fact, older: &Fact, allow_same_day: bool) -> bool {
     if newer.id == older.id
         || newer.subject.is_none()
@@ -630,6 +617,19 @@ fn should_supersede_fact(newer: &Fact, older: &Fact, allow_same_day: bool) -> bo
     true
 }
 
+/// Remove one whole patch (batch) from the store and index: every
+/// fact whose source pack equals `pack` is deleted, and supersession
+/// links from surviving facts into the removed set are cleared (a
+/// fact whose superseder was removed becomes active again). This is
+/// the production library's update operation (SPEC §11): applying a
+/// new patch replaces the previous one — patches never accumulate.
+/// Derived facts are reconciled in the same operation (SPEC
+/// §9.3): conclusions whose premises were removed are retracted,
+/// and conclusions a removed direct fact was blocking are
+/// materialized, so the patched store matches a fresh store of
+/// the surviving patches. `recorded_at` is the day derivation's
+/// current-conclusion gate is evaluated against. Returns the
+/// number of facts removed.
 pub fn remove_patch<T: Tokenizer>(
     store: &mut Store,
     index: &mut Index,
@@ -795,6 +795,20 @@ pub fn ingest_raw_facts<T: Tokenizer>(
     raws: &[RawFact],
     source_pack: &str,
     recorded_at: Day,
+) -> Vec<FactId> {
+    ingest_raw_facts_guarded(store, index, tokenizer, raws, source_pack, recorded_at, &|_, _| true)
+}
+
+/// [`ingest_raw_facts`] in which one fact supersedes another only when
+/// `may_supersede(newer, older)` allows it.
+pub(crate) fn ingest_raw_facts_guarded<T: Tokenizer>(
+    store: &mut Store,
+    index: &mut Index,
+    tokenizer: &T,
+    raws: &[RawFact],
+    source_pack: &str,
+    recorded_at: Day,
+    may_supersede: &dyn Fn(FactId, FactId) -> bool,
 ) -> Vec<FactId> {
     let mut ids = Vec::new();
     for raw in raws {
@@ -1041,14 +1055,16 @@ pub fn ingest_raw_facts<T: Tokenizer>(
             superseder_id = candidates
                 .iter()
                 .filter_map(|&cid| store.get(cid))
-                .filter(|f| should_supersede_fact(f, &fact, false))
+                .filter(|f| should_supersede_fact(f, &fact, false) && may_supersede(f.id, fact.id))
                 .min_by_key(|f| (f.valid_from, f.id))
                 .map(|f| f.id);
             if superseder_id.is_none() {
                 old_ids = candidates
                     .iter()
                     .filter_map(|&cid| store.get(cid))
-                    .filter(|f| should_supersede_fact(&fact, f, true))
+                    .filter(|f| {
+                        should_supersede_fact(&fact, f, true) && may_supersede(fact.id, f.id)
+                    })
                     .map(|f| f.id)
                     .collect();
                 old_ids.sort_unstable();
@@ -1076,6 +1092,13 @@ pub fn ingest_raw_facts<T: Tokenizer>(
                 let dead: std::collections::HashSet<FactId> = old_ids.iter().copied().collect();
                 crate::derive::retract_derived(store, index, &dead);
             }
+            crate::derive::retract_conclusion_stated_by(
+                store,
+                index,
+                tokenizer,
+                id,
+                may_supersede,
+            );
             crate::derive::derive_from(store, index, tokenizer, id, recorded_at);
         }
         ids.push(id);
@@ -2083,6 +2106,7 @@ mod tests {
 }
 
 pub mod biba_manifest;
+pub(crate) mod directives;
 pub mod ingest_gate;
 pub mod corroborate;
 pub mod ffmpeg_bridge;

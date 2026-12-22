@@ -360,6 +360,7 @@ pub fn rank_dense_ids_bwt_mem(
     // `dense_id -> Vec<(q_byte_start, q_byte_end, char_len, surprisal)>`
     let mut per_fact_matches: HashMap<u32, Vec<(usize, usize, usize, f64)>> = HashMap::new();
     let mut enclosed_ids: Vec<u32> = Vec::new();
+    let mut row_enclosed: Vec<u32> = Vec::new();
     let mut clipped_rel: Vec<(usize, usize)> = Vec::new();
     let mut extra_query_subranges: Vec<(usize, usize)> = Vec::new();
 
@@ -374,18 +375,26 @@ pub fn rank_dense_ids_bwt_mem(
         enclosed_ids.clear();
         clipped_rel.clear();
         let probes = mem.corpus_freq.min(cfg.max_locate_freq);
-        let mut had_unindexed_hit = false;
+        let mut had_unenclosed_hit = false;
 
         for row in mem.sp..(mem.sp + probes) {
             let pos = bfmi.sa_at_row(row);
-            let overlaps = bfmi.inspect_pos_fact_overlaps(
+            row_enclosed.clear();
+            bfmi.inspect_pos_fact_overlaps(
                 pos,
                 mem.byte_len(),
-                &mut enclosed_ids,
+                &mut row_enclosed,
                 &mut clipped_rel,
             );
-            if overlaps == 0 {
-                had_unindexed_hit = true;
+            // An occurrence that no fact encloses, in an unindexed region or across a fact
+            // boundary, can hide a shorter match that lies inside a fact.
+            if row_enclosed.is_empty() {
+                had_unenclosed_hit = true;
+            }
+            for &dense_id in &row_enclosed {
+                if !enclosed_ids.contains(&dense_id) {
+                    enclosed_ids.push(dense_id);
+                }
             }
         }
 
@@ -415,7 +424,7 @@ pub fn rank_dense_ids_bwt_mem(
             }
         }
 
-        if had_unindexed_hit {
+        if had_unenclosed_hit {
             extract_in_fact_sub_mems(bfmi, query, mem.byte_range, cfg, &mut extra_query_subranges);
         }
     }
@@ -460,13 +469,13 @@ pub fn rank_dense_ids_bwt_mem(
         let mut matched_mems = 0usize;
         let mut matched_chars = 0usize;
 
-        for (s, e, char_len, surprisal) in intervals {
-            let _ = s;
+        for (s, e, _, surprisal) in intervals {
             if e > max_end {
+                // Count only the query characters that an earlier, overlapping match left out.
+                matched_chars += query[s.max(max_end)..e].chars().count();
                 max_end = e;
                 total_score += surprisal;
                 matched_mems += 1;
-                matched_chars += char_len;
             }
         }
         if matched_mems > 0 && total_score > 0.0 {
@@ -578,6 +587,27 @@ mod tests {
     }
 
     #[test]
+    fn a_match_across_a_heading_and_a_fact_does_not_hide_a_longer_match_in_another_fact() {
+        let src = "## Cryo Backup Policy\nFact zero covers general maintenance.\nRefer to Cryo Backup Policy for RPO limits.";
+        let f0 = src.find("Fact zero").unwrap();
+        let f0_end = f0 + "Fact zero covers general maintenance.".len();
+        let f1 = src.find("Refer to").unwrap();
+        let bfmi = BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(
+            src,
+            &[(f0, f0_end), (f1, src.len())],
+        ))
+        .unwrap();
+        let cfg = BwtMemConfig {
+            gamma: 1.35,
+            tau: 0.5,
+            max_locate_freq: 64,
+        };
+        let hits = rank_dense_ids_bwt_mem(&bfmi, "Cryo Backup Policy\nFact", &cfg, 5);
+        assert_eq!(hits[0].dense_id, 1, "{hits:?}");
+        assert!(hits[0].matched_chars >= "Cryo Backup Policy".len(), "{hits:?}");
+    }
+
+    #[test]
     fn mem_extraction_matches_bruteforce_oracle_with_zero_contained_substrings() {
         let corpus = "abcde bcdf xbcdy aaaaaaaaa東京特許許可局 LiFePO4_v2";
         let bfmi = BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(
@@ -606,6 +636,20 @@ mod tests {
             let expected = brute_force_mems(corpus, q);
             assert_eq!(got, expected, "MEM mismatch on query {q:?}");
         }
+    }
+
+    #[test]
+    fn overlapping_matches_count_each_query_character_once() {
+        let f0 = "Token ABCD paired with CDEF here.";
+        let f1 = "Unrelated padding text.";
+        let src = format!("{f0}\n{f1}");
+        let spans = [(0, f0.len()), (f0.len() + 1, src.len())];
+        let bfmi = BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(&src, &spans)).unwrap();
+        let hits = rank_dense_ids_bwt_mem(&bfmi, "ABCDEF", &BwtMemConfig::default(), 4);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].dense_id, 0);
+        assert_eq!(hits[0].matched_mems, 2);
+        assert_eq!(hits[0].matched_chars, 6);
     }
 
     #[test]

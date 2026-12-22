@@ -11,11 +11,12 @@
 use super::bproof::{
     hash256, hex_decode, hex_encode, hex_encode_32, verify_bproof_offline, BproofCertificate,
     BproofIssueParams, BproofSpanInput, BproofVerifyContext, BsrcMerkleTree,
-    TRUST_TIER_L1_CORROBORATED, TRUST_TIER_L2_VERIFIED,
+    TRUST_TIER_L1_CORROBORATED,
 };
+use super::infinite_rpc::open_confined_pack_context;
 use super::{
-    current_utc_day, normalize_for_compare, obj, parse_optional_day_arg, tool_schema, JsonVal,
-    MAX_TOP_K,
+    current_utc_day, normalize_for_compare, obj, parse_optional_day_arg, read_file_capped,
+    tool_schema, JsonVal, MAX_BPROOF_FILE_BYTES, MAX_TOP_K,
 };
 use crate::atomize::bfmi::BfmiIndex;
 use crate::bpack::{
@@ -1691,7 +1692,8 @@ fn handle_query_media<T: Tokenizer>(
     args: &JsonVal,
 ) -> Result<JsonVal, String> {
     let pack_path = resolve_pack_path(engine, allowed_root, args)?;
-    let pack = Bpack::open(&pack_path).map_err(|e| format!("failed to open .bpack: {e}"))?;
+    let pack_ctx = open_confined_pack_context(engine, allowed_root, &pack_path)?;
+    let pack = &pack_ctx.pack;
 
     let (query_tokens, modality_code) = build_query_tokens(tokenizer, args)?;
     let mode = args
@@ -1708,9 +1710,14 @@ fn handle_query_media<T: Tokenizer>(
     let raw_top_k = args.get("top_k").and_then(JsonVal::as_usize).unwrap_or(10);
     let top_k = raw_top_k.clamp(1, MAX_MEDIA_TOP_K.min(MAX_TOP_K));
 
-    let ranked_hits: Vec<(u32, f64)> = if mode == "wand" {
-        let (hits, _stats) =
-            pack.search_cross_modal_wand(&query_tokens, plane_filter, None, None, top_k);
+    let mut ranked_hits: Vec<(u32, f64)> = if mode == "wand" {
+        let (hits, _stats) = pack.search_cross_modal_wand(
+            &query_tokens,
+            plane_filter,
+            None,
+            Some(&pack_ctx.tombstone),
+            top_k,
+        );
         hits.into_iter().map(|h| (h.dense_id, h.score)).collect()
     } else {
         let bfmi = if let Some(bfmi_path) =
@@ -1719,14 +1726,15 @@ fn handle_query_media<T: Tokenizer>(
             let bytes = std::fs::read(&bfmi_path)
                 .map_err(|e| format!("failed to read confined .bfmi: {e}"))?;
             let loaded = BfmiIndex::from_bytes(bytes).map_err(|e| format!("invalid .bfmi: {e}"))?;
-            validate_bfmi_against_bpack(&loaded, &pack)?;
+            validate_bfmi_against_bpack(&loaded, pack)?;
             loaded
         } else {
-            let bytes = BfmiIndex::compile_from_bpack_u24_arena(&pack);
+            let bytes = BfmiIndex::compile_from_bpack_u24_arena(pack);
             BfmiIndex::from_bytes(bytes).map_err(|e| format!("failed to compile .bfmi: {e}"))?
         };
 
-        let mut dense_ids = bfmi.locate_u24_subsequence(&query_tokens, top_k);
+        let wanted = top_k.saturating_add(pack_ctx.tombstone.dead_count());
+        let mut dense_ids = bfmi.locate_u24_subsequence(&query_tokens, wanted);
         if dense_ids.is_empty() {
             let content_only: Vec<TokenId> = query_tokens
                 .iter()
@@ -1736,15 +1744,18 @@ fn handle_query_media<T: Tokenizer>(
                 })
                 .collect();
             if !content_only.is_empty() {
-                dense_ids = bfmi.locate_u24_subsequence(&content_only, top_k);
+                dense_ids = bfmi.locate_u24_subsequence(&content_only, wanted);
             }
         }
+        dense_ids.retain(|&d| !pack_ctx.tombstone.is_dead(d));
         dense_ids
             .into_iter()
+            .take(top_k)
             .enumerate()
             .map(|(rank, d)| (d, 1.0 / ((rank + 1) as f64)))
             .collect()
     };
+    ranked_hits.retain(|&(d, _)| !pack_ctx.is_revoked(engine, d));
 
     let mut hits_json = Vec::with_capacity(ranked_hits.len());
     let mut bproof_span_inputs = Vec::new();
@@ -1762,7 +1773,7 @@ fn handle_query_media<T: Tokenizer>(
                     fact_id,
                     byte_start: start,
                     byte_len: len,
-                    trust_tier: TRUST_TIER_L2_VERIFIED,
+                    trust_tier: pack_ctx.live_tier_u8(engine, dense_id),
                 });
             }
         }
@@ -1841,8 +1852,7 @@ fn handle_query_media<T: Tokenizer>(
                     .as_str()
                     .ok_or_else(|| "field 'bproof_path' must be a string".to_string())?;
                 let p = resolve_confined_media_path(allowed_root, s, "bproof_path", "bproof")?;
-                let raw = std::fs::read(&p)
-                    .map_err(|e| format!("failed to read confined .bproof: {e}"))?;
+                let raw = read_file_capped(&p, MAX_BPROOF_FILE_BYTES, "confined .bproof")?;
                 Some(
                     BproofCertificate::from_bytes(&raw)
                         .map_err(|e| format!("invalid .bproof certificate: {e}"))?,
@@ -1881,6 +1891,15 @@ fn handle_query_media<T: Tokenizer>(
                     ]));
                     continue;
                 }
+                if s.trust_tier < TRUST_TIER_L1_CORROBORATED {
+                    bproof_skipped_spans.push(obj(vec![
+                        ("fact_id", JsonVal::Str(s.fact_id.to_string())),
+                        ("byte_start", JsonVal::UInt(s.byte_start as u64)),
+                        ("byte_len", JsonVal::UInt(s.byte_len as u64)),
+                        ("reason", JsonVal::Str("trust_tier_below_l1".to_string())),
+                    ]));
+                    continue;
+                }
                 provable_spans.push(s);
             }
 
@@ -1889,7 +1908,7 @@ fn handle_query_media<T: Tokenizer>(
                     "omitted .bproof: no search hits to prove".to_string()
                 } else if !bproof_skipped_spans.is_empty() {
                     format!(
-                            "omitted .bproof: {} hit span(s) skipped (exceeds .bproof u16::MAX=65535 byte limit or .bsrc bounds)",
+                            "omitted .bproof: {} hit span(s) skipped (exceeds .bproof u16::MAX=65535 byte limit or .bsrc bounds, or is held below L1)",
                             bproof_skipped_spans.len()
                         )
                 } else {
@@ -1899,7 +1918,7 @@ fn handle_query_media<T: Tokenizer>(
             } else {
                 if !bproof_skipped_spans.is_empty() {
                     bproof_note = Some(format!(
-                            "skipped {} unprovable span(s) exceeding .bproof u16::MAX=65535 byte limit or .bsrc bounds",
+                            "skipped {} unprovable span(s) exceeding .bproof u16::MAX=65535 byte limit or .bsrc bounds, or held below L1",
                             bproof_skipped_spans.len()
                         ));
                 }
@@ -1927,6 +1946,25 @@ fn handle_query_media<T: Tokenizer>(
         };
 
         if let Some(cert) = cert_opt {
+            let mut revoked = Vec::new();
+            let mut live_tiers: Vec<(FactId, u8)> = Vec::new();
+            let mut fact_spans = Vec::new();
+            for sp in &cert.spans {
+                let Some(d) = pack.find_dense_id(sp.fact_id) else {
+                    fact_spans.push((sp.fact_id, u32::MAX, 0));
+                    continue;
+                };
+                if pack_ctx.is_revoked(engine, d) {
+                    revoked.push(sp.fact_id);
+                }
+                live_tiers
+                    .push((sp.fact_id, pack_ctx.live_tier_u8(engine, d).min(sp.trust_tier)));
+                let span = pack.fact_span(d).and_then(|(s, e)| {
+                    Some((u32::try_from(s).ok()?, u16::try_from(e.checked_sub(s)?).ok()?))
+                });
+                let (start, len) = span.unwrap_or((u32::MAX, 0));
+                fact_spans.push((sp.fact_id, start, len));
+            }
             let ctx = BproofVerifyContext {
                 expected_merkle_root: None,
                 expected_commitment_digest: None,
@@ -1936,10 +1974,11 @@ fn handle_query_media<T: Tokenizer>(
                 require_unsat_checked: false,
                 max_conformal_alpha_q8: None,
                 engine: None,
-                revoked_fact_ids: &[],
-                live_trust_tiers: &[],
-                expected_fact_spans: &[],
+                revoked_fact_ids: &revoked,
+                live_trust_tiers: &live_tiers,
+                expected_fact_spans: &fact_spans,
                 enforce_bitemporal_window: false,
+                enforce_valid_window: false,
                 full_source_audit: true,
             };
             let report = verify_bproof_offline(&cert, &bsrc_bytes, &ctx);

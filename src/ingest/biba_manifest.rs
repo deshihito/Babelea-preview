@@ -607,6 +607,7 @@ impl BibaConflictTracker {
             return BibaResolution::Retain;
         }
         let norm_stmt = statement.trim().to_string();
+        // Issue #194: a duplicate fact_id write never downgrades a live fact's trust tier.
         if let Some(existing_same) = self.facts.get(&fact_id) {
             if !existing_same.tombstoned {
                 if existing_same.statement == norm_stmt && existing_same.tier >= tier {
@@ -633,22 +634,16 @@ impl BibaConflictTracker {
             }
         }
         let Some(slot_key) = Self::slot_key_for_statement(&norm_stmt) else {
-            if tier != TrustTier::ColdArchive {
-                self.facts.insert(
+            self.facts.insert(
+                fact_id,
+                TrackedTieredFact {
                     fact_id,
-                    TrackedTieredFact {
-                        fact_id,
-                        tier,
-                        statement: norm_stmt,
-                        tombstoned: false,
-                    },
-                );
-            }
-            return if tier == TrustTier::ColdArchive {
-                BibaResolution::Retain
-            } else {
-                BibaResolution::Supersede
-            };
+                    tier,
+                    statement: norm_stmt,
+                    tombstoned: false,
+                },
+            );
+            return BibaResolution::Supersede;
         };
 
         let existing_ids = self
@@ -658,9 +653,6 @@ impl BibaConflictTracker {
             .unwrap_or_default();
 
         if existing_ids.is_empty() {
-            if tier == TrustTier::ColdArchive {
-                return BibaResolution::Retain;
-            }
             self.facts.insert(
                 fact_id,
                 TrackedTieredFact {
@@ -674,11 +666,15 @@ impl BibaConflictTracker {
             return BibaResolution::Supersede;
         }
 
+        // Phase 1: evaluate ALL live conflicting facts in the slot before mutating any state.
         let mut overall = BibaResolution::Supersede;
         let mut to_tombstone = Vec::new();
         let mut new_forks = Vec::new();
 
         for &eid in &existing_ids {
+            if eid == fact_id {
+                continue;
+            }
             let Some(existing) = self.facts.get(&eid) else {
                 continue;
             };
@@ -705,9 +701,12 @@ impl BibaConflictTracker {
             }
         }
 
-        for tid in &to_tombstone {
-            if let Some(f) = self.facts.get_mut(tid) {
-                f.tombstoned = true;
+        // Phase 2: only tombstone existing slot facts when ALL conflicts allow Supersede.
+        if overall == BibaResolution::Supersede {
+            for tid in &to_tombstone {
+                if let Some(f) = self.facts.get_mut(tid) {
+                    f.tombstoned = true;
+                }
             }
         }
 
@@ -722,7 +721,9 @@ impl BibaConflictTracker {
         );
 
         let slot_vec = self.active_by_slot.entry(slot_key).or_default();
-        slot_vec.retain(|id| !to_tombstone.contains(id));
+        if overall == BibaResolution::Supersede {
+            slot_vec.retain(|id| !to_tombstone.contains(id));
+        }
         if !slot_vec.contains(&fact_id) {
             slot_vec.push(fact_id);
         }
@@ -893,4 +894,76 @@ mod tests {
         bytes[mid] ^= 0x01;
         assert!(BmanifestV3::decode(&bytes).is_err());
     }
+
+
+    #[test]
+    fn issue194_duplicate_fact_id_lower_tier_never_downgrades() {
+        let mut tracker = BibaConflictTracker::new();
+        let stmt_l2 = "ServiceAlpha operates in Tokyo since 2025-01-01.";
+        let stmt_l3 = "ServiceBeta operates in Kyoto since 2025-01-01.";
+
+        assert_eq!(
+            tracker.apply_write(101, TrustTier::L2Verified, stmt_l2),
+            BibaResolution::Supersede
+        );
+        assert_eq!(
+            tracker.apply_write(102, TrustTier::L3Axiom, stmt_l3),
+            BibaResolution::Supersede
+        );
+
+        assert_eq!(
+            tracker.apply_write(101, TrustTier::L0Staging, "ServiceAlpha operates in Osaka."),
+            BibaResolution::DisputedFork
+        );
+        let f101 = tracker.get(101).unwrap();
+        assert_eq!(f101.tier, TrustTier::L2Verified);
+        assert_eq!(f101.statement, stmt_l2);
+        assert!(!f101.tombstoned);
+
+        assert_eq!(
+            tracker.apply_write(102, TrustTier::L0Staging, "ServiceBeta operates in Nara."),
+            BibaResolution::DisputedFork
+        );
+        let f102 = tracker.get(102).unwrap();
+        assert_eq!(f102.tier, TrustTier::L3Axiom);
+        assert_eq!(f102.statement, stmt_l3);
+        assert!(!f102.tombstoned);
+
+        assert_eq!(
+            tracker.apply_write(104, TrustTier::L0Staging, "ServiceGamma runs in Kobe."),
+            BibaResolution::Supersede
+        );
+        assert_eq!(
+            tracker.apply_write(104, TrustTier::L1Corroborated, "ServiceGamma runs in Kobe."),
+            BibaResolution::Supersede
+        );
+        assert_eq!(tracker.get(104).unwrap().tier, TrustTier::L1Corroborated);
+    }
+
+    #[test]
+    fn issue194_mixed_tier_slot_disputed_fork_leaves_all_existing_untombstoned() {
+        let mut tracker = BibaConflictTracker::new();
+        assert_eq!(
+            tracker.apply_write(1, TrustTier::L0Staging, "NodeDelta runs in Osaka since 2024."),
+            BibaResolution::Supersede
+        );
+        assert_eq!(
+            tracker.apply_write(2, TrustTier::L2Verified, "NodeDelta runs in Tokyo since 2025."),
+            BibaResolution::Supersede
+        );
+        assert_eq!(
+            tracker.apply_write(3, TrustTier::L0Staging, "NodeDelta runs in Sapporo since 2025."),
+            BibaResolution::DisputedFork
+        );
+        let res = tracker.apply_write(
+            4,
+            TrustTier::L1Corroborated,
+            "NodeDelta runs in Fukuoka since 2026.",
+        );
+        assert_eq!(res, BibaResolution::DisputedFork);
+        assert!(!tracker.get(2).unwrap().tombstoned);
+        assert!(!tracker.get(3).unwrap().tombstoned);
+        assert!(!tracker.get(4).unwrap().tombstoned);
+    }
+
 }

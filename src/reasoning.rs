@@ -28,6 +28,7 @@ use crate::pack::violates_interrogative_attribute_gate;
 use crate::resolve::find_dates;
 use crate::text_norm::{content_stems, is_kanji, is_katakana, is_stopword};
 use crate::tokenizer::Tokenizer;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,7 +291,7 @@ pub fn extract_phonetic_tokens(text: &str) -> Vec<PhoneticToken> {
             let mut char_cnt = 0usize;
             while end < text.len() {
                 let c = text[end..].chars().next().unwrap();
-                if is_katakana(c) {
+                if continues_katakana(c) {
                     end += c.len_utf8();
                     char_cnt += 1;
                 } else {
@@ -365,7 +366,7 @@ pub fn filter_phonetic_tokens_for_lexical_matches(
         if qt.is_katakana {
             let end = tail
                 .char_indices()
-                .take_while(|(_, c)| is_katakana(*c))
+                .take_while(|(_, c)| continues_katakana(*c))
                 .last()
                 .map(|(i, c)| i + c.len_utf8())
                 .unwrap_or(0);
@@ -557,9 +558,53 @@ pub fn phonetic_skeletons_match(a: &str, b: &str) -> bool {
     false
 }
 
+/// Whether `c` continues a katakana word: a katakana, or a combining voiced or semi-voiced sound
+/// mark (U+3099, U+309A) written after one.
+fn continues_katakana(c: char) -> bool {
+    is_katakana(c) || matches!(c, '\u{3099}' | '\u{309A}')
+}
+
+/// The fullwidth form of a halfwidth katakana (U+FF66..=U+FF9D); any other character unchanged.
+fn fullwidth_katakana(c: char) -> char {
+    const FULLWIDTH: [char; 56] = [
+        'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ー', 'ア', 'イ', 'ウ', 'エ', 'オ',
+        'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ', 'チ', 'ツ', 'テ', 'ト', 'ナ',
+        'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ', 'ム', 'メ', 'モ', 'ヤ', 'ユ',
+        'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン',
+    ];
+    match c {
+        '\u{FF66}'..='\u{FF9D}' => FULLWIDTH[(c as u32 - 0xFF66) as usize],
+        _ => c,
+    }
+}
+
+/// The katakana `c` becomes with a voiced sound mark (゛), or with a semi-voiced one (゜) when
+/// `semi` is set; `c` unchanged when it takes none.
+fn voiced_katakana(c: char, semi: bool) -> char {
+    let step = match c {
+        'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' => 1 + u32::from(semi),
+        'カ' | 'キ' | 'ク' | 'ケ' | 'コ' | 'サ' | 'シ' | 'ス' | 'セ' | 'ソ' | 'タ' | 'チ' | 'ツ'
+        | 'テ' | 'ト'
+            if !semi =>
+        {
+            1
+        }
+        'ウ' if !semi => return 'ヴ',
+        _ => return c,
+    };
+    char::from_u32(c as u32 + step).unwrap_or(c)
+}
+
 pub fn katakana_to_consonant_skeleton(word: &str) -> String {
     let mut raw = String::new();
-    for ch in word.chars() {
+    let mut chars = word.chars().map(fullwidth_katakana).peekable();
+    while let Some(mut ch) = chars.next() {
+        // A sound mark written as its own character, combining (U+3099, U+309A) or halfwidth
+        // (ﾞ, ﾟ), belongs to the kana before it.
+        if let Some(&mark @ ('\u{3099}' | '\u{309A}' | 'ﾞ' | 'ﾟ')) = chars.peek() {
+            chars.next();
+            ch = voiced_katakana(ch, matches!(mark, '\u{309A}' | 'ﾟ'));
+        }
         if matches!(
             ch,
             'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ャ' | 'ュ' | 'ョ' | 'ッ' | 'ー' | '・'
@@ -594,83 +639,117 @@ pub fn katakana_to_consonant_skeleton(word: &str) -> String {
 }
 
 pub fn english_to_consonant_skeleton(word: &str) -> String {
-    let orig = word.to_ascii_lowercase();
-    let mut w = orig.clone();
-    if w.ends_with("che") && w.len() >= 5 {
-        let trunc = w.len() - 3;
-        w.replace_range(trunc.., "se");
+    let mut w = word.to_ascii_lowercase().into_bytes();
+    let hard_gi_word = w.starts_with(b"login")
+        || w.starts_with(b"plugin")
+        || w == b"git"
+        || w.starts_with(b"github");
+    if w.ends_with(b"che") && w.len() >= 5 {
+        w.truncate(w.len() - 3);
+        w.extend_from_slice(b"se");
     }
     for (pat, rep) in [
-        ("tion", "sn"),
-        ("sion", "sn"),
-        ("tch", "C"),
-        ("ch", "C"),
-        ("sh", "s"),
-        ("th", "s"),
-        ("ck", "k"),
-        ("qu", "k"),
-        ("ph", "f"),
-        ("dg", "j"),
+        (&b"tion"[..], &b"sn"[..]),
+        (b"sion", b"sn"),
+        (b"tch", b"C"),
+        (b"ch", b"C"),
+        (b"sh", b"s"),
+        (b"th", b"s"),
+        (b"ck", b"k"),
+        (b"qu", b"k"),
+        (b"ph", b"f"),
+        (b"dg", b"j"),
     ] {
-        w = w.replace(pat, rep);
+        replace_in_place(&mut w, pat, rep);
     }
-    let bytes = w.as_bytes();
+    let bytes = w.as_slice();
     let n = bytes.len();
     let is_vowel = |b: u8| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y');
 
-    let mut raw = String::new();
+    let mut out = String::with_capacity(2 * n);
     for i in 0..n {
         let b = bytes[i];
         if is_vowel(b) {
             continue;
         }
         match b {
-            b'C' => raw.push('c'),
+            b'C' => push_collapsed(&mut out, 'c'),
             b'c' => {
                 let nxt = if i + 1 < n { bytes[i + 1] } else { 0 };
                 if matches!(nxt, b'e' | b'i' | b'y') {
-                    raw.push('s');
+                    push_collapsed(&mut out, 's');
                 } else {
-                    raw.push('k');
+                    push_collapsed(&mut out, 'k');
                 }
             }
             b'g' => {
                 let prev = if i > 0 { bytes[i - 1] } else { 0 };
                 let nxt = if i + 1 < n { bytes[i + 1] } else { 0 };
-                let hard_gi = nxt == b'i'
-                    && (orig.starts_with("login")
-                        || orig.starts_with("plugin")
-                        || orig == "git"
-                        || orig.starts_with("github"));
+                let hard_gi = nxt == b'i' && hard_gi_word;
                 if (prev == b'n' && (i + 1 == n || !is_vowel(nxt))) || hard_gi {
-                    raw.push('g');
+                    push_collapsed(&mut out, 'g');
                 } else if matches!(nxt, b'e' | b'i' | b'y') {
-                    raw.push('j');
+                    push_collapsed(&mut out, 'j');
                 } else {
-                    raw.push('g');
+                    push_collapsed(&mut out, 'g');
                 }
             }
-            b'l' => raw.push('r'),
-            b'v' => raw.push('b'),
-            b'z' => raw.push('s'),
-            b'x' => raw.push_str("ks"),
+            b'l' => push_collapsed(&mut out, 'r'),
+            b'v' => push_collapsed(&mut out, 'b'),
+            b'z' => push_collapsed(&mut out, 's'),
+            b'x' => {
+                push_collapsed(&mut out, 'k');
+                push_collapsed(&mut out, 's');
+            }
             b'r' => {
                 let prev_v = i > 0 && is_vowel(bytes[i - 1]);
                 let next_v = i + 1 < n && is_vowel(bytes[i + 1]);
                 if !(prev_v && !next_v) {
-                    raw.push('r');
+                    push_collapsed(&mut out, 'r');
                 }
             }
             b'w' | b'h' => {
                 if i + 1 < n && is_vowel(bytes[i + 1]) {
-                    raw.push(b as char);
+                    push_collapsed(&mut out, b as char);
                 }
             }
-            b'a'..=b'z' => raw.push(b as char),
+            b'a'..=b'z' => push_collapsed(&mut out, b as char),
             _ => {}
         }
     }
-    collapse_repeats(&raw)
+    out
+}
+
+/// Replaces each non-overlapping `pat` in `buf`, left to right as `str::replace` does, with
+/// `rep`, which is not longer than `pat`. Works in place.
+fn replace_in_place(buf: &mut Vec<u8>, pat: &[u8], rep: &[u8]) {
+    let Some(first) = buf
+        .windows(pat.len())
+        .position(|w| w[0] == pat[0] && w == pat)
+    else {
+        return;
+    };
+    let mut read = first;
+    let mut write = first;
+    while read < buf.len() {
+        if buf[read] == pat[0] && buf[read..].starts_with(pat) {
+            buf[write..write + rep.len()].copy_from_slice(rep);
+            write += rep.len();
+            read += pat.len();
+        } else {
+            buf[write] = buf[read];
+            write += 1;
+            read += 1;
+        }
+    }
+    buf.truncate(write);
+}
+
+/// Appends `ch` unless `out` already ends with it, as [`collapse_repeats`] would remove it.
+fn push_collapsed(out: &mut String, ch: char) {
+    if !out.ends_with(ch) {
+        out.push(ch);
+    }
 }
 
 fn collapse_repeats(s: &str) -> String {
@@ -1040,44 +1119,60 @@ fn is_interrogative_kanji_compound(s: &str) -> bool {
 
 fn extract_ascii_content_stems(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
-    let chars: Vec<char> = text.chars().collect();
+    visit_ascii_content_stems(text, |stem| {
+        out.insert(stem);
+        false
+    });
+    out
+}
+
+/// Passes each stem [`extract_ascii_content_stems`] collects to `visit`, in text order, and stops
+/// as soon as `visit` returns `true`. Returns whether it stopped.
+fn visit_ascii_content_stems(text: &str, mut visit: impl FnMut(String) -> bool) -> bool {
+    let bytes = text.as_bytes();
     let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i].is_ascii_alphanumeric() {
-            let st = i;
-            while i < chars.len() && chars[i].is_ascii_alphanumeric() {
-                i += 1;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let st = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let tok = &text[st..i];
+        let low = tok.to_ascii_lowercase();
+        if low.bytes().all(|b| b.is_ascii_digit()) {
+            if low.len() >= 2 && visit(low) {
+                return true;
             }
-            let tok: String = chars[st..i].iter().collect();
-            let low = tok.to_ascii_lowercase();
-            let all_digits = low.chars().all(|c| c.is_ascii_digit());
-            if all_digits {
-                if low.len() >= 2 {
-                    out.insert(low);
-                }
-                continue;
-            }
-            if low.len() >= 2 && !is_stopword(&low) && !crate::retrieve::is_function_word(&low) {
-                out.insert(crate::text_norm::light_stem(&low));
-                out.insert(low);
-            }
-            let parts = crate::text_norm::split_camel_case(&tok);
+            continue;
+        }
+        if low.len() >= 2
+            && !is_stopword(&low)
+            && !crate::retrieve::is_function_word(&low)
+            && (visit(crate::text_norm::light_stem(&low)) || visit(low))
+        {
+            return true;
+        }
+        // A camel-case boundary is always before an uppercase letter.
+        if tok.bytes().any(|b| b.is_ascii_uppercase()) {
+            let parts = crate::text_norm::split_camel_case(tok);
             if parts.len() > 1 {
                 for p in parts {
                     let plow = p.to_ascii_lowercase();
                     if plow.len() >= 3
                         && !is_stopword(&plow)
                         && !crate::retrieve::is_function_word(&plow)
+                        && visit(crate::text_norm::light_stem(&plow))
                     {
-                        out.insert(crate::text_norm::light_stem(&plow));
+                        return true;
                     }
                 }
             }
-        } else {
-            i += 1;
         }
     }
-    out
+    false
 }
 
 fn extract_katakana_words(text: &str) -> Vec<String> {
@@ -1194,11 +1289,10 @@ impl QueryContentMatcher {
                 return true;
             }
         }
-        if !self.ascii_stems.is_empty() {
-            let f_ascii = extract_ascii_content_stems(fact_text);
-            if self.ascii_stems.iter().any(|s| f_ascii.contains(s)) {
-                return true;
-            }
+        if !self.ascii_stems.is_empty()
+            && visit_ascii_content_stems(fact_text, |s| self.ascii_stems.contains(&s))
+        {
+            return true;
         }
         if !self.katakana_words.is_empty() {
             let f_kata = extract_katakana_words(fact_text);
@@ -1293,9 +1387,10 @@ fn phonetic_edge_bloom40_bits(tag: u8, skel: &str) -> u64 {
 /// Computes the 40-bit zero-false-negative content feature Bloom mask stored in `.bpack` v2 `FactMetaV2`.
 pub(crate) fn compute_fact_content_bloom40(fact_text: &str) -> u64 {
     let mut mask = 0u64;
-    for s in extract_ascii_content_stems(fact_text) {
+    visit_ascii_content_stems(fact_text, |s| {
         mask |= content_bloom40_bit(1, s.as_bytes());
-    }
+        false
+    });
     for fk in extract_katakana_words(fact_text) {
         mask |= katakana_edge_bloom40_bits(&fk);
     }
@@ -1575,9 +1670,11 @@ pub fn discover_multihop_chains(
         || q_low.contains("which region");
 
     let mut raw_chains: Vec<(usize, MultiHopChain)> = Vec::new();
+    let splits: Vec<(&str, &str)> = slot_texts.iter().map(|s| split_lhs_rhs(s)).collect();
+    let lhs_lows: Vec<OnceCell<String>> = splits.iter().map(|_| OnceCell::new()).collect();
 
     for i in 0..slot_texts.len() {
-        let (lhs_1, rhs_1) = split_lhs_rhs(&slot_texts[i]);
+        let (lhs_1, rhs_1) = splits[i];
         if rhs_1.is_empty() {
             continue;
         }
@@ -1613,8 +1710,8 @@ pub fn discover_multihop_chains(
             if j == i {
                 continue;
             }
-            let (lhs_2, rhs_2) = split_lhs_rhs(st_j);
-            let lhs_2_low = lhs_2.to_ascii_lowercase();
+            let (lhs_2, rhs_2) = splits[j];
+            let lhs_2_low = lhs_lows[j].get_or_init(|| lhs_2.to_ascii_lowercase());
             let matched_b1 = bridges_1
                 .iter()
                 .find(|b| lhs_2.contains(b.as_str()) || lhs_2_low.contains(&b.to_ascii_lowercase()));
@@ -1656,8 +1753,8 @@ pub fn discover_multihop_chains(
                 if k == i || k == j {
                     continue;
                 }
-                let (lhs_3, _) = split_lhs_rhs(st_k);
-                let lhs_3_low = lhs_3.to_ascii_lowercase();
+                let (lhs_3, _) = splits[k];
+                let lhs_3_low = lhs_lows[k].get_or_init(|| lhs_3.to_ascii_lowercase());
                 let matched_b2 = bridges_2.iter().find(|b2| {
                     lhs_3.contains(b2.as_str()) || lhs_3_low.contains(&b2.to_ascii_lowercase())
                 });
@@ -1705,6 +1802,12 @@ pub fn discover_multihop_chains(
 fn split_lhs_rhs(s: &str) -> (&str, &str) {
     let clean = s.trim();
     if contains_cjk_or_kana(clean) {
+        // A leading conjunction is not the subject, and the は or が inside it (`では、`,
+        // `ところが、`) is not a particle.
+        let clean = ["または、", "あるいは、", "しかしながら、", "ところが、", "だが、", "では、", "それでは、"]
+            .iter()
+            .find_map(|c| clean.strip_prefix(c))
+            .map_or(clean, str::trim_start);
         if let Some(idx) = clean.find('は') {
             return (clean[..idx].trim(), clean[idx + 'は'.len_utf8()..].trim());
         }
@@ -2005,8 +2108,18 @@ pub fn is_symbolic_calc_query(query: &str) -> bool {
         || ql.contains("latest")
         || ql.contains("earliest")
         || ql.contains("how many days")
-        || ql.contains("total ")
+        || asks_total(&ql)
         || ql.contains("how many times")
+}
+
+/// Whether a lowercased query asks for a total: `total` not continued by an ASCII letter, digit or
+/// `_` (`total cost`, `the total?`, a query ending in `total`; not `totally` or `total_count`).
+fn asks_total(ql: &str) -> bool {
+    ql.match_indices("total").any(|(i, _)| {
+        !ql.as_bytes()
+            .get(i + 5)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    })
 }
 
 /// Extracts an absolute date `(days_since_epoch, "YYYY-MM-DD")` from text, supporting both
@@ -2015,7 +2128,16 @@ pub fn extract_date_in_text(s: &str) -> Option<(i64, String)> {
     let bytes = s.as_bytes();
     if bytes.len() >= 10 {
         for i in 0..=bytes.len() - 10 {
-            if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit())
+            // Not part of a longer identifier or number (`550e8400-2026-12-09-4466…`,
+            // `03-2026-12-09`, `2026-12-09-01`).
+            let joined_before =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-');
+            let joined_after = bytes.get(i + 10).is_some_and(|b| b.is_ascii_digit())
+                || (bytes.get(i + 10) == Some(&b'-')
+                    && bytes.get(i + 11).is_some_and(|b| b.is_ascii_digit()));
+            if !joined_before
+                && !joined_after
+                && bytes[i..i + 4].iter().all(|b| b.is_ascii_digit())
                 && bytes[i + 4] == b'-'
                 && bytes[i + 5..i + 7].iter().all(|b| b.is_ascii_digit())
                 && bytes[i + 7] == b'-'
@@ -2149,7 +2271,7 @@ pub fn synthesize_symbolic_candidates(
     }
 
     // C. Comma-aware unit-aligned Numeric Sum (`合計` / `総額` / `total`)
-    let asks_sum = query.contains("合計") || query.contains("総額") || ql.contains("total ");
+    let asks_sum = query.contains("合計") || query.contains("総額") || asks_total(&ql);
     if asks_sum && slot_texts.len() >= 2 {
         let mut seen_slots: HashSet<&str> = HashSet::new();
         let mut items: Vec<(f64, String)> = Vec::new();
@@ -2231,7 +2353,11 @@ pub fn synthesize_symbolic_candidates(
             .iter()
             .any(|s| (asks_kai && s.contains("回")) || (asks_ken && s.contains("件")));
         if !already_explicit {
-            let cnt = slot_texts.len();
+            // The same statement retrieved twice is one event.
+            let mut distinct: Vec<&str> = slot_texts.iter().map(|s| s.trim()).collect();
+            distinct.sort_unstable();
+            distinct.dedup();
+            let cnt = distinct.len();
             let anchors = vec![cnt.to_string()];
             if matches!(style, StyleRegister::English) {
                 out.push((format!("It occurred {cnt} times."), anchors));
@@ -2313,6 +2439,10 @@ fn extract_primary_amount_and_unit(s: &str) -> Option<(f64, String)> {
             {
                 i += 1;
             }
+            // A trailing `.` or `,` ends the sentence or clause (`costs $19.99.`).
+            while matches!(chars[i - 1], '.' | ',') {
+                i -= 1;
+            }
             let num_str: String = chars[st..i].iter().filter(|&&c| c != ',').collect();
             if let Ok(val) = num_str.parse::<f64>() {
                 let rest: String = chars[i..].iter().collect();
@@ -2326,27 +2456,48 @@ fn extract_primary_amount_and_unit(s: &str) -> Option<(f64, String)> {
                     {
                         matched = Some(if u == "万円" {
                             (val * 10_000.0, "円".to_string())
-                        } else if u.eq_ignore_ascii_case("usd") {
+                        } else if matches!(u, "USD" | "usd" | "dollars" | "dollar" | "ドル") {
+                            // `30.01 dollars` and `$19.99` are the same currency.
                             (val, "USD".to_string())
+                        } else if u == "yen" {
+                            (val, "円".to_string())
                         } else {
                             (val, u.to_string())
                         });
                         break;
                     }
                 }
+                // A minus sign right before the number (`-500円`, `$-20`) or before its currency
+                // symbol (`-$20`) makes the amount negative, unless the minus joins an identifier
+                // (`server-2`).
+                let mut p = st;
+                let minus_before_number = p > 0 && chars[p - 1] == '-';
+                if minus_before_number {
+                    p -= 1;
+                }
                 // Check prefix currency symbols (`$100`, `¥28,000`, `￥28,000`) if no suffix unit matched.
+                let mut q = p;
+                while q > 0 && chars[q - 1].is_ascii_whitespace() {
+                    q -= 1;
+                }
+                let prefix_unit = match q.checked_sub(1).map(|k| chars[k]) {
+                    Some('¥' | '￥') => Some("円"),
+                    Some('$') => Some("USD"),
+                    _ => None,
+                };
+                let minus_at = if minus_before_number {
+                    Some(p)
+                } else if prefix_unit.is_some() && q >= 2 && chars[q - 2] == '-' {
+                    Some(q - 2)
+                } else {
+                    None
+                };
+                let negative = minus_at.is_some_and(|m| m == 0 || !chars[m - 1].is_ascii_alphanumeric());
                 if matched.is_none() {
-                    let mut p = st;
-                    while p > 0 && chars[p - 1].is_ascii_whitespace() {
-                        p -= 1;
-                    }
-                    if p > 0 {
-                        match chars[p - 1] {
-                            '¥' | '￥' => matched = Some((val, "円".to_string())),
-                            '$' => matched = Some((val, "USD".to_string())),
-                            _ => {}
-                        }
-                    }
+                    matched = prefix_unit.map(|u| (val, u.to_string()));
+                }
+                if negative {
+                    matched = matched.map(|(v, u)| (-v, u));
                 }
                 if let Some((norm_val, unit)) = matched {
                     if is_currency_unit(&unit) {
@@ -2855,12 +3006,14 @@ pub fn clean_premise_sentence(raw: &str) -> String {
     if s.is_empty() {
         return s;
     }
-    let ends_punct = s.ends_with('。')
-        || s.ends_with('.')
-        || s.ends_with('！')
-        || s.ends_with('!')
-        || s.ends_with('？')
-        || s.ends_with('?');
+    // The sentence can end inside a closing bracket or quote: `(See RFC 9110.)`, `「完了。」`.
+    let core = s.trim_end_matches([')', '）', ']', '］', '"', '”', '\'', '’', '」', '』']);
+    let ends_punct = core.ends_with('。')
+        || core.ends_with('.')
+        || core.ends_with('！')
+        || core.ends_with('!')
+        || core.ends_with('？')
+        || core.ends_with('?');
     if !ends_punct {
         if contains_cjk_or_kana(&s) {
             s.push('。');
@@ -3057,6 +3210,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_leading_conjunction_is_not_the_subject() {
+        assert_eq!(
+            split_lhs_rhs("では、k8s-batch-east は東京リージョンにある。"),
+            ("k8s-batch-east", "東京リージョンにある。")
+        );
+        assert_eq!(
+            split_lhs_rhs("ところが、待機系が停止した。"),
+            ("待機系", "停止した。")
+        );
+        let slots = vec![
+            "バッチワーカーは k8s-batch-east で動いている。".to_string(),
+            "では、k8s-batch-east は東京リージョンにある。".to_string(),
+        ];
+        let chains = discover_multihop_chains(
+            "バッチワーカーはどのリージョンにありますか？",
+            &slots,
+            StyleRegister::PoliteJa,
+        );
+        assert!(
+            chains.first().is_some_and(|c| c.synthesized_text.contains("東京リージョン")),
+            "{chains:?}"
+        );
+    }
+
+    #[test]
     fn zero_dict_phonetic_metaphone_bridge_matches_12_cross_script_pairs() {
         let pairs = [
             ("キャッシュ", "cache"),
@@ -3080,6 +3258,35 @@ mod tests {
                 "expected cross-script phonetic match for {ja} ({jp:?}) <-> {en} ({ep:?})"
             );
         }
+    }
+
+    #[test]
+    fn halfwidth_and_decomposed_katakana_read_like_fullwidth() {
+        let database = extract_phonetic_tokens("database");
+        for word in ["ﾃﾞｰﾀﾍﾞｰｽ", "テ\u{3099}ータヘ\u{3099}ース"] {
+            assert_eq!(katakana_to_consonant_skeleton(word), "dtbs", "{word}");
+            let tokens = extract_phonetic_tokens(word);
+            assert_eq!(count_cross_script_phonetic_hits(&tokens, &database), 1, "{word}");
+        }
+        for (word, fullwidth) in [
+            ("ﾌﾟﾛﾄｺﾙ", "プロトコル"),
+            ("フ\u{309A}ロトコル", "プロトコル"),
+            ("ﾌﾞﾗｳｻﾞ", "ブラウザ"),
+        ] {
+            assert_eq!(
+                katakana_to_consonant_skeleton(word),
+                katakana_to_consonant_skeleton(fullwidth),
+                "{word}"
+            );
+        }
+        assert!(fact_has_content_match(
+            "ﾃﾞｰﾀﾍﾞｰｽの設定は？",
+            "The production database listens on port 5432."
+        ));
+        assert!(fact_has_content_match(
+            "Which port does the database use?",
+            "本番テ\u{3099}ータヘ\u{3099}ースはポート5432で稼働する。"
+        ));
     }
 
     #[test]
@@ -3158,6 +3365,96 @@ mod tests {
         );
     }
 
+    fn extract_ascii_content_stems_reference(text: &str) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i].is_ascii_alphanumeric() {
+                let st = i;
+                while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                let tok: String = chars[st..i].iter().collect();
+                let low = tok.to_ascii_lowercase();
+                let all_digits = low.chars().all(|c| c.is_ascii_digit());
+                if all_digits {
+                    if low.len() >= 2 {
+                        out.insert(low);
+                    }
+                    continue;
+                }
+                if low.len() >= 2 && !is_stopword(&low) && !crate::retrieve::is_function_word(&low) {
+                    out.insert(crate::text_norm::light_stem(&low));
+                    out.insert(low);
+                }
+                let parts = crate::text_norm::split_camel_case(&tok);
+                if parts.len() > 1 {
+                    for p in parts {
+                        let plow = p.to_ascii_lowercase();
+                        if plow.len() >= 3
+                            && !is_stopword(&plow)
+                            && !crate::retrieve::is_function_word(&plow)
+                        {
+                            out.insert(crate::text_norm::light_stem(&plow));
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn ascii_content_stems_match_the_char_scan() {
+        let mut inputs: Vec<String> = [
+            "",
+            "getUserById returns HTTPServer config v2",
+            "The gateway listens on port 8080 since 2024-05-01.",
+            "ユーザーIDはabc123、XMLHttpRequestとJSONParserを使う。",
+            "naïve café — Zürich's HTTP2Server ran 3x faster; a B c DE fGh",
+            "Studies were running quickly, then studied: universities' communities.",
+            "x9 99 9 Q AB aB Ab ab_cd ab-cd a.b é1é 1é1",
+        ]
+        .map(String::from)
+        .to_vec();
+        let alphabet = ["a", "B", "1", "x", "Y", "é", " ", "-", "s"];
+        let mut level = vec![String::new()];
+        for _ in 0..5 {
+            level = level
+                .iter()
+                .flat_map(|w| alphabet.iter().map(move |c| format!("{w}{c}")))
+                .collect();
+            inputs.extend(level.iter().cloned());
+        }
+        let probes: Vec<HashSet<String>> = inputs[..100]
+            .iter()
+            .map(|p| extract_ascii_content_stems_reference(p))
+            .collect();
+        for (n, text) in inputs.iter().enumerate() {
+            let stems = extract_ascii_content_stems_reference(text);
+            assert_eq!(extract_ascii_content_stems(text), stems, "{text}");
+            let mut bits = 0u64;
+            visit_ascii_content_stems(text, |s| {
+                bits |= content_bloom40_bit(1, s.as_bytes());
+                false
+            });
+            let expected = stems.iter().fold(0, |m, s| m | content_bloom40_bit(1, s.as_bytes()));
+            assert_eq!(bits, expected, "{text}");
+            if n < 1000 {
+                for probe in &probes {
+                    assert_eq!(
+                        visit_ascii_content_stems(text, |s| probe.contains(&s)),
+                        probe.iter().any(|s| stems.contains(s)),
+                        "{probe:?} / {text}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn multihop_3hop_chain_and_possessive_u4_trap_work() {
         let slots_3hop = vec![
@@ -3184,6 +3481,29 @@ mod tests {
         let trap = reason_over_pack("決済APIの担当者の自宅住所はどこですか？", &trap_slots);
         assert!(trap.abstain);
         assert_eq!(trap.abstain_reason, Some("missing_possessive_target_attribute"));
+    }
+
+    #[test]
+    fn a_minus_sign_makes_an_amount_negative() {
+        for (text, want) in [
+            ("早期割引は-500円である。", (-500.0, "円")),
+            ("Coupon adjustment is -$20.", (-20.0, "USD")),
+            ("Coupon adjustment is $-20 today", (-20.0, "USD")),
+            ("値引きは-¥1,000である。", (-1000.0, "円")),
+            ("server-2 台", (2.0, "台")),
+        ] {
+            assert_eq!(
+                extract_primary_amount_and_unit(text),
+                Some((want.0, want.1.to_string())),
+                "{text}"
+            );
+        }
+        let yen = vec!["基本料金は3000円である。".to_string(), "早期割引は-500円である。".to_string()];
+        let res = reason_over_pack("合計はいくらですか？", &yen);
+        assert_eq!(res.best_synthesis.as_deref(), Some("合計は2500円です。"));
+        let usd = vec!["Base fee is $100.".to_string(), "Coupon adjustment is -$20.".to_string()];
+        let res = reason_over_pack("What is the total cost?", &usd);
+        assert_eq!(res.best_synthesis.as_deref(), Some("The total is 80 USD."));
     }
 
     #[test]
@@ -3222,6 +3542,26 @@ mod tests {
     }
 
     #[test]
+    fn an_iso_date_inside_an_identifier_is_not_a_date() {
+        for text in [
+            "UUID 550e8400-2026-12-09-446655440000",
+            "serial 03-2026-12-09",
+            "serial 2026-12-09-01",
+        ] {
+            assert_eq!(extract_date_in_text(text), None, "{text}");
+        }
+        assert_eq!(
+            extract_date_in_text("ID 550e8400-2026-12-09-4466 は2026-10-01から実施された。")
+                .map(|(_, iso)| iso),
+            Some("2026-10-01".to_string())
+        );
+        assert_eq!(
+            extract_date_in_text("Deployed at 2026-12-09T10:30:00Z.").map(|(_, iso)| iso),
+            Some("2026-12-09".to_string())
+        );
+    }
+
+    #[test]
     fn generic_whitened_span_maxsim_removes_anisotropy() {
         let dim = 64usize;
         let make_seq = |bias0: f32, bias1: f32, sig_dim: usize, sig_val: f32| -> Vec<Vec<f32>> {
@@ -3242,6 +3582,14 @@ mod tests {
         let other = make_seq(11.0, -4.0, 50, 1.4);
         let scores = compute_whitened_span_maxsim(&q, &[wrong, right, other]);
         assert!(scores[1] > scores[0] && scores[1] > scores[2]);
+    }
+
+    #[test]
+    fn a_premise_ending_inside_a_bracket_gets_no_extra_period() {
+        assert_eq!(clean_premise_sentence("(See RFC 9110.)"), "(See RFC 9110.)");
+        assert_eq!(clean_premise_sentence("He said \"yes.\""), "He said \"yes.\"");
+        assert_eq!(clean_premise_sentence("「設定を完了した。」"), "「設定を完了した。」");
+        assert_eq!(clean_premise_sentence("Done (v2)"), "Done (v2).");
     }
 
     #[test]
@@ -3292,6 +3640,17 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_statement_is_counted_once() {
+        let slots = vec![
+            "2026-04-01に障害が発生した。".to_string(),
+            " 2026-04-01に障害が発生した。 ".to_string(),
+            "2026-05-10に障害が発生した。".to_string(),
+        ];
+        let res = reason_over_pack("障害は何件ありましたか？", &slots);
+        assert_eq!(res.best_synthesis.as_deref(), Some("2件あります。"));
+    }
+
+    #[test]
     fn issue_69_reason_over_pack_cleans_transition_tags_before_operators() {
         // Metadata date [CURRENT 2026-12-15] and superseded [PAST 2026-10-01] must not pollute date extraction.
         let tagged_dates = vec![
@@ -3314,6 +3673,24 @@ mod tests {
         assert!(
             r_u4.abstain && r_u4.abstain_reason == Some("missing_possessive_target_attribute"),
             "superseded clause must not leak into U4 gate: {r_u4:?}"
+        );
+    }
+
+    #[test]
+    fn dollars_and_yen_written_out_are_the_same_currency_as_their_symbols() {
+        let usd = vec![
+            "License costs $19.50 per seat.".to_string(),
+            "Support costs 30.50 dollars per seat.".to_string(),
+        ];
+        let res = reason_over_pack("What is the total license cost?", &usd);
+        assert_eq!(res.best_synthesis.as_deref(), Some("The total is 50 USD."));
+        assert_eq!(
+            extract_primary_amount_and_unit("料金は20ドルである。"),
+            Some((20.0, "USD".to_string()))
+        );
+        assert_eq!(
+            extract_primary_amount_and_unit("It costs 500 yen."),
+            Some((500.0, "円".to_string()))
         );
     }
 
@@ -3363,6 +3740,25 @@ mod tests {
     }
 
     #[test]
+    fn total_before_punctuation_or_at_the_end_asks_for_a_sum() {
+        let slots = vec![
+            "Server fee was $120.".to_string(),
+            "Bandwidth fee was $25.".to_string(),
+        ];
+        for query in ["What is the total?", "Calculate the total.", "Give me the total"] {
+            assert!(is_symbolic_calc_query(query), "{query}");
+            assert_eq!(
+                reason_over_pack(query, &slots).best_synthesis.as_deref(),
+                Some("The total is 145 USD."),
+                "{query}"
+            );
+        }
+        for query in ["Is the cache totally warm?", "What is total_count?", "Show total2"] {
+            assert!(!is_symbolic_calc_query(query), "{query}");
+        }
+    }
+
+    #[test]
     fn issue_69_u4_english_cross_script_phonetic_support() {
         // Cross-script English query x Katakana evidence must NOT be falsely rejected.
         let kata_rate = vec!["Redisのレートリミットは1000req/minである。".to_string()];
@@ -3388,6 +3784,26 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn an_amount_at_the_end_of_a_sentence_is_read() {
+        assert_eq!(
+            extract_primary_amount_and_unit("License costs $19.99."),
+            Some((19.99, "USD".to_string()))
+        );
+        assert_eq!(
+            extract_primary_amount_and_unit("Fees are $1,200, then less."),
+            Some((1200.0, "USD".to_string()))
+        );
+        let slots = vec![
+            "License costs $19.99.".to_string(),
+            "Support costs $30.01.".to_string(),
+        ];
+        let res = reason_over_pack("What is the total license cost?", &slots);
+        assert_eq!(res.best_synthesis.as_deref(), Some("The total is 50 USD."));
+        // Several dots are not one number (`10.0.0.5`).
+        assert_eq!(extract_primary_amount_and_unit("Host 10.0.0.5."), None);
+    }
 
     #[test]
     fn issue_70_symbolic_sum_normalizes_man_yen_prefix_currency_priority_and_dedup() {
@@ -3454,6 +3870,123 @@ mod tests {
             "EN_STOP word 'from' must not inflate cross_script_covered_query_stems: {covered:?}"
         );
         let _ = ev_phons;
+    }
+
+    fn english_to_consonant_skeleton_reference(word: &str) -> String {
+        let orig = word.to_ascii_lowercase();
+        let mut w = orig.clone();
+        if w.ends_with("che") && w.len() >= 5 {
+            let trunc = w.len() - 3;
+            w.replace_range(trunc.., "se");
+        }
+        for (pat, rep) in [
+            ("tion", "sn"),
+            ("sion", "sn"),
+            ("tch", "C"),
+            ("ch", "C"),
+            ("sh", "s"),
+            ("th", "s"),
+            ("ck", "k"),
+            ("qu", "k"),
+            ("ph", "f"),
+            ("dg", "j"),
+        ] {
+            w = w.replace(pat, rep);
+        }
+        let bytes = w.as_bytes();
+        let n = bytes.len();
+        let is_vowel = |b: u8| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y');
+
+        let mut raw = String::new();
+        for i in 0..n {
+            let b = bytes[i];
+            if is_vowel(b) {
+                continue;
+            }
+            match b {
+                b'C' => raw.push('c'),
+                b'c' => {
+                    let nxt = if i + 1 < n { bytes[i + 1] } else { 0 };
+                    if matches!(nxt, b'e' | b'i' | b'y') {
+                        raw.push('s');
+                    } else {
+                        raw.push('k');
+                    }
+                }
+                b'g' => {
+                    let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                    let nxt = if i + 1 < n { bytes[i + 1] } else { 0 };
+                    let hard_gi = nxt == b'i'
+                        && (orig.starts_with("login")
+                            || orig.starts_with("plugin")
+                            || orig == "git"
+                            || orig.starts_with("github"));
+                    if (prev == b'n' && (i + 1 == n || !is_vowel(nxt))) || hard_gi {
+                        raw.push('g');
+                    } else if matches!(nxt, b'e' | b'i' | b'y') {
+                        raw.push('j');
+                    } else {
+                        raw.push('g');
+                    }
+                }
+                b'l' => raw.push('r'),
+                b'v' => raw.push('b'),
+                b'z' => raw.push('s'),
+                b'x' => raw.push_str("ks"),
+                b'r' => {
+                    let prev_v = i > 0 && is_vowel(bytes[i - 1]);
+                    let next_v = i + 1 < n && is_vowel(bytes[i + 1]);
+                    if !(prev_v && !next_v) {
+                        raw.push('r');
+                    }
+                }
+                b'w' | b'h' => {
+                    if i + 1 < n && is_vowel(bytes[i + 1]) {
+                        raw.push(b as char);
+                    }
+                }
+                b'a'..=b'z' => raw.push(b as char),
+                _ => {}
+            }
+        }
+        collapse_repeats(&raw)
+    }
+
+    #[test]
+    fn consonant_skeleton_matches_the_replace_chain() {
+        fn words(alphabet: &[&str], max_len: usize) -> Vec<String> {
+            let mut all = vec![String::new()];
+            let mut level = vec![String::new()];
+            for _ in 0..max_len {
+                level = level
+                    .iter()
+                    .flat_map(|w| alphabet.iter().map(move |c| format!("{w}{c}")))
+                    .collect();
+                all.extend(level.iter().cloned());
+            }
+            all
+        }
+        let letters: Vec<String> = (b'a'..=b'z').map(|b| (b as char).to_string()).collect();
+        let letters: Vec<&str> = letters.iter().map(String::as_str).collect();
+        let mut inputs = words(&letters, 3);
+        inputs.extend(words(&["t", "i", "o", "n", "s", "c", "h", "e", "g", "k"], 5));
+        inputs.extend(words(&["q", "u", "p", "h", "d", "g", "x", "r", "w", "Y", "é"], 4));
+        inputs.extend(
+            [
+                "login", "Logins", "plugin", "PLUGINS", "git", "Git", "github", "gitlab", "cache",
+                "Quiche", "match", "catch", "church", "judge", "station", "mission", "MACHE",
+                "naïve", "café", "日本",
+            ]
+            .map(String::from),
+        );
+        inputs.push(format!("{}che", "x".repeat(200)));
+        for w in &inputs {
+            assert_eq!(
+                english_to_consonant_skeleton(w),
+                english_to_consonant_skeleton_reference(w),
+                "{w}"
+            );
+        }
     }
 
     #[test]

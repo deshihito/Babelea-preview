@@ -1589,12 +1589,13 @@ impl FrontCodedDict {
         for offset in 1..block_len {
             let lcp = decode_varint_u32(&self.data, &mut pos).ok()? as usize;
             let suffix_len = decode_varint_u32(&self.data, &mut pos).ok()? as usize;
-            if lcp > buf.len() || pos + suffix_len > self.data.len() {
+            let end = pos.checked_add(suffix_len)?;
+            if lcp > buf.len() {
                 return None;
             }
             buf.truncate(lcp);
-            buf.extend_from_slice(&self.data[pos..pos + suffix_len]);
-            pos += suffix_len;
+            buf.extend_from_slice(self.data.get(pos..end)?);
+            pos = end;
 
             match buf.as_slice().cmp(key) {
                 Ordering::Equal => return Some(base_id + (offset as u32)),
