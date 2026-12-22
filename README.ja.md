@@ -2,24 +2,24 @@
   <img src="assets/babelea-icon.svg" alt="Babelea" width="128" height="128" />
 </p>
 
-<h1 align="center">Babelea</h1>
+<h1 align="center">Babelea Preview</h1>
 
 <p align="center">
-  <strong>LLMエージェントのための次世代RAG</strong>
+  <strong>LLMエージェントのための次世代RAG（Preview）</strong>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="https://crates.io/crates/babelea"><img src="https://img.shields.io/crates/v/babelea.svg" alt="crates.io" /></a>
   <a href="https://docs.rs/babelea"><img src="https://docs.rs/babelea/badge.svg" alt="docs.rs" /></a>
-  <a href="https://github.com/Babelea/Babelea/actions/workflows/ci.yml"><img src="https://github.com/Babelea/Babelea/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/deshihito/Babelea-preview/actions/workflows/ci.yml"><img src="https://github.com/deshihito/Babelea-preview/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> | <strong>日本語</strong></p>
 
 ---
 
-Babeleaは、次世代のRAGシステムであり、革新的なアーキテクチャそのものです。
+Babelea Previewは、[Babelea](https://github.com/Babelea/Babelea)のPreviewフォークであり、次世代のRAGシステムであり、革新的なアーキテクチャそのものです。新機能は先にこちらへ入ります。v0.6.0 時点で本家の変更をすべて含みます。
 
 ## Why this product?
 
@@ -32,13 +32,13 @@ Babeleaは、次世代のRAGシステムであり、革新的なアーキテク�
 ## How do we install it?
 
 ```bash
-cargo install babelea   # CLI / MCPサーバー
-cargo add babelea       # Rustライブラリ
+cargo install --git https://github.com/deshihito/Babelea-preview   # CLI / MCPサーバー
+cargo add babelea --git https://github.com/deshihito/Babelea-preview   # Rustライブラリ
 ```
 
 Rust 1.85 以降が必要です。既定のビルドは内蔵トークナイザーを使い、外部クレートに依存しません。OpenAI の `o200k_base` と同じトークン ID を使うには、`BABELEA_BVOCAB_PATH` に `o200k_base.bvocab` のパスを指定するか、`--features tiktoken` でオプションの `tiktoken-rs` を有効にします。
 
-未リリースの最新 `main` 反映は `cargo install --git https://github.com/Babelea/Babelea`
+安定版は本家の `cargo install babelea` を使います。
 
 ## Where this product?
 

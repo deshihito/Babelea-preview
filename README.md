@@ -2,24 +2,24 @@
   <img src="assets/babelea-icon.svg" alt="Babelea" width="128" height="128" />
 </p>
 
-<h1 align="center">Babelea</h1>
+<h1 align="center">Babelea Preview</h1>
 
 <p align="center">
-  <strong>Next-generation RAG for LLM agents</strong>
+  <strong>Next-generation RAG for LLM agents (Preview)</strong>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="https://crates.io/crates/babelea"><img src="https://img.shields.io/crates/v/babelea.svg" alt="crates.io" /></a>
   <a href="https://docs.rs/babelea"><img src="https://docs.rs/babelea/badge.svg" alt="docs.rs" /></a>
-  <a href="https://github.com/Babelea/Babelea/actions/workflows/ci.yml"><img src="https://github.com/Babelea/Babelea/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/deshihito/Babelea-preview/actions/workflows/ci.yml"><img src="https://github.com/deshihito/Babelea-preview/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
 <p align="center"><strong>English</strong> | <a href="README.ja.md">日本語</a></p>
 
 ---
 
-Babelea is a next-generation RAG system, and a revolutionary architecture in itself.
+Babelea Preview is the preview fork of [Babelea](https://github.com/Babelea/Babelea), a next-generation RAG system and a revolutionary architecture in itself. New work lands here first. As of v0.6.0 it includes everything on the mainline.
 
 ## Why this product?
 
@@ -32,13 +32,13 @@ Babelea is a next-generation RAG system, and a revolutionary architecture in its
 ## How do we install it?
 
 ```bash
-cargo install babelea   # CLI / MCP server
-cargo add babelea       # Rust library
+cargo install --git https://github.com/deshihito/Babelea-preview   # CLI / MCP server
+cargo add babelea --git https://github.com/deshihito/Babelea-preview   # Rust library
 ```
 
 Babelea requires Rust 1.85 or later. The default build uses a built-in tokenizer and has no external crate dependencies. For exact OpenAI `o200k_base` token IDs, point `BABELEA_BVOCAB_PATH` at `o200k_base.bvocab` or enable the optional `tiktoken-rs` dependency with `--features tiktoken`.
 
-For the latest unreleased `main`: `cargo install --git https://github.com/Babelea/Babelea`
+For the stable release, use `cargo install babelea` from the mainline.
 
 ## Where this product?
 
