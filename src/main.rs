@@ -1837,6 +1837,7 @@ fn run_hook_ingest_inner<T: Tokenizer>(
     let mut quarantined_directives = 0usize;
     let mut protected_conflicts = 0usize;
     let mut admitted_facts = 0usize;
+    let mut superseded_facts = 0usize;
     let mut clean_memory_sentences: Vec<String> = Vec::new();
     for raw in SentenceAtomizer.atomize(&sanitized_input) {
         let st = raw.statement.trim();
@@ -1844,6 +1845,7 @@ fn run_hook_ingest_inner<T: Tokenizer>(
             let rep = engine
                 .upsert_fact_with_biba_policy(tok, st, pack_name, None, Vec::new(), trust_tier)
                 .map_err(|e| format!("cannot upsert fact into {pack_path}: {e}"))?;
+            superseded_facts += rep.superseded_ids.len();
             if rep.quarantined_directive {
                 quarantined_directives += 1;
             } else if rep.disputed_fork && rep.fact_ids.is_empty() {
@@ -1890,7 +1892,8 @@ fn run_hook_ingest_inner<T: Tokenizer>(
             .map_err(|e| format!("cannot append memory turn to {pack_path}: {e}"))?;
     }
 
-    if wal_path.is_none() {
+    let changed = admitted_facts + superseded_facts > 0 || !clean_memory_text.is_empty();
+    if wal_path.is_none() && changed {
         engine
             .compact_to_path(tok, pack_p)
             .map_err(|e| format!("cannot persist {pack_path}: {e}"))?;

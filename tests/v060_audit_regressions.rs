@@ -1002,15 +1002,43 @@ fn an_untrusted_statement_does_not_replace_a_trusted_conclusion() {
     let tok = O200kTokenizer::new();
     let (pack, _) = pack_of(&tok, &["The staging port is 5432."]);
     let mut eng = OverlayEngine::from_bpack(pack);
-    for (text, tier) in [
-        ("Alpha Module depends on Beta Module.", TrustTier::L2Verified),
-        ("Beta Module depends on Gamma Module.", TrustTier::L2Verified),
-        ("Alpha Module depends on Gamma Module", TrustTier::L0Staging),
+    for (file, text, tier) in [
+        ("a.md", "Alpha Module depends on Beta Module.", TrustTier::L2Verified),
+        ("b.md", "Beta Module depends on Gamma Module.", TrustTier::L2Verified),
+        ("c.md", "Alpha Module depends on Gamma Module", TrustTier::L0Staging),
     ] {
-        eng.upsert_fact_with_biba_policy(&tok, text, "ops", None, Vec::new(), tier).unwrap();
+        eng.refresh_source_files_with_tier(&tok, &[file], tier, |_| {
+            Ok(vec![RawFact { statement: text.to_string(), ..Default::default() }])
+        })
+        .unwrap();
     }
-    let mask = 1 << TrustTier::L2Verified as u8;
+    let mask = TrustTier::L2Verified.bit_mask();
     let (hits, _) =
         eng.search_with_trust_mask(&tok, "What does Alpha Module depend on?", &[], None, mask, 32);
     assert!(hits.iter().any(|h| eng.hit_text(&tok, h) == "Alpha Module depends on Gamma Module."));
+}
+
+#[test]
+fn a_hook_that_admits_nothing_leaves_the_pack_alone() {
+    let tok = O200kTokenizer::new();
+    let dir = TempDir::new("hook_noop");
+    let path = dir.join("p.bpack");
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let raw = RawFact { statement: "The staging port is 5432.".to_string(), ..Default::default() };
+    ingest_raw_facts(&mut store, &mut index, &tok, &[raw], "ops", 20_000);
+    write_bpack(&path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    let ingest = |text: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_babelea"))
+            .args(["hook", "ingest", path.to_str().unwrap(), text])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let stamp = || std::fs::metadata(&path).unwrap().modified().unwrap();
+    let before = stamp();
+    ingest("The staging port is 6432.");
+    assert_eq!(stamp(), before);
+    ingest("The archive bucket lives in Frankfurt.");
+    assert_ne!(stamp(), before);
 }
