@@ -1280,7 +1280,8 @@ fn has_coordinate_or_ambiguous_phrase(target_subject: &str, target_attribute: &s
 fn has_single_ascii_spaces(s: &str) -> bool {
     let mut prev = 0;
     for &b in s.as_bytes() {
-        if b < b' ' || b >= 0x7f || (b == b' ' && prev == b' ') {
+        let allowed = if b == b' ' { prev != b' ' } else { b.is_ascii_graphic() };
+        if !allowed {
             return false;
         }
         prev = b;
